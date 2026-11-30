@@ -22,6 +22,25 @@ function resolvePythonBin() {
     return process.env.PYTHON_BIN;
   }
   if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    if (localAppData) {
+      const pyRoot = path.join(localAppData, 'Programs', 'Python');
+      try {
+        if (fs.existsSync(pyRoot)) {
+          const dirs = fs
+            .readdirSync(pyRoot)
+            .filter((d) => /^Python3\d+/i.test(d))
+            .sort()
+            .reverse();
+          for (const d of dirs) {
+            const exe = path.join(pyRoot, d, 'python.exe');
+            if (fs.existsSync(exe)) return exe;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
     return 'python';
   }
   const candidates = [
@@ -47,7 +66,12 @@ function runDispatcher(args, timeoutMs = 300_000) {
     execFile(
       PYTHON_BIN,
       [DISPATCHER, ...args],
-      { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      },
       (err, stdout, stderr) => {
         const trimmed = (stdout || '').trim();
         if (trimmed) {
@@ -227,7 +251,7 @@ async function handleRequest(msg) {
       const args = params?.arguments || {};
 
       if (name === 'gemini_desktop_doctor') {
-        const res = await runDispatcher(['doctor'], 25_000);
+        const res = await runDispatcher(['doctor'], 45_000);
         sendRpc({
           jsonrpc: '2.0',
           id,

@@ -1,6 +1,6 @@
-# 桌面端 Gemini.app 独立额度自动分流规则（v1.1 随插件常驻生效）
+# 桌面端 Gemini 独立额度自动分流规则（v1.1 随插件常驻生效）
 
-当本插件启用时，主控（`Antigravity`）无需等待用户手动点名，应按以下规则**主动、无感地**调用并发派单工具 `gemini_desktop_batch` 及原地追问工具 `gemini_desktop_followup`（若旧会话尚未加载 MCP 工具，运行 `python3 "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/scripts/dispatcher.py"`；注意当前版本仅支持苹果桌面系统 `macOS`，微软桌面系统 `Windows` 暂未配置），充分利用本机桌面端应用 `Gemini.app` 的独立对话池额度：
+当本插件启用时，主控（`Antigravity`）无需等待用户手动点名，应按以下规则**主动、无感地**调用并发派单工具 `gemini_desktop_batch` 及原地追问工具 `gemini_desktop_followup`（苹果桌面系统 `macOS` 与微软桌面系统 `Windows 11` 均已完整支持；若旧会话尚未加载 MCP 工具，在 `macOS` 运行 `python3 "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/scripts/dispatcher.py"`，在 `Windows` 运行 `python "%USERPROFILE%\.gemini\config\plugins\gemini-desktop-dispatch\scripts\dispatcher.py"`），充分利用本机官方桌面端应用 `Gemini`（`Gemini.app` / `Gemini.exe`）的独立对话池额度：
 
 ## 1. 默认自动委派的四类重活（无需口令）
 

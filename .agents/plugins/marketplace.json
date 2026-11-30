@@ -7,7 +7,7 @@
     {
       "name": "gemini-desktop-dispatch",
       "version": "1.1.0",
-      "description": "由 Antigravity 主控后台无感并发调用本机桌面端 Gemini.app（macOS 已就绪，内置 Windows 脱敏快照采集工具 probe-ui）。",
+      "description": "由 Antigravity 主控后台无感并发调用本机桌面端 Gemini（完整支持 macOS 与 Windows 11，内置脱敏快照采集工具 probe-ui）。",
       "source": {
         "source": "local",
         "path": "./"

@@ -13,12 +13,12 @@ echo "========================================================"
 echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.1)"
 echo "========================================================"
 
-# 1. OS check (macOS only; Windows not configured yet)
+# 1. OS check (install.sh is for macOS; Windows uses install-windows.bat)
 OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
 if [[ "${OS_NAME}" != "Darwin" ]]; then
   echo ""
-  echo "⚠️  安装终止：当前版本仅支持苹果桌面系统 macOS（检测到当前系统为 ${OS_NAME}）。"
-  echo "   说明：微软桌面系统 Windows 暂未配置客户端无障碍控件映射与后台文件锁。"
+  echo "ℹ️  当前脚本 install.sh 专用于 macOS（检测到当前系统为 ${OS_NAME}）。"
+  echo "   若你在 Windows 10/11 上安装，请直接双击运行同目录下的 install-windows.bat，或使用 agy plugin install。"
   exit 1
 fi
 

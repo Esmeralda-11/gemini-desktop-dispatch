@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zero-token headless parallel dispatcher v1.1 for macOS Gemini.app (`com.google.GeminiMacOS`).
+Zero-token headless parallel dispatcher v1.1 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
 
 v1.1 Upgrades:
 1. O(1) Top-K Sidebar Slicing: Drills only the top N `treeitem` rows instead of scanning the entire
@@ -17,6 +17,7 @@ v1.1 Upgrades:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import os
@@ -34,7 +35,12 @@ IS_MACOS = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
 
 if IS_WINDOWS:
+    import ctypes
     import msvcrt
+
+    with contextlib.suppress(Exception):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
 else:
     import fcntl
 
@@ -43,7 +49,23 @@ def resolve_agent_desktop_bin() -> str:
     env_bin = os.environ.get("AGENT_DESKTOP_BIN", "").strip()
     if env_bin and Path(env_bin).expanduser().is_file():
         return str(Path(env_bin).expanduser().resolve())
-    for bin_name in ("agent-desktop", "agent-desktop.cmd", "agent-desktop.exe"):
+    if IS_WINDOWS:
+        import platform
+
+        appdata = os.environ.get("APPDATA", "")
+        arch = "arm64" if "arm" in platform.machine().lower() else "x64"
+        if appdata:
+            native_exe = (
+                Path(appdata)
+                / "npm"
+                / "node_modules"
+                / "agent-desktop"
+                / "bin"
+                / f"agent-desktop-win32-{arch}.exe"
+            )
+            if native_exe.is_file():
+                return str(native_exe)
+    for bin_name in ("agent-desktop.exe", "agent-desktop", "agent-desktop.cmd"):
         which_hit = shutil.which(bin_name)
         if which_hit:
             return which_hit
@@ -86,8 +108,8 @@ MAX_PARALLEL_TASKS = 4
 MAX_CONTEXT_CHARS_PER_TASK = 120_000
 
 SENSITIVE_PATH_PATTERNS = re.compile(
-    r"(^|/)\.ssh(/|$)|(^|/)\.gnupg(/|$)|(^|/)\.aws(/|$)|(^|/)\.env($|\.)|"
-    r"auth\.json$|credentials|secret|token|id_rsa|id_ed25519|keychain",
+    r"(^|[\\/])\.ssh([\\/]|$)|(^|[\\/])\.gnupg([\\/]|$)|(^|[\\/])\.aws([\\/]|$)|"
+    r"(^|[\\/])\.env($|\.)|auth\.json$|credentials|secret|token|id_rsa|id_ed25519|keychain",
     re.IGNORECASE,
 )
 
@@ -119,7 +141,7 @@ def save_job(job: dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def ui_lock(timeout_sec: float = 60.0):
+def ui_lock(timeout_sec: float = 150.0):
     STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with LOCK_FILE.open("a+", encoding="utf-8") as fh:
         deadline = time.monotonic() + timeout_sec
@@ -158,6 +180,7 @@ def run_ad(*args: str, timeout_sec: float = 15.0) -> dict[str, Any]:
         errors="replace",
         capture_output=True,
         timeout=timeout_sec,
+        creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,  # type: ignore[attr-defined]
     )
     raw = (proc.stdout or "").strip()
     if not raw:
@@ -201,11 +224,130 @@ def focused_app_summary() -> str:
     return "unknown"
 
 
+def _win_hwnd_from_id(win_id: str) -> int:
+    raw = str(win_id).strip()
+    if raw.startswith("w-"):
+        raw = raw[2:]
+    return int(raw)
+
+
+@contextlib.contextmanager
+def _win_preserve_foreground(win_id: str):
+    if not IS_WINDOWS:
+        yield
+        return
+    prev_hwnd = 0
+    gem_hwnd = 0
+    with contextlib.suppress(Exception):
+        gem_hwnd = _win_hwnd_from_id(win_id)
+        prev_hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+    try:
+        yield
+    finally:
+        if prev_hwnd and prev_hwnd != gem_hwnd:
+            with contextlib.suppress(Exception):
+                cur_hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+                if cur_hwnd == gem_hwnd:
+                    ctypes.windll.user32.SetForegroundWindow(prev_hwnd)
+
+
+def _win_uia_ps(win_id: str, ps_body: str, timeout_sec: float = 15.0) -> str:
+    hwnd = _win_hwnd_from_id(win_id)
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        "Add-Type -AssemblyName UIAutomationClient\n"
+        "Add-Type -AssemblyName UIAutomationTypes\n"
+        f"$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd})\n"
+        "if ($null -eq $root) { Write-Output 'ERR:NO_ROOT'; exit 1 }\n"
+        + ps_body
+    )
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=timeout_sec,
+        creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,  # type: ignore[attr-defined]
+    )
+    return (proc.stdout or "").strip()
+
+
+def _win_invoke_link_by_url(win_id: str, target_url: str) -> bool:
+    escaped = target_url.replace("'", "''")
+    out = _win_uia_ps(
+        win_id,
+        f"""
+$cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Hyperlink
+)
+foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {{
+    $val = ''
+    try {{
+        $val = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    }} catch {{
+        continue
+    }}
+    if ($val -eq '{escaped}') {{
+        $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Write-Output 'OK'
+        exit 0
+    }}
+}}
+Write-Output 'MISS'
+""",
+    )
+    return out.endswith("OK")
+
+
+def _win_invoke_button(win_id: str, names: tuple[str, ...], pick_last: bool = True) -> bool:
+    ps_names = ", ".join("'" + n.replace("'", "''") + "'" for n in names)
+    out = _win_uia_ps(
+        win_id,
+        f"""
+$targets = @({ps_names})
+$cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+)
+$hit = $null
+foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {{
+    if (-not $el.Current.IsOffscreen -and $el.Current.IsEnabled -and ($targets -contains $el.Current.Name)) {{
+        $hit = $el
+        if (-not {'$true' if pick_last else '$false'}) {{ break }}
+    }}
+}}
+if ($null -ne $hit) {{
+    try {{
+        $hit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Write-Output 'OK'
+        exit 0
+    }} catch {{}}
+    try {{
+        $hit.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Write-Output 'OK'
+        exit 0
+    }} catch {{}}
+    try {{
+        $hit.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        Write-Output 'OK'
+        exit 0
+    }} catch {{}}
+}}
+Write-Output 'MISS'
+""",
+    )
+    return out.endswith("OK")
+
+
 def get_window_skeleton(win_id: str) -> dict[str, Any]:
     if IS_WINDOWS:
         res = run_ad(
-            "snapshot", "--window-id", win_id, "--max-depth", "36", "--timeout-ms", "22000",
-            timeout_sec=30.0,
+            "snapshot", "--window-id", win_id, "--max-depth", "50", "--timeout-ms", "25000",
+            timeout_sec=32.0,
         )
     else:
         res = run_ad("snapshot", "--window-id", win_id, "--skeleton", "--timeout-ms", "8000")
@@ -256,16 +398,19 @@ def ensure_window(need_sidebar: bool = True) -> tuple[str, dict[str, Any]]:
             if not _find_node_by_name(skel, "近期对话", role="group") and not _find_node_by_name(
                 skel, "Recent", role="group"
             ):
-                toggle_btn = (
-                    find_ref_by_name(skel, "打开边栏", role="menubutton")
-                    or find_ref_by_name(skel, "Open sidebar", role="menubutton")
-                    or find_ref_by_name(skel, "打开/关闭边栏", role="button")
-                    or find_ref_by_name(skel, "Toggle sidebar", role="button")
+                opened = _win_invoke_button(
+                    win_id, ("打开边栏", "主菜单", "Open sidebar", "Main menu"), pick_last=False
                 )
-                if toggle_btn:
-                    run_ad("click", toggle_btn)
-                    time.sleep(0.45)
-                    skel = get_window_skeleton(win_id)
+                if not opened:
+                    toggle_btn = (
+                        find_ref_by_name(skel, "打开边栏", role="menubutton")
+                        or find_ref_by_name(skel, "Open sidebar", role="menubutton")
+                        or find_ref_by_name(skel, "主菜单", role="button")
+                    )
+                    if toggle_btn:
+                        run_ad("click", toggle_btn)
+                time.sleep(0.5)
+                skel = get_window_skeleton(win_id)
         elif not find_outline_ref(skel):
             toggle_btn = (
                 find_ref_by_name(skel, "打开/关闭边栏", role="button")
@@ -369,7 +514,10 @@ def is_temp_chat_active(skel: dict[str, Any]) -> bool:
 
         walk_win(skel)
         return any(
-            t == "临时对话" or "Temporary chat" in t or "不会出现在近期对话" in t
+            t == "临时对话"
+            or "Temporary chat" in t
+            or "不会出现在近期对话" in t
+            or "不会显示在近期对话" in t
             for t in texts
         )
 
@@ -400,6 +548,12 @@ def detect_current_model(skel: dict[str, Any]) -> str:
     def find_model_btn(n: dict[str, Any]) -> str | None:
         if n.get("role") == "menubutton" and n.get("name"):
             nm = str(n["name"])
+            m_zh = re.search(r"当前模式为[“\"]([^”\"]+)[”\"]", nm)
+            if m_zh:
+                return m_zh.group(1).strip()
+            m_en = re.search(r"current mode is [“\"']?([^”\"']+)[”\"']?", nm, re.IGNORECASE)
+            if m_en:
+                return m_en.group(1).strip()
             if "选择模型" in nm or "select model" in nm.lower():
                 return nm.replace("，选择模型", "").replace(", select model", "").strip() or nm
         for c in n.get("children", []):
@@ -411,34 +565,57 @@ def detect_current_model(skel: dict[str, Any]) -> str:
     return find_model_btn(skel) or "unknown"
 
 
+def _get_windows_doc_url(node: dict[str, Any]) -> str:
+    if node.get("role") == "document" and str(node.get("value") or "").startswith("https://gemini.google.com"):
+        return str(node["value"]).strip()
+    for c in node.get("children", []):
+        if isinstance(c, dict):
+            hit = _get_windows_doc_url(c)
+            if hit:
+                return hit
+    return ""
+
+
 def _list_windows_sidebar_convs(
     skel: dict[str, Any],
     limit: int = 5,
     target_conv_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    cur_doc_url = _get_windows_doc_url(skel)
     recent_grp = _find_node_by_name(skel, "近期对话", role="group") or _find_node_by_name(
         skel, "Recent", role="group"
     )
     if not recent_grp:
         return []
     items: list[dict[str, Any]] = []
-    max_scan = 22 if target_conv_id else max(limit + 3, 6)
+    max_scan = 24 if target_conv_id else max(limit + 3, 8)
     for row in (recent_grp.get("children") or [])[:max_scan]:
         link = None
         for ch in row.get("children", []):
-            if ch.get("role") == "link" and ch.get("name") and ch.get("ref_id"):
+            if ch.get("role") == "link" and (ch.get("value") or ch.get("name")):
                 link = ch
                 break
         if not link:
             continue
-        title = str(link["name"]).strip()
-        cid = f"win:{title}"
+        title = str(link.get("name") or "").strip()
+        url = str(link.get("value") or "").strip()
+        m_hex = re.search(r"/app/([0-9a-fA-F]+)", url)
+        if m_hex:
+            cid = f"sidebar.conversation.c_{m_hex.group(1)}"
+        elif url:
+            cid = f"win:{url}"
+        elif title:
+            cid = f"win:{title}"
+        else:
+            continue
         states = link.get("states") or []
+        is_sel = bool((cur_doc_url and url and cur_doc_url == url) or "selected" in states or "current" in states)
         entry = {
             "conv_id": cid,
-            "title": title,
+            "url": url,
+            "title": title or "新对话",
             "ref_id": link.get("ref_id"),
-            "selected": "selected" in states or "current" in states,
+            "selected": is_sel,
             "ready_badge": title.endswith("，准备就绪") or title.endswith(", ready"),
         }
         items.append(entry)
@@ -584,23 +761,99 @@ def _find_textfield_ref(win_id: str, skel: dict[str, Any]) -> str:
     return str(matches[0]["ref_id"])
 
 
-def fill_and_click_send(win_id: str, skel: dict[str, Any], full_prompt: str) -> None:
-    tf_ref = _find_textfield_ref(win_id, skel)
-
+def _click_new_chat(win_id: str, skel: dict[str, Any]) -> bool:
     if IS_WINDOWS:
-        with contextlib.suppress(Exception):
-            run_ad("focus", tf_ref)
-            time.sleep(0.15)
+        if _win_invoke_link_by_url(win_id, "https://gemini.google.com/app"):
+            return True
+        if _win_invoke_link_by_url(win_id, "https://gemini.google.com/"):
+            return True
+        return _win_invoke_button(win_id, ("发起新对话", "New chat"), pick_last=False)
+    new_chat_ref = find_new_chat_ref(skel)
+    if not new_chat_ref:
+        return False
+    res = run_ad("click", new_chat_ref)
+    return bool(res.get("ok"))
+
+
+def _toggle_temp_chat(win_id: str, skel: dict[str, Any], want_active: bool) -> bool:
+    if IS_WINDOWS:
+        targets = (
+            ("开启临时对话", "Temporary chat")
+            if want_active
+            else ("关闭临时对话", "Exit temporary chat", "开启临时对话", "Temporary chat")
+        )
+        if _win_invoke_button(win_id, targets, pick_last=False):
+            return True
+    tc_hit = find_temp_chat_ref(skel)
+    if not tc_hit:
+        return False
+    res = run_ad("click", tc_hit[0])
+    return bool(res.get("ok"))
+
+
+def _win_has_send_button(win_id: str) -> bool:
+    out = _win_uia_ps(
+        win_id,
+        """
+$targets = @('发送', '提交', 'Send', 'Send message')
+$cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+)
+foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+    if (-not $el.Current.IsOffscreen -and $el.Current.IsEnabled -and ($targets -contains $el.Current.Name)) {
+        Write-Output 'PRESENT'
+        exit 0
+    }
+}
+Write-Output 'GONE'
+""",
+    )
+    return out.endswith("PRESENT")
+
+
+def fill_and_click_send(win_id: str, skel: dict[str, Any], full_prompt: str) -> None:
+    if IS_WINDOWS:
+        with _win_preserve_foreground(win_id):
+            last_err: Any = None
+            for attempt in range(3):
+                find_res = run_ad("find", "--window-id", win_id, "--role", "textfield", "--timeout-ms", "15000")
+                matches = (find_res.get("data") or {}).get("matches") or []
+                if not matches:
+                    time.sleep(0.5)
+                    continue
+                tf_ref = str(matches[0]["ref_id"])
+                set_res = run_ad("set-value", tf_ref, full_prompt, timeout_sec=20.0)
+                if set_res.get("ok"):
+                    last_err = None
+                    break
+                err = set_res.get("error") or {}
+                last_err = err
+                post_val = str(((err.get("details") or {}).get("post_state") or {}).get("value") or "")
+                first_tok = full_prompt.strip().splitlines()[0][:10] if full_prompt.strip() else ""
+                if first_tok and first_tok in post_val:
+                    last_err = None
+                    break
+                time.sleep(0.6 + 0.3 * attempt)
+            if last_err is not None:
+                raise RuntimeError(f"无感写入提示词失败: {last_err}")
+
+            invoked_any = False
+            for _ in range(8):
+                time.sleep(0.35)
+                if _win_invoke_button(win_id, ("发送", "提交", "Send", "Send message"), pick_last=True):
+                    invoked_any = True
+                    time.sleep(0.45)
+                    if not _win_has_send_button(win_id):
+                        return
+                elif invoked_any and not _win_has_send_button(win_id):
+                    return
+            raise RuntimeError("Windows 端未能完成『发送』按钮点击确认")
+
+    tf_ref = _find_textfield_ref(win_id, skel)
     set_res = run_ad("set-value", tf_ref, full_prompt)
     if not set_res.get("ok"):
         raise RuntimeError(f"无感写入提示词失败: {set_res.get('error')}")
-
-    if IS_WINDOWS:
-        time.sleep(0.25)
-        press_res = run_ad("press", "Enter", "--window-id", win_id)
-        if not press_res.get("ok"):
-            raise RuntimeError(f"Windows 端回车提交失败: {press_res.get('error')}")
-        return
 
     skel_after = get_window_skeleton(win_id)
     send_hit = find_ref_by_native_id(skel_after, "send_button")
@@ -610,26 +863,179 @@ def fill_and_click_send(win_id: str, skel: dict[str, Any], full_prompt: str) -> 
     )
     if not send_ref:
         raise RuntimeError("未找到桌面端 Gemini『提交』按钮")
-    run_ad("click", send_ref)
+    click_res = run_ad("click", send_ref)
+    if not click_res.get("ok"):
+        raise RuntimeError(f"点击『提交』按钮失败: {click_res.get('error')}")
+
+
+def _has_descendant_named(node: dict[str, Any], names: tuple[str, ...]) -> bool:
+    if str(node.get("name") or "") in names:
+        return True
+    return any(_has_descendant_named(c, names) for c in node.get("children", []) if isinstance(c, dict))
+
+
+def _render_win_inline(node: dict[str, Any]) -> str:
+    role = node.get("role", "")
+    name = str(node.get("name") or "")
+    kids = [c for c in node.get("children", []) if isinstance(c, dict)]
+
+    if role == "statictext":
+        if name != "":
+            return name
+        if kids:
+            inner = "".join(str(c.get("name") or "") for c in kids)
+            if inner and "\n" not in inner and len(inner) <= 120:
+                return f"`{inner}`"
+            return inner
+        return ""
+
+    if role == "link":
+        label = name or "".join(_render_win_inline(c) for c in kids)
+        url = str(node.get("value") or "").strip()
+        if url and label and url != label and url.startswith("http"):
+            return f"[{label}]({url})"
+        return label
+
+    return "".join(_render_win_inline(c) for c in kids)
+
+
+def _is_win_code_block_group(node: dict[str, Any]) -> bool:
+    if node.get("role") != "group":
+        return False
+    kids = [c for c in node.get("children", []) if isinstance(c, dict)]
+    return (
+        len(kids) == 2
+        and kids[1].get("role") == "statictext"
+        and _has_descendant_named(kids[0], ("复制代码", "Copy code"))
+    )
+
+
+def _render_win_code_block(node: dict[str, Any]) -> str:
+    kids = [c for c in node.get("children", []) if isinstance(c, dict)]
+    if len(kids) != 2:
+        return ""
+    header, code_node = kids[0], kids[1]
+    lang = ""
+
+    def find_lang(n: dict[str, Any]) -> None:
+        nonlocal lang
+        if lang:
+            return
+        nm = str(n.get("name") or "").strip()
+        if nm in ("下载代码", "复制代码", "Download code", "Copy code") or n.get("role") == "button":
+            return
+        if n.get("role") == "statictext" and nm and len(nm) <= 24 and "\n" not in nm:
+            lang = nm.lower()
+            return
+        for c in n.get("children", []):
+            if isinstance(c, dict):
+                find_lang(c)
+
+    find_lang(header)
+    tok_kids = [c for c in code_node.get("children", []) if isinstance(c, dict)]
+    if tok_kids:
+        body = "".join(str(tok.get("name") or "") for tok in tok_kids).rstrip("\n")
+    else:
+        body = str(code_node.get("name") or "").rstrip("\n")
+    return f"```{lang}\n{body}\n```" if body else ""
+
+
+def _render_win_blocks(node: dict[str, Any]) -> list[str]:
+    role = node.get("role", "")
+    name = str(node.get("name") or "")
+    kids = [c for c in node.get("children", []) if isinstance(c, dict)]
+
+    if name in ("重做", "复制回答", "更多", "好", "不好", "修改提示", "复制提示", "上传和工具", "共享屏幕", "Copy response", "Regenerate"):
+        return []
+    if role in ("button", "menubutton", "textfield", "switch"):
+        return []
+
+    if role == "heading" and name.strip():
+        return [f"### {name.strip()}"]
+
+    if role == "statictext":
+        txt_s = name.strip()
+        if (
+            txt_s
+            and txt_s not in ("Gemini 说", "Gemini said", "问问 Gemini", "Ask Gemini", "Gemini")
+            and not txt_s.startswith("Gemini 是一款 AI 工具")
+            and not txt_s.startswith("Gemini can make mistakes")
+        ):
+            return [txt_s]
+        return []
+
+    if role == "list":
+        items: list[str] = []
+        for opt in kids:
+            txt = _render_win_inline(opt).strip()
+            if not txt and opt.get("name"):
+                txt = str(opt["name"]).strip()
+            if txt:
+                items.append(f"- {txt}")
+        return ["\n".join(items)] if items else []
+
+    if role == "table":
+        rows_md: list[str] = []
+        for r_idx, row in enumerate(kids):
+            cells = [
+                _render_win_inline(cell).strip().replace("\n", " ")
+                for cell in row.get("children", [])
+                if isinstance(cell, dict)
+            ]
+            if cells:
+                rows_md.append("| " + " | ".join(cells) + " |")
+                if r_idx == 0:
+                    rows_md.append("| " + " | ".join(["---"] * len(cells)) + " |")
+        return ["\n".join(rows_md)] if rows_md else []
+
+    if role == "group":
+        if _is_win_code_block_group(node):
+            cb = _render_win_code_block(node)
+            return [cb] if cb else []
+
+        has_direct_inline = any(c.get("role") in ("statictext", "link") for c in kids)
+        has_block_child = any(
+            c.get("role") in ("list", "table", "heading")
+            or (c.get("role") == "group" and not any(gc.get("role") in ("statictext", "link") for gc in c.get("children", []) if isinstance(gc, dict)))
+            for c in kids
+        )
+        if has_direct_inline and not has_block_child:
+            para = "".join(_render_win_inline(c) for c in kids).strip()
+            if para and para not in ("Gemini 说", "Gemini said"):
+                return [para]
+            return []
+
+        blocks: list[str] = []
+        for c in kids:
+            blocks.extend(_render_win_blocks(c))
+        return blocks
+
+    blocks = []
+    for c in kids:
+        blocks.extend(_render_win_blocks(c))
+    return blocks
 
 
 def _extract_windows_turns(tree: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extracts conversation turns from Windows Electron UIA tree.
-    Each turn starts at a `statictext` node named `你说 ...` / `You said ...`,
-    and ends at the `复制回答` / `Copy response` action bar (if completed).
-    """
+    """Extracts structured Markdown conversation turns from Windows Electron UIA tree."""
     turns: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
-    in_assistant = False
+    after_speaker_label = False
     in_action_bar = False
-    seen_texts: set[str] = set()
+    is_streaming = False
 
     def walk(n: dict[str, Any]) -> None:
-        nonlocal cur, in_assistant, in_action_bar, seen_texts
+        nonlocal cur, after_speaker_label, in_action_bar, is_streaming
         role = n.get("role", "")
         name = str(n.get("name") or "")
 
         if role == "group" and name == "侧边导航栏":
+            return
+
+        if role in ("group", "button") and name in ("停止回答", "Stop response"):
+            st = n.get("states") or []
+            if "offscreen" not in st and "disabled" not in st:
+                is_streaming = True
             return
 
         if role == "statictext" and (name.startswith("你说 ") or name.startswith("You said ")):
@@ -637,18 +1043,18 @@ def _extract_windows_turns(tree: dict[str, Any]) -> list[dict[str, Any]]:
                 turns.append(cur)
             prompt_text = name.split(" ", 1)[1] if " " in name else name
             cur = {"prompt": prompt_text.strip(), "completed": False, "parts": []}
-            in_assistant = False
+            after_speaker_label = False
             in_action_bar = False
-            seen_texts = set()
             return
 
         if cur is None:
             for c in n.get("children", []):
-                walk(c)
+                if isinstance(c, dict):
+                    walk(c)
             return
 
-        if role == "group" and name in ("复制提示", "Copy prompt"):
-            in_assistant = True
+        if role == "statictext" and name in ("Gemini 说", "Gemini said"):
+            after_speaker_label = True
             in_action_bar = False
             return
 
@@ -662,25 +1068,36 @@ def _extract_windows_turns(tree: dict[str, Any]) -> list[dict[str, Any]]:
             in_action_bar = True
             return
 
-        if role == "button" and name in ("好", "不好", "重新生成", "更多", "Good response", "Bad response", "Regenerate"):
+        if after_speaker_label and _has_descendant_named(n, ("复制回答", "Copy response")) and not _has_descendant_named(
+            n, ("Gemini 说", "Gemini said")
+        ):
+            cur["completed"] = True
             in_action_bar = True
             return
 
-        if in_assistant and not in_action_bar:
-            if role in ("statictext", "heading") and name.strip():
-                txt = name.strip()
-                if txt not in ("Gemini 说", "Gemini said") and txt not in seen_texts and txt != cur["prompt"]:
-                    seen_texts.add(txt)
-                    cur["parts"].append(txt)
-            for c in n.get("children", []):
-                walk(c)
+        if role == "textfield" or name in ("上传和工具", "共享屏幕", "Upload and tools", "Share screen"):
+            in_action_bar = True
+            return
+
+        if role in ("group", "button") and name in ("重做", "好", "不好", "重新生成", "更多", "显示更多选项", "Good response", "Bad response", "Regenerate"):
+            in_action_bar = True
+            return
+
+        if after_speaker_label and not in_action_bar:
+            blocks = _render_win_blocks(n)
+            for b in blocks:
+                if b and b != cur["prompt"] and (not cur["parts"] or cur["parts"][-1] != b):
+                    cur["parts"].append(b)
             return
 
         for c in n.get("children", []):
-            walk(c)
+            if isinstance(c, dict):
+                walk(c)
 
     walk(tree)
     if cur is not None:
+        if is_streaming:
+            cur["completed"] = False
         turns.append(cur)
     return turns
 
@@ -722,7 +1139,7 @@ def submit_task_to_gemini(
     """Submits a task under ui_lock in one of 3 modes:
     1. In-place multi-turn follow-up (`followup_conv_id` provided)
     2. Ephemeral Temporary Chat (`ephemeral=True`, zero sidebar history left behind)
-    3. Standard parallel-trackable conversation (`ephemeral=False`, returns new `sidebar.conversation.c_*` or `win:<title>`)
+    3. Standard parallel-trackable conversation (`ephemeral=False`, returns new `sidebar.conversation.c_*`)
     Returns `(conv_id, active_model, min_expected_headings)`.
     """
     with ui_lock():
@@ -740,17 +1157,13 @@ def submit_task_to_gemini(
         if ephemeral:
             win_id, skel = ensure_window(need_sidebar=False)
             active_model = detect_current_model(skel)
-            new_chat_ref = find_new_chat_ref(skel)
-            if new_chat_ref:
-                run_ad("click", new_chat_ref)
-                time.sleep(0.3)
+            if _click_new_chat(win_id, skel):
+                time.sleep(0.85 if IS_WINDOWS else 0.3)
                 skel = get_window_skeleton(win_id)
 
             if not is_temp_chat_active(skel):
-                tc_hit = find_temp_chat_ref(skel)
-                if tc_hit:
-                    run_ad("click", tc_hit[0])
-                    time.sleep(0.35)
+                if _toggle_temp_chat(win_id, skel, want_active=True):
+                    time.sleep(0.85 if IS_WINDOWS else 0.35)
                     skel = get_window_skeleton(win_id)
                 else:
                     # Fallback to standard trackable chat if Temporary Chat button is unavailable
@@ -763,33 +1176,45 @@ def submit_task_to_gemini(
         # Standard trackable mode (for 2..4 concurrent tasks or keep_history=True)
         win_id, skel = ensure_window(need_sidebar=True)
         active_model = detect_current_model(skel)
-        before_ids = {c["conv_id"] for c in list_top_sidebar_convs(win_id, limit=2, skel=skel)}
+        before_ids = {c["conv_id"] for c in list_top_sidebar_convs(win_id, limit=8, skel=skel)}
 
         skel_fresh = get_window_skeleton(win_id)
-        new_chat_ref = find_new_chat_ref(skel_fresh)
-        if not new_chat_ref:
+        if not _click_new_chat(win_id, skel_fresh):
             raise RuntimeError("未找到桌面端 Gemini『发起新对话』按钮")
-        run_ad("click", new_chat_ref)
-        time.sleep(0.3)
+        time.sleep(0.85 if IS_WINDOWS else 0.3)
 
         skel_ready = get_window_skeleton(win_id)
         if is_temp_chat_active(skel_ready):
-            tc_hit = find_temp_chat_ref(skel_ready)
-            if tc_hit:
-                run_ad("click", tc_hit[0])
-                time.sleep(0.3)
+            if _toggle_temp_chat(win_id, skel_ready, want_active=False):
+                time.sleep(0.5 if IS_WINDOWS else 0.3)
                 skel_ready = get_window_skeleton(win_id)
+            if IS_WINDOWS and is_temp_chat_active(skel_ready):
+                existing = list_top_sidebar_convs(win_id, limit=1, skel=skel_ready)
+                if existing and existing[0].get("url"):
+                    _win_invoke_link_by_url(win_id, str(existing[0]["url"]))
+                    time.sleep(0.6)
+                    _click_new_chat(win_id, skel_ready)
+                    time.sleep(0.8)
+                    skel_ready = get_window_skeleton(win_id)
 
         fill_and_click_send(win_id, skel_ready, full_prompt)
 
-        deadline = time.monotonic() + 12.0
+        deadline = time.monotonic() + (95.0 if IS_WINDOWS else 45.0)
         while time.monotonic() < deadline:
-            time.sleep(0.6)
-            recent = list_top_sidebar_convs(win_id, limit=3)
+            time.sleep(0.8)
+            skel_poll = get_window_skeleton(win_id)
+            if IS_WINDOWS:
+                doc_url = _get_windows_doc_url(skel_poll)
+                m_doc = re.search(r"/app/([0-9a-fA-F]+)", doc_url)
+                if m_doc:
+                    doc_cid = f"sidebar.conversation.c_{m_doc.group(1)}"
+                    if doc_cid not in before_ids:
+                        return doc_cid, active_model, 1
+            recent = list_top_sidebar_convs(win_id, limit=3, skel=skel_poll)
             for item in recent:
                 if item["conv_id"] not in before_ids:
                     return item["conv_id"], active_model, 1
-        raise RuntimeError("提示词已提交，但 12 秒内未在侧边栏顶部捕获到新会话编号")
+        raise RuntimeError("提示词已提交，但未在侧边栏顶部捕获到新会话编号")
 
 
 def select_sidebar_conversation(
@@ -807,10 +1232,20 @@ def select_sidebar_conversation(
         return False
     if target["selected"]:
         return True
+    if IS_WINDOWS:
+        url = str(target.get("url") or "").strip()
+        if not url and conv_id.startswith("sidebar.conversation.c_"):
+            hex_id = conv_id.split("sidebar.conversation.c_", 1)[1]
+            url = f"https://gemini.google.com/app/{hex_id}"
+        if url and _win_invoke_link_by_url(win_id, url):
+            time.sleep(0.55)
+            return True
     ref_id = target.get("ref_id")
     if not ref_id:
         return False
-    run_ad("click", str(ref_id))
+    click_res = run_ad("click", str(ref_id))
+    if not click_res.get("ok"):
+        return False
     time.sleep(0.35)
     return True
 
@@ -954,9 +1389,7 @@ def write_output_file_if_needed(task: dict[str, Any], markdown: str) -> None:
 def reset_ephemeral_screen(win_id: str) -> None:
     with contextlib.suppress(Exception):
         skel = get_window_skeleton(win_id)
-        new_btn = find_new_chat_ref(skel)
-        if new_btn:
-            run_ad("click", new_btn)
+        _click_new_chat(win_id, skel)
 
 
 def wait_for_job(job: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
@@ -1227,7 +1660,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "attached_files": spec["attached_files"],
                 "output_file": spec["output_file"],
                 "return_full_text": spec["return_full_text"],
-                "ephemeral": spec["ephemeral"],
+                "ephemeral": conv_id == "ephemeral",
                 "min_headings": min_headings,
                 "conv_id": conv_id,
                 "status": "running",
@@ -1301,7 +1734,7 @@ def sanitize_probe_node(node: Any, depth: int = 0) -> Any:
     """Recursively strips personal chat titles/messages while keeping roles, actions, states,
     native_ids (with conversation hex anonymized), and short standard UI control names.
     """
-    if depth > 22:
+    if depth > 42:
         return {"truncated_at_depth": depth}
     if not isinstance(node, dict):
         return node
@@ -1332,15 +1765,6 @@ def sanitize_probe_node(node: Any, depth: int = 0) -> Any:
             sliced.append({"omitted_siblings": len(kids) - 12})
         out["children"] = sliced
     return out
-
-
-def require_macos_dispatch_adapter() -> None:
-    if not IS_MACOS:
-        raise RuntimeError(
-            "当前正式派单适配器仅完成 macOS 验证；Windows 版客户端基于 Electron 构建，暂未开启正式派单。"
-            "请先在已打开 Gemini 桌面窗口（切勿最小化或被全屏窗口完全遮盖）的状态下运行: "
-            "python scripts/dispatcher.py probe-ui ，将生成的脱敏结构文件 gemini-ui-probe.json 发回即可完成适配。"
-        )
 
 
 def cmd_probe_ui(args: argparse.Namespace) -> int:

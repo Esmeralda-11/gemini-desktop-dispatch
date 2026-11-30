@@ -1,11 +1,11 @@
 ---
 name: gemini-desktop-dispatch
-description: 主动或按需将 1～4 个多方案发散、长文起草、多维调研或独立第二视角复核子任务后台无感并发委派给本机桌面端 Gemini.app（v1.1 支持侧边栏定长切片极速扫描、context_files 本地文件直塞、output_file 直接落盘、单笔临时对话阅后即焚与 conv_id 原地二轮追问）。
+description: 主动或按需将 1～4 个多方案发散、长文起草、多维调研或独立第二视角复核子任务后台无感并发委派给本机桌面端 Gemini（支持 macOS Gemini.app 与 Windows 11 Gemini.exe；v1.1 支持侧边栏定长切片极速扫描、context_files 本地文件直塞、output_file 直接落盘、单笔临时对话阅后即焚与 conv_id 原地二轮追问）。
 ---
 
 # 桌面 Gemini 并行派单（`gemini-desktop-dispatch` v1.1）
 
-将 `Antigravity` 主控与本机官方桌面端应用 `Gemini.app`（消费者对话池独立额度）无感打通：全程不抢占鼠标与窗口焦点、不污染系统剪贴板、等待期间消耗 `0` 个主控模型令牌。
+将 `Antigravity` 主控与本机官方桌面端应用 `Gemini`（`macOS` 版 `Gemini.app` 与 `Windows 11` 版 `Gemini.exe`，消费者对话池独立额度）无感打通：全程不抢占鼠标与窗口焦点、不污染系统剪贴板、等待期间消耗 `0` 个主控模型令牌。
 
 ## v1.1 四大核心能力
 
