@@ -1,0 +1,12 @@
+{
+  "name": "gemini-desktop-dispatch",
+  "displayName": "桌面 Gemini 并行派单",
+  "version": "1.1.0",
+  "description": "由 Antigravity 主控将 1～4 笔长耗时任务后台无感并发委派给本机桌面端 Gemini.app（消耗独立对话池额度、零抢占鼠标与窗口焦点、等待期零主控令牌损耗），自动轮询收齐原始 Markdown 结果并返回。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "把这 3 个调研子题并发派给桌面端 Gemini 跑，收齐结果后帮我汇总对比",
+    "派桌面端 Gemini 用独立额度起草一份初稿，你来做独立审校与定稿",
+    "检查桌面端 Gemini 并行派单服务的连通状态与当前模型"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "gemini-desktop-dispatch",
+  "interface": {
+    "displayName": "桌面 Gemini 并行派单"
+  },
+  "plugins": [
+    {
+      "name": "gemini-desktop-dispatch",
+      "version": "1.1.0",
+      "description": "由 Antigravity 主控后台无感并发调用本机桌面端 Gemini.app（macOS 已就绪，内置 Windows 脱敏快照采集工具 probe-ui）。",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
