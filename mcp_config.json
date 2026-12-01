@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "gemini-desktop-dispatch": {
+    "gdd": {
       "command": "node",
       "args": ["./scripts/mcp-server.mjs"]
     }

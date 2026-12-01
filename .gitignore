@@ -1,5 +1,10 @@
 .DS_Store
 ._*
+Thumbs.db
 __pycache__/
 *.pyc
+*.pyo
+*.tmp
+*.log
+node_modules/
 gemini-ui-probe.json

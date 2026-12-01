@@ -1,12 +1,21 @@
 {
   "name": "gemini-desktop-dispatch",
   "displayName": "桌面 Gemini 并行派单",
-  "version": "1.1.0",
-  "description": "由 Antigravity 主控将 1～4 笔长耗时任务后台无感并发委派给本机桌面端 Gemini（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；消耗独立对话池额度、零抢占鼠标、不污染剪贴板、等待期零主控令牌损耗），自动轮询收齐原始 Markdown 结果并返回。",
+  "version": "1.2.1",
+  "description": "由 Antigravity 主控将 1～4 笔长耗时任务后台无感并发委派给本机桌面端 Gemini（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；macOS 支持对话/任务双模式切换、Hydrogen/Neon/Carbon 模型指定与已授权本地文件夹自动挂载），消耗独立对话池额度、零抢占鼠标、等待期零主控令牌损耗。",
   "logo": "assets/logo.svg",
+  "author": {
+    "name": "Esmeralda-11",
+    "url": "https://github.com/Esmeralda-11"
+  },
+  "homepage": "https://github.com/Esmeralda-11/gemini-desktop-dispatch",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Esmeralda-11/gemini-desktop-dispatch.git"
+  },
   "suggestedPrompts": [
-    "把这 3 个调研子题并发派给桌面端 Gemini 跑，收齐结果后帮我汇总对比",
-    "派桌面端 Gemini 用独立额度起草一份初稿，你来做独立审校与定稿",
-    "检查桌面端 Gemini 并行派单服务的连通状态与当前模型"
+    "把这 3 个调研或技术方案并发派给桌面端 Gemini（Neon）跑，收齐后帮我汇总对比",
+    "派桌面端 Gemini 任务模式（Carbon）挂载已授权目录检查代码并输出问题清单",
+    "检查桌面端 Gemini 并行派单服务的连通状态、当前模式、当前模型与已授权文件夹"
   ]
 }

@@ -1,30 +1,32 @@
 @echo off
+setlocal EnableExtensions
 chcp 65001 >nul
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
 cd /d "%~dp0"
 
 echo ========================================================
-echo   桌面 Gemini 并行派单插件 - Windows 一键安装器 (v1.1)
+echo   桌面 Gemini 并行派单插件 - Windows 一键安装器 (v1.2.1)
 echo ========================================================
 echo.
 
 where node >nul 2>nul
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo [错误] 未检测到 Node.js，请先安装 Node.js ^(建议 v18 及以上^)。
     pause
     exit /b 1
 )
 
-where python >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [错误] 未检测到 Python 3，请先从 python.org 安装 Python 3 并勾选 Add to PATH。
+python --version >nul 2>nul
+if errorlevel 1 (
+    echo [错误] 未检测到可用的 Python 3，请从 python.org 安装 Python 3.10+ 并勾选 Add to PATH。
+    echo        注意：请勿仅依赖 Windows 应用商店空壳 python.exe。
     pause
     exit /b 1
 )
 
 where agent-desktop >nul 2>nul
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo [提示] 未检测到桌面无障碍工具 agent-desktop，请先在终端运行：
     echo.
     echo     npm install -g agent-desktop
@@ -33,24 +35,40 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
+set "SRC_DIR=%~dp0"
+if "%SRC_DIR:~-1%"=="\" set "SRC_DIR=%SRC_DIR:~0,-1%"
 set "TARGET_DIR=%USERPROFILE%\.gemini\config\plugins\gemini-desktop-dispatch"
-echo 正在安装插件至: "%TARGET_DIR%"
-if exist "%TARGET_DIR%" rmdir /s /q "%TARGET_DIR%"
-mkdir "%TARGET_DIR%"
 
-xcopy /e /i /y "assets" "%TARGET_DIR%\assets" >nul
-xcopy /e /i /y "rules" "%TARGET_DIR%\rules" >nul
-xcopy /e /i /y "scripts" "%TARGET_DIR%\scripts" >nul
-xcopy /e /i /y "skills" "%TARGET_DIR%\skills" >nul
-copy /y "plugin.json" "%TARGET_DIR%\" >nul
-copy /y "mcp_config.json" "%TARGET_DIR%\" >nul
-copy /y "README.md" "%TARGET_DIR%\" >nul
+if /i "%SRC_DIR%"=="%TARGET_DIR%" (
+    echo [提示] 当前脚本位于插件安装目录本身，跳过文件覆盖复制。
+) else (
+    echo 正在安装插件至: "%TARGET_DIR%"
+    if exist "%TARGET_DIR%" (
+        rmdir /s /q "%TARGET_DIR%"
+        if exist "%TARGET_DIR%" (
+            echo [错误] 无法清理旧目录 "%TARGET_DIR%"，请先关闭占用文件的 Antigravity 进程后重试。
+            pause
+            exit /b 1
+        )
+    )
+    mkdir "%TARGET_DIR%" || (echo [错误] 创建目标目录失败。 & pause & exit /b 1)
+    xcopy /e /i /y "assets" "%TARGET_DIR%\assets" >nul || (echo [错误] 复制 assets 失败。 & pause & exit /b 1)
+    xcopy /e /i /y "rules" "%TARGET_DIR%\rules" >nul || (echo [错误] 复制 rules 失败。 & pause & exit /b 1)
+    xcopy /e /i /y "scripts" "%TARGET_DIR%\scripts" >nul || (echo [错误] 复制 scripts 失败。 & pause & exit /b 1)
+    xcopy /e /i /y "skills" "%TARGET_DIR%\skills" >nul || (echo [错误] 复制 skills 失败。 & pause & exit /b 1)
+    if exist "%TARGET_DIR%\scripts\__pycache__" rmdir /s /q "%TARGET_DIR%\scripts\__pycache__"
+    copy /y "plugin.json" "%TARGET_DIR%\" >nul || (echo [错误] 复制 plugin.json 失败。 & pause & exit /b 1)
+    copy /y "mcp_config.json" "%TARGET_DIR%\" >nul || (echo [错误] 复制 mcp_config.json 失败。 & pause & exit /b 1)
+    copy /y "README.md" "%TARGET_DIR%\" >nul || (echo [错误] 复制 README.md 失败。 & pause & exit /b 1)
+    if exist "LICENSE" copy /y "LICENSE" "%TARGET_DIR%\" >nul
+)
 
 echo [完成] 插件文件已部署。
 echo.
 echo 正在执行桌面端 Gemini 连通自检（首次连接 Electron 渲染器约需 10~20 秒，请保持 Gemini 窗口已登录且未被全屏遮盖）...
 python "%TARGET_DIR%\scripts\dispatcher.py" doctor
-if %errorlevel% equ 0 (
+set "DOC_RC=%errorlevel%"
+if "%DOC_RC%"=="0" (
     echo.
     echo [通过] 安装与连通自检全部通过！打开 Antigravity 新建对话即可自动生效。
 ) else (
@@ -59,3 +77,4 @@ if %errorlevel% equ 0 (
 )
 echo.
 pause
+exit /b %DOC_RC%

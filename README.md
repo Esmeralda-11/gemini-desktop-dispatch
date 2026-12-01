@@ -1,37 +1,40 @@
-# 桌面 Gemini 并行派单插件（`gemini-desktop-dispatch` v1.1）
+# 桌面 Gemini 并行派单插件（`gemini-desktop-dispatch` v1.2.1）
 
 让开发客户端 `Antigravity` 自动在后台无感调用本机官方桌面端应用 `Gemini`（`macOS` 版 `Gemini.app` 与 `Windows 11` 版 `Gemini.exe`），把独立的消费者对话池额度充分利用起来——**全程不抢鼠标、不污染剪贴板，等待生成期间消耗 `0` 个主控模型令牌**。
 
 > [!IMPORTANT]
-> **双平台完整支持：苹果桌面系统 `macOS`（建议 `macOS 15+`）与微软桌面系统 `Windows 11`（含 `x64` 与 `ARM64`）均已完整支持并实机核验通过。**
-> - **`macOS` 端**：基于原生无障碍树与文件锁，支持侧边栏 `O(1)` 顶部切片、单笔临时对话阅后即焚及零焦点抢占并发。
-> - **`Windows 11` 端**：针对官方 `Electron` 客户端完成深度 `UIA`（`UIAutomationClient`）语义适配——自动恢复最小化窗口、强制 `UTF-8` 输入输出、按真实会话链接地址 `https://gemini.google.com/app/<hex>` 精确定位与切换会话（无惧重名按钮或同标题对话），并直接从控件树还原标题、行内代码、列表、表格与多行代码块，全程零剪贴板占用。
+> **双平台支持矩阵（实机核验）：**
+> - **`macOS` 端（建议 `macOS 15+`，全功能支持）**：支持**「对话 / 任务」双模式自动切换**、**`auto / Hydrogen / Neon / Carbon` 模型按任务自动切换**、**任务模式无感挂载已授权本地文件夹**（单任务防写冲突）、步骤摘要分离与权限审批识别、动态侧边栏 `O(1)` 切片、单笔临时对话阅后即焚、原地多轮追问及零焦点抢占 1～4 路并发。
+> - **`Windows 11` 端（`x64` / `ARM64`）**：针对官方 `Electron` 客户端完成 `UIA`（`UIAutomationClient`）语义适配——自动恢复最小化窗口、强制 `UTF-8` 输入输出、支持超长提示词文件直写（绕过 `Windows` 32KB 命令行长度上限）、按真实会话链接地址 `https://gemini.google.com/app/<hex>` 精确定位与切换会话、直接从控件树还原标题/行内代码/列表/表格与多行代码块，支持 1～4 路对话模式并发、临时对话与原地追问。（注：模式切换、模型自动切换与本地目录挂载目前仅支持 `macOS` 端，在 `Windows` 端请求模型切换会保留当前模型并返回提示，请求任务模式/目录挂载会明确报错。）
 
 ---
 
 ## 一、核心能力（装好后无需手动加口令）
 
-1. **按任务轻重自动无感分流**：内置常驻分流规则文件 `rules/AGENTS.md`。遇到**多方案发散比稿（`≥ 2` 套）、超 `800` 字长文与专题拆解、重要文稿定稿前独立盲审**，主控会自动拆成 `1～4` 路并发派给本机桌面端 `Gemini` 执行；遇到短活想强行用桌面额度，在句尾随手敲个暗号 `@g` 即可。
-2. **单窗多流云端真并行（v1.1 极速切片）**：单个后台窗口即可同时挂起最多 `4` 条云端并发会话；采用侧边栏顶部定长切片技术，历史聊天攒满几百条也不卡顿。
-3. **长文件零搬运直塞与直接落盘**：支持本地参考文件列表参数 `context_files` 与输出文件路径参数 `output_file`，由本地脚本直接读盘拼接、落盘保存长文，省掉主控复述长文档的几千个令牌（跨平台内置私钥目录 `.ssh`、环境变量 `.env` 等敏感路径安全拦截）。
-4. **单笔“临时对话”阅后即焚 ＋ 原地二轮追问**：单笔任务默认开启“临时对话”，跑完自动清空界面、侧边栏零垃圾残留；多笔并发或开启留档参数 `keep_history` 时支持调用原地追问工具 `gemini_desktop_followup`（会话编号格式统一为 `sidebar.conversation.c_<hex>`）在原对话直接微调。
+1. **按任务轻重自动无感分流（覆盖文案、代码与本地目录）**：内置常驻分流规则文件 `rules/AGENTS.md`。遇到**多方案发散比稿（`≥ 2` 套）、超 `800` 字长文与专题拆解、代码审查与重要文稿定稿前独立盲审**，主控会自动派给本机桌面端 `Gemini` 执行；遇到短活想强行用桌面额度，在句尾随手敲个暗号 `@g` 即可。
+2. **模式、模型与本地文件夹全自动调度（`macOS` 专享增强）**：
+   - `mode`：`ask`（对话模式，1～4 路并发）/ `task`（仅 `macOS` 任务模式，支持本地目录读写）/ `current`（保持当前）。
+   - `model`（仅 `macOS` 自动切换）：`auto`（仅对话模式）/ `hydrogen`（日常帮助）/ `neon`（更深入的分析）/ `carbon`（代码和复杂工作）。
+   - `folder`（仅 `macOS` 任务模式）：无感挂载 `Gemini.app` 已授权的本地文件夹（可用 `doctor --list-folders` 查看清单），单批锁定 1 任务防止文件写冲突，内置系统根目录与凭据目录红线拦截。
+3. **单窗多流云端真并行 ＋ 长文件零搬运直塞与直接落盘**：对话模式支持单个后台窗口同时挂起最多 `4` 条云端并发会话；通过本地参考文件数组 `context_files` 与落盘路径 `output_file` 直接读盘拼接源码/文档并落盘保存长文（内置 `.ssh`、`.env`、私钥、系统启动项等安全红线拦截与二进制文件过滤）。
+4. **单笔“临时对话”阅后即焚 ＋ 原地二轮追问**：单笔对话任务默认开启“临时对话”，跑完自动清空界面、侧边栏零垃圾残留；多笔并发、开启 `keep_history` 或任务模式留档时支持调用原地追问工具 `gemini_desktop_followup` 继续微调。
 
 ---
 
 ## 二、安装前准备
 
 ### `macOS` 环境准备
-1. 已安装并登录开发客户端 `Antigravity`，且系统具备 `python3` 与运行时 `Node.js >= 18`。
+1. 已安装并登录开发客户端 `Antigravity`，且系统具备 `Python 3.9+` 与 `Node.js >= 18`。
 2. 已安装并登录谷歌官方桌面端 `Gemini.app`（下载地址：`https://gemini.google/desktop`）。
 3. 安装桌面无障碍命令行工具 `agent-desktop` 并在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选终端与 `Antigravity`：
    ```bash
    npm install -g agent-desktop
    ```
 
-### `Windows 10 / 11` 环境准备
-1. 已安装并登录开发客户端 `Antigravity`，且已安装 `Python 3.10+`（勾选加入 `PATH`）与 `Node.js >= 18`。
+### `Windows 11` 环境准备
+1. 已安装并登录开发客户端 `Antigravity`，且已从 `python.org` 安装 `Python 3.10+`（勾选加入 `PATH`，避免使用微软商店空壳 `WindowsApps\python.exe`）与 `Node.js >= 18`。
 2. 已安装并登录谷歌官方桌面端 `Gemini`（下载地址：`https://gemini.google/desktop`）。
-   - 注意：`Windows` 下 `Electron` 窗口若被其他**全屏窗口 100% 完全遮盖**会暂停无障碍树刷新；日常半屏或普通窗口叠放、后台非最小化（即使最小化插件也会自动恢复）均可正常驱动。
+   - 注意：`Windows` 下 `Electron` 窗口若被其他**全屏窗口 100% 完全遮盖**会暂停无障碍树刷新；日常半屏、普通窗口叠放或最小化（插件会自动恢复）均可正常驱动。
 3. 在终端安装桌面无障碍工具（`Windows` 无需额外弹窗授权）：
    ```powershell
    npm install -g agent-desktop
@@ -41,24 +44,23 @@
 
 ## 三、安装方法（任选其一）
 
-### 方式 A：通过 Git 仓库地址一行命令安装（`macOS` / `Windows` 通用，推荐）
-当本仓库托管于代码平台（如 `GitHub`）后，直接在终端执行官方插件安装命令：
-
+### 方式 A：克隆后使用 `Antigravity` 官方命令行安装（`macOS` / `Windows` 通用）
 ```bash
-agy plugin install <本仓库的Git地址>
+git clone https://github.com/Esmeralda-11/gemini-desktop-dispatch.git
+agy plugin install ./gemini-desktop-dispatch
 ```
 
-### 方式 B：克隆或解压后双击一键安装
+### 方式 B：克隆或解压后一键脚本安装（含自动连通自检）
 - **`macOS`**：在访达中双击 **`install-mac.command`**（或在终端执行 `bash ./install.sh`）。
 - **`Windows`**：在资源管理器中双击 **`install-windows.bat`**。
 
-安装脚本会自动完成插件文件部署与本机桌面端 `Gemini` 连通自检。
+安装脚本会自动部署插件文件至 `~/.gemini/config/plugins/gemini-desktop-dispatch` 并执行桌面端 `Gemini` 连通自检。
 
 ---
 
 ## 四、排障与脱敏结构采集工具（`probe-ui`）
 
-若未来谷歌桌面客户端改版需要排查控件层级，可随时运行内置的全自动隐私脱敏采集器（在 `Windows` 可直接双击 **`probe-windows.bat`**，或在终端运行 `python scripts/dispatcher.py probe-ui`）：脚本会自动把超过 8 个字符的聊天标题与正文脱敏为 `<redacted_len:N>`，仅导出纯净控件结构至 `gemini-ui-probe.json`。
+若未来谷歌桌面客户端改版需要排查控件层级，可随时运行内置的全自动隐私脱敏采集器（在 `Windows` 可直接双击 **`probe-windows.bat`**，或在终端运行 `python3 scripts/dispatcher.py probe-ui`）：脚本会自动将所有非标准系统控件文本（含聊天标题、正文与个人文件夹名称）脱敏为 `<redacted_len:N>`，仅导出纯净控件结构至 `gemini-ui-probe.json`。
 
 ---
 

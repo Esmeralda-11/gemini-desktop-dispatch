@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP Stdio Server v1.1 for `gemini-desktop-dispatch`.
+ * Zero-dependency MCP Stdio Server v1.2.1 for `gemini-desktop-dispatch`.
  * Exposes:
- * - `gemini_desktop_batch` (with O(1) sidebar slicing, `context_files`, `output_file`,
- *    single-task ephemeral Temporary Chat default, and `keep_history`)
- * - `gemini_desktop_followup` (in-place 2nd+ turn follow-up on an existing `conv_id`)
+ * - `gemini_desktop_batch` (macOS Ask/Task mode switching, model switching, local `folder` mounting;
+ *    cross-platform macOS & Windows 11 O(1) sidebar slicing, `context_files`, `output_file`,
+ *    single-task ephemeral Temporary Chat default in Ask mode, and `keep_history`)
+ * - `gemini_desktop_followup` (in-place 2nd+ turn follow-up on an existing `conv_id`, with optional `model` on macOS)
  * - `gemini_desktop_wait`
- * - `gemini_desktop_doctor`
+ * - `gemini_desktop_doctor` (with optional `list_folders` on macOS)
  */
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -16,33 +17,67 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DISPATCHER = path.join(__dirname, 'dispatcher.py');
+const SERVER_VERSION = '1.2.1';
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+function isWindowsStoreStub(filePath) {
+  return /\\Microsoft\\WindowsApps\\python(\d+(\.\d+)?)?\.exe$/i.test(filePath);
+}
+
+function parsePythonVersionDir(dirName) {
+  const m = /^Python(\d)(\d+)$/i.exec(dirName);
+  if (!m) return -1;
+  return Number(m[1]) * 1000 + Number(m[2]);
+}
 
 function resolvePythonBin() {
   if (process.env.PYTHON_BIN && fs.existsSync(process.env.PYTHON_BIN)) {
     return process.env.PYTHON_BIN;
   }
+
   if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA || '';
-    if (localAppData) {
-      const pyRoot = path.join(localAppData, 'Programs', 'Python');
+    const roots = [
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Python') : '',
+      process.env.ProgramFiles || '',
+      'C:\\',
+    ].filter(Boolean);
+
+    const found = [];
+    for (const root of roots) {
       try {
-        if (fs.existsSync(pyRoot)) {
-          const dirs = fs
-            .readdirSync(pyRoot)
-            .filter((d) => /^Python3\d+/i.test(d))
-            .sort()
-            .reverse();
-          for (const d of dirs) {
-            const exe = path.join(pyRoot, d, 'python.exe');
-            if (fs.existsSync(exe)) return exe;
+        if (!fs.existsSync(root)) continue;
+        const dirs = fs.readdirSync(root).filter((d) => /^Python3\d+$/i.test(d));
+        for (const d of dirs) {
+          const exe = path.join(root, d, 'python.exe');
+          if (fs.existsSync(exe)) {
+            found.push({ score: parsePythonVersionDir(d), exe });
           }
         }
       } catch {
-        // ignore
+        // ignore unreadable directories
+      }
+    }
+    if (found.length > 0) {
+      found.sort((a, b) => b.score - a.score);
+      return found[0].exe;
+    }
+
+    const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+    for (const dir of pathDirs) {
+      for (const exeName of ['python3.exe', 'python.exe']) {
+        const cand = path.join(dir, exeName);
+        try {
+          if (fs.existsSync(cand) && !isWindowsStoreStub(cand)) {
+            return cand;
+          }
+        } catch {
+          // ignore
+        }
       }
     }
     return 'python';
   }
+
   const candidates = [
     '/opt/homebrew/bin/python3',
     '/usr/local/bin/python3',
@@ -61,42 +96,137 @@ function resolvePythonBin() {
 
 const PYTHON_BIN = resolvePythonBin();
 
-function runDispatcher(args, timeoutMs = 300_000) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      PYTHON_BIN,
-      [DISPATCHER, ...args],
-      {
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
+function killChildTree(child) {
+  if (!child || child.exitCode !== null || child.killed) return;
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
         windowsHide: true,
-        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
-      },
-      (err, stdout, stderr) => {
-        const trimmed = (stdout || '').trim();
-        if (trimmed) {
-          try {
-            resolve(JSON.parse(trimmed));
-            return;
-          } catch {
-            // fall through
-          }
+      });
+      killer.unref();
+      return;
+    } catch {
+      // fallback below
+    }
+  }
+  try {
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (child.exitCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
         }
-        if (err) {
-          reject(new Error(stderr?.trim() || err.message));
-          return;
-        }
-        resolve({ ok: true, raw: trimmed });
       }
-    );
-  });
+    }, 3000).unref();
+  } catch {
+    // ignore
+  }
+}
+
+let runQueue = Promise.resolve();
+
+function enqueueRun(fn) {
+  const next = runQueue.then(fn, fn);
+  runQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function runDispatcher(args, timeoutMs = 300_000, stdinText = null) {
+  return enqueueRun(
+    () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(PYTHON_BIN, [DISPATCHER, ...args], {
+          windowsHide: true,
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+
+        let stdoutChunks = [];
+        let stderrChunks = [];
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let timedOut = false;
+        let overflowed = false;
+        let settled = false;
+
+        const finish = (err, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve(val);
+        };
+
+        const timer = setTimeout(() => {
+          timedOut = true;
+          killChildTree(child);
+          finish(new Error(`桌面端 Gemini 派单进程超时（>${Math.round(timeoutMs / 1000)} 秒）`));
+        }, timeoutMs);
+
+        child.stdout.on('data', (chunk) => {
+          stdoutBytes += chunk.length;
+          if (stdoutBytes > MAX_OUTPUT_BYTES) {
+            overflowed = true;
+            killChildTree(child);
+            finish(new Error('桌面端 Gemini 返回数据超过 16MB 上限'));
+            return;
+          }
+          stdoutChunks.push(chunk);
+        });
+
+        child.stderr.on('data', (chunk) => {
+          stderrBytes += chunk.length;
+          if (stderrBytes <= 2 * 1024 * 1024) {
+            stderrChunks.push(chunk);
+          }
+        });
+
+        child.on('error', (err) => {
+          finish(err);
+        });
+
+        child.on('close', (code, signal) => {
+          if (timedOut || overflowed) return;
+          const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
+          const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+          if (stdout) {
+            try {
+              finish(null, JSON.parse(stdout));
+              return;
+            } catch {
+              // fall through
+            }
+          }
+          if (code !== 0) {
+            finish(new Error(stderr || `dispatcher exited with code ${code ?? signal ?? 'unknown'}`));
+            return;
+          }
+          finish(null, { ok: true, raw: stdout });
+        });
+
+        child.stdin.on('error', () => {
+          // ignore EPIPE if Python exits early on arg error
+        });
+        if (stdinText !== null && stdinText !== undefined) {
+          child.stdin.end(String(stdinText), 'utf8');
+        } else {
+          child.stdin.end();
+        }
+      })
+  );
 }
 
 const TOOLS = [
   {
     name: 'gemini_desktop_batch',
     description:
-      '将 1～4 个独立子任务后台无感并发委派给本机桌面端 Gemini.app（消耗独立对话池额度、零抢焦点、等待期零主控令牌损耗）。支持传入本地参考文件路径 context_files（由本地脚本直接读盘拼接，省去主控复述长文的令牌）与结果直接写盘路径 output_file；单笔任务默认走“临时对话”阅后即焚不弄脏侧边栏（若后续需二轮追问可设 keep_history=true）。',
+      '将 1～4 个独立子任务后台无感并发委派给本机桌面端 Gemini（支持 macOS Gemini.app 与 Windows 11 Gemini.exe；消耗独立对话池额度、零抢焦点、等待期零主控令牌损耗）。支持本地参考文件直塞 context_files 与结果落盘 output_file；macOS 端还支持自动切换「对话(ask) / 任务(task)」模式、自动切换模型（auto / hydrogen / neon / carbon）与任务模式单笔任务无感挂载已授权本地文件夹（folder）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -104,7 +234,7 @@ const TOOLS = [
           type: 'array',
           minItems: 1,
           maxItems: 4,
-          description: '1 至 4 个并发子任务列表。',
+          description: '1 至 4 个并发子任务列表（若挂载本地文件夹 folder，单批仅限 1 个任务以防文件冲突）。',
           items: {
             type: 'object',
             properties: {
@@ -112,6 +242,19 @@ const TOOLS = [
               prompt: {
                 type: 'string',
                 description: '自包含任务要求（若有本地长文档请通过 context_files 传入路径，无需在 prompt 里全文粘贴）',
+              },
+              mode: {
+                type: 'string',
+                enum: ['ask', 'task', 'current'],
+                description: '可选：单任务模式覆盖（ask=对话模式，task=仅 macOS 任务模式，current=保持当前）',
+              },
+              model: {
+                type: 'string',
+                description: '可选：单任务模型覆盖（仅 macOS 支持自动切换：auto 仅对话模式可用；hydrogen=日常帮助；neon=更深入的分析；carbon=代码和复杂工作）',
+              },
+              folder: {
+                type: 'string',
+                description: '可选：仅 macOS 任务模式要挂载的已授权本地文件夹路径或名称（如 ~/Documents/MyProject 或 Documents；传入时自动切至 task 模式，单批仅限 1 个任务）',
               },
               context_files: {
                 type: 'array',
@@ -128,15 +271,28 @@ const TOOLS = [
               },
               keep_history: {
                 type: 'boolean',
-                description: '可选：单笔任务是否保留在 Gemini.app 侧边栏以备后续追问（默认 false 走临时对话阅后即焚；多笔并发自动保留）',
+                description: '可选：单笔对话任务是否保留在侧边栏以备后续追问（对话模式默认 false 走临时对话阅后即焚；多笔并发或任务模式自动保留）',
               },
             },
             required: ['prompt'],
           },
         },
+        mode: {
+          type: 'string',
+          enum: ['ask', 'task', 'current'],
+          description: '可选全局默认模式：ask（对话，macOS 无 folder 时默认）/ task（仅 macOS 任务模式，传入 folder 时自动启用）/ current（保持桌面端当前模式）。',
+        },
+        model: {
+          type: 'string',
+          description: '可选全局默认模型（仅 macOS 自动切换）：auto（仅对话模式）/ hydrogen / neon / carbon，或任意模型名称子串；省略时沿用桌面端当前模型。',
+        },
+        folder: {
+          type: 'string',
+          description: '可选全局本地文件夹路径或名称（仅 macOS 任务模式单笔任务支持，须已授权于 Gemini.app 文件夹列表）。',
+        },
         keep_history: {
           type: 'boolean',
-          description: '全局开关：为 true 时单笔任务也保留在侧边栏并返回可追问的 conv_id（默认 false）。',
+          description: '全局开关：为 true 时单笔对话任务也保留在侧边栏并返回可追问的 conv_id（默认 false）。',
         },
         wait_seconds: {
           type: 'integer',
@@ -151,7 +307,7 @@ const TOOLS = [
   {
     name: 'gemini_desktop_followup',
     description:
-      '在桌面端 Gemini.app 已有的会话编号 conv_id（如 sidebar.conversation.c_xxx）上直接原地发起二轮或多轮追问微调，无需重复发送前序长背景。',
+      '在桌面端 Gemini（macOS / Windows 11）已有的会话编号 conv_id（如 sidebar.conversation.c_xxx）上直接原地发起二轮或多轮追问微调，无需重复发送前序长背景；macOS 端支持按需切换模型。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -162,6 +318,10 @@ const TOOLS = [
         prompt: {
           type: 'string',
           description: '本轮追问或修改指令',
+        },
+        model: {
+          type: 'string',
+          description: '可选：仅 macOS 支持，本轮追问前切换到指定模型（如 hydrogen / neon / carbon / auto）',
         },
         context_files: {
           type: 'array',
@@ -188,7 +348,8 @@ const TOOLS = [
   },
   {
     name: 'gemini_desktop_wait',
-    description: '继续在本地静默等待尚未收齐的桌面端 Gemini.app 批次任务（传入 job_id）。',
+    description:
+      '继续在本地静默等待尚未收齐的桌面端 Gemini 批次任务（传入 job_id；若 macOS 任务模式因本地权限审批暂停，在桌面端点击允许后调用本工具继续收齐）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -205,16 +366,63 @@ const TOOLS = [
   },
   {
     name: 'gemini_desktop_doctor',
-    description: '自检本机桌面端 Gemini.app 窗口状态、顶部定长切片耗时、无障碍权限、当前模型与焦点零抢占状态。',
+    description:
+      '自检本机桌面端 Gemini（macOS Gemini.app / Windows 11 Gemini.exe）窗口状态、当前模式、当前模型、已挂载文件夹、顶部定长切片耗时与焦点零抢占状态；macOS 端可选列出已授权文件夹清单。',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        list_folders: {
+          type: 'boolean',
+          description: '可选：为 true 时额外读取 macOS 任务模式下 Gemini.app 已授权的本地文件夹清单（默认 false）。',
+        },
+      },
     },
   },
 ];
 
+let stdoutBroken = false;
+process.stdout.on('error', (err) => {
+  if (err && err.code === 'EPIPE') {
+    stdoutBroken = true;
+    process.exit(0);
+  }
+});
+
 function sendRpc(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  if (stdoutBroken) return;
+  try {
+    process.stdout.write(JSON.stringify(obj) + '\n');
+  } catch {
+    stdoutBroken = true;
+  }
+}
+
+function sendToolResult(id, res) {
+  sendRpc({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      ...(res && res.ok === false ? { isError: true } : {}),
+    },
+  });
+}
+
+function sendToolError(id, message) {
+  sendRpc({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
+      isError: true,
+    },
+  });
+}
+
+function clampWaitSeconds(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 180;
+  return Math.min(300, Math.max(15, Math.round(n)));
 }
 
 async function handleRequest(msg) {
@@ -230,7 +438,7 @@ async function handleRequest(msg) {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'gemini-desktop-dispatch', version: '1.1.0' },
+          serverInfo: { name: 'gemini-desktop-dispatch', version: SERVER_VERSION },
         },
       });
       return;
@@ -248,93 +456,92 @@ async function handleRequest(msg) {
 
     if (method === 'tools/call') {
       const name = params?.name;
-      const args = params?.arguments || {};
+      const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
 
-      if (name === 'gemini_desktop_doctor') {
-        const res = await runDispatcher(['doctor'], 45_000);
+      try {
+        if (name === 'gemini_desktop_doctor') {
+          const cliArgs = ['doctor'];
+          if (args.list_folders) cliArgs.push('--list-folders');
+          const res = await runDispatcher(cliArgs, 60_000);
+          sendToolResult(id, res);
+          return;
+        }
+
+        if (name === 'gemini_desktop_batch') {
+          if (!Array.isArray(args.tasks) || args.tasks.length === 0) {
+            sendToolError(id, '参数 tasks 必须为包含 1～4 个任务的非空数组');
+            return;
+          }
+          const waitSec = clampWaitSeconds(args.wait_seconds);
+          const cliArgs = ['run', '--tasks-stdin', '--timeout', String(waitSec)];
+          if (args.mode) cliArgs.push('--mode', String(args.mode));
+          if (args.model) cliArgs.push('--model', String(args.model));
+          if (args.folder) cliArgs.push('--folder', String(args.folder));
+          if (args.keep_history) cliArgs.push('--keep-history');
+          const perTaskSubmitMargin = process.platform === 'win32' ? 105 : 55;
+          const totalTimeoutMs = (waitSec + args.tasks.length * perTaskSubmitMargin + 90) * 1000;
+          const res = await runDispatcher(cliArgs, totalTimeoutMs, JSON.stringify(args.tasks));
+          sendToolResult(id, res);
+          return;
+        }
+
+        if (name === 'gemini_desktop_followup') {
+          const convId = String(args.conv_id || '').trim();
+          const prompt = String(args.prompt || '').trim();
+          if (!convId) {
+            sendToolError(id, '参数 conv_id 不能为空，请传入前序任务返回的会话编号（如 sidebar.conversation.c_xxx）');
+            return;
+          }
+          if (!prompt) {
+            sendToolError(id, '参数 prompt 不能为空');
+            return;
+          }
+          const waitSec = clampWaitSeconds(args.wait_seconds);
+          const singleTask = [
+            {
+              title: '二轮追问微调',
+              conv_id: convId,
+              prompt,
+              ...(args.model ? { model: String(args.model) } : {}),
+              ...(args.context_files ? { context_files: args.context_files } : {}),
+              ...(args.output_file ? { output_file: args.output_file } : {}),
+              ...(args.return_full_text !== undefined ? { return_full_text: args.return_full_text } : {}),
+            },
+          ];
+          const res = await runDispatcher(
+            ['run', '--tasks-stdin', '--timeout', String(waitSec)],
+            (waitSec + 150) * 1000,
+            JSON.stringify(singleTask)
+          );
+          sendToolResult(id, res);
+          return;
+        }
+
+        if (name === 'gemini_desktop_wait') {
+          const jobId = String(args.job_id || '').trim();
+          if (!jobId) {
+            sendToolError(id, '参数 job_id 不能为空');
+            return;
+          }
+          const waitSec = clampWaitSeconds(args.wait_seconds);
+          const res = await runDispatcher(
+            ['wait', '--job-id', jobId, '--timeout', String(waitSec)],
+            (waitSec + 120) * 1000
+          );
+          sendToolResult(id, res);
+          return;
+        }
+
         sendRpc({
           jsonrpc: '2.0',
           id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-            ...(res.ok === false ? { isError: true } : {}),
-          },
+          error: { code: -32601, message: `Unknown tool: ${name}` },
         });
         return;
-      }
-
-      if (name === 'gemini_desktop_batch') {
-        const waitSec = Math.min(300, Math.max(15, Number(args.wait_seconds) || 180));
-        const cliArgs = [
-          'run',
-          '--tasks-json',
-          JSON.stringify(args.tasks || []),
-          '--timeout',
-          String(waitSec),
-        ];
-        if (args.keep_history) cliArgs.push('--keep-history');
-        const res = await runDispatcher(cliArgs, (waitSec + 120) * 1000);
-        sendRpc({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-            ...(res.ok === false ? { isError: true } : {}),
-          },
-        });
+      } catch (toolErr) {
+        sendToolError(id, `桌面端 Gemini 派单执行异常: ${toolErr?.message || String(toolErr)}`);
         return;
       }
-
-      if (name === 'gemini_desktop_followup') {
-        const waitSec = Math.min(300, Math.max(15, Number(args.wait_seconds) || 180));
-        const singleTask = [
-          {
-            title: '二轮追问微调',
-            conv_id: String(args.conv_id || ''),
-            prompt: String(args.prompt || ''),
-            ...(args.context_files ? { context_files: args.context_files } : {}),
-            ...(args.output_file ? { output_file: args.output_file } : {}),
-            ...(args.return_full_text !== undefined ? { return_full_text: args.return_full_text } : {}),
-          },
-        ];
-        const res = await runDispatcher(
-          ['run', '--tasks-json', JSON.stringify(singleTask), '--timeout', String(waitSec)],
-          (waitSec + 90) * 1000
-        );
-        sendRpc({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-            ...(res.ok === false ? { isError: true } : {}),
-          },
-        });
-        return;
-      }
-
-      if (name === 'gemini_desktop_wait') {
-        const waitSec = Math.min(300, Math.max(15, Number(args.wait_seconds) || 180));
-        const res = await runDispatcher(
-          ['wait', '--job-id', String(args.job_id || ''), '--timeout', String(waitSec)],
-          (waitSec + 90) * 1000
-        );
-        sendRpc({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-            ...(res.ok === false ? { isError: true } : {}),
-          },
-        });
-        return;
-      }
-
-      sendRpc({
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Unknown tool: ${name}` },
-      });
-      return;
     }
 
     sendRpc({
@@ -346,10 +553,7 @@ async function handleRequest(msg) {
     sendRpc({
       jsonrpc: '2.0',
       id,
-      result: {
-        content: [{ type: 'text', text: `桌面端 Gemini 派单执行异常: ${err?.message || String(err)}` }],
-        isError: true,
-      },
+      error: { code: -32603, message: `Internal error: ${err?.message || String(err)}` },
     });
   }
 }
@@ -359,8 +563,21 @@ rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed || trimmed.startsWith('Content-Length:')) return;
   try {
-    handleRequest(JSON.parse(trimmed));
+    const parsed = JSON.parse(trimmed);
+    handleRequest(parsed).catch((err) => {
+      if (parsed && parsed.id !== undefined && parsed.id !== null) {
+        sendRpc({
+          jsonrpc: '2.0',
+          id: parsed.id,
+          error: { code: -32603, message: String(err?.message || err) },
+        });
+      }
+    });
   } catch {
-    // Ignore non-JSON lines
+    // Ignore malformed or non-JSON lines
   }
+});
+
+rl.on('close', () => {
+  runQueue.finally(() => process.exit(0));
 });

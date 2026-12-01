@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
 
@@ -10,7 +10,7 @@ if [[ "${1:-}" == "--check" ]]; then
 fi
 
 echo "========================================================"
-echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.1)"
+echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.2.1)"
 echo "========================================================"
 
 # 1. OS check (install.sh is for macOS; Windows uses install-windows.bat)
@@ -18,7 +18,7 @@ OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
 if [[ "${OS_NAME}" != "Darwin" ]]; then
   echo ""
   echo "ℹ️  当前脚本 install.sh 专用于 macOS（检测到当前系统为 ${OS_NAME}）。"
-  echo "   若你在 Windows 10/11 上安装，请直接双击运行同目录下的 install-windows.bat，或使用 agy plugin install。"
+  echo "   若你在 Windows 10/11 上安装，请直接双击运行同目录下的 install-windows.bat，或克隆后执行 agy plugin install。"
   exit 1
 fi
 
@@ -51,10 +51,13 @@ if ! command -v agent-desktop >/dev/null 2>&1; then
   exit 1
 fi
 
+AD_VER_RAW="$(agent-desktop --version 2>&1 || true)"
+AD_VER_LINE="${AD_VER_RAW%%$'\n'*}"
+
 echo "✓ 环境检查通过："
 echo "  - node:          $(command -v node) ($(node --version))"
 echo "  - python3:       $(command -v python3) ($(python3 --version 2>&1))"
-echo "  - agent-desktop: $(command -v agent-desktop) ($(agent-desktop --version 2>&1 | head -n 1))"
+echo "  - agent-desktop: $(command -v agent-desktop) (${AD_VER_LINE:-unknown})"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "✓ 预检模式 (--check) 完成，未写入目标目录。"
@@ -63,14 +66,28 @@ fi
 
 # 5. Copy plugin files cleanly into ~/.gemini/config/plugins/gemini-desktop-dispatch
 mkdir -p "${HOME}/.gemini/config/plugins"
-if [[ "${SCRIPT_DIR}" != "${TARGET_DIR}" ]]; then
+RESOLVED_TARGET="${TARGET_DIR}"
+if [[ -e "${TARGET_DIR}" ]]; then
+  RESOLVED_TARGET="$(cd -P "${TARGET_DIR}" && pwd)"
+fi
+
+if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
+  STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
+  trap 'rm -rf "${STAGE_DIR}"' EXIT
+  cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
+  cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
+  cp -R "${SCRIPT_DIR}/scripts" "${STAGE_DIR}/"
+  cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
+  cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/"
+  if [[ -f "${SCRIPT_DIR}/LICENSE" ]]; then
+    cp "${SCRIPT_DIR}/LICENSE" "${STAGE_DIR}/"
+  fi
+  rm -rf "${STAGE_DIR}/scripts/__pycache__"
+  find "${STAGE_DIR}" -name '*.pyc' -o -name '.DS_Store' | xargs rm -f 2>/dev/null || true
+
   rm -rf "${TARGET_DIR}"
-  mkdir -p "${TARGET_DIR}"
-  cp -R "${SCRIPT_DIR}/assets" "${TARGET_DIR}/"
-  cp -R "${SCRIPT_DIR}/rules" "${TARGET_DIR}/"
-  cp -R "${SCRIPT_DIR}/scripts" "${TARGET_DIR}/"
-  cp -R "${SCRIPT_DIR}/skills" "${TARGET_DIR}/"
-  cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${TARGET_DIR}/"
+  mv "${STAGE_DIR}" "${TARGET_DIR}"
+  trap - EXIT
 fi
 
 chmod +x "${TARGET_DIR}/scripts/dispatcher.py" "${TARGET_DIR}/scripts/mcp-server.mjs"
