@@ -1,4 +1,4 @@
-# 桌面 Gemini 并行派单插件（`gemini-desktop-dispatch` v1.3.1）
+# 桌面 Gemini 并行派单插件（`gemini-desktop-dispatch` v1.3.2）
 
 让开发客户端 `Antigravity` 自动在后台无感调用本机官方桌面端应用 `Gemini`（`macOS` 版 `Gemini.app` 与 `Windows 11` 版 `Gemini.exe`），把独立的消费者对话池额度充分利用起来——**全程不抢鼠标、不污染剪贴板，等待生成期间消耗 `0` 个主控模型令牌**。
 

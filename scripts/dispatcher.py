@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""
-Zero-token headless parallel dispatcher v1.3.1 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
+r"""
+Zero-token headless parallel dispatcher v1.3.2 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
 
-v1.3.1 Upgrades:
-1. Security Hardening (P0/P1): Block Windows UNC/SMB/device paths & %APPDATA%/%LOCALAPPDATA% before any
-   `.resolve()` call; pass `--literal-pathspecs` and read-only Git hook/filter/pager overrides; inspect
-   both old & new paths on `git diff` renames (`--name-status -z`); detect Windows NTFS junctions; expand
-   sensitive patterns (`.git/config`, `.gitconfig`, `.envrc`, `*.env`, `gh/hosts.yml`, `terraform.tfstate`).
-2. Glob & Context Packaging Hardening: ReDoS-safe star/glob collapsing, safe character classes & root
-   anchoring, case-insensitive ignore lists, union-deduplicated sensitive counts, accurate `git_diff_truncated`
-   tracking, and deep-copied per-batch scan cache.
-3. macOS Live Reliability Hardening: Exclude embedded table copy buttons (`复制表格`/`Copy table`) from
-   action-bar filtering; detect failed turns (`chat.failedTurnErrorView` / sidebar `需要注意`) immediately;
-   anchor oversized (>64KB) empty headings against live sidebar selection; prefer longest text on merged
-   `code-widget` buttons; raise `--window-id` fallback depth to 16; verify right-pane skeleton on submit.
+v1.3.2 Upgrades (Windows 11 ARM64 Live Verification Fixes):
+1. Fix Windows PowerShell 5.1 `ConvertFrom-Json` nested-array bug in `_win_invoke_button` and
+   `_win_set_textfield_via_uia` so send/action button clicks succeed reliably on Windows 11.
+2. Strip UTF-8 BOM from `--tasks-stdin`, `--tasks-file`, and `--tasks-json` for native PowerShell 5.1 pipes.
+3. Harden `validate_output_file_path` and `build_prompt_with_context_files` with pre-resolve UNC/device
+   blocking, Windows forbidden directory guards, and PowerShell profile protection.
+4. Add Chinese Win11 Edit UIA name (`为 Gemini 输入提示`) to textfield/probe allowlists and official
+   `%LOCALAPPDATA%\Google\Gemini\Gemini.exe` to Windows background auto-launch candidates.
 """
 
 from __future__ import annotations
@@ -109,7 +105,7 @@ STATE_ROOT = Path(
 )
 JOBS_DIR = STATE_ROOT / "jobs"
 LOCK_FILE = STATE_ROOT / "ui.lock"
-DISPATCHER_VERSION = "1.3.1"
+DISPATCHER_VERSION = "1.3.2"
 MAX_PARALLEL_TASKS = 4
 MAX_CONTEXT_CHARS_PER_TASK = 120_000
 MAX_CONTEXT_FILE_READ_BYTES = 2 * 1024 * 1024
@@ -255,6 +251,7 @@ _WINDOWS_DYNAMIC_ENV_KEYS = (
 
 FORBIDDEN_OUTPUT_PATTERNS = re.compile(
     r"(^|[\\/])(\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.gitconfig|\.ssh|"
+    r"Microsoft\.PowerShell_profile\.ps1|Microsoft\.VSCode_profile\.ps1|profile\.ps1|"
     r"Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons|"
     r"Start Menu[\\/]Programs[\\/]Startup)([\\/]|$)",
     re.IGNORECASE,
@@ -334,9 +331,9 @@ def _is_windows_subpath_or_eq(norm_path: str, target_norm: str) -> bool:
     return norm_path == target_norm or norm_path.startswith(target_norm + "\\")
 
 
-def _check_windows_forbidden_dir(path_str: str) -> None:
+def _check_windows_forbidden_dir(path_str: str, action: str = "挂载") -> None:
     if _is_windows_unc_or_device_path(path_str):
-        raise ValueError(f"安全红线拦截：禁止挂载网络共享（UNC）或系统设备路径 ({path_str})")
+        raise ValueError(f"安全红线拦截：禁止{action}网络共享（UNC）或系统设备路径 ({path_str})")
 
     norm = _normalize_windows_path(path_str)
     if not norm:
@@ -344,19 +341,19 @@ def _check_windows_forbidden_dir(path_str: str) -> None:
 
     # 任意盘符根（含 C:\、C:/、C: -> ntpath.normpath("C:") == "C:."、\\?\D:\ 等）
     if re.fullmatch(r"[a-z]:\.?", norm):
-        raise ValueError(f"安全红线拦截：禁止直接挂载系统根目录或磁盘根 ({path_str})")
+        raise ValueError(f"安全红线拦截：禁止直接{action}系统根目录或磁盘根 ({path_str})")
 
     drive_match = re.match(r"^([a-z]:)\\", norm)
     if drive_match:
         drive = drive_match.group(1)
         for sub in _WINDOWS_FORBIDDEN_SUBTREES:
             if _is_windows_subpath_or_eq(norm, f"{drive}\\{sub}"):
-                raise ValueError(f"安全红线拦截：禁止挂载 Windows 系统关键目录 ({path_str})")
+                raise ValueError(f"安全红线拦截：禁止{action} Windows 系统关键目录 ({path_str})")
         for exact_name in _WINDOWS_FORBIDDEN_EXACT_NAMES:
             if norm == f"{drive}\\{exact_name}":
-                raise ValueError(f"安全红线拦截：禁止直接挂载 Windows 用户根目录 ({path_str})")
+                raise ValueError(f"安全红线拦截：禁止直接{action} Windows 用户根目录 ({path_str})")
         if re.match(r"^[a-z]:\\users\\[^\\]+\\appdata(\\|$)", norm):
-            raise ValueError(f"安全红线拦截：禁止挂载 Windows 用户应用配置与凭据目录 AppData ({path_str})")
+            raise ValueError(f"安全红线拦截：禁止{action} Windows 用户应用配置与凭据目录 AppData ({path_str})")
 
     if IS_WINDOWS:
         for env_key in _WINDOWS_DYNAMIC_ENV_KEYS:
@@ -365,17 +362,17 @@ def _check_windows_forbidden_dir(path_str: str) -> None:
                 continue
             env_norm = _normalize_windows_path(env_raw)
             if env_norm and _is_windows_subpath_or_eq(norm, env_norm):
-                raise ValueError(f"安全红线拦截：禁止挂载 Windows 系统或用户配置关键目录 ({path_str})")
+                raise ValueError(f"安全红线拦截：禁止{action} Windows 系统或用户配置关键目录 ({path_str})")
 
 
 def validate_mount_folder_path(resolved_path: str) -> str:
     raw = str(resolved_path or "").strip()
     if not raw:
         raise ValueError("挂载目录路径不能为空")
-    _check_windows_forbidden_dir(raw)
+    _check_windows_forbidden_dir(raw, action="挂载")
     p = Path(raw).expanduser().resolve()
     p_str = str(p)
-    _check_windows_forbidden_dir(p_str)
+    _check_windows_forbidden_dir(p_str, action="挂载")
     home_resolved = Path.home().resolve()
     if p == home_resolved or p.parent == p or p_str in FORBIDDEN_MOUNT_EXACT:
         raise ValueError(f"安全红线拦截：禁止直接挂载系统根目录、用户主目录或卷根 ({p_str})")
@@ -389,8 +386,15 @@ def validate_mount_folder_path(resolved_path: str) -> str:
 
 
 def validate_output_file_path(out_path_raw: str) -> Path:
-    resolved = Path(str(out_path_raw)).expanduser().resolve()
+    raw = str(out_path_raw or "").strip()
+    if not raw:
+        raise ValueError("output_file 路径不能为空")
+    _check_windows_forbidden_dir(raw, action="写入")
+    if SENSITIVE_PATH_PATTERNS.search(raw) or FORBIDDEN_OUTPUT_PATTERNS.search(raw):
+        raise ValueError(f"安全红线拦截：禁止覆盖疑似敏感路径或系统启动/配置文件 ({raw})")
+    resolved = Path(raw).expanduser().resolve()
     p_str = str(resolved)
+    _check_windows_forbidden_dir(p_str, action="写入")
     if SENSITIVE_PATH_PATTERNS.search(p_str) or FORBIDDEN_OUTPUT_PATTERNS.search(p_str):
         raise ValueError(f"安全红线拦截：禁止覆盖疑似敏感路径或系统启动/配置文件 ({resolved})")
     for root in FORBIDDEN_MOUNT_TREES:
@@ -618,7 +622,10 @@ def _win_invoke_button(win_id: str, names: tuple[str, ...], pick_last: bool = Tr
     out = _win_uia_ps(
         win_id,
         f"""
-$targets = @($env:GDD_BUTTON_NAMES_JSON | ConvertFrom-Json)
+$targets = @()
+foreach ($item in ($env:GDD_BUTTON_NAMES_JSON | ConvertFrom-Json)) {{
+    if ($null -ne $item) {{ $targets += [string]$item }}
+}}
 $cond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Button
@@ -665,12 +672,15 @@ def _win_set_textfield_via_uia(win_id: str, text: str) -> bool:
         ) as tf:
             tf.write(text)
             tmp_path = tf.name
-        preferred = json.dumps(["问问 Gemini", "Ask Gemini", "向 Gemini 输入提示"], ensure_ascii=False)
+        preferred = json.dumps(["问问 Gemini", "Ask Gemini", "向 Gemini 输入提示", "为 Gemini 输入提示"], ensure_ascii=False)
         out = _win_uia_ps(
             win_id,
             """
 $content = [System.IO.File]::ReadAllText($env:GDD_PROMPT_FILE, [System.Text.Encoding]::UTF8)
-$preferred = @($env:GDD_TF_NAMES_JSON | ConvertFrom-Json)
+$preferred = @()
+foreach ($item in ($env:GDD_TF_NAMES_JSON | ConvertFrom-Json)) {
+    if ($null -ne $item) { $preferred += [string]$item }
+}
 $cond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Edit
@@ -756,6 +766,7 @@ def _launch_gemini_background() -> None:
     if IS_WINDOWS:
         local_app = os.environ.get("LOCALAPPDATA", "")
         candidates = [
+            Path(local_app) / "Google" / "Gemini" / "Gemini.exe",
             Path(local_app) / "Programs" / "Gemini" / "Gemini.exe",
             Path(local_app) / "Gemini" / "Gemini.exe",
         ]
@@ -1600,8 +1611,18 @@ def build_prompt_with_context_files(base_prompt: str, context_files: list[Any]) 
         else:
             raise ValueError(f"无效的 context_files 项: {raw_item}")
 
+        raw_path = str(raw_path or "").strip()
+        if not raw_path:
+            raise ValueError("参考文件路径不能为空")
+        if _is_windows_unc_or_device_path(raw_path):
+            raise ValueError(f"安全红线拦截：禁止读取网络共享（UNC）或系统设备路径 ({raw_path})")
+        if SENSITIVE_PATH_PATTERNS.search(raw_path):
+            raise ValueError(f"安全红线拦截：禁止将疑似凭据或密钥文件拼入外派提示词 ({Path(raw_path).name})")
+
         resolved = Path(raw_path).expanduser().resolve()
         path_str = str(resolved)
+        if _is_windows_unc_or_device_path(path_str):
+            raise ValueError(f"安全红线拦截：禁止读取网络共享（UNC）或系统设备路径 ({path_str})")
         if SENSITIVE_PATH_PATTERNS.search(path_str):
             raise ValueError(f"安全红线拦截：禁止将疑似凭据或密钥文件拼入外派提示词 ({resolved.name})")
         if not resolved.exists() or not resolved.is_file():
@@ -2483,7 +2504,7 @@ def build_prompt_with_contexts(
 
 
 def _find_textfield_ref(win_id: str, skel: dict[str, Any]) -> str:
-    for label in ("问问 Gemini", "Ask Gemini", "向 Gemini 输入提示"):
+    for label in ("问问 Gemini", "Ask Gemini", "向 Gemini 输入提示", "为 Gemini 输入提示"):
         ref = find_ref_by_name(skel, label, role="textfield")
         if ref:
             return ref
@@ -2565,7 +2586,7 @@ Write-Output 'GONE'
 
 
 def _pick_preferred_textfield(matches: list[dict[str, Any]]) -> str:
-    preferred_names = {"问问 Gemini", "Ask Gemini", "向 Gemini 输入提示"}
+    preferred_names = {"问问 Gemini", "Ask Gemini", "向 Gemini 输入提示", "为 Gemini 输入提示"}
     for m in matches:
         if str(m.get("name") or "").strip() in preferred_names and m.get("ref_id"):
             return str(m["ref_id"])
@@ -4028,14 +4049,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "tasks_stdin", False):
-        stdin_raw = sys.stdin.read()
+        stdin_raw = sys.stdin.read().lstrip("\ufeff")
         if not stdin_raw.strip():
             raise ValueError("--tasks-stdin 未收到任何 JSON 输入")
         raw_tasks = json.loads(stdin_raw)
     elif args.tasks_file:
-        raw_tasks = json.loads(Path(args.tasks_file).expanduser().read_text(encoding="utf-8"))
+        raw_tasks = json.loads(Path(args.tasks_file).expanduser().read_text(encoding="utf-8-sig"))
     elif args.tasks_json:
-        raw_tasks = json.loads(args.tasks_json)
+        raw_tasks = json.loads(str(args.tasks_json).lstrip("\ufeff"))
     elif args.prompt:
         raw_tasks = [{"title": "单笔委派任务", "prompt": p} for p in args.prompt]
     else:
@@ -4196,7 +4217,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 SAFE_UI_LABELS = {
-    "Gemini", "问问 Gemini", "Ask Gemini", "向 Gemini 输入提示",
+    "Gemini", "问问 Gemini", "Ask Gemini", "向 Gemini 输入提示", "为 Gemini 输入提示",
     "提交", "发送", "Send", "Send message", "Submit",
     "发起新对话", "New chat", "临时对话", "Temporary chat",
     "开启临时对话", "关闭临时对话", "Exit temporary chat",
@@ -4356,7 +4377,7 @@ def cmd_probe_ui(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Headless parallel dispatcher v1.3.1 for Gemini Desktop")
+    parser = argparse.ArgumentParser(description="Headless parallel dispatcher v1.3.2 for Gemini Desktop")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_doc = sub.add_parser("doctor", help="Check Gemini Desktop headless readiness, mode, model, folder, and O(1) slice speed")

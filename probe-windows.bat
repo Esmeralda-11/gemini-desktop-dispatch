@@ -5,7 +5,7 @@ set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
 cd /d "%~dp0"
 echo ============================================================
-echo   Gemini Desktop Dispatch - Windows 控件结构脱敏采集器 (v1.3.1)
+echo   Gemini Desktop Dispatch - Windows 控件结构脱敏采集器 (v1.3.2)
 echo ============================================================
 echo.
 echo 说明：本插件已完整支持 Windows 11，此脚本仅用于客户端改版后的控件结构排障。

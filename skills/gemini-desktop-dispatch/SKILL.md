@@ -3,7 +3,7 @@ name: gemini-desktop-dispatch
 description: 主动或按需将 1～4 个多方案发散、长文起草、代码审查、多维调研、独立第二视角复核或本地目录/代码库分析任务后台无感委派给本机桌面端 Gemini（支持 macOS Gemini.app 与 Windows 11 Gemini.exe；macOS 支持对话/任务模式切换、Hydrogen/Neon/Carbon 模型指定、任务模式已授权文件夹自动挂载、步骤摘要分离与权限审批识别，双平台均支持动态侧边栏切片、context_files 直塞、repo_dir/repo_globs/git_diff 项目代码库与变更自动打包、output_file 落盘、单笔临时对话与 conv_id 原地追问）。
 ---
 
-# 桌面 Gemini 并行派单（`gemini-desktop-dispatch` v1.3.1）
+# 桌面 Gemini 并行派单（`gemini-desktop-dispatch` v1.3.2）
 
 将 `Antigravity` 主控与本机官方桌面端应用 `Gemini`（`macOS` 版 `Gemini.app` 与 `Windows 11` 版 `Gemini.exe`，消费者对话池独立额度）无感打通：全程不抢占鼠标与窗口焦点、不污染系统剪贴板、等待期间消耗 `0` 个主控模型令牌。
 

@@ -1,4 +1,4 @@
-# 桌面端 Gemini 独立额度自动分流规则（v1.3.1 随插件常驻生效）
+# 桌面端 Gemini 独立额度自动分流规则（v1.3.2 随插件常驻生效）
 
 当本插件启用时，主控（`Antigravity`）无需等待用户手动点名，应按以下规则**主动、无感地**调用批量派单工具 `gemini_desktop_batch`、续等收齐工具 `gemini_desktop_wait` 及原地追问工具 `gemini_desktop_followup`（苹果桌面系统 `macOS` 与微软桌面系统 `Windows 11` 均已完整支持；若旧会话尚未加载 MCP 工具，在 `macOS` 运行 `python3 "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/scripts/dispatcher.py"`，在 `Windows` 运行 `python "%USERPROFILE%\.gemini\config\plugins\gemini-desktop-dispatch\scripts\dispatcher.py"`），充分利用本机官方桌面端应用 `Gemini`（`Gemini.app` / `Gemini.exe`）的独立对话池额度：
 

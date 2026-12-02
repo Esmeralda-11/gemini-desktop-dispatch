@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP Stdio Server v1.3.1 for `gemini-desktop-dispatch`.
+ * Zero-dependency MCP Stdio Server v1.3.2 for `gemini-desktop-dispatch`.
  * Exposes:
  * - `gemini_desktop_batch` (macOS Ask/Task mode switching, model switching, local `folder` mounting;
  *    cross-platform macOS & Windows 11 O(1) sidebar slicing, `context_files`,
@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DISPATCHER = path.join(__dirname, 'dispatcher.py');
-const SERVER_VERSION = '1.3.1';
+const SERVER_VERSION = '1.3.2';
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const CLIENT_RPC_BUDGET_SEC = 165;
 const MAX_WAIT_SECONDS = 120;
@@ -30,9 +30,16 @@ function isWindowsStoreStub(filePath) {
 }
 
 function parsePythonVersionDir(dirName) {
-  const m = /^Python(\d)(\d+)$/i.exec(dirName);
+  const m = /^Python(\d)(\d+)(?:-(arm64|64|32))?$/i.exec(dirName);
   if (!m) return -1;
-  return Number(m[1]) * 1000 + Number(m[2]);
+  const suffix = (m[3] || '').toLowerCase();
+  let archBonus = 1;
+  if (process.arch === 'arm64') {
+    archBonus = suffix === 'arm64' ? 2 : suffix === '32' ? 0 : 1;
+  } else if (process.arch === 'x64') {
+    archBonus = suffix === '' || suffix === '64' ? 2 : suffix === '32' ? 1 : 0;
+  }
+  return (Number(m[1]) * 1000 + Number(m[2])) * 10 + archBonus;
 }
 
 function resolvePythonBin() {
@@ -51,7 +58,7 @@ function resolvePythonBin() {
     for (const root of roots) {
       try {
         if (!fs.existsSync(root)) continue;
-        const dirs = fs.readdirSync(root).filter((d) => /^Python3\d+$/i.test(d));
+        const dirs = fs.readdirSync(root).filter((d) => /^Python3\d+(?:-(?:arm64|64|32))?$/i.test(d));
         for (const d of dirs) {
           const exe = path.join(root, d, 'python.exe');
           if (fs.existsSync(exe)) {

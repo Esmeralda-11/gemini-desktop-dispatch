@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression unit tests for v1.3.1 security, glob, macOS recovery, and MCP protocol hardening."""
+"""Regression unit tests for v1.3.2 Windows 11, security, glob, macOS recovery, and MCP protocol hardening."""
 
 from __future__ import annotations
 
@@ -26,9 +26,30 @@ HAS_GIT = bool(shutil.which("git"))
 
 
 def _tmp_base_dir() -> str | None:
-    # Only macOS puts default TMPDIR under /private/var (blocked by FORBIDDEN_MOUNT_TREES);
-    # on Windows/Linux use default temp dir to avoid drive-less "\tmp" paths.
-    return "/tmp" if sys.platform == "darwin" and Path("/tmp").is_dir() else None
+    # macOS puts default TMPDIR under /private/var (blocked by FORBIDDEN_MOUNT_TREES);
+    # Windows puts default TEMP under %LOCALAPPDATA%\Temp (blocked by AppData security guard).
+    if sys.platform == "darwin" and Path("/tmp").is_dir():
+        return "/tmp"
+    if sys.platform == "win32":
+        default_tmp = tempfile.gettempdir()
+        try:
+            dispatcher._check_windows_forbidden_dir(default_tmp)
+            return None
+        except ValueError:
+            candidates = [
+                Path(os.environ.get("SystemDrive", "C:") + "\\Temp"),
+                Path.home() / ".gdd_test_tmp",
+            ]
+            for cand in candidates:
+                try:
+                    cand.mkdir(parents=True, exist_ok=True)
+                    probe = cand / f".probe_{os.getpid()}"
+                    probe.write_text("ok", encoding="utf-8")
+                    probe.unlink(missing_ok=True)
+                    return str(cand)
+                except OSError:
+                    continue
+    return None
 
 
 def _rmtree_readonly_safe(path: Path) -> None:
@@ -102,21 +123,24 @@ class TestRepoContextPackaging(unittest.TestCase):
         _git(target, "config", "user.email", "test@example.com", ceiling=ceiling)
         _git(target, "config", "user.name", "Test User", ceiling=ceiling)
 
-    def _init_sample_git_repo(self) -> None:
-        self._init_git_identity(self.proj)
+    def _init_sample_plain_repo(self) -> None:
         (self.proj / ".gitignore").write_text("ignored_dir/\n*.log\n", encoding="utf-8")
         (self.proj / "README.md").write_text("# Sample Project\nHello world.\n", encoding="utf-8")
-        (self.proj / "src").mkdir()
+        (self.proj / "src").mkdir(exist_ok=True)
         (self.proj / "src" / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         (self.proj / "src" / "utils.js").write_text("export const x = 1;\n", encoding="utf-8")
         # Sensitive, ignored, and binary files that MUST NEVER be leaked
         (self.proj / ".env").write_text("API_SECRET=super-secret-value\n", encoding="utf-8")
         (self.proj / "credentials.json").write_text('{"token":"leak"}\n', encoding="utf-8")
-        (self.proj / "node_modules").mkdir()
+        (self.proj / "node_modules").mkdir(exist_ok=True)
         (self.proj / "node_modules" / "pkg.js").write_text("module.exports = 1;\n", encoding="utf-8")
-        (self.proj / "ignored_dir").mkdir()
+        (self.proj / "ignored_dir").mkdir(exist_ok=True)
         (self.proj / "ignored_dir" / "temp.py").write_text("print('ignored')\n", encoding="utf-8")
         (self.proj / "src" / "blob.dat").write_bytes(b"\x00\x01\x02binarydata")
+
+    def _init_sample_git_repo(self) -> None:
+        self._init_git_identity(self.proj)
+        self._init_sample_plain_repo()
         _git(self.proj, "add", ".gitignore", "README.md", "src/app.py", "src/utils.js", ceiling=self._ceiling)
         _git(self.proj, "commit", "-m", "init", ceiling=self._ceiling)
 
@@ -405,7 +429,10 @@ class TestRepoContextPackaging(unittest.TestCase):
                 self.assertTrue(dispatcher._is_subpath(Path(path_str).resolve(), proj_resolved))
 
     def test_windows_guards_unc_appdata_and_no_resolve_before_validation(self) -> None:
-        self._init_sample_git_repo()
+        if HAS_GIT:
+            self._init_sample_git_repo()
+        else:
+            self._init_sample_plain_repo()
         forbidden_win_paths = (
             "C:\\Windows\\System32",
             "C:\\Users\\..\\Windows\\System32",
@@ -439,10 +466,13 @@ class TestRepoContextPackaging(unittest.TestCase):
                     )
 
             # Parallel tasks with repo_dir MUST work on Windows (1..4 tasks)
+            second_task: dict[str, Any] = {"title": "安全审查", "prompt": "检查边界", "repo_dir": str(self.proj)}
+            if HAS_GIT:
+                second_task["git_diff"] = True
             specs = dispatcher.normalize_tasks_input(
                 [
                     {"title": "架构审查", "prompt": "分析架构", "repo_dir": str(self.proj)},
-                    {"title": "安全审查", "prompt": "检查边界", "repo_dir": str(self.proj), "git_diff": True},
+                    second_task,
                 ]
             )
             self.assertEqual(len(specs), 2)
@@ -629,7 +659,10 @@ class TestRepoContextPackaging(unittest.TestCase):
         self.assertTrue(meta_clean["truncated"])
 
     def test_normalize_tasks_input_overrides_mixed_batch_and_validation(self) -> None:
-        self._init_sample_git_repo()
+        if HAS_GIT:
+            self._init_sample_git_repo()
+        else:
+            self._init_sample_plain_repo()
 
         specs = dispatcher.normalize_tasks_input(
             [
@@ -642,16 +675,24 @@ class TestRepoContextPackaging(unittest.TestCase):
         self.assertEqual(specs[0]["repo_context"]["packed_files_count"], 1)
         self.assertGreaterEqual(specs[1]["repo_context"]["packed_files_count"], 3)
 
-        # Mixed batch with global_git_diff="working" + sibling plain-QA task (no repo_dir) MUST NOT crash
-        mixed = dispatcher.normalize_tasks_input(
-            [
-                {"title": "审仓", "prompt": "分析变更", "repo_dir": str(self.proj)},
-                {"title": "普通问答", "prompt": "总结结论"},
-            ],
-            global_git_diff="working",
-        )
-        self.assertIsNotNone(mixed[0]["repo_context"])
-        self.assertIsNone(mixed[1]["repo_context"])
+        if HAS_GIT:
+            # Mixed batch with global_git_diff="working" + sibling plain-QA task (no repo_dir) MUST NOT crash
+            mixed = dispatcher.normalize_tasks_input(
+                [
+                    {"title": "审仓", "prompt": "分析变更", "repo_dir": str(self.proj)},
+                    {"title": "普通问答", "prompt": "总结结论"},
+                ],
+                global_git_diff="working",
+            )
+            self.assertIsNotNone(mixed[0]["repo_context"])
+            self.assertIsNone(mixed[1]["repo_context"])
+        else:
+            with self.assertRaises(ValueError) as ctx_git:
+                dispatcher.normalize_tasks_input(
+                    [{"title": "审仓", "prompt": "分析变更", "repo_dir": str(self.proj)}],
+                    global_git_diff="working",
+                )
+            self.assertIn("git", str(ctx_git.exception).lower())
 
         # Bare string repo_globs must raise ValueError
         with self.assertRaises(ValueError):
@@ -1043,7 +1084,7 @@ class TestRepoContextPackaging(unittest.TestCase):
                 checked_wait_tools += 1
         self.assertEqual(checked_wait_tools, 3)
 
-        self._init_sample_git_repo()
+        self._init_sample_plain_repo()
         error_cases = [
             (
                 {
@@ -1353,6 +1394,231 @@ class TestRepoContextPackaging(unittest.TestCase):
                 "请作为严苛的独立代码复审专家，审计…",
             )
         )
+
+    # ------------------------------------------------------------------
+    # 5. Windows 11 ARM64 live-verified regressions (PS 5.1, BOM, output/context UNC, ARM64 Python)
+    # ------------------------------------------------------------------
+    def test_windows_ps51_array_unwrapping_and_textfield_whitelist(self) -> None:
+        captured: list[tuple[str, dict[str, str] | None]] = []
+
+        def fake_uia_ps(win_id: str, ps_body: str, timeout_sec: float = 12.0, env_vars: dict[str, str] | None = None) -> str:
+            captured.append((ps_body, env_vars))
+            return "OK"
+
+        with mock.patch.object(dispatcher, "_win_uia_ps", side_effect=fake_uia_ps):
+            self.assertTrue(dispatcher._win_invoke_button("w-1", ("发送", "Send")))
+            self.assertTrue(dispatcher._win_set_textfield_via_uia("w-1", "hello windows"))
+
+        self.assertEqual(len(captured), 2)
+        btn_ps, btn_env = captured[0]
+        tf_ps, tf_env = captured[1]
+        self.assertNotIn("@($env:GDD_BUTTON_NAMES_JSON | ConvertFrom-Json)", btn_ps)
+        self.assertIn("foreach ($item in ($env:GDD_BUTTON_NAMES_JSON | ConvertFrom-Json))", btn_ps)
+        self.assertNotIn("@($env:GDD_TF_NAMES_JSON | ConvertFrom-Json)", tf_ps)
+        self.assertIn("foreach ($item in ($env:GDD_TF_NAMES_JSON | ConvertFrom-Json))", tf_ps)
+        assert btn_env is not None and tf_env is not None
+        self.assertIn("为 Gemini 输入提示", json.loads(tf_env["GDD_TF_NAMES_JSON"]))
+
+        # Preferred textfield picker & probe allowlist must include Chinese Win11 Gemini.exe Edit name
+        picked = dispatcher._pick_preferred_textfield(
+            [
+                {"name": "搜索对话内容", "ref_id": "@s:search"},
+                {"name": "为 Gemini 输入提示", "ref_id": "@s:prompt"},
+            ]
+        )
+        self.assertEqual(picked, "@s:prompt")
+        self.assertIn("为 Gemini 输入提示", dispatcher.SAFE_UI_LABELS)
+
+        # Windows background auto-launch must include official %LOCALAPPDATA%\Google\Gemini\Gemini.exe
+        fake_local = self.proj / "LocalAppData"
+        official_exe = fake_local / "Google" / "Gemini" / "Gemini.exe"
+        official_exe.parent.mkdir(parents=True)
+        official_exe.write_text("stub", encoding="utf-8")
+        with (
+            mock.patch.object(dispatcher, "IS_MACOS", False),
+            mock.patch.object(dispatcher, "IS_WINDOWS", True),
+            mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}),
+            mock.patch.object(dispatcher.subprocess, "Popen") as m_popen,
+        ):
+            dispatcher._launch_gemini_background()
+        self.assertEqual(m_popen.call_count, 1)
+        self.assertEqual(m_popen.call_args.args[0], [str(official_exe)])
+
+    def test_cmd_run_strips_utf8_bom_from_stdin_and_tasks_file(self) -> None:
+        import io
+
+        class _StopAfterParse(Exception):
+            pass
+
+        bom_payload = '\ufeff[{"title":"BOM测试","prompt":"hello"}]'
+        tasks_file = self.proj / "tasks_bom.json"
+        tasks_file.write_bytes(bom_payload.encode("utf-8"))
+
+        for mode_label, ns in (
+            (
+                "stdin",
+                dispatcher.argparse.Namespace(
+                    tasks_stdin=True,
+                    tasks_file=None,
+                    tasks_json=None,
+                    prompt=None,
+                    keep_history=False,
+                    mode=None,
+                    model=None,
+                    folder=None,
+                    repo_dir=None,
+                    repo_glob=None,
+                    git_diff=None,
+                    no_wait=True,
+                    timeout=30,
+                ),
+            ),
+            (
+                "file",
+                dispatcher.argparse.Namespace(
+                    tasks_stdin=False,
+                    tasks_file=str(tasks_file),
+                    tasks_json=None,
+                    prompt=None,
+                    keep_history=False,
+                    mode=None,
+                    model=None,
+                    folder=None,
+                    repo_dir=None,
+                    repo_glob=None,
+                    git_diff=None,
+                    no_wait=True,
+                    timeout=30,
+                ),
+            ),
+            (
+                "json_arg",
+                dispatcher.argparse.Namespace(
+                    tasks_stdin=False,
+                    tasks_file=None,
+                    tasks_json=bom_payload,
+                    prompt=None,
+                    keep_history=False,
+                    mode=None,
+                    model=None,
+                    folder=None,
+                    repo_dir=None,
+                    repo_glob=None,
+                    git_diff=None,
+                    no_wait=True,
+                    timeout=30,
+                ),
+            ),
+        ):
+            with self.subTest(source=mode_label):
+                with (
+                    mock.patch.object(sys, "stdin", io.StringIO(bom_payload)),
+                    mock.patch.object(
+                        dispatcher, "normalize_tasks_input", side_effect=_StopAfterParse("parsed")
+                    ) as m_norm,
+                ):
+                    with self.assertRaises(_StopAfterParse):
+                        dispatcher.cmd_run(ns)
+                self.assertEqual(m_norm.call_args.args[0], [{"title": "BOM测试", "prompt": "hello"}])
+
+    def test_output_file_and_context_files_windows_guards_and_no_unc_resolve(self) -> None:
+        forbidden_outputs = (
+            "C:\\Windows\\System32\\evil.md",
+            "C:\\ProgramData\\evil.md",
+            "C:\\Users\\Alice\\AppData\\Roaming\\evil.md",
+            "C:\\Users\\Alice\\AppData\\Local\\evil.md",
+            "C:\\Users\\Alice\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+            "C:\\Users\\Alice\\Documents\\PowerShell\\profile.ps1",
+            "\\\\198.51.100.99\\share\\out.md",
+            "//198.51.100.99/share/out.md",
+            "\\\\.\\PhysicalDrive0",
+        )
+        with mock.patch.object(dispatcher, "IS_MACOS", False), mock.patch.object(dispatcher, "IS_WINDOWS", True):
+            for bad_out in forbidden_outputs:
+                with self.subTest(output_file=bad_out):
+                    with self.assertRaises(ValueError):
+                        dispatcher.validate_output_file_path(bad_out)
+
+            # Both validate_output_file_path and build_prompt_with_context_files MUST block UNC BEFORE Path.resolve()
+            with mock.patch.object(Path, "resolve", side_effect=AssertionError("Path.resolve called before UNC guard!")):
+                with self.assertRaises(ValueError):
+                    dispatcher.validate_output_file_path("\\\\198.51.100.99\\share\\out.md")
+                with self.assertRaises(ValueError):
+                    dispatcher.build_prompt_with_context_files("read unc", ["\\\\198.51.100.99\\share\\notes.txt"])
+                with self.assertRaises(ValueError):
+                    dispatcher.build_prompt_with_context_files("read device", ["\\\\.\\PhysicalDrive0"])
+
+    def test_mcp_windows_arm64_python_dir_resolution(self) -> None:
+        # 1) Verify version/arch directory regex & ranking logic via Node directly
+        js_check = r"""
+const fs = require('node:fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const fnMatch = src.match(/function parsePythonVersionDir[\s\S]*?\n\}/);
+const dirFilterMatch = src.match(/const dirs = fs\.readdirSync\(root\)\.filter\(([^;]+)\);/);
+if (!fnMatch || !dirFilterMatch) process.exit(2);
+const parsePythonVersionDir = eval(`(${fnMatch[0]})`);
+const filterFn = eval(dirFilterMatch[1]);
+const names = ['Python312-arm64', 'Python312-32', 'Python311', 'Python313-64', 'NotPython'];
+const matched = names.filter(filterFn);
+if (!matched.includes('Python312-arm64') || !matched.includes('Python313-64') || matched.includes('NotPython')) {
+  console.error('BAD_MATCH', matched);
+  process.exit(3);
+}
+if (!(parsePythonVersionDir('Python313-64') > parsePythonVersionDir('Python312-arm64'))) {
+  console.error('BAD_VERSION_ORDER');
+  process.exit(4);
+}
+if (!(parsePythonVersionDir('Python312-arm64') > 0)) {
+  console.error('BAD_ARM64_SCORE');
+  process.exit(5);
+}
+console.log('OK');
+"""
+        cp = subprocess.run(
+            ["node", "-e", js_check, str(REPO_ROOT / "scripts" / "mcp-server.mjs")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            timeout=15,
+        )
+        self.assertEqual(cp.stdout.strip(), "OK")
+
+        # 2) On live Windows, prove minimal PATH (with WindowsApps stub only) still finds real Python via Phase 1
+        if sys.platform == "win32":
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            node_dir = str(Path(shutil.which("node") or "node").resolve().parent)
+            win_apps = os.path.join(local_app, "Microsoft", "WindowsApps")
+            sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+            min_env = os.environ.copy()
+            min_env.pop("PYTHON_BIN", None)
+            min_env["PATH"] = os.pathsep.join([win_apps, sys32, node_dir])
+            req = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "gemini_desktop_wait", "arguments": {"job_id": "../../bad"}},
+                },
+                ensure_ascii=False,
+            ) + "\n"
+            cp_win = subprocess.run(
+                ["node", str(REPO_ROOT / "scripts" / "mcp-server.mjs")],
+                input=req,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=20,
+                check=True,
+                env=min_env,
+            )
+            lines = [ln for ln in cp_win.stdout.splitlines() if ln.strip()]
+            self.assertTrue(lines, f"Empty stdout in minimal PATH test; stderr={cp_win.stderr!r}")
+            resp = json.loads(lines[0])
+            text = "\n".join(str(x.get("text", "")) for x in (resp.get("result", {}).get("content") or []))
+            self.assertIn("无效的任务批次编号", text)
+            self.assertNotIn("Microsoft Store", text)
 
 
 if __name__ == "__main__":
