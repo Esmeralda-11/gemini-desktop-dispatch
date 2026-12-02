@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP Stdio Server v1.3.0 for `gemini-desktop-dispatch`.
+ * Zero-dependency MCP Stdio Server v1.3.1 for `gemini-desktop-dispatch`.
  * Exposes:
  * - `gemini_desktop_batch` (macOS Ask/Task mode switching, model switching, local `folder` mounting;
  *    cross-platform macOS & Windows 11 O(1) sidebar slicing, `context_files`,
@@ -19,8 +19,11 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DISPATCHER = path.join(__dirname, 'dispatcher.py');
-const SERVER_VERSION = '1.3.0';
+const SERVER_VERSION = '1.3.1';
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const CLIENT_RPC_BUDGET_SEC = 165;
+const MAX_WAIT_SECONDS = 120;
+const MIN_WAIT_SECONDS = 15;
 
 function isWindowsStoreStub(filePath) {
   return /\\Microsoft\\WindowsApps\\python(\d+(\.\d+)?)?\.exe$/i.test(filePath);
@@ -131,7 +134,11 @@ function killChildTree(child) {
 let runQueue = Promise.resolve();
 
 function enqueueRun(fn) {
-  const next = runQueue.then(fn, fn);
+  const enqueuedAt = Date.now();
+  const next = runQueue.then(
+    () => fn(enqueuedAt),
+    () => fn(enqueuedAt)
+  );
   runQueue = next.then(
     () => undefined,
     () => undefined
@@ -139,89 +146,157 @@ function enqueueRun(fn) {
   return next;
 }
 
-function runDispatcher(args, timeoutMs = 240_000, stdinText = null) {
-  return enqueueRun(
-    () =>
-      new Promise((resolve, reject) => {
-        const child = spawn(PYTHON_BIN, [DISPATCHER, ...args], {
-          windowsHide: true,
-          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+function assertNoNulArgs(args) {
+  for (const arg of args) {
+    if (String(arg).includes('\u0000')) {
+      throw new Error('命令行参数包含非法 NUL 空字节，已拒绝执行');
+    }
+  }
+}
 
-        let stdoutChunks = [];
-        let stderrChunks = [];
-        let stdoutBytes = 0;
-        let stderrBytes = 0;
-        let timedOut = false;
-        let overflowed = false;
-        let settled = false;
+function spawnDispatcherOnce(args, timeoutMs = 240_000, stdinText = null) {
+  assertNoNulArgs(args);
+  return new Promise((resolve, reject) => {
+    const child = spawn(PYTHON_BIN, [DISPATCHER, ...args], {
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
 
-        const finish = (err, val) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (err) reject(err);
-          else resolve(val);
-        };
+    let stdoutChunks = [];
+    let stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let overflowed = false;
+    let settled = false;
 
-        const timer = setTimeout(() => {
-          timedOut = true;
-          killChildTree(child);
-          finish(new Error(`桌面端 Gemini 派单进程超时（>${Math.round(timeoutMs / 1000)} 秒）`));
-        }, timeoutMs);
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
 
-        child.stdout.on('data', (chunk) => {
-          stdoutBytes += chunk.length;
-          if (stdoutBytes > MAX_OUTPUT_BYTES) {
-            overflowed = true;
-            killChildTree(child);
-            finish(new Error('桌面端 Gemini 返回数据超过 16MB 上限'));
-            return;
-          }
-          stdoutChunks.push(chunk);
-        });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChildTree(child);
+      finish(new Error(`桌面端 Gemini 派单进程超时（>${Math.round(timeoutMs / 1000)} 秒）`));
+    }, timeoutMs);
 
-        child.stderr.on('data', (chunk) => {
-          stderrBytes += chunk.length;
-          if (stderrBytes <= 2 * 1024 * 1024) {
-            stderrChunks.push(chunk);
-          }
-        });
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_OUTPUT_BYTES) {
+        overflowed = true;
+        killChildTree(child);
+        finish(new Error('桌面端 Gemini 返回数据超过 16MB 上限'));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
 
-        child.on('error', (err) => {
-          finish(err);
-        });
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= 2 * 1024 * 1024) {
+        stderrChunks.push(chunk);
+      }
+    });
 
-        child.on('close', (code, signal) => {
-          if (timedOut || overflowed) return;
-          const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
-          const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
-          if (stdout) {
-            try {
-              finish(null, JSON.parse(stdout));
-              return;
-            } catch {
-              // fall through
-            }
-          }
-          if (code !== 0) {
-            finish(new Error(stderr || `dispatcher exited with code ${code ?? signal ?? 'unknown'}`));
-            return;
-          }
-          finish(null, { ok: true, raw: stdout });
-        });
+    child.on('error', (err) => {
+      finish(err);
+    });
 
-        child.stdin.on('error', () => {
-          // ignore EPIPE if Python exits early on arg error
-        });
-        if (stdinText !== null && stdinText !== undefined) {
-          child.stdin.end(String(stdinText), 'utf8');
-        } else {
-          child.stdin.end();
+    child.on('close', (code, signal) => {
+      if (timedOut || overflowed) return;
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
+      const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+      if (stdout) {
+        try {
+          finish(null, JSON.parse(stdout));
+          return;
+        } catch {
+          // fall through
         }
-      })
-  );
+      }
+      if (code !== 0) {
+        finish(new Error(stderr || `dispatcher exited with code ${code ?? signal ?? 'unknown'}`));
+        return;
+      }
+      finish(null, { ok: true, raw: stdout });
+    });
+
+    child.stdin.on('error', () => {
+      // ignore EPIPE if Python exits early on arg error
+    });
+    if (stdinText !== null && stdinText !== undefined) {
+      child.stdin.end(String(stdinText), 'utf8');
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+function runDispatcher(args, timeoutMs = 240_000, stdinText = null) {
+  return enqueueRun(() => spawnDispatcherOnce(args, timeoutMs, stdinText));
+}
+
+function runDispatcherWithQueueBudget(buildInvocation, estimatedSubmitSec, requestedWaitSec, hardMarginSec) {
+  return enqueueRun((enqueuedAt) => {
+    const queuedSec = Math.max(0, Math.ceil((Date.now() - enqueuedAt) / 1000));
+    const remainingWallSec = CLIENT_RPC_BUDGET_SEC - queuedSec - estimatedSubmitSec;
+    if (queuedSec > 0 && remainingWallSec < MIN_WAIT_SECONDS) {
+      throw new Error(
+        `前序桌面派单队列已占用 ${queuedSec} 秒，剩余协议预算不足以安全完成提交与等待，请稍后重试或改用 gemini_desktop_wait`
+      );
+    }
+    const effectiveWaitSec = Math.max(
+      MIN_WAIT_SECONDS,
+      Math.min(requestedWaitSec, Math.max(MIN_WAIT_SECONDS, remainingWallSec))
+    );
+    const { args, stdinText } = buildInvocation(effectiveWaitSec);
+    const totalTimeoutMs = (effectiveWaitSec + estimatedSubmitSec + hardMarginSec) * 1000;
+    return spawnDispatcherOnce(args, totalTimeoutMs, stdinText);
+  });
+}
+
+function validateRepoGlobsArg(raw, label) {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) {
+    throw new Error(`参数 ${label} 必须为非空字符串数组（如 ["src/**/*.py"]），实际收到 ${typeof raw}`);
+  }
+  const cleaned = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`参数 ${label}[${i}] 必须为非空字符串`);
+    }
+    if (item.includes('\u0000')) {
+      throw new Error(`参数 ${label}[${i}] 包含非法 NUL 空字节`);
+    }
+    cleaned.push(item.trim());
+  }
+  return cleaned;
+}
+
+function normalizeGitDiffArg(raw, label) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { present: false, value: null };
+  }
+  if (raw === true) {
+    return { present: true, value: 'working' };
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`参数 ${label} 不能为空或纯空白字符串（若无需差异请传 false 或省略）`);
+    }
+    if (trimmed.includes('\u0000')) {
+      throw new Error(`参数 ${label} 包含非法 NUL 空字节`);
+    }
+    return { present: true, value: trimmed };
+  }
+  throw new Error(`参数 ${label} 必须为布尔值或非空字符串（如 true / "working" / "staged" / "HEAD~1..HEAD"）`);
 }
 
 const TOOLS = [
@@ -243,7 +318,7 @@ const TOOLS = [
               title: { type: 'string', description: '子任务简短中文标题' },
               prompt: {
                 type: 'string',
-                description: '自包含任务要求（若有本地长文档请通过 context_files 传入路径，无需在 prompt 里全文粘贴）',
+                description: '自包含任务要求（若有本地长文档请通过 context_files 传入绝对路径，无需在 prompt 里全文粘贴）',
               },
               mode: {
                 type: 'string',
@@ -256,11 +331,11 @@ const TOOLS = [
               },
               folder: {
                 type: 'string',
-                description: '可选：仅 macOS 任务模式要挂载的已授权本地文件夹路径或名称（如 ~/Documents/MyProject 或 Documents；传入时自动切至 task 模式，单批仅限 1 个任务）',
+                description: '可选：仅 macOS 任务模式要挂载的已授权本地文件夹绝对路径或名称（如 ~/Documents/MyProject 或 Documents；传入时自动切至 task 模式，单批仅限 1 个任务）',
               },
               context_files: {
                 type: 'array',
-                description: '可选：需附带给桌面端阅读的本地文件路径列表（纯代码读盘拼接，严禁传凭据/密钥文件）',
+                description: '可选：需附带给桌面端阅读的本地文件绝对路径列表（纯代码读盘拼接，严禁传凭据/密钥文件）',
                 items: { type: 'string' },
               },
               repo_dir: {
@@ -273,7 +348,7 @@ const TOOLS = [
                 items: { type: 'string' },
               },
               git_diff: {
-                anyOf: [{ type: 'boolean' }, { type: 'string' }],
+                anyOf: [{ type: 'boolean' }, { type: 'string', minLength: 1 }],
                 description: '可选：搭配 repo_dir 提取 Git 变更差异（true / "working"=工作区与暂存区差异，"staged"=仅暂存区差异，或分支/提交范围如 "HEAD~2..HEAD"）',
               },
               output_file: {
@@ -303,11 +378,11 @@ const TOOLS = [
         },
         folder: {
           type: 'string',
-          description: '可选全局本地文件夹路径或名称（仅 macOS 任务模式单笔任务支持，须已授权于 Gemini.app 文件夹列表；Windows 请改用 repo_dir）。',
+          description: '可选全局本地文件夹绝对路径或名称（仅 macOS 任务模式单笔任务支持，须已授权于 Gemini.app 文件夹列表；Windows 请改用 repo_dir）。',
         },
         repo_dir: {
           type: 'string',
-          description: '可选全局本地项目或 Git 仓库目录（macOS 与 Windows 11 通用），自动打包目录树与过滤后源码直塞提示词。',
+          description: '可选全局本地项目或 Git 仓库绝对路径（macOS 与 Windows 11 通用），自动打包目录树与过滤后源码直塞提示词。',
         },
         repo_globs: {
           type: 'array',
@@ -315,7 +390,7 @@ const TOOLS = [
           items: { type: 'string' },
         },
         git_diff: {
-          anyOf: [{ type: 'boolean' }, { type: 'string' }],
+          anyOf: [{ type: 'boolean' }, { type: 'string', minLength: 1 }],
           description: '可选全局 Git 差异开关（搭配 repo_dir：true / "working" / "staged" / "HEAD~1..HEAD"）。',
         },
         keep_history: {
@@ -325,8 +400,8 @@ const TOOLS = [
         wait_seconds: {
           type: 'integer',
           minimum: 15,
-          maximum: 150,
-          description: '本次调用在本地静默等待的最大秒数（单任务默认 120 秒、多任务自动按批大小缩减，封顶 150 秒以避免撞上客户端 3 分钟 MCP 超时导致丢失 job_id；未收齐时返回 job_id 供续等）。',
+          maximum: 120,
+          description: '本次调用在本地静默等待的最大秒数（封顶 120 秒，并按排队时间与多任务提交耗时动态收紧，避免撞上客户端 3 分钟 MCP 超时丢失 job_id；未收齐时返回 job_id 供 gemini_desktop_wait 续等）。',
         },
       },
       required: ['tasks'],
@@ -353,12 +428,12 @@ const TOOLS = [
         },
         context_files: {
           type: 'array',
-          description: '可选：本轮补充的本地参考文件路径列表',
+          description: '可选：本轮补充的本地参考文件绝对路径列表',
           items: { type: 'string' },
         },
         repo_dir: {
           type: 'string',
-          description: '可选（双平台通用）：本轮追问附带的本地项目或 Git 代码库目录路径',
+          description: '可选（双平台通用）：本轮追问附带的本地项目或 Git 代码库绝对路径',
         },
         repo_globs: {
           type: 'array',
@@ -366,12 +441,12 @@ const TOOLS = [
           items: { type: 'string' },
         },
         git_diff: {
-          anyOf: [{ type: 'boolean' }, { type: 'string' }],
+          anyOf: [{ type: 'boolean' }, { type: 'string', minLength: 1 }],
           description: '可选：搭配 repo_dir 提取 Git 变更差异（true / "working" / "staged" / 提交范围）',
         },
         output_file: {
           type: 'string',
-          description: '可选：将追问后的新回复直接写入该本地文件路径',
+          description: '可选：将追问后的新回复直接写入该本地绝对路径',
         },
         return_full_text: {
           type: 'boolean',
@@ -380,8 +455,8 @@ const TOOLS = [
         wait_seconds: {
           type: 'integer',
           minimum: 15,
-          maximum: 150,
-          description: '本地静默等待秒数（默认 120 秒，封顶 150 秒以避免撞上客户端 3 分钟 MCP 超时）。',
+          maximum: 120,
+          description: '本地静默等待秒数（默认 105 秒，封顶 120 秒并动态扣除排队耗时，避免撞上客户端 3 分钟 MCP 超时）。',
         },
       },
       required: ['conv_id', 'prompt'],
@@ -398,8 +473,8 @@ const TOOLS = [
         wait_seconds: {
           type: 'integer',
           minimum: 15,
-          maximum: 150,
-          description: '继续等待的最大秒数（默认 120 秒，封顶 150 秒以避免撞上客户端 3 分钟 MCP 超时）。',
+          maximum: 120,
+          description: '继续等待的最大秒数（默认 105 秒，封顶 120 秒并动态扣除排队耗时，避免撞上客户端 3 分钟 MCP 超时）。',
         },
       },
       required: ['job_id'],
@@ -460,11 +535,11 @@ function sendToolError(id, message) {
   });
 }
 
-function clampWaitSeconds(raw, fallback = 120) {
+function clampWaitSeconds(raw, fallback = 105) {
   if (raw === undefined || raw === null || raw === '') return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
-  return Math.min(150, Math.max(15, Math.round(n)));
+  return Math.min(MAX_WAIT_SECONDS, Math.max(MIN_WAIT_SECONDS, Math.round(n)));
 }
 
 async function handleRequest(msg) {
@@ -514,27 +589,53 @@ async function handleRequest(msg) {
             sendToolError(id, '参数 tasks 必须为包含 1～4 个任务的非空数组');
             return;
           }
-          const defaultBatchWait =
-            args.tasks.length > 1 ? Math.max(45, 130 - args.tasks.length * 18) : 120;
-          const waitSec = clampWaitSeconds(args.wait_seconds, defaultBatchWait);
-          const cliArgs = ['run', '--tasks-stdin', `--timeout=${waitSec}`];
-          if (args.mode) cliArgs.push(`--mode=${String(args.mode)}`);
-          if (args.model) cliArgs.push(`--model=${String(args.model)}`);
-          if (args.folder) cliArgs.push(`--folder=${String(args.folder)}`);
-          if (args.repo_dir) cliArgs.push(`--repo-dir=${String(args.repo_dir)}`);
-          if (Array.isArray(args.repo_globs)) {
-            for (const g of args.repo_globs) {
-              if (g) cliArgs.push(`--repo-glob=${String(g)}`);
+          const globalGlobs = validateRepoGlobsArg(args.repo_globs, 'repo_globs');
+          const globalGitDiff = normalizeGitDiffArg(args.git_diff, 'git_diff');
+
+          const sanitizedTasks = args.tasks.map((task, idx) => {
+            if (!task || typeof task !== 'object' || Array.isArray(task)) return task;
+            const copyTask = { ...task };
+            if ('repo_globs' in copyTask && copyTask.repo_globs !== null && copyTask.repo_globs !== undefined) {
+              copyTask.repo_globs = validateRepoGlobsArg(copyTask.repo_globs, `tasks[${idx}].repo_globs`);
             }
-          }
-          if (args.git_diff !== undefined && args.git_diff !== false && args.git_diff !== null && args.git_diff !== '') {
-            const gitDiffVal = args.git_diff === true ? 'working' : String(args.git_diff);
-            cliArgs.push(`--git-diff=${gitDiffVal}`);
-          }
-          if (args.keep_history) cliArgs.push('--keep-history');
-          const perTaskSubmitMargin = process.platform === 'win32' ? 45 : 25;
-          const totalTimeoutMs = (waitSec + args.tasks.length * perTaskSubmitMargin + 45) * 1000;
-          const res = await runDispatcher(cliArgs, totalTimeoutMs, JSON.stringify(args.tasks));
+            if ('git_diff' in copyTask) {
+              const norm = normalizeGitDiffArg(copyTask.git_diff, `tasks[${idx}].git_diff`);
+              copyTask.git_diff = norm.present ? norm.value : false;
+            }
+            return copyTask;
+          });
+
+          const perTaskEstSubmit = process.platform === 'win32' ? 35 : 22;
+          const estimatedSubmitSec = args.tasks.length * perTaskEstSubmit;
+          const defaultBatchWait = Math.max(
+            MIN_WAIT_SECONDS,
+            Math.min(MAX_WAIT_SECONDS, CLIENT_RPC_BUDGET_SEC - estimatedSubmitSec)
+          );
+          const requestedWaitSec = clampWaitSeconds(args.wait_seconds, defaultBatchWait);
+          const hardMarginSec = process.platform === 'win32' ? 95 : 75;
+
+          const res = await runDispatcherWithQueueBudget(
+            (effectiveWaitSec) => {
+              const cliArgs = ['run', '--tasks-stdin', `--timeout=${effectiveWaitSec}`];
+              if (args.mode) cliArgs.push(`--mode=${String(args.mode)}`);
+              if (args.model) cliArgs.push(`--model=${String(args.model)}`);
+              if (args.folder) cliArgs.push(`--folder=${String(args.folder)}`);
+              if (args.repo_dir) cliArgs.push(`--repo-dir=${String(args.repo_dir)}`);
+              if (globalGlobs) {
+                for (const g of globalGlobs) {
+                  cliArgs.push(`--repo-glob=${g}`);
+                }
+              }
+              if (globalGitDiff.present) {
+                cliArgs.push(`--git-diff=${globalGitDiff.value}`);
+              }
+              if (args.keep_history) cliArgs.push('--keep-history');
+              return { args: cliArgs, stdinText: JSON.stringify(sanitizedTasks) };
+            },
+            estimatedSubmitSec,
+            requestedWaitSec,
+            hardMarginSec
+          );
           sendToolResult(id, res);
           return;
         }
@@ -550,26 +651,33 @@ async function handleRequest(msg) {
             sendToolError(id, '参数 prompt 不能为空');
             return;
           }
-          const waitSec = clampWaitSeconds(args.wait_seconds, 120);
+          const validatedGlobs = validateRepoGlobsArg(args.repo_globs, 'repo_globs');
+          const normGitDiff = normalizeGitDiffArg(args.git_diff, 'git_diff');
+
+          const estimatedSubmitSec = process.platform === 'win32' ? 35 : 22;
+          const requestedWaitSec = clampWaitSeconds(args.wait_seconds, 105);
           const singleTask = [
             {
               title: '二轮追问微调',
               conv_id: convId,
               prompt,
               ...(args.model ? { model: String(args.model) } : {}),
-              ...(args.context_files ? { context_files: args.context_files } : {}),
+              ...(args.context_files !== undefined ? { context_files: args.context_files } : {}),
               ...(args.repo_dir ? { repo_dir: String(args.repo_dir) } : {}),
-              ...(Array.isArray(args.repo_globs) ? { repo_globs: args.repo_globs } : {}),
-              ...(args.git_diff !== undefined ? { git_diff: args.git_diff } : {}),
+              ...(validatedGlobs !== null ? { repo_globs: validatedGlobs } : {}),
+              ...(normGitDiff.present ? { git_diff: normGitDiff.value } : {}),
               ...(args.output_file ? { output_file: args.output_file } : {}),
               ...(args.return_full_text !== undefined ? { return_full_text: args.return_full_text } : {}),
             },
           ];
-          const followupMargin = process.platform === 'win32' ? 90 : 60;
-          const res = await runDispatcher(
-            ['run', '--tasks-stdin', `--timeout=${waitSec}`],
-            (waitSec + followupMargin) * 1000,
-            JSON.stringify(singleTask)
+          const res = await runDispatcherWithQueueBudget(
+            (effectiveWaitSec) => ({
+              args: ['run', '--tasks-stdin', `--timeout=${effectiveWaitSec}`],
+              stdinText: JSON.stringify(singleTask),
+            }),
+            estimatedSubmitSec,
+            requestedWaitSec,
+            process.platform === 'win32' ? 90 : 70
           );
           sendToolResult(id, res);
           return;
@@ -581,10 +689,15 @@ async function handleRequest(msg) {
             sendToolError(id, '参数 job_id 不能为空');
             return;
           }
-          const waitSec = clampWaitSeconds(args.wait_seconds, 120);
-          const res = await runDispatcher(
-            ['wait', `--job-id=${jobId}`, `--timeout=${waitSec}`],
-            (waitSec + 60) * 1000
+          const requestedWaitSec = clampWaitSeconds(args.wait_seconds, 105);
+          const res = await runDispatcherWithQueueBudget(
+            (effectiveWaitSec) => ({
+              args: ['wait', `--job-id=${jobId}`, `--timeout=${effectiveWaitSec}`],
+              stdinText: null,
+            }),
+            10,
+            requestedWaitSec,
+            60
           );
           sendToolResult(id, res);
           return;

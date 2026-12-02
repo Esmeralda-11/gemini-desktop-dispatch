@@ -1,11 +1,11 @@
-# 桌面 Gemini 并行派单插件（`gemini-desktop-dispatch` v1.3.0）
+# 桌面 Gemini 并行派单插件（`gemini-desktop-dispatch` v1.3.1）
 
 让开发客户端 `Antigravity` 自动在后台无感调用本机官方桌面端应用 `Gemini`（`macOS` 版 `Gemini.app` 与 `Windows 11` 版 `Gemini.exe`），把独立的消费者对话池额度充分利用起来——**全程不抢鼠标、不污染剪贴板，等待生成期间消耗 `0` 个主控模型令牌**。
 
 > [!IMPORTANT]
 > **双平台支持矩阵（实机核验）：**
 > - **`macOS` 端（建议 `macOS 15+`，全功能支持）**：支持**「对话 / 任务」双模式自动切换**、**`auto / Hydrogen / Neon / Carbon` 模型按任务自动切换**、**任务模式无感挂载已授权本地文件夹**（单任务防写冲突）、**本地项目目录与 `Git` 变更自动打包直塞（`repo_dir` / `repo_globs` / `git_diff`）**、步骤摘要分离与权限审批识别、动态侧边栏 `O(1)` 切片、单笔临时对话阅后即焚、原地多轮追问及零焦点抢占 1～4 路并发。
-> - **`Windows 11` 端（`x64` / `ARM64`）**：针对官方 `Electron` 客户端完成 `UIA`（`UIAutomationClient`）语义适配——自动恢复最小化窗口、强制 `UTF-8` 输入输出、支持超长提示词文件直写（绕过 `Windows` 32KB 命令行长度上限）、**支持本地项目目录与 `Git` 变更自动打包直塞（`repo_dir` / `repo_globs` / `git_diff`）**（补齐无任务模式下的整库审查与方案起草能力，且支持 1～4 路并发）、按真实会话链接地址 `https://gemini.google.com/app/<hex>` 精确定位与切换会话、直接从控件树还原标题/行内代码/列表/表格与多行代码块，支持临时对话与原地追问。（注：原生任务模式与目录挂载 `folder` 仅支持 `macOS` 端；在 `Windows` 端需要关联项目代码库请直接使用 `repo_dir` 与 `git_diff`。）
+> - **`Windows 11` 端（`x64` / `ARM64`）**：针对官方 `Electron` 客户端完成 `UIA`（`UIAutomationClient`）语义适配——自动恢复最小化窗口、强制 `UTF-8` 输入输出、支持超长提示词文件直写（绕过 `Windows` 32KB 命令行长度上限）、**支持本地项目目录与 `Git` 变更自动打包直塞（`repo_dir` / `repo_globs` / `git_diff`）**（补齐无任务模式下的整库审查与方案起草能力，且支持 1～4 路并发）、按真实会话链接地址 `https://gemini.google.com/app/<hex>` 精确定位与切换会话、直接从控件树还原标题/行内代码/列表/表格与多行代码块，支持临时对话与原地追问。（注：原生任务模式、模型自动切换与本地目录挂载 `folder` 仅支持 `macOS` 端；在 `Windows` 端请求模型切换会保留当前模型并返回提示，需要关联项目代码库请直接使用 `repo_dir` / `repo_globs` 与 `git_diff`。）
 
 ---
 

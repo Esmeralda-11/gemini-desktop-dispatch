@@ -6,8 +6,8 @@
   "plugins": [
     {
       "name": "gemini-desktop-dispatch",
-      "version": "1.3.0",
-      "description": "由 Antigravity 主控后台无感并发调用本机桌面端 Gemini（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；双平台支持本地项目目录与 Git 变更自动打包直塞 repo_dir / git_diff，macOS 还支持对话/任务双模式、模型切换与已授权本地目录挂载，内置脱敏结构采集工具 probe-ui）。",
+      "version": "1.3.1",
+      "description": "由 Antigravity 主控后台无感并发调用本机桌面端 Gemini（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；双平台支持本地项目目录与 Git 变更自动打包直塞 repo_dir / repo_globs / git_diff，macOS 还支持对话/任务双模式、模型切换与已授权本地目录挂载，内置脱敏结构采集工具 probe-ui）。",
       "source": {
         "source": "local",
         "path": "./"

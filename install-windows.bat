@@ -6,7 +6,7 @@ set PYTHONIOENCODING=utf-8
 cd /d "%~dp0"
 
 echo ========================================================
-echo   桌面 Gemini 并行派单插件 - Windows 一键安装器 (v1.3.0)
+echo   桌面 Gemini 并行派单插件 - Windows 一键安装器 (v1.3.1)
 echo ========================================================
 echo.
 
@@ -37,7 +37,7 @@ if errorlevel 1 (
 
 where git >nul 2>nul
 if errorlevel 1 (
-    echo [提示] 未检测到 git 命令：普通本地目录打包仍可用，但 .gitignore 与 git_diff 差异功能需先安装 Git for Windows。
+    echo [提示] 未检测到 git 命令：普通本地目录打包仍可用，但含 .git 目录将降级普通遍历（.gitignore 不生效）且 git_diff 不可用，建议安装 Git for Windows。
 )
 
 set "SRC_DIR=%~dp0"

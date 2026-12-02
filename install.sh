@@ -10,7 +10,7 @@ if [[ "${1:-}" == "--check" ]]; then
 fi
 
 echo "========================================================"
-echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.3.0)"
+echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.3.1)"
 echo "========================================================"
 
 # 1. OS check (install.sh is for macOS; Windows uses install-windows.bat)
@@ -58,6 +58,11 @@ echo "✓ 环境检查通过："
 echo "  - node:          $(command -v node) ($(node --version))"
 echo "  - python3:       $(command -v python3) ($(python3 --version 2>&1))"
 echo "  - agent-desktop: $(command -v agent-desktop) (${AD_VER_LINE:-unknown})"
+if xcode-select -p >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+  echo "  - git:           $(command -v git) ($(git --version 2>&1))"
+else
+  echo "  - git:           未检测到可用 git / Xcode CLT（普通目录打包可用，但 .gitignore 与 git_diff 需先运行 xcode-select --install）"
+fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "✓ 预检模式 (--check) 完成，未写入目标目录。"
