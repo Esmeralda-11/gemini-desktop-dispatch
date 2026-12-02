@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-Zero-token headless parallel dispatcher v1.2.1 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
+Zero-token headless parallel dispatcher v1.3.0 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
 
-v1.2.1 Upgrades:
-1. Mode Switching (`mode`: `ask` | `task` | `current`, macOS): Supports switching macOS Gemini.app between
-   "对话" (`chat-input-mode-ask`) and "任务" (`chat-input-mode-assign`) headlessly after creating a new chat.
-2. Model Selection (`model`: `auto` | `hydrogen` | `neon` | `carbon` | substring, macOS): Headlessly opens
-   `tab_stop_model_selector` popover and switches models with O(1) skip if already selected and post-click check.
-3. Local Folder Mounting (`folder` / `workspace_dir`, macOS Task Mode): Headlessly mounts any
-   pre-authorized folder from Gemini.app's folder menu (single-task guard to prevent concurrent
-   file collisions), validates resolved paths against system/credential redlines, detaches stale chips
-   cleanly, extracts tool-step summaries separately from Markdown, and detects permission/approval prompts.
-4. Security & Reliability Hardening: strict `job_id` / `output_file` / `context_files` guards,
-   injection-free Windows PowerShell UIA env-var passing, `--tasks-stdin` + Windows long-prompt UIA
-   delivery (avoiding 32KB argv limits), starvation-free multi-task polling, and dynamic sidebar slicing.
+v1.3.0 Upgrades:
+1. Cross-Platform Project & Git Diff Packaging (`repo_dir` / `repo_globs` / `git_diff`, macOS & Windows 11):
+   Auto-packages directory trees, safe filtered Git diffs, and prioritized source files within a 120K budget
+   with strict secret/symlink/subdir/Windows-system-dir containment, standard recursive glob (`**`) matching,
+   fence-safe budget truncation, and per-batch scan caching for 1..4 parallel reviews.
+2. macOS Heavy Code-Widget Recovery: Correctly extracts SwiftUI merged `code-widget` / `copy-button-*`
+   Markdown response buttons and falls back to bounded full-window snapshots when `--root` drill-down
+   hits `observation_incomplete`.
+3. Mode Switching (`mode`: `ask` | `task` | `current`, macOS), Model Selection (`model`: `auto` | `hydrogen`
+   | `neon` | `carbon` | substring, macOS), and Local Folder Mounting (`folder` / `workspace_dir`, macOS Task Mode).
+4. Security & Reliability Hardening: strict `job_id` / `output_file` / `context_files` / `repo_dir` guards,
+   read-only Git flags (`--no-optional-locks`, `--no-ext-diff`, `--no-textconv`, `core.fsmonitor=false`),
+   injection-free Windows PowerShell UIA env-var passing, `--tasks-stdin`, starvation-free polling, and O(1) sidebar slicing.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import argparse
 import base64
 import contextlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -31,7 +33,7 @@ import tempfile
 import time
 import uuid
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 IS_MACOS = sys.platform == "darwin"
@@ -107,20 +109,143 @@ STATE_ROOT = Path(
 )
 JOBS_DIR = STATE_ROOT / "jobs"
 LOCK_FILE = STATE_ROOT / "ui.lock"
-DISPATCHER_VERSION = "1.2.1"
+DISPATCHER_VERSION = "1.3.0"
 MAX_PARALLEL_TASKS = 4
 MAX_CONTEXT_CHARS_PER_TASK = 120_000
 MAX_CONTEXT_FILE_READ_BYTES = 2 * 1024 * 1024
+MAX_REPO_FILES = 60
+MAX_REPO_FILE_CHARS = 24_000
+MAX_REPO_TREE_ENTRIES = 250
+MAX_REPO_TREE_CHARS = 8_000
+MAX_GIT_DIFF_CHARS = 45_000
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+GIT_REF_RE = re.compile(r"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$")
+GIT_DIFF_PATH_BATCH_SIZE = 80
+
+IGNORED_REPO_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "bower_components",
+    "vendor",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "dist",
+    "build",
+    "out",
+    "target",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".gradle",
+    ".idea",
+    ".vscode",
+    "coverage",
+    ".nyc_output",
+    "Pods",
+    "DerivedData",
+    "obj",
+    ".terraform",
+    ".dart_tool",
+    ".pub-cache",
+}
+
+IGNORED_REPO_FILENAMES = {
+    ".DS_Store",
+    "Thumbs.db",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Cargo.lock",
+    "poetry.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "uv.lock",
+}
+
+IGNORED_REPO_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".bmp",
+    ".tiff",
+    ".svg",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".rar",
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".bin",
+    ".wasm",
+    ".pyc",
+    ".pyo",
+    ".class",
+    ".jar",
+    ".war",
+    ".mp3",
+    ".mp4",
+    ".mov",
+    ".avi",
+    ".mkv",
+    ".wav",
+    ".flac",
+    ".ttf",
+    ".otf",
+    ".woff",
+    ".woff2",
+    ".eot",
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".psd",
+    ".ai",
+    ".sketch",
+    ".fig",
+    ".map",
+}
 
 SENSITIVE_PATH_PATTERNS = re.compile(
     r"(^|[\\/])(\.ssh|\.gnupg|\.aws|\.kube|\.docker[\\/]config\.json|\.gcloud)([\\/]|$)|"
-    r"(^|[\\/])(\.env($|\.)|\.npmrc$|\.pypirc$|\.netrc$|\.git-credentials$|auth\.json$|credentials?(\.|$))|"
+    r"(^|[\\/])(\.env($|\.)|\.npmrc$|\.pypirc$|\.netrc$|\.git-credentials$|auth\.json$|credentials?(\.|$)|terraform\.tfstate(\.backup)?$)|"
     r"(^|[\\/])(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.|$)|"
     r"\.(pem|key|p12|pfx|kdbx|keystore|jks)$|"
     r"(^|[\\/])(etc[\\/](passwd|shadow|sudoers))|"
     r"(^|[\\/_.-])(secret|secrets|api_?key|private_?key|access_?token|auth_?token|refresh_?token|service[_-]?account|keychain)($|[\\/_.-])",
     re.IGNORECASE,
+)
+
+_WINDOWS_FORBIDDEN_SUBTREES = (
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+)
+_WINDOWS_FORBIDDEN_EXACT_NAMES = ("users",)
+_WINDOWS_DYNAMIC_ENV_KEYS = (
+    "SystemRoot",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
 )
 
 FORBIDDEN_OUTPUT_PATTERNS = re.compile(
@@ -172,11 +297,60 @@ def validate_job_id(job_id: str) -> str:
     return cleaned
 
 
+def _normalize_windows_path(path_str: str) -> str:
+    cleaned = str(path_str or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("\\\\?\\", "//?/")):
+        cleaned = cleaned[4:]
+        if cleaned[:4].lower() in ("unc\\", "unc/"):
+            cleaned = "\\\\" + cleaned[4:]
+    return ntpath.normpath(cleaned).rstrip("\\").lower()
+
+
+def _is_windows_subpath_or_eq(norm_path: str, target_norm: str) -> bool:
+    return norm_path == target_norm or norm_path.startswith(target_norm + "\\")
+
+
+def _check_windows_forbidden_dir(path_str: str) -> None:
+    norm = _normalize_windows_path(path_str)
+    if not norm:
+        return
+
+    # 任意盘符根（含 C:\、C:/、C: -> ntpath.normpath("C:") == "C:."、\\?\D:\ 等）
+    if re.fullmatch(r"[a-z]:\.?", norm):
+        raise ValueError(f"安全红线拦截：禁止直接挂载系统根目录或磁盘根 ({path_str})")
+
+    drive_match = re.match(r"^([a-z]:)\\", norm)
+    if drive_match:
+        drive = drive_match.group(1)
+        for sub in _WINDOWS_FORBIDDEN_SUBTREES:
+            if _is_windows_subpath_or_eq(norm, f"{drive}\\{sub}"):
+                raise ValueError(f"安全红线拦截：禁止挂载 Windows 系统关键目录 ({path_str})")
+        for exact_name in _WINDOWS_FORBIDDEN_EXACT_NAMES:
+            if norm == f"{drive}\\{exact_name}":
+                raise ValueError(f"安全红线拦截：禁止直接挂载 Windows 用户根目录 ({path_str})")
+
+    if IS_WINDOWS:
+        for env_key in _WINDOWS_DYNAMIC_ENV_KEYS:
+            env_raw = os.environ.get(env_key, "").strip()
+            if not env_raw:
+                continue
+            env_norm = _normalize_windows_path(env_raw)
+            if env_norm and _is_windows_subpath_or_eq(norm, env_norm):
+                raise ValueError(f"安全红线拦截：禁止挂载 Windows 系统关键目录 ({path_str})")
+
+
 def validate_mount_folder_path(resolved_path: str) -> str:
-    p = Path(resolved_path).expanduser().resolve()
+    raw = str(resolved_path or "").strip()
+    if not raw:
+        raise ValueError("挂载目录路径不能为空")
+    _check_windows_forbidden_dir(raw)
+    p = Path(raw).expanduser().resolve()
     p_str = str(p)
+    _check_windows_forbidden_dir(p_str)
     home_resolved = Path.home().resolve()
-    if p == home_resolved or p_str in FORBIDDEN_MOUNT_EXACT:
+    if p == home_resolved or p.parent == p or p_str in FORBIDDEN_MOUNT_EXACT:
         raise ValueError(f"安全红线拦截：禁止直接挂载系统根目录、用户主目录或卷根 ({p_str})")
     for root in FORBIDDEN_MOUNT_TREES:
         root_p = Path(root)
@@ -1443,6 +1617,695 @@ def build_prompt_with_context_files(base_prompt: str, context_files: list[Any]) 
     return merged, attached_paths
 
 
+def _run_git(repo_root: Path, git_args: list[str], timeout_sec: float = 10.0) -> tuple[int, str]:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return -1, ""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        cp = subprocess.run(
+            [
+                git_bin,
+                "--no-optional-locks",
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(repo_root),
+                *git_args,
+            ],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=timeout_sec,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+        )
+        return cp.returncode, cp.stdout
+    except Exception:
+        return -1, ""
+
+
+def _classify_repo_rel_path(repo_root_resolved: Path, raw_rel: str) -> tuple[str | None, str]:
+    rel = str(raw_rel or "").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.rstrip("/")
+    if not rel:
+        return None, "unsafe"
+
+    posix = PurePosixPath(rel)
+    if posix.is_absolute() or re.match(r"^[A-Za-z]:", rel) or ".." in posix.parts:
+        return None, "unsafe"
+
+    candidate = repo_root_resolved / posix
+    if SENSITIVE_PATH_PATTERNS.search(rel) or SENSITIVE_PATH_PATTERNS.search(str(candidate)):
+        return rel, "sensitive"
+
+    cur = repo_root_resolved
+    has_symlink = False
+    for part in posix.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            has_symlink = True
+            break
+
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None, "unsafe"
+
+    if SENSITIVE_PATH_PATTERNS.search(str(resolved)):
+        return rel, "sensitive"
+    if has_symlink or not _is_subpath(resolved, repo_root_resolved):
+        return None, "unsafe"
+
+    return rel, "ok"
+
+
+def _is_ignored_repo_file(rel_posix: str) -> bool:
+    parts = PurePosixPath(rel_posix).parts
+    if any(part in IGNORED_REPO_DIRS for part in parts[:-1]):
+        return True
+    name = parts[-1] if parts else rel_posix
+    if name in IGNORED_REPO_FILENAMES:
+        return True
+    lower_name = name.lower()
+    if lower_name.endswith((".min.js", ".min.css")):
+        return True
+    ext = PurePosixPath(lower_name).suffix
+    if ext in IGNORED_REPO_EXTS:
+        return True
+    return False
+
+
+_GLOB_REGEX_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _glob_to_regex(pat: str) -> re.Pattern[str]:
+    cached = _GLOB_REGEX_CACHE.get(pat)
+    if cached is not None:
+        return cached
+
+    n = len(pat)
+    i = 0
+    parts: list[str] = ["^"]
+    while i < n:
+        if pat[i:] == "/**":
+            parts.append("(?:/.*)?")
+            i += 3
+            break
+        if pat[i : i + 3] == "**/":
+            if i + 3 == n:
+                parts.append(".*")
+            else:
+                parts.append("(?:.+/)?")
+            i += 3
+            continue
+        if pat[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+            continue
+        ch = pat[i]
+        if ch == "/" and i == n - 1:
+            parts.append("/.*")
+            i += 1
+        elif ch == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(r"\[")
+                i += 1
+            else:
+                stuff = pat[i + 1 : j]
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                stuff = stuff.replace("\\", r"\\").replace("[", r"\[")
+                if stuff.startswith("^") and "/" not in stuff:
+                    stuff += "/"
+                candidate = f"[{stuff}]"
+                try:
+                    re.compile(candidate)
+                except re.error:
+                    parts.append(re.escape(pat[i : j + 1]))
+                else:
+                    parts.append(candidate)
+                i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+
+    parts.append("$")
+    compiled = re.compile("".join(parts))
+    _GLOB_REGEX_CACHE[pat] = compiled
+    return compiled
+
+
+def _match_repo_globs(rel_posix: str, globs: list[str]) -> bool:
+    if not globs:
+        return True
+    basename = PurePosixPath(rel_posix).name
+    for raw_pat in globs:
+        pat = str(raw_pat or "").strip().replace("\\", "/")
+        while pat.startswith("./") or pat.startswith("/"):
+            if pat.startswith("./"):
+                pat = pat[2:]
+            else:
+                pat = pat.lstrip("/")
+        if not pat:
+            continue
+        if pat.endswith("/") and not any(ch in pat for ch in "*?["):
+            if rel_posix.startswith(pat):
+                return True
+            continue
+        regex = _glob_to_regex(pat)
+        if "/" in pat:
+            if regex.match(rel_posix):
+                return True
+        else:
+            if regex.match(rel_posix) or regex.match(basename):
+                return True
+    return False
+
+
+def _repo_file_priority(rel_posix: str, changed_set: set[str]) -> tuple[int, int, str]:
+    lower = rel_posix.lower()
+    name = PurePosixPath(lower).name
+    if rel_posix in changed_set:
+        return (0, rel_posix.count("/"), rel_posix)
+    if name in ("readme.md", "readme.txt", "agents.md", "package.json", "pyproject.toml", "cargo.toml", "go.mod"):
+        return (1, rel_posix.count("/"), rel_posix)
+    return (2, rel_posix.count("/"), rel_posix)
+
+
+def _list_repo_candidate_files(repo_root: Path, is_git: bool) -> tuple[list[str], int]:
+    repo_root_resolved = repo_root.resolve()
+    raw_rels: list[str] = []
+    if is_git:
+        rc, out = _run_git(
+            repo_root_resolved,
+            ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        )
+        if rc != 0:
+            raise RuntimeError(f"无法通过 git ls-files 列出仓库文件（目录: {repo_root_resolved}，退出码: {rc}）")
+        for item in out.split("\x00"):
+            if item:
+                raw_rels.append(item.replace("\\", "/"))
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_root_resolved, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in IGNORED_REPO_DIRS
+                and d != ".git"
+                and not (dp / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                full = dp / fname
+                try:
+                    rel = full.relative_to(repo_root_resolved).as_posix()
+                except ValueError:
+                    continue
+                raw_rels.append(rel)
+
+    eligible: list[str] = []
+    skipped_sensitive = 0
+    seen: set[str] = set()
+    for rel in raw_rels:
+        if rel in seen or _is_ignored_repo_file(rel):
+            continue
+        seen.add(rel)
+        rel_norm, kind = _classify_repo_rel_path(repo_root_resolved, rel)
+        if kind == "sensitive":
+            skipped_sensitive += 1
+            continue
+        if kind != "ok" or not rel_norm:
+            continue
+        full = (repo_root_resolved / rel_norm).resolve()
+        if full.is_file():
+            eligible.append(rel_norm)
+    return eligible, skipped_sensitive
+
+
+def _normalize_git_diff_arg(raw_git_diff: Any) -> str | None:
+    if raw_git_diff is None or raw_git_diff is False:
+        return None
+    if raw_git_diff is True:
+        return "working"
+    val = str(raw_git_diff).strip()
+    if not val or val.lower() in ("false", "0", "none", "no"):
+        return None
+    if val.lower() in ("true", "1", "yes", "working", "worktree"):
+        return "working"
+    if val.lower() in ("staged", "cached"):
+        return "staged"
+    if not GIT_REF_RE.fullmatch(val):
+        raise ValueError(f"非法的 git_diff 版本范围参数: {val!r}")
+    return val
+
+
+def _collect_git_context(
+    repo_root: Path,
+    git_diff_spec: str | None,
+    repo_globs: list[str] | None = None,
+) -> tuple[dict[str, Any], list[str], str]:
+    if not shutil.which("git"):
+        if git_diff_spec:
+            raise ValueError("未检测到 git 可执行文件，无法提取 git_diff 变更差异；请先安装 Git 并加入 PATH")
+        meta_no_git: dict[str, Any] = {
+            "is_git_repo": False,
+            "skipped_sensitive_diff_count": 0,
+        }
+        if (repo_root / ".git").exists():
+            meta_no_git["warning"] = (
+                "检测到 .git 目录但系统未安装 git 命令，已降级为普通目录扫描，.gitignore 规则未生效。"
+            )
+        return meta_no_git, [], ""
+
+    rc_top, top_out = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"])
+    if rc_top != 0 or top_out.strip().lower() != "true":
+        if git_diff_spec:
+            raise ValueError(f"目录 {repo_root} 不是有效的 Git 仓库，无法提取 git_diff")
+        return {"is_git_repo": False, "skipped_sensitive_diff_count": 0}, [], ""
+
+    repo_root_resolved = repo_root.resolve()
+    globs_clean = [str(g).strip() for g in (repo_globs or []) if str(g).strip()]
+
+    rc_branch, branch_out = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch = branch_out.strip() if rc_branch == 0 else ""
+    if not branch or branch == "HEAD":
+        rc_sym, sym_out = _run_git(repo_root, ["symbolic-ref", "--short", "HEAD"])
+        if rc_sym == 0 and sym_out.strip():
+            branch = sym_out.strip()
+    branch = branch or "(unborn)"
+
+    rc_head_short, head_short_out = _run_git(repo_root, ["rev-parse", "--short", "HEAD"])
+    head_short = head_short_out.strip() if rc_head_short == 0 else "(none)"
+
+    rc_prefix, prefix_out = _run_git(repo_root, ["rev-parse", "--show-prefix"])
+    prefix = ""
+    if rc_prefix == 0:
+        prefix = prefix_out.rstrip("\r\n").replace("\\", "/")
+        if prefix in ("", ".", "./"):
+            prefix = ""
+        elif not prefix.endswith("/"):
+            prefix += "/"
+
+    rc_status, status_out = _run_git(repo_root, ["status", "--porcelain=v1", "-z", "-uall", "--", "."])
+    changed_files: list[str] = []
+    changed_seen: set[str] = set()
+    if rc_status == 0 and status_out:
+        tokens = status_out.split("\x00")
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            if not token or len(token) < 4:
+                idx += 1
+                continue
+            xy = token[:2]
+            raw_repo_path = token[3:].replace("\\", "/")
+            if "R" in xy or "C" in xy:
+                idx += 2
+            else:
+                idx += 1
+
+            if prefix:
+                if not raw_repo_path.startswith(prefix):
+                    continue
+                rel_candidate = raw_repo_path[len(prefix) :]
+            else:
+                rel_candidate = raw_repo_path
+
+            rel_norm, kind = _classify_repo_rel_path(repo_root_resolved, rel_candidate)
+            if kind != "ok" or not rel_norm or _is_ignored_repo_file(rel_norm):
+                continue
+            if rel_norm not in changed_seen:
+                changed_seen.add(rel_norm)
+                changed_files.append(rel_norm)
+
+    meta: dict[str, Any] = {
+        "is_git_repo": True,
+        "branch": branch,
+        "head": head_short,
+        "status_count": len(changed_files),
+        "git_diff_mode": git_diff_spec,
+        "git_diff_included": False,
+        "git_diff_truncated": False,
+        "skipped_sensitive_diff_count": 0,
+    }
+    if not git_diff_spec:
+        return meta, changed_files, ""
+
+    diff_common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--relative"]
+    if git_diff_spec == "staged":
+        diff_passes: list[list[str]] = [["--cached"]]
+        is_custom_ref = False
+    elif git_diff_spec == "working":
+        rc_head, _ = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"])
+        if rc_head == 0:
+            diff_passes = [["HEAD"]]
+        else:
+            diff_passes = [["--cached"], []]
+        is_custom_ref = False
+    else:
+        diff_passes = [[git_diff_spec]]
+        is_custom_ref = True
+
+    skipped_sensitive_diff_paths: set[str] = set()
+    diff_chunks: list[str] = []
+    accumulated_chars = 0
+
+    for base_args in diff_passes:
+        rc_names, names_out = _run_git(
+            repo_root,
+            ["diff", *diff_common_flags, "--name-only", "-z", *base_args, "--", "."],
+        )
+        if rc_names != 0:
+            if is_custom_ref:
+                raise ValueError(
+                    f"无法获取 Git 变更差异（git_diff={git_diff_spec!r}），请确认分支或提交编号存在"
+                )
+            continue
+
+        safe_paths: list[str] = []
+        pass_seen: set[str] = set()
+        for raw_name in names_out.split("\x00"):
+            if not raw_name:
+                continue
+            rel_norm, kind = _classify_repo_rel_path(repo_root_resolved, raw_name)
+            if kind == "sensitive":
+                if rel_norm:
+                    skipped_sensitive_diff_paths.add(rel_norm)
+                continue
+            if kind != "ok" or not rel_norm:
+                continue
+            if _is_ignored_repo_file(rel_norm):
+                continue
+            if globs_clean and not _match_repo_globs(rel_norm, globs_clean):
+                continue
+            if rel_norm not in pass_seen:
+                pass_seen.add(rel_norm)
+                safe_paths.append(rel_norm)
+            if rel_norm not in changed_seen:
+                changed_seen.add(rel_norm)
+                changed_files.append(rel_norm)
+
+        # 安全路径为空时绝不执行无过滤 diff
+        if not safe_paths:
+            continue
+
+        for start in range(0, len(safe_paths), GIT_DIFF_PATH_BATCH_SIZE):
+            if accumulated_chars > MAX_GIT_DIFF_CHARS:
+                break
+            batch = safe_paths[start : start + GIT_DIFF_PATH_BATCH_SIZE]
+            pathspecs = [f"./{p}" if p.startswith(":") else p for p in batch]
+            rc_diff, chunk = _run_git(
+                repo_root,
+                ["diff", *diff_common_flags, *base_args, "--", *pathspecs],
+            )
+            if rc_diff != 0:
+                if is_custom_ref:
+                    raise ValueError(
+                        f"无法获取 Git 变更差异（git_diff={git_diff_spec!r}），请确认分支或提交编号存在"
+                    )
+                continue
+            cleaned_chunk = chunk.strip("\n")
+            if cleaned_chunk:
+                diff_chunks.append(cleaned_chunk)
+                accumulated_chars += len(cleaned_chunk) + 1
+
+    meta["skipped_sensitive_diff_count"] = len(skipped_sensitive_diff_paths)
+    diff_text = "\n".join(diff_chunks).strip()
+    if not diff_text:
+        return meta, changed_files, ""
+
+    diff_truncated = False
+    if len(diff_text) > MAX_GIT_DIFF_CHARS:
+        diff_text = diff_text[:MAX_GIT_DIFF_CHARS] + "\n...[Git 差异超过长度上限，已自动截断]..."
+        diff_truncated = True
+
+    meta["git_diff_truncated"] = diff_truncated
+    return meta, changed_files, diff_text
+
+
+def _build_fenced_section(
+    prefix: str,
+    lang: str,
+    body: str,
+    remaining: int,
+    trunc_notice: str,
+) -> tuple[str | None, bool]:
+    if remaining <= 0:
+        return None, True
+    fence = _make_safe_fence(body)
+    overhead = len(prefix) + len(fence) * 2 + len(lang) + 2
+    avail = remaining - overhead
+    if len(body) <= avail:
+        return f"{prefix}{fence}{lang}\n{body}\n{fence}", False
+    if avail <= 0:
+        return None, True
+    if avail > len(trunc_notice):
+        clipped = body[: avail - len(trunc_notice)] + trunc_notice
+    else:
+        clipped = body[:avail]
+    final_fence = _make_safe_fence(clipped)
+    return f"{prefix}{final_fence}{lang}\n{clipped}\n{final_fence}", True
+
+
+def build_prompt_with_contexts(
+    base_prompt: str,
+    context_files: list[Any],
+    repo_dir: str | None = None,
+    repo_globs: list[str] | None = None,
+    git_diff: Any = None,
+) -> tuple[str, list[str], dict[str, Any] | None]:
+    git_diff_spec = _normalize_git_diff_arg(git_diff)
+    if git_diff_spec and not repo_dir:
+        raise ValueError("启用 git_diff 时必须同时提供 repo_dir（本地代码库目录路径）")
+
+    if not context_files and not repo_dir:
+        return base_prompt, [], None
+
+    attached_paths: list[str] = []
+    sections: list[str] = []
+    total_chars = 0
+    repo_summary: dict[str, Any] | None = None
+
+    # 1. Explicit context_files take top priority
+    if context_files:
+        merged_files, explicit_attached = build_prompt_with_context_files("", context_files)
+        marker = "以下为本地参考文件原文，请严格基于这些材料完成上述任务：\n\n"
+        idx = merged_files.find(marker)
+        if idx >= 0:
+            files_body = merged_files[idx + len(marker) :]
+            if files_body:
+                sections.append(files_body)
+                total_chars += len(files_body)
+            attached_paths.extend(explicit_attached)
+
+    # 2. Cross-platform local directory / Git repo packaging
+    if repo_dir:
+        validated_dir = validate_mount_folder_path(repo_dir)
+        repo_root = Path(validated_dir).resolve()
+        if not repo_root.exists() or not repo_root.is_dir():
+            raise ValueError(f"代码库目录不存在或不是文件夹: {validated_dir}")
+
+        globs_clean = [str(g).strip() for g in (repo_globs or []) if str(g).strip()]
+        git_meta, changed_files, raw_diff_text = _collect_git_context(
+            repo_root,
+            git_diff_spec,
+            repo_globs=globs_clean,
+        )
+        is_git = bool(git_meta.get("is_git_repo"))
+        all_candidates, skipped_sensitive = _list_repo_candidate_files(repo_root, is_git=is_git)
+        filtered = [rel for rel in all_candidates if _match_repo_globs(rel, globs_clean)]
+        changed_set = set(changed_files)
+        filtered.sort(key=lambda r: _repo_file_priority(r, changed_set))
+
+        diff_skipped_sensitive = int(git_meta.get("skipped_sensitive_diff_count", 0))
+        total_skipped_sensitive = skipped_sensitive + diff_skipped_sensitive
+        truncated_repo = bool(git_meta.get("git_diff_truncated", False))
+        git_diff_included = False
+
+        # Overview + directory tree
+        header_lines = [f"### 关联代码库概览：{repo_root.name}"]
+        if is_git:
+            header_lines.append(
+                f"- Git 分支：`{git_meta.get('branch')}`，当前提交：`{git_meta.get('head')}`，变更文件数：{git_meta.get('status_count', 0)}"
+            )
+        if git_meta.get("warning"):
+            header_lines.append(f"- 注意：{git_meta['warning']}")
+        if globs_clean:
+            header_lines.append(f"- 过滤规则：`{', '.join(globs_clean)}`")
+        header_lines.append(
+            f"- 扫描到可用文本文件：{len(filtered)} 个（已自动跳过敏感文件 {total_skipped_sensitive} 个）"
+        )
+
+        tree_lines = filtered[:MAX_REPO_TREE_ENTRIES]
+        tree_text = "\n".join(tree_lines)
+        if len(filtered) > MAX_REPO_TREE_ENTRIES:
+            tree_text += f"\n...（其余 {len(filtered) - MAX_REPO_TREE_ENTRIES} 个文件已省略）"
+            truncated_repo = True
+        if len(tree_text) > MAX_REPO_TREE_CHARS:
+            tree_text = tree_text[:MAX_REPO_TREE_CHARS] + "\n...[目录清单已截断]..."
+            truncated_repo = True
+
+        remaining = MAX_CONTEXT_CHARS_PER_TASK - total_chars
+        overview_prefix = "\n".join(header_lines) + "\n\n目录文件清单：\n"
+        overview_section, overview_budget_truncated = _build_fenced_section(
+            overview_prefix,
+            "text",
+            tree_text,
+            remaining,
+            "\n...[目录清单因上下文预算已截断]...",
+        )
+        if overview_section is not None:
+            sections.append(overview_section)
+            total_chars += len(overview_section)
+            if overview_budget_truncated:
+                truncated_repo = True
+        else:
+            truncated_repo = True
+
+        # Git diff section (raw_diff_text is un-fenced plain diff text)
+        if git_diff_spec:
+            diff_body = str(raw_diff_text or "").strip()
+            remaining = MAX_CONTEXT_CHARS_PER_TASK - total_chars
+            if not diff_body:
+                if diff_skipped_sensitive > 0:
+                    empty_msg = f"当前无可用代码差异（已自动跳过敏感差异文件 {diff_skipped_sensitive} 个）。"
+                else:
+                    empty_msg = "当前无代码差异。"
+                empty_diff_section = f"### Git 变更差异（{git_diff_spec}）\n{empty_msg}"
+                if remaining >= len(empty_diff_section):
+                    sections.append(empty_diff_section)
+                    total_chars += len(empty_diff_section)
+            else:
+                if len(diff_body) > MAX_GIT_DIFF_CHARS:
+                    diff_body = diff_body[:MAX_GIT_DIFF_CHARS] + "\n...[Git 差异超过长度上限，已自动截断]..."
+                    truncated_repo = True
+                diff_prefix = f"### Git 变更差异（{git_diff_spec}）\n"
+                diff_section, diff_budget_truncated = _build_fenced_section(
+                    diff_prefix,
+                    "diff",
+                    diff_body,
+                    remaining,
+                    "\n...[Git 差异因上下文预算已截断]...",
+                )
+                if diff_section is not None:
+                    sections.append(diff_section)
+                    total_chars += len(diff_section)
+                    git_diff_included = True
+                    if diff_budget_truncated:
+                        truncated_repo = True
+                else:
+                    truncated_repo = True
+
+        packed_files: list[str] = []
+        skipped_binary = 0
+        explicit_set = set(attached_paths)
+        max_repo_read_bytes = min(MAX_CONTEXT_FILE_READ_BYTES, MAX_REPO_FILE_CHARS * 4)
+
+        for rel in filtered:
+            rel_norm, kind = _classify_repo_rel_path(repo_root, rel)
+            if kind == "sensitive":
+                total_skipped_sensitive += 1
+                continue
+            if kind != "ok" or not rel_norm:
+                continue
+            full = (repo_root / rel_norm).resolve()
+            if str(full) in explicit_set:
+                continue
+            if len(packed_files) >= MAX_REPO_FILES:
+                truncated_repo = True
+                break
+            remaining = MAX_CONTEXT_CHARS_PER_TASK - total_chars
+            if remaining <= 400:
+                truncated_repo = True
+                break
+            try:
+                with full.open("rb") as fh:
+                    raw_bytes = fh.read(max_repo_read_bytes + 1)
+            except OSError:
+                continue
+            if b"\x00" in raw_bytes[:8192]:
+                skipped_binary += 1
+                continue
+            text = raw_bytes[:max_repo_read_bytes].decode("utf-8", errors="replace")
+            file_truncated = False
+            if len(raw_bytes) > max_repo_read_bytes:
+                text += "\n...[单文件超过读取上限已截断]..."
+                file_truncated = True
+            if len(text) > MAX_REPO_FILE_CHARS:
+                text = text[:MAX_REPO_FILE_CHARS] + "\n...[单文件因上下文预算已截断]..."
+                file_truncated = True
+
+            sec, file_budget_truncated = _build_fenced_section(
+                f"### 仓库文件：{rel_norm}\n",
+                "text",
+                text,
+                remaining,
+                "\n...[单文件因上下文预算已截断]...",
+            )
+            if sec is None:
+                truncated_repo = True
+                break
+            if file_truncated or file_budget_truncated:
+                truncated_repo = True
+            sections.append(sec)
+            total_chars += len(sec)
+            packed_files.append(rel_norm)
+            attached_paths.append(str(full))
+
+        repo_summary = {
+            "repo_dir": str(repo_root),
+            "is_git_repo": is_git,
+            "branch": git_meta.get("branch"),
+            "head": git_meta.get("head"),
+            "git_diff_mode": git_diff_spec,
+            "git_diff_included": git_diff_included,
+            "git_diff_truncated": bool(git_meta.get("git_diff_truncated", False)) or (
+                bool(git_diff_spec) and truncated_repo and not git_diff_included
+            ),
+            "skipped_sensitive_diff_count": diff_skipped_sensitive,
+            "packed_files_count": len(packed_files),
+            "total_matched_files": len(filtered),
+            "skipped_sensitive_count": total_skipped_sensitive,
+            "skipped_binary_count": skipped_binary,
+            "truncated": truncated_repo,
+            "total_context_chars": total_chars,
+        }
+        if git_meta.get("warning"):
+            repo_summary["warning"] = git_meta["warning"]
+
+    if not sections:
+        return base_prompt, attached_paths, repo_summary
+
+    merged = (
+        f"{base_prompt.rstrip()}\n\n"
+        "---\n"
+        "以下为本地参考文件与关联代码库上下文，请严格基于这些材料完成上述任务：\n\n"
+        + "\n\n".join(sections)
+    )
+    return merged, attached_paths, repo_summary
+
+
 def _find_textfield_ref(win_id: str, skel: dict[str, Any]) -> str:
     for label in ("问问 Gemini", "Ask Gemini", "向 Gemini 输入提示"):
         ref = find_ref_by_name(skel, label, role="textfield")
@@ -1595,22 +2458,67 @@ def fill_and_click_send(win_id: str, skel: dict[str, Any], full_prompt: str) -> 
                     return
             raise RuntimeError("Windows 端未能完成『发送』按钮点击确认")
 
+    _mac_submit_prompt_text(win_id, skel, full_prompt)
+
+
+def _ad_action_delivered_unverified(res: dict[str, Any]) -> bool:
+    err = res.get("error")
+    if not isinstance(err, dict):
+        return False
+    details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    after_action = details.get("after_action") if isinstance(details.get("after_action"), dict) else {}
+    delivery = (
+        (err.get("disposition") or {}).get("delivery")
+        if isinstance(err.get("disposition"), dict)
+        else None
+    ) or (
+        (after_action.get("disposition") or {}).get("delivery")
+        if isinstance(after_action.get("disposition"), dict)
+        else None
+    )
+    steps = after_action.get("steps") if isinstance(after_action.get("steps"), list) else []
+    step_ok = any(isinstance(s, dict) and s.get("outcome") == "succeeded" for s in steps)
+    return delivery == "delivered_unverified" and step_ok
+
+
+def _find_send_button_ref(skel: dict[str, Any]) -> str | None:
+    send_hit = find_ref_by_native_id(skel, "send_button")
+    if send_hit:
+        return send_hit[0]
+    return find_ref_by_name(skel, "提交", role="button") or find_ref_by_name(skel, "Send", role="button")
+
+
+def _mac_submit_prompt_text(win_id: str, skel: dict[str, Any], full_prompt: str) -> None:
     tf_ref = _find_textfield_ref(win_id, skel)
-    set_res = run_ad("set-value", tf_ref, full_prompt)
-    if not set_res.get("ok"):
+    set_res = run_ad("set-value", "--timeout-ms", "15000", tf_ref, full_prompt, timeout_sec=25.0)
+    if not set_res.get("ok") and not _ad_action_delivered_unverified(set_res):
         raise RuntimeError(f"无感写入提示词失败: {set_res.get('error')}")
 
-    skel_after = get_window_skeleton(win_id)
-    send_hit = find_ref_by_native_id(skel_after, "send_button")
-    send_ref = send_hit[0] if send_hit else (
-        find_ref_by_name(skel_after, "提交", role="button")
-        or find_ref_by_name(skel_after, "Send", role="button")
-    )
+    send_ref: str | None = None
+    for _ in range(4):
+        skel_after = get_window_skeleton(win_id)
+        send_ref = _find_send_button_ref(skel_after)
+        if send_ref:
+            break
+        time.sleep(0.35)
     if not send_ref:
+        if not set_res.get("ok"):
+            raise RuntimeError(f"无感写入提示词失败（提交按钮未出现）: {set_res.get('error')}")
         raise RuntimeError("未找到桌面端 Gemini『提交』按钮")
-    click_res = run_ad("click", send_ref)
+
+    click_res = run_ad("click", "--timeout-ms", "15000", send_ref, timeout_sec=25.0)
     if not click_res.get("ok"):
-        raise RuntimeError(f"点击『提交』按钮失败: {click_res.get('error')}")
+        if not _ad_action_delivered_unverified(click_res):
+            raise RuntimeError(f"点击『提交』按钮失败: {click_res.get('error')}")
+        submitted = False
+        for _ in range(5):
+            time.sleep(0.4)
+            skel_post = get_window_skeleton(win_id)
+            if find_ref_by_native_id(skel_post, "stop_button") or not _find_send_button_ref(skel_post):
+                submitted = True
+                break
+        if not submitted:
+            raise RuntimeError(f"点击『提交』按钮未确认生效: {click_res.get('error')}")
 
 
 def _has_descendant_named(node: dict[str, Any], names: tuple[str, ...]) -> bool:
@@ -2089,35 +2997,53 @@ def inspect_open_conversation(
         timeout_sec=22.0,
         attempts=2,
     )
-    if not sub_res.get("ok"):
-        return {"completed": False}
-
-    tree = sub_res["data"]["tree"]
+    if sub_res.get("ok"):
+        tree = sub_res["data"]["tree"]
+    else:
+        # macOS agent-desktop --root drill-down can fail with observation_incomplete on heavy
+        # code-widget replies; fall back to a bounded full-window snapshot (depth 12 captures
+        # all assistant Markdown at depth 9 and copy-button at depth 10 cleanly).
+        full_res = _run_ad_read_retry(
+            "snapshot", "--window-id", win_id, "--max-depth", "12", "--timeout-ms", "18000",
+            timeout_sec=25.0,
+            attempts=2,
+        )
+        if not full_res.get("ok"):
+            return {"completed": False}
+        full_rp = find_right_pane_group(full_res["data"]["tree"])
+        if not full_rp:
+            return {"completed": False}
+        full_sas = [c for c in full_rp.get("children", []) if c.get("role") == "scrollarea"]
+        if len(full_sas) < 2:
+            return {"completed": False}
+        tree = full_sas[-1]
     inner_groups = [c for c in tree.get("children", []) if c.get("role") == "group"]
     rows = inner_groups[0].get("children", []) if inner_groups else []
     if len(rows) < 2:
         return {"completed": False}
 
-    def find_heading_in_node(node: dict[str, Any]) -> str | None:
-        if node.get("role") == "heading" and node.get("name"):
-            return str(node["name"])
+    def find_heading_in_node(node: dict[str, Any]) -> tuple[bool, str]:
+        if node.get("role") == "heading":
+            return True, str(node.get("name") or "")
         for ch in node.get("children", []):
-            found = find_heading_in_node(ch)
+            found, text = find_heading_in_node(ch)
             if found:
-                return found
-        return None
+                return True, text
+        return False, ""
 
     user_rows: list[tuple[int, str]] = []
     for r_idx, row in enumerate(rows):
-        h = find_heading_in_node(row)
-        if h:
-            user_rows.append((r_idx, h))
+        found_h, h_text = find_heading_in_node(row)
+        if found_h:
+            user_rows.append((r_idx, h_text))
 
     if len(user_rows) < min_headings:
         return {"completed": False}
 
     last_user_idx, last_heading = user_rows[-1]
-    if expected_prompt_prefix and not _prompt_prefix_matches(expected_prompt_prefix, last_heading):
+    # For very large prompts (>64KB, e.g. repo_dir + git_diff), macOS agent-desktop may
+    # elide the oversized heading text (last_heading == "") while keeping role="heading".
+    if expected_prompt_prefix and last_heading and not _prompt_prefix_matches(expected_prompt_prefix, last_heading):
         return {"completed": False, "mismatch": True}
 
     trailing_rows = rows[last_user_idx + 1 :]
@@ -2186,11 +3112,27 @@ def inspect_open_conversation(
                     if item.get("role") == "group" and is_action_bar_group(item):
                         continue
                     if item.get("role") == "button":
-                        step_label = str(item.get("name") or "").strip()
-                        if step_label and step_label not in ("显示思考过程", "Show thinking"):
-                            task_steps.append(step_label)
-                        continue
-                    raw_md = item.get("description") or item.get("name") or item.get("value") or ""
+                        item_nid = str((item.get("native_id") or {}).get("value") or "")
+                        item_name = str(item.get("name") or "").strip()
+                        item_desc = str(item.get("description") or "").strip()
+                        item_val = str(item.get("value") or "").strip()
+                        # macOS Gemini.app SwiftUI merges assistant Markdown containing code widgets into a
+                        # single role="button" node whose native_id contains "code-widget" / "copy-button-*"
+                        # and whose name/description holds the full lossless Markdown response.
+                        is_merged_markdown_btn = (
+                            "code-widget" in item_nid
+                            or item_nid.startswith("copy-button-")
+                            or ("\n" in item_name and len(item_name) >= 80)
+                            or len(item_name) >= 240
+                            or len(item_desc) >= 240
+                        )
+                        if not is_merged_markdown_btn:
+                            if item_name and item_name not in ("显示思考过程", "Show thinking"):
+                                task_steps.append(item_name)
+                            continue
+                        raw_md = item_desc or item_name or item_val
+                    else:
+                        raw_md = item.get("description") or item.get("name") or item.get("value") or ""
                     cleaned = str(raw_md).strip()
                     if (
                         cleaned
@@ -2391,14 +3333,29 @@ def normalize_tasks_input(
     global_mode: str | None = None,
     global_model: str | None = None,
     global_folder: str | None = None,
+    global_repo_dir: str | None = None,
+    global_repo_globs: list[str] | None = None,
+    global_git_diff: Any = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_tasks, list) or len(raw_tasks) == 0:
         raise ValueError("至少需要提供 1 个任务")
     if len(raw_tasks) > MAX_PARALLEL_TASKS:
         raise ValueError(f"单批并发上限为 {MAX_PARALLEL_TASKS} 个任务（避免触发谷歌单账号并发限制）")
+    if global_repo_globs is None:
+        base_global_repo_globs: list[str] = []
+    elif isinstance(global_repo_globs, list):
+        base_global_repo_globs = list(global_repo_globs)
+    else:
+        raise ValueError(
+            f"global_repo_globs 必须是列表（list），实际收到 {type(global_repo_globs).__name__}"
+        )
 
     is_single = len(raw_tasks) == 1
     normalized: list[dict[str, Any]] = []
+    repo_scan_cache: dict[
+        tuple[str, tuple[str, ...], str | None],
+        tuple[str, list[str], dict[str, Any] | None],
+    ] = {}
 
     for idx, item in enumerate(raw_tasks, start=1):
         if isinstance(item, str):
@@ -2412,17 +3369,61 @@ def normalize_tasks_input(
             raw_mode = global_mode
             raw_model = global_model
             raw_folder = global_folder
+            raw_repo_dir = global_repo_dir
+            raw_repo_globs = list(base_global_repo_globs)
+            raw_git_diff = global_git_diff
         elif isinstance(item, dict):
             prompt = str(item.get("prompt") or "").strip()
             title = str(item.get("title") or f"任务 {idx}").strip()
-            context_files = list(item.get("context_files") or [])
+
+            raw_context_files = item.get("context_files")
+            if raw_context_files is None:
+                context_files = []
+            elif isinstance(raw_context_files, list):
+                context_files = list(raw_context_files)
+            else:
+                raise ValueError(
+                    f"第 {idx} 个任务的 context_files 必须是列表（list），实际收到 {type(raw_context_files).__name__}"
+                )
+
             output_file = str(item["output_file"]).strip() if item.get("output_file") else None
             return_full_text = item.get("return_full_text")
             conv_id = str(item["conv_id"]).strip() if item.get("conv_id") else None
             keep_history = bool(item.get("keep_history", global_keep_history))
             raw_mode = item.get("mode", global_mode)
             raw_model = item.get("model", global_model)
-            raw_folder = item.get("folder") or item.get("workspace_dir") or global_folder
+
+            if "folder" in item:
+                raw_folder = item["folder"]
+            elif "workspace_dir" in item:
+                raw_folder = item["workspace_dir"]
+            else:
+                raw_folder = global_folder
+
+            if "repo_dir" in item:
+                raw_repo_dir = item["repo_dir"]
+            else:
+                raw_repo_dir = global_repo_dir
+
+            if "repo_globs" in item:
+                task_repo_globs = item["repo_globs"]
+                if task_repo_globs is None:
+                    raw_repo_globs = []
+                elif isinstance(task_repo_globs, list):
+                    raw_repo_globs = list(task_repo_globs)
+                else:
+                    raise ValueError(
+                        f"第 {idx} 个任务的 repo_globs 必须是列表（list），实际收到 {type(task_repo_globs).__name__}"
+                    )
+            else:
+                raw_repo_globs = list(base_global_repo_globs)
+
+            if "git_diff" in item:
+                raw_git_diff = item["git_diff"]
+            elif "repo_dir" in item and not str(raw_repo_dir or "").strip():
+                raw_git_diff = None
+            else:
+                raw_git_diff = global_git_diff
         else:
             raise ValueError(f"第 {idx} 个任务格式无效")
 
@@ -2434,12 +3435,15 @@ def normalize_tasks_input(
         if output_file:
             validate_output_file_path(output_file)
 
-        folder = str(raw_folder).strip() if raw_folder else None
-        model = str(raw_model).strip() if raw_model else None
+        folder = (str(raw_folder).strip() or None) if raw_folder else None
+        repo_dir = (str(raw_repo_dir).strip() or None) if raw_repo_dir else None
+        model = (str(raw_model).strip() or None) if raw_model else None
         mode = normalize_mode_arg(raw_mode, has_folder=bool(folder))
 
         if folder and not IS_MACOS:
-            raise ValueError("挂载本地文件夹（folder）目前仅支持 macOS 版 Gemini.app 任务模式")
+            raise ValueError(
+                "挂载本地文件夹（folder）仅支持 macOS 版 Gemini.app 任务模式；在 Windows 上请改用 repo_dir 与 git_diff 自动打包项目目录和 Git 变更直塞。"
+            )
         if folder and not is_single:
             raise ValueError("为避免多路并发写入同一本地文件夹导致文件冲突，挂载本地文件夹的任务单批仅允许提交 1 个任务")
 
@@ -2448,13 +3452,59 @@ def normalize_tasks_input(
             warnings.append(f"Windows 端暂不支持自动切换模型（已请求 model={model!r}），将沿用桌面端当前模型。")
 
         ephemeral = bool(is_single and not keep_history and not conv_id and mode != "task" and not folder)
-        full_prompt, attached = build_prompt_with_context_files(prompt, context_files)
+
+        cache_key: tuple[str, tuple[str, ...], str | None] | None = None
+        if repo_dir and not context_files:
+            norm_globs = tuple(str(g).strip() for g in raw_repo_globs if str(g).strip())
+            norm_diff = _normalize_git_diff_arg(raw_git_diff)
+            try:
+                norm_repo_dir = str(Path(repo_dir).expanduser().resolve())
+            except OSError:
+                norm_repo_dir = repo_dir
+            cache_key = (norm_repo_dir, norm_globs, norm_diff)
+
+        if cache_key is not None and cache_key in repo_scan_cache:
+            cached_suffix, cached_attached, cached_repo_ctx = repo_scan_cache[cache_key]
+            full_prompt = f"{prompt.rstrip()}{cached_suffix}" if cached_suffix else prompt
+            attached = list(cached_attached)
+            repo_context = dict(cached_repo_ctx) if cached_repo_ctx is not None else None
+        else:
+            full_prompt, attached, repo_context = build_prompt_with_contexts(
+                prompt,
+                context_files,
+                repo_dir=repo_dir,
+                repo_globs=raw_repo_globs,
+                git_diff=raw_git_diff,
+            )
+            if cache_key is not None:
+                stripped_prompt = prompt.rstrip()
+                if full_prompt == prompt:
+                    repo_scan_cache[cache_key] = (
+                        "",
+                        list(attached),
+                        dict(repo_context) if repo_context is not None else None,
+                    )
+                elif full_prompt.startswith(f"{stripped_prompt}\n\n---\n"):
+                    repo_scan_cache[cache_key] = (
+                        full_prompt[len(stripped_prompt) :],
+                        list(attached),
+                        dict(repo_context) if repo_context is not None else None,
+                    )
+
+        if repo_context and repo_context.get("warning"):
+            repo_warn = repo_context["warning"]
+            if isinstance(repo_warn, list):
+                warnings.extend(str(w) for w in repo_warn if w)
+            else:
+                warnings.append(str(repo_warn))
+
         normalized.append(
             {
                 "title": title,
                 "base_prompt": prompt,
                 "full_prompt": full_prompt,
                 "attached_files": attached,
+                "repo_context": repo_context,
                 "output_file": output_file,
                 "return_full_text": (
                     bool(return_full_text) if return_full_text is not None else (output_file is None)
@@ -2494,6 +3544,8 @@ def public_job_view(job: dict[str, Any]) -> dict[str, Any]:
         }
         if t.get("folder"):
             entry["folder"] = t["folder"]
+        if t.get("repo_context"):
+            entry["repo_context"] = t["repo_context"]
         if t.get("attached_files"):
             entry["attached_files"] = t["attached_files"]
         if t.get("saved_to"):
@@ -2595,6 +3647,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         global_mode=getattr(args, "mode", None),
         global_model=getattr(args, "model", None),
         global_folder=getattr(args, "folder", None),
+        global_repo_dir=getattr(args, "repo_dir", None),
+        global_repo_globs=getattr(args, "repo_glob", None),
+        global_git_diff=getattr(args, "git_diff", None),
     )
     job_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     fg_before = focused_app_summary()
@@ -2635,6 +3690,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "mode": active_mode,
                 "model": active_model,
                 "folder": attached_folder,
+                "repo_context": spec.get("repo_context"),
                 "attached_files": spec["attached_files"],
                 "output_file": spec["output_file"],
                 "return_full_text": spec["return_full_text"],
@@ -2663,6 +3719,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "mode": spec["mode"],
                     "model": spec["model"],
                     "folder": spec["folder"],
+                    "repo_context": spec.get("repo_context"),
                     "attached_files": spec["attached_files"],
                     "output_file": spec["output_file"],
                     "return_full_text": spec["return_full_text"],
@@ -2899,7 +3956,7 @@ def cmd_probe_ui(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Headless parallel dispatcher v1.2.1 for Gemini Desktop")
+    parser = argparse.ArgumentParser(description="Headless parallel dispatcher v1.3.0 for Gemini Desktop")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_doc = sub.add_parser("doctor", help="Check Gemini Desktop headless readiness, mode, model, folder, and O(1) slice speed")
@@ -2920,6 +3977,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--mode", help="Dispatch mode: ask (对话) | task (仅 macOS 任务) | current (保持当前)")
     p_run.add_argument("--model", help="Target model (macOS): auto | hydrogen | neon | carbon | substring")
     p_run.add_argument("--folder", help="Authorized macOS local folder path or name (auto-enables task mode, single task only)")
+    p_run.add_argument("--repo-dir", help="Cross-platform local project or Git repository directory to auto-package into prompt context")
+    p_run.add_argument("--repo-glob", action="append", help="Optional glob filter for --repo-dir (repeatable, e.g. src/**/*.py)")
+    p_run.add_argument("--git-diff", help="Optional Git diff mode for --repo-dir: working | staged | <rev/range>")
     p_run.add_argument("--keep-history", action="store_true", help="Keep single-task chat in sidebar instead of ephemeral temp chat")
     p_run.add_argument("--timeout", type=float, default=180.0, help="Max seconds to wait in this call")
     p_run.add_argument("--no-wait", action="store_true", help="Return job_id immediately after submission")

@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP Stdio Server v1.2.1 for `gemini-desktop-dispatch`.
+ * Zero-dependency MCP Stdio Server v1.3.0 for `gemini-desktop-dispatch`.
  * Exposes:
  * - `gemini_desktop_batch` (macOS Ask/Task mode switching, model switching, local `folder` mounting;
- *    cross-platform macOS & Windows 11 O(1) sidebar slicing, `context_files`, `output_file`,
+ *    cross-platform macOS & Windows 11 O(1) sidebar slicing, `context_files`,
+ *    `repo_dir`/`repo_globs`/`git_diff` project & diff packing, `output_file`,
  *    single-task ephemeral Temporary Chat default in Ask mode, and `keep_history`)
- * - `gemini_desktop_followup` (in-place 2nd+ turn follow-up on an existing `conv_id`, with optional `model` on macOS)
+ * - `gemini_desktop_followup` (in-place 2nd+ turn follow-up on an existing `conv_id`, with optional
+ *    `model` on macOS and cross-platform `context_files`/`repo_dir`/`repo_globs`/`git_diff`)
  * - `gemini_desktop_wait`
  * - `gemini_desktop_doctor` (with optional `list_folders` on macOS)
  */
@@ -17,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DISPATCHER = path.join(__dirname, 'dispatcher.py');
-const SERVER_VERSION = '1.2.1';
+const SERVER_VERSION = '1.3.0';
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 function isWindowsStoreStub(filePath) {
@@ -137,7 +139,7 @@ function enqueueRun(fn) {
   return next;
 }
 
-function runDispatcher(args, timeoutMs = 300_000, stdinText = null) {
+function runDispatcher(args, timeoutMs = 240_000, stdinText = null) {
   return enqueueRun(
     () =>
       new Promise((resolve, reject) => {
@@ -226,7 +228,7 @@ const TOOLS = [
   {
     name: 'gemini_desktop_batch',
     description:
-      '将 1～4 个独立子任务后台无感并发委派给本机桌面端 Gemini（支持 macOS Gemini.app 与 Windows 11 Gemini.exe；消耗独立对话池额度、零抢焦点、等待期零主控令牌损耗）。支持本地参考文件直塞 context_files 与结果落盘 output_file；macOS 端还支持自动切换「对话(ask) / 任务(task)」模式、自动切换模型（auto / hydrogen / neon / carbon）与任务模式单笔任务无感挂载已授权本地文件夹（folder）。',
+      '将 1～4 个独立子任务后台无感并发委派给本机桌面端 Gemini（支持 macOS Gemini.app 与 Windows 11 Gemini.exe；消耗独立对话池额度、零抢焦点、等待期零主控令牌损耗）。双平台均支持本地参考文件直塞 context_files、本地项目目录与 Git 变更自动打包直塞（repo_dir / repo_globs / git_diff，支持 1～4 路并发审查）及结果落盘 output_file；macOS 端还支持自动切换「对话(ask) / 任务(task)」模式、自动切换模型（auto / hydrogen / neon / carbon）与任务模式单笔任务无感挂载已授权本地文件夹（folder）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -261,6 +263,19 @@ const TOOLS = [
                 description: '可选：需附带给桌面端阅读的本地文件路径列表（纯代码读盘拼接，严禁传凭据/密钥文件）',
                 items: { type: 'string' },
               },
+              repo_dir: {
+                type: 'string',
+                description: '可选（macOS 与 Windows 11 通用）：本地项目目录或 Git 代码库绝对路径，后台自动过滤依赖/二进制/密钥后打包目录树与源码直塞提示词（支持 1～4 路并发）',
+              },
+              repo_globs: {
+                type: 'array',
+                description: '可选：搭配 repo_dir 使用的文件路径过滤规则数组（如 ["src/**/*.py", "README.md"]）',
+                items: { type: 'string' },
+              },
+              git_diff: {
+                anyOf: [{ type: 'boolean' }, { type: 'string' }],
+                description: '可选：搭配 repo_dir 提取 Git 变更差异（true / "working"=工作区与暂存区差异，"staged"=仅暂存区差异，或分支/提交范围如 "HEAD~2..HEAD"）',
+              },
               output_file: {
                 type: 'string',
                 description: '可选：将桌面端生成的完整 Markdown 直接写入该本地绝对路径，默认仅向主控回传路径与摘要以节省上下文',
@@ -288,7 +303,20 @@ const TOOLS = [
         },
         folder: {
           type: 'string',
-          description: '可选全局本地文件夹路径或名称（仅 macOS 任务模式单笔任务支持，须已授权于 Gemini.app 文件夹列表）。',
+          description: '可选全局本地文件夹路径或名称（仅 macOS 任务模式单笔任务支持，须已授权于 Gemini.app 文件夹列表；Windows 请改用 repo_dir）。',
+        },
+        repo_dir: {
+          type: 'string',
+          description: '可选全局本地项目或 Git 仓库目录（macOS 与 Windows 11 通用），自动打包目录树与过滤后源码直塞提示词。',
+        },
+        repo_globs: {
+          type: 'array',
+          description: '可选全局 repo_dir 文件过滤规则数组（如 ["src/**/*.ts"]）。',
+          items: { type: 'string' },
+        },
+        git_diff: {
+          anyOf: [{ type: 'boolean' }, { type: 'string' }],
+          description: '可选全局 Git 差异开关（搭配 repo_dir：true / "working" / "staged" / "HEAD~1..HEAD"）。',
         },
         keep_history: {
           type: 'boolean',
@@ -297,8 +325,8 @@ const TOOLS = [
         wait_seconds: {
           type: 'integer',
           minimum: 15,
-          maximum: 300,
-          description: '本次调用在本地静默等待的最大秒数（默认 180 秒）。',
+          maximum: 150,
+          description: '本次调用在本地静默等待的最大秒数（单任务默认 120 秒、多任务自动按批大小缩减，封顶 150 秒以避免撞上客户端 3 分钟 MCP 超时导致丢失 job_id；未收齐时返回 job_id 供续等）。',
         },
       },
       required: ['tasks'],
@@ -307,7 +335,7 @@ const TOOLS = [
   {
     name: 'gemini_desktop_followup',
     description:
-      '在桌面端 Gemini（macOS / Windows 11）已有的会话编号 conv_id（如 sidebar.conversation.c_xxx）上直接原地发起二轮或多轮追问微调，无需重复发送前序长背景；macOS 端支持按需切换模型。',
+      '在桌面端 Gemini（macOS / Windows 11）已有的会话编号 conv_id（如 sidebar.conversation.c_xxx）上直接原地发起二轮或多轮追问微调，无需重复发送前序长背景；双平台支持补充 context_files / repo_dir / repo_globs / git_diff，macOS 端支持按需切换模型。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -328,6 +356,19 @@ const TOOLS = [
           description: '可选：本轮补充的本地参考文件路径列表',
           items: { type: 'string' },
         },
+        repo_dir: {
+          type: 'string',
+          description: '可选（双平台通用）：本轮追问附带的本地项目或 Git 代码库目录路径',
+        },
+        repo_globs: {
+          type: 'array',
+          description: '可选：搭配 repo_dir 的文件过滤规则数组',
+          items: { type: 'string' },
+        },
+        git_diff: {
+          anyOf: [{ type: 'boolean' }, { type: 'string' }],
+          description: '可选：搭配 repo_dir 提取 Git 变更差异（true / "working" / "staged" / 提交范围）',
+        },
         output_file: {
           type: 'string',
           description: '可选：将追问后的新回复直接写入该本地文件路径',
@@ -339,8 +380,8 @@ const TOOLS = [
         wait_seconds: {
           type: 'integer',
           minimum: 15,
-          maximum: 300,
-          description: '本地静默等待秒数（默认 180 秒）。',
+          maximum: 150,
+          description: '本地静默等待秒数（默认 120 秒，封顶 150 秒以避免撞上客户端 3 分钟 MCP 超时）。',
         },
       },
       required: ['conv_id', 'prompt'],
@@ -357,8 +398,8 @@ const TOOLS = [
         wait_seconds: {
           type: 'integer',
           minimum: 15,
-          maximum: 300,
-          description: '继续等待的最大秒数（默认 180 秒）。',
+          maximum: 150,
+          description: '继续等待的最大秒数（默认 120 秒，封顶 150 秒以避免撞上客户端 3 分钟 MCP 超时）。',
         },
       },
       required: ['job_id'],
@@ -419,10 +460,11 @@ function sendToolError(id, message) {
   });
 }
 
-function clampWaitSeconds(raw) {
+function clampWaitSeconds(raw, fallback = 120) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n)) return 180;
-  return Math.min(300, Math.max(15, Math.round(n)));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(150, Math.max(15, Math.round(n)));
 }
 
 async function handleRequest(msg) {
@@ -472,14 +514,26 @@ async function handleRequest(msg) {
             sendToolError(id, '参数 tasks 必须为包含 1～4 个任务的非空数组');
             return;
           }
-          const waitSec = clampWaitSeconds(args.wait_seconds);
-          const cliArgs = ['run', '--tasks-stdin', '--timeout', String(waitSec)];
-          if (args.mode) cliArgs.push('--mode', String(args.mode));
-          if (args.model) cliArgs.push('--model', String(args.model));
-          if (args.folder) cliArgs.push('--folder', String(args.folder));
+          const defaultBatchWait =
+            args.tasks.length > 1 ? Math.max(45, 130 - args.tasks.length * 18) : 120;
+          const waitSec = clampWaitSeconds(args.wait_seconds, defaultBatchWait);
+          const cliArgs = ['run', '--tasks-stdin', `--timeout=${waitSec}`];
+          if (args.mode) cliArgs.push(`--mode=${String(args.mode)}`);
+          if (args.model) cliArgs.push(`--model=${String(args.model)}`);
+          if (args.folder) cliArgs.push(`--folder=${String(args.folder)}`);
+          if (args.repo_dir) cliArgs.push(`--repo-dir=${String(args.repo_dir)}`);
+          if (Array.isArray(args.repo_globs)) {
+            for (const g of args.repo_globs) {
+              if (g) cliArgs.push(`--repo-glob=${String(g)}`);
+            }
+          }
+          if (args.git_diff !== undefined && args.git_diff !== false && args.git_diff !== null && args.git_diff !== '') {
+            const gitDiffVal = args.git_diff === true ? 'working' : String(args.git_diff);
+            cliArgs.push(`--git-diff=${gitDiffVal}`);
+          }
           if (args.keep_history) cliArgs.push('--keep-history');
-          const perTaskSubmitMargin = process.platform === 'win32' ? 105 : 55;
-          const totalTimeoutMs = (waitSec + args.tasks.length * perTaskSubmitMargin + 90) * 1000;
+          const perTaskSubmitMargin = process.platform === 'win32' ? 45 : 25;
+          const totalTimeoutMs = (waitSec + args.tasks.length * perTaskSubmitMargin + 45) * 1000;
           const res = await runDispatcher(cliArgs, totalTimeoutMs, JSON.stringify(args.tasks));
           sendToolResult(id, res);
           return;
@@ -496,7 +550,7 @@ async function handleRequest(msg) {
             sendToolError(id, '参数 prompt 不能为空');
             return;
           }
-          const waitSec = clampWaitSeconds(args.wait_seconds);
+          const waitSec = clampWaitSeconds(args.wait_seconds, 120);
           const singleTask = [
             {
               title: '二轮追问微调',
@@ -504,13 +558,17 @@ async function handleRequest(msg) {
               prompt,
               ...(args.model ? { model: String(args.model) } : {}),
               ...(args.context_files ? { context_files: args.context_files } : {}),
+              ...(args.repo_dir ? { repo_dir: String(args.repo_dir) } : {}),
+              ...(Array.isArray(args.repo_globs) ? { repo_globs: args.repo_globs } : {}),
+              ...(args.git_diff !== undefined ? { git_diff: args.git_diff } : {}),
               ...(args.output_file ? { output_file: args.output_file } : {}),
               ...(args.return_full_text !== undefined ? { return_full_text: args.return_full_text } : {}),
             },
           ];
+          const followupMargin = process.platform === 'win32' ? 90 : 60;
           const res = await runDispatcher(
-            ['run', '--tasks-stdin', '--timeout', String(waitSec)],
-            (waitSec + 150) * 1000,
+            ['run', '--tasks-stdin', `--timeout=${waitSec}`],
+            (waitSec + followupMargin) * 1000,
             JSON.stringify(singleTask)
           );
           sendToolResult(id, res);
@@ -523,10 +581,10 @@ async function handleRequest(msg) {
             sendToolError(id, '参数 job_id 不能为空');
             return;
           }
-          const waitSec = clampWaitSeconds(args.wait_seconds);
+          const waitSec = clampWaitSeconds(args.wait_seconds, 120);
           const res = await runDispatcher(
-            ['wait', '--job-id', jobId, '--timeout', String(waitSec)],
-            (waitSec + 120) * 1000
+            ['wait', `--job-id=${jobId}`, `--timeout=${waitSec}`],
+            (waitSec + 60) * 1000
           );
           sendToolResult(id, res);
           return;

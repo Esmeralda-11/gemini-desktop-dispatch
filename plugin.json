@@ -1,8 +1,8 @@
 {
   "name": "gemini-desktop-dispatch",
   "displayName": "桌面 Gemini 并行派单",
-  "version": "1.2.1",
-  "description": "由 Antigravity 主控将 1～4 笔长耗时任务后台无感并发委派给本机桌面端 Gemini（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；macOS 支持对话/任务双模式切换、Hydrogen/Neon/Carbon 模型指定与已授权本地文件夹自动挂载），消耗独立对话池额度、零抢占鼠标、等待期零主控令牌损耗。",
+  "version": "1.3.0",
+  "description": "由 Antigravity 主控将 1～4 笔长耗时任务后台无感并发委派给本机桌面端 Gemini（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；双平台均支持本地目录与 Git 变更自动打包直塞 repo_dir / git_diff，macOS 额外支持对话/任务双模式切换、Hydrogen/Neon/Carbon 模型指定与已授权本地文件夹挂载），消耗独立对话池额度、零抢占鼠标、等待期零主控令牌损耗。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Esmeralda-11",
