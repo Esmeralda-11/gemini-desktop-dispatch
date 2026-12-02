@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 r"""
-Zero-token headless parallel dispatcher v1.3.2 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
+Zero-token headless parallel dispatcher v1.4.0 for desktop Gemini (`macOS` Gemini.app & `Windows 11` Gemini.exe).
+
+v1.4.0 Upgrades (4-Slot Autonomous Coding Factory, Dual-Engine API Pool & Static Live Dashboard):
+1. Persistent 4-slot pool (`slot_manager.py`, `~/gemini-slots/slot-1..4`) supporting `git` (`clone`/`worktree`)
+   and `pack` modes, `.env.{example,sample,template}` template exemptions, and 7 Seatbelt toolchain dir guards.
+2. Async QC & 1-round auto-rework factory scheduler (`factory_scheduler.py`) with `clone` Seatbelt default,
+   local QC hooks (`code_test` / `html_check` / `ai_tone`), and `smoke-m2` verification helper.
+3. Official `gemini-api` dual-engine router & redacted usage ledger (`api_pool.py`), plus sage-green minimalist
+   static status dashboard (`dashboard_renderer.py`, optional local preview service on default port `18890`).
+4. Thin CLI delegation subcommands `slot`, `factory`, `api`, `dashboard` and off-queue MCP tools.
 
 v1.3.2 Upgrades (Windows 11 ARM64 Live Verification Fixes):
 1. Fix Windows PowerShell 5.1 `ConvertFrom-Json` nested-array bug in `_win_invoke_button` and
@@ -39,9 +48,10 @@ if IS_WINDOWS:
     import ctypes
     import msvcrt
 
-    with contextlib.suppress(Exception):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            if hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
 else:
     import fcntl
 
@@ -105,7 +115,7 @@ STATE_ROOT = Path(
 )
 JOBS_DIR = STATE_ROOT / "jobs"
 LOCK_FILE = STATE_ROOT / "ui.lock"
-DISPATCHER_VERSION = "1.3.2"
+DISPATCHER_VERSION = "1.4.0"
 MAX_PARALLEL_TASKS = 4
 MAX_CONTEXT_CHARS_PER_TASK = 120_000
 MAX_CONTEXT_FILE_READ_BYTES = 2 * 1024 * 1024
@@ -222,7 +232,7 @@ IGNORED_REPO_EXTS = {
 
 SENSITIVE_PATH_PATTERNS = re.compile(
     r"(^|[\\/])(\.ssh|\.gnupg|\.aws|\.kube|\.docker[\\/]config\.json|\.gcloud)([\\/]|$)|"
-    r"(^|[\\/])(\.git[\\/]config$|\.gitconfig$|\.env($|\.)|\.envrc$|[^\\/]+\.env$|"
+    r"(^|[\\/])(\.git[\\/]config$|\.gitconfig$|\.env(?=$|[\\/]|\.(?!(?:example|sample|template)$))|\.envrc$|[^\\/]+\.env$|"
     r"\.npmrc$|\.pypirc$|\.netrc$|\.git-credentials$|auth\.json$|"
     r"credentials?(\.[^\\/]+)?$|terraform\.tfstate(\.backup)?$|"
     r"(gh|github cli)[\\/]hosts\.yml$)|"
@@ -232,6 +242,14 @@ SENSITIVE_PATH_PATTERNS = re.compile(
     r"(^|[\\/_.-])(secret|secrets|api_?key|private_?key|access_?token|auth_?token|refresh_?token|service[_-]?account|keychain)($|[\\/_.-])",
     re.IGNORECASE,
 )
+
+
+def _is_sensitive_path(path_str: str) -> bool:
+    """Returns True if path matches credential/secret redlines (exempting leaf .env.{example,sample,template})."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    return bool(SENSITIVE_PATH_PATTERNS.search(raw))
 
 _WINDOWS_FORBIDDEN_SUBTREES = (
     "windows",
@@ -276,6 +294,16 @@ FORBIDDEN_MOUNT_EXACT = {
     "/Applications",
 }
 
+FORBIDDEN_HOME_SUBDIRS = (
+    ".local",
+    ".npm",
+    ".nvm",
+    ".cache",
+    ".cargo",
+    ".bun",
+    ".deno",
+)
+
 MODEL_ALIASES: dict[str, tuple[str, ...]] = {
     "auto": ("自动", "auto"),
     "hydrogen": ("hydrogen", "4 hydrogen", "日常帮助"),
@@ -290,6 +318,26 @@ def _is_subpath(child: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    """Returns True if two resolved directory paths are identical or one is nested inside the other."""
+    raw_a = str(path_a or "").strip()
+    raw_b = str(path_b or "").strip()
+    if not raw_a or not raw_b:
+        return False
+    if IS_WINDOWS or IS_MACOS:
+        norm_a = os.path.normcase(os.path.normpath(raw_a)).lower()
+        norm_b = os.path.normcase(os.path.normpath(raw_b)).lower()
+        sep = os.sep
+        return (
+            norm_a == norm_b
+            or norm_a.startswith(norm_b.rstrip(sep) + sep)
+            or norm_b.startswith(norm_a.rstrip(sep) + sep)
+        )
+    pa = Path(raw_a)
+    pb = Path(raw_b)
+    return pa == pb or _is_subpath(pa, pb) or _is_subpath(pb, pa)
 
 
 def validate_job_id(job_id: str) -> str:
@@ -380,7 +428,16 @@ def validate_mount_folder_path(resolved_path: str) -> str:
         root_p = Path(root)
         if p == root_p or _is_subpath(p, root_p):
             raise ValueError(f"安全红线拦截：禁止挂载系统关键目录 ({p_str})")
-    if SENSITIVE_PATH_PATTERNS.search(p_str):
+    for home_sub in FORBIDDEN_HOME_SUBDIRS:
+        for blocked_p in (home_resolved / home_sub, (home_resolved / home_sub).resolve()):
+            if IS_WINDOWS or IS_MACOS:
+                norm_p = os.path.normpath(p_str).lower()
+                norm_b = os.path.normpath(str(blocked_p)).lower()
+                if norm_p == norm_b or norm_p.startswith(norm_b.rstrip(os.sep) + os.sep):
+                    raise ValueError(f"安全红线拦截：禁止挂载用户工具链或缓存敏感目录 ({p_str})")
+            elif p == blocked_p or _is_subpath(p, blocked_p):
+                raise ValueError(f"安全红线拦截：禁止挂载用户工具链或缓存敏感目录 ({p_str})")
+    if _is_sensitive_path(p_str):
         raise ValueError(f"安全红线拦截：禁止挂载疑似凭据或密钥目录 ({p_str})")
     return p_str
 
@@ -390,12 +447,12 @@ def validate_output_file_path(out_path_raw: str) -> Path:
     if not raw:
         raise ValueError("output_file 路径不能为空")
     _check_windows_forbidden_dir(raw, action="写入")
-    if SENSITIVE_PATH_PATTERNS.search(raw) or FORBIDDEN_OUTPUT_PATTERNS.search(raw):
+    if _is_sensitive_path(raw) or FORBIDDEN_OUTPUT_PATTERNS.search(raw):
         raise ValueError(f"安全红线拦截：禁止覆盖疑似敏感路径或系统启动/配置文件 ({raw})")
     resolved = Path(raw).expanduser().resolve()
     p_str = str(resolved)
     _check_windows_forbidden_dir(p_str, action="写入")
-    if SENSITIVE_PATH_PATTERNS.search(p_str) or FORBIDDEN_OUTPUT_PATTERNS.search(p_str):
+    if _is_sensitive_path(p_str) or FORBIDDEN_OUTPUT_PATTERNS.search(p_str):
         raise ValueError(f"安全红线拦截：禁止覆盖疑似敏感路径或系统启动/配置文件 ({resolved})")
     for root in FORBIDDEN_MOUNT_TREES:
         root_p = Path(root)
@@ -414,7 +471,10 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1330,6 +1390,7 @@ def attach_folder_macos(
     win_id: str,
     target_folder: str | None,
     skel: dict[str, Any] | None = None,
+    disallowed_folders: list[str] | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     if skel is None:
         skel = get_window_skeleton(win_id)
@@ -1388,6 +1449,11 @@ def attach_folder_macos(
         # Always validate resolved path even when matched by short folder name
         try:
             safe_resolved = validate_mount_folder_path(matched["resolved"])
+            for prev_folder in disallowed_folders or []:
+                if _paths_overlap(safe_resolved, prev_folder):
+                    raise ValueError(
+                        f"安全红线拦截：目标目录 {safe_resolved} 与同批前序任务已挂载目录 {prev_folder} 存在相同或父子包含关系，已中止挂载以防并发写冲突"
+                    )
         except ValueError:
             _dismiss_folder_menu_macos(proc, win_id, skel)
             raise
@@ -1409,13 +1475,13 @@ def attach_folder_macos(
                 proc.communicate(timeout=2.0)
 
         if click_res.get("ok"):
-            time.sleep(0.45)
-            skel_after = get_window_skeleton(win_id)
-            attached = detect_attached_folder(skel_after)
-            if attached and (attached.lower() == matched["name"].lower() or attached.lower() == Path(safe_resolved).name.lower()):
-                return safe_resolved, skel_after
-            if attached:
-                return safe_resolved, skel_after
+            # SwiftUI folder chip rendering can lag ~0.8-1.5s after menu click; poll up to ~3.2s
+            for _ in range(8):
+                time.sleep(0.4)
+                skel_after = get_window_skeleton(win_id)
+                attached = detect_attached_folder(skel_after)
+                if attached:
+                    return safe_resolved, skel_after
             last_err = "已点击文件夹但未检测到挂载标签"
         else:
             last_err = click_res.get("error")
@@ -1616,14 +1682,14 @@ def build_prompt_with_context_files(base_prompt: str, context_files: list[Any]) 
             raise ValueError("参考文件路径不能为空")
         if _is_windows_unc_or_device_path(raw_path):
             raise ValueError(f"安全红线拦截：禁止读取网络共享（UNC）或系统设备路径 ({raw_path})")
-        if SENSITIVE_PATH_PATTERNS.search(raw_path):
+        if _is_sensitive_path(raw_path):
             raise ValueError(f"安全红线拦截：禁止将疑似凭据或密钥文件拼入外派提示词 ({Path(raw_path).name})")
 
         resolved = Path(raw_path).expanduser().resolve()
         path_str = str(resolved)
         if _is_windows_unc_or_device_path(path_str):
             raise ValueError(f"安全红线拦截：禁止读取网络共享（UNC）或系统设备路径 ({path_str})")
-        if SENSITIVE_PATH_PATTERNS.search(path_str):
+        if _is_sensitive_path(path_str):
             raise ValueError(f"安全红线拦截：禁止将疑似凭据或密钥文件拼入外派提示词 ({resolved.name})")
         if not resolved.exists() or not resolved.is_file():
             raise ValueError(f"参考文件不存在或不是普通文件: {path_str}")
@@ -1751,7 +1817,7 @@ def _classify_repo_rel_path(repo_root_resolved: Path, raw_rel: str) -> tuple[str
     if posix.is_absolute() or re.match(r"^[A-Za-z]:", rel) or ".." in posix.parts:
         return None, "unsafe"
 
-    if SENSITIVE_PATH_PATTERNS.search(rel):
+    if _is_sensitive_path(rel):
         return rel, "sensitive"
 
     candidate = repo_root_resolved / posix
@@ -1769,7 +1835,7 @@ def _classify_repo_rel_path(repo_root_resolved: Path, raw_rel: str) -> tuple[str
         return None, "unsafe"
 
     if has_link or not _is_subpath(resolved, repo_root_resolved):
-        if SENSITIVE_PATH_PATTERNS.search(str(resolved)):
+        if _is_sensitive_path(str(resolved)):
             return rel, "sensitive"
         return None, "unsafe"
 
@@ -1778,7 +1844,7 @@ def _classify_repo_rel_path(repo_root_resolved: Path, raw_rel: str) -> tuple[str
     except ValueError:
         return None, "unsafe"
 
-    if SENSITIVE_PATH_PATTERNS.search(resolved_rel):
+    if _is_sensitive_path(resolved_rel):
         return rel, "sensitive"
 
     return rel, "ok"
@@ -2504,7 +2570,16 @@ def build_prompt_with_contexts(
 
 
 def _find_textfield_ref(win_id: str, skel: dict[str, Any]) -> str:
-    for label in ("问问 Gemini", "Ask Gemini", "向 Gemini 输入提示", "为 Gemini 输入提示"):
+    for label in (
+        "问问 Gemini",
+        "Ask Gemini",
+        "分配任务",
+        "Assign a task",
+        "接下来做什么？",
+        "What's next?",
+        "向 Gemini 输入提示",
+        "为 Gemini 输入提示",
+    ):
         ref = find_ref_by_name(skel, label, role="textfield")
         if ref:
             return ref
@@ -3020,6 +3095,7 @@ def submit_task_to_gemini(
     mode: str = "ask",
     model: str | None = None,
     folder: str | None = None,
+    disallowed_folders: list[str] | None = None,
 ) -> tuple[str, str, str, str | None, int]:
     """Submits a task under ui_lock in one of 3 modes:
     1. In-place multi-turn follow-up (`followup_conv_id` provided)
@@ -3102,7 +3178,9 @@ def submit_task_to_gemini(
         active_model, skel_ready = switch_model_macos(win_id, model, skel=skel_ready)
         attached_folder: str | None = None
         if active_mode == "task":
-            attached_folder, skel_ready = attach_folder_macos(win_id, folder, skel=skel_ready)
+            attached_folder, skel_ready = attach_folder_macos(
+                win_id, folder, skel=skel_ready, disallowed_folders=disallowed_folders
+            )
         elif folder:
             raise ValueError("挂载本地文件夹（folder）仅支持任务模式（mode='task'）")
 
@@ -3299,12 +3377,30 @@ def inspect_open_conversation(
 
     def has_assistant_markers(node: dict[str, Any]) -> bool:
         nid = (node.get("native_id") or {}).get("value", "")
+        nm = str(node.get("name") or "").strip()
         if nid in (
             "thumb-up-unselected",
             "thumb-down-unselected",
             "chat.failedTurnErrorView",
             "thinkingBubbleHeader",
         ):
+            return True
+        if nid.lower().startswith(
+            (
+                "task-step",
+                "tab_stop_允许",
+                "tab_stop_始终允许",
+                "tab_stop_批准",
+                "tab_stop_继续",
+                "tab_stop_停止",
+                "tab_stop_allow",
+                "tab_stop_approve",
+                "tab_stop_continue",
+                "tab_stop_stop",
+            )
+        ):
+            return True
+        if nm in ("正在等待输入", "Waiting for input") and node.get("role") in ("cell", "statictext", "group"):
             return True
         # Note: a user prompt heading (>64KB / repo_dir) can carry nid="copy-button-copy-button"
         # with role="heading"; restrict merged code-widget/copy-button-* matching to role="button".
@@ -3364,21 +3460,94 @@ def inspect_open_conversation(
                 return hit
         return None
 
-    def find_approval_buttons(node: dict[str, Any]) -> list[str]:
-        found: list[str] = []
-        approval_labels = {"允许", "始终允许", "批准", "Allow", "Always allow", "Approve", "Allow once"}
+    def find_approval_info(nodes: list[dict[str, Any]]) -> tuple[list[str], str | None]:
+        found_btns: list[str] = []
+        prompt_parts: list[str] = []
+        waiting_marker = False
+        approval_prefixes = (
+            "允许",
+            "始终允许",
+            "批准",
+            "继续",
+            "运行",
+            "确认",
+            "Allow",
+            "Always allow",
+            "Approve",
+            "Allow once",
+            "Continue",
+            "Run",
+            "Confirm",
+        )
+        cancel_prefixes = ("停止", "取消", "拒绝", "Stop", "Cancel", "Deny", "Reject")
+        approval_nid_prefixes = (
+            "tab_stop_允许",
+            "tab_stop_始终允许",
+            "tab_stop_批准",
+            "tab_stop_继续",
+            "tab_stop_运行",
+            "tab_stop_allow",
+            "tab_stop_approve",
+            "tab_stop_continue",
+            "tab_stop_run",
+        )
 
-        def walk_app(n: dict[str, Any]) -> None:
-            if n.get("role") == "button":
-                nm = str(n.get("name") or "").strip()
-                st = n.get("states") or []
-                if nm in approval_labels and "disabled" not in st:
-                    found.append(nm)
+        def _strip_shortcut(label: str) -> str:
+            for sep in ("，键盘快捷键为", ", keyboard shortcut", "（键盘快捷键", " (keyboard shortcut"):
+                if sep in label:
+                    return label.split(sep, 1)[0].strip()
+            return label.strip()
+
+        def walk_app(n: dict[str, Any], in_alert_group: bool = False) -> None:
+            nonlocal waiting_marker
+            role = n.get("role")
+            nm = str(n.get("name") or "").strip()
+            nid = (n.get("native_id") or {}).get("value", "")
+            st = n.get("states") or []
+
+            if nm in ("正在等待输入", "Waiting for input") and role in ("cell", "statictext", "group"):
+                waiting_marker = True
+
+            # Alert/confirmation card container (e.g., "Backup can't be completed" or command approval card)
+            is_alert_here = in_alert_group or (
+                role == "group"
+                and bool(nm)
+                and any(
+                    ch.get("role") == "button"
+                    and (
+                        _strip_shortcut(str(ch.get("name") or "")) in approval_prefixes
+                        or str((ch.get("native_id") or {}).get("value", "")).lower().startswith(approval_nid_prefixes)
+                    )
+                    for ch in n.get("children", [])
+                )
+            )
+            if is_alert_here and role in ("heading", "statictext") and nm and nm not in ("正在等待输入", "Waiting for input"):
+                if nm not in prompt_parts:
+                    prompt_parts.append(nm)
+
+            if role == "button" and "disabled" not in st:
+                base_nm = _strip_shortcut(nm)
+                if (
+                    base_nm in approval_prefixes
+                    or nid.lower().startswith(approval_nid_prefixes)
+                    or (is_alert_here and base_nm in cancel_prefixes)
+                ):
+                    if nm and nm not in found_btns:
+                        found_btns.append(nm)
+
             for ch in n.get("children", []):
-                walk_app(ch)
+                walk_app(ch, in_alert_group=is_alert_here)
 
-        walk_app(node)
-        return found
+        for r_node in nodes:
+            walk_app(r_node)
+
+        # Fallback: if Gemini explicitly displays "正在等待输入"/"Waiting for input" with non-empty prompt card
+        if not found_btns and waiting_marker:
+            found_btns.append("正在等待输入")
+        summary = " — ".join(prompt_parts).strip()
+        if len(summary) > 280:
+            summary = summary[:277] + "..."
+        return found_btns, (summary or None)
 
     failed_err: str | None = None
     for r in trailing_rows:
@@ -3414,11 +3583,16 @@ def inspect_open_conversation(
         }
 
     if not any(has_copy_btn(r) for r in trailing_rows):
-        approval_btns: list[str] = []
-        for r in trailing_rows:
-            approval_btns.extend(find_approval_buttons(r))
+        approval_btns, approval_prompt = find_approval_info(trailing_rows)
         if approval_btns:
-            return {"completed": False, "needs_approval": True, "approval_buttons": approval_btns}
+            out_app: dict[str, Any] = {
+                "completed": False,
+                "needs_approval": True,
+                "approval_buttons": approval_btns,
+            }
+            if approval_prompt:
+                out_app["approval_prompt"] = approval_prompt
+            return out_app
         return {"completed": False}
 
     def is_action_bar_group(node: dict[str, Any]) -> bool:
@@ -3643,6 +3817,10 @@ def wait_for_job(job: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
                 elif snap.get("needs_approval"):
                     t["status"] = "needs_approval"
                     t["approval_buttons"] = snap.get("approval_buttons") or []
+                    if snap.get("approval_prompt"):
+                        t["approval_prompt"] = snap["approval_prompt"]
+                    else:
+                        t.pop("approval_prompt", None)
                     job["status"] = "needs_approval"
                     save_job(job)
                     return job
@@ -3650,6 +3828,7 @@ def wait_for_job(job: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
                     if t["status"] == "needs_approval":
                         t["status"] = "running"
                         t.pop("approval_buttons", None)
+                        t.pop("approval_prompt", None)
                         save_job(job)
                     if snap.get("completed"):
                         _finalize_completed_task(job, t, snap)
@@ -3716,12 +3895,17 @@ def wait_for_job(job: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
                     if snap.get("needs_approval"):
                         task["status"] = "needs_approval"
                         task["approval_buttons"] = snap.get("approval_buttons") or []
+                        if snap.get("approval_prompt"):
+                            task["approval_prompt"] = snap["approval_prompt"]
+                        else:
+                            task.pop("approval_prompt", None)
                         job["status"] = "needs_approval"
                         save_job(job)
                         return job
                     if task["status"] == "needs_approval":
                         task["status"] = "running"
                         task.pop("approval_buttons", None)
+                        task.pop("approval_prompt", None)
                         save_job(job)
                     if snap.get("completed"):
                         _finalize_completed_task(job, task, snap, saved_title=saved_title)
@@ -3866,8 +4050,6 @@ def normalize_tasks_input(
             raise ValueError(
                 "挂载本地文件夹（folder）仅支持 macOS 版 Gemini.app 任务模式；在 Windows 上请改用 repo_dir 与 git_diff 自动打包项目目录和 Git 变更直塞。"
             )
-        if folder and not is_single:
-            raise ValueError("为避免多路并发写入同一本地文件夹导致文件冲突，挂载本地文件夹的任务单批仅允许提交 1 个任务")
 
         warnings: list[str] = []
         if model and not IS_MACOS:
@@ -3938,6 +4120,30 @@ def normalize_tasks_input(
                 "warnings": warnings,
             }
         )
+    # Multi-task folder overlap guard: allow concurrent Task-mode tasks ONLY on strictly disjoint folders
+    seen_folder_raw: list[tuple[int, str]] = []
+    seen_folder_resolved: list[tuple[int, str]] = []
+    for item_spec in normalized:
+        raw_f = item_spec.get("folder")
+        if not raw_f:
+            continue
+        idx_f = len(seen_folder_raw) + 1
+        raw_norm = raw_f.strip().rstrip("/\\").lower()
+        for prev_idx, prev_raw in seen_folder_raw:
+            if raw_norm == prev_raw:
+                raise ValueError(
+                    f"为避免多路并发写入同一本地文件夹导致文件冲突，同一批次禁止多个任务挂载相同目录 ({raw_f})"
+                )
+        seen_folder_raw.append((idx_f, raw_norm))
+        if ("/" in raw_f) or ("\\" in raw_f) or raw_f.startswith("~"):
+            resolved_f = validate_mount_folder_path(raw_f)
+            for prev_idx, prev_res in seen_folder_resolved:
+                if _paths_overlap(resolved_f, prev_res):
+                    raise ValueError(
+                        f"为避免多路并发写入冲突，同一批次禁止挂载相同或存在父子包含关系的本地文件夹 ({resolved_f} 与 {prev_res})"
+                    )
+            seen_folder_resolved.append((idx_f, resolved_f))
+
     return normalized
 
 
@@ -3981,7 +4187,9 @@ def public_job_view(job: dict[str, Any]) -> dict[str, Any]:
             entry["task_steps"] = t["task_steps"]
         if t["status"] == "needs_approval" and t.get("approval_buttons"):
             entry["approval_buttons"] = t["approval_buttons"]
-            entry["action_required"] = "桌面端 Gemini.app 任务模式正在等待本地权限确认，请在桌面端点击允许后调用 gemini_desktop_wait 继续收齐。"
+            if t.get("approval_prompt"):
+                entry["approval_prompt"] = t["approval_prompt"]
+            entry["action_required"] = "桌面端 Gemini.app 任务模式正在等待本地权限或继续确认，请在桌面端点击确认后调用 gemini_desktop_wait 继续收齐。"
         if md is not None:
             entry["char_count"] = len(md)
             entry["line_count"] = len(md.splitlines())
@@ -3991,7 +4199,21 @@ def public_job_view(job: dict[str, Any]) -> dict[str, Any]:
                 entry["preview"] = build_compact_preview(md)
         out_tasks.append(entry)
 
-    return {
+    approval_required = [
+        {
+            "index": e["index"],
+            "title": e["title"],
+            "conv_id": e.get("conv_id"),
+            "folder": e.get("folder"),
+            "approval_buttons": e.get("approval_buttons") or [],
+            "approval_prompt": e.get("approval_prompt"),
+        }
+        for e in out_tasks
+        if e["status"] == "needs_approval"
+    ]
+    distinct_folders = list(dict.fromkeys(e["folder"] for e in out_tasks if e.get("folder")))
+
+    payload: dict[str, Any] = {
         "ok": job.get("status") != "failed",
         "version": DISPATCHER_VERSION,
         "job_id": job["job_id"],
@@ -4004,6 +4226,14 @@ def public_job_view(job: dict[str, Any]) -> dict[str, Any]:
         "total_count": len(job["tasks"]),
         "tasks": out_tasks,
     }
+    if len(distinct_folders) > 1:
+        payload["folders"] = distinct_folders
+    if approval_required:
+        payload["approval_required"] = approval_required
+        payload["next_action"] = (
+            f"请用户在桌面端 Gemini.app 对话中点击对应确认按钮后，调用 gemini_desktop_wait({{\"job_id\": \"{job['job_id']}\"}}) 接力收齐。"
+        )
+    return payload
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -4088,6 +4318,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
 
     submitted_any = False
+    mounted_folders_in_batch: list[str] = []
+    observed_modes: list[str] = []
+    observed_models: list[str] = []
     for idx, spec in enumerate(specs, start=1):
         t0 = time.time()
         try:
@@ -4098,12 +4331,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                 mode=spec["mode"],
                 model=spec["model"],
                 folder=spec["folder"],
+                disallowed_folders=list(mounted_folders_in_batch),
             )
             submitted_any = True
-            job["mode"] = active_mode
-            job["model"] = active_model
+            if active_mode and active_mode not in observed_modes:
+                observed_modes.append(active_mode)
+            if active_model and active_model not in observed_models:
+                observed_models.append(active_model)
+            job["mode"] = observed_modes[0] if len(observed_modes) == 1 else ("mixed" if observed_modes else "unknown")
+            job["model"] = observed_models[0] if len(observed_models) == 1 else ("mixed" if observed_models else "unknown")
             if attached_folder:
-                job["folder"] = attached_folder
+                mounted_folders_in_batch.append(attached_folder)
+                job["folder"] = attached_folder if len(mounted_folders_in_batch) == 1 else None
             task_rec: dict[str, Any] = {
                 "index": idx,
                 "title": spec["title"],
@@ -4217,7 +4456,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 SAFE_UI_LABELS = {
-    "Gemini", "问问 Gemini", "Ask Gemini", "向 Gemini 输入提示", "为 Gemini 输入提示",
+    "Gemini", "问问 Gemini", "Ask Gemini", "分配任务", "Assign a task",
+    "接下来做什么？", "What's next?", "向 Gemini 输入提示", "为 Gemini 输入提示",
     "提交", "发送", "Send", "Send message", "Submit",
     "发起新对话", "New chat", "临时对话", "Temporary chat",
     "开启临时对话", "关闭临时对话", "Exit temporary chat",
@@ -4377,7 +4617,7 @@ def cmd_probe_ui(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Headless parallel dispatcher v1.3.2 for Gemini Desktop")
+    parser = argparse.ArgumentParser(description="Headless parallel dispatcher v1.4.0 for Gemini Desktop")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_doc = sub.add_parser("doctor", help="Check Gemini Desktop headless readiness, mode, model, folder, and O(1) slice speed")
@@ -4411,12 +4651,78 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Inspect recent jobs or a specific job_id")
     p_status.add_argument("--job-id", help="Optional specific job_id")
+
+    p_slot = sub.add_parser(
+        "slot",
+        help="Manage persistent Gemini.app task slots (delegates to slot_manager.py)",
+        add_help=False,
+    )
+    p_slot.add_argument("slot_args", nargs=argparse.REMAINDER)
+
+    p_factory = sub.add_parser(
+        "factory",
+        help="Run async QC/rework factory scheduler (delegates to factory_scheduler.py)",
+        add_help=False,
+    )
+    p_factory.add_argument("factory_args", nargs=argparse.REMAINDER)
+
+    p_api = sub.add_parser(
+        "api",
+        help="Run dual-engine gemini-api pool commands (delegates to api_pool.py)",
+        add_help=False,
+    )
+    p_api.add_argument("api_args", nargs=argparse.REMAINDER)
+
+    p_dashboard = sub.add_parser(
+        "dashboard",
+        help="Render static status dashboard or mount via optional local preview service (default port 18890; delegates to dashboard_renderer.py)",
+        add_help=False,
+    )
+    p_dashboard.add_argument("dashboard_args", nargs=argparse.REMAINDER)
     return parser
 
 
-def main() -> int:
+def _dispatch_delegate_subcommand(module_name: str, sub_args: list[str]) -> int:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    if module_name == "slot_manager":
+        import slot_manager
+
+        return slot_manager.main(sub_args)
+    if module_name == "factory_scheduler":
+        import factory_scheduler
+
+        return factory_scheduler.main(sub_args)
+    if module_name == "api_pool":
+        import api_pool
+
+        return api_pool.main(sub_args)
+    if module_name == "dashboard_renderer":
+        import dashboard_renderer
+
+        return dashboard_renderer.main(sub_args)
+    raise ValueError(f"Unsupported delegate module: {module_name}")
+
+
+def _dispatch_slot_subcommand(slot_args: list[str]) -> int:
+    return _dispatch_delegate_subcommand("slot_manager", slot_args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    delegate_map = {
+        "slot": "slot_manager",
+        "factory": "factory_scheduler",
+        "api": "api_pool",
+        "dashboard": "dashboard_renderer",
+    }
+    if raw_argv and raw_argv[0] in delegate_map:
+        if raw_argv[0] == "slot":
+            return _dispatch_slot_subcommand(raw_argv[1:])
+        return _dispatch_delegate_subcommand(delegate_map[raw_argv[0]], raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(raw_argv)
     try:
         if args.subcommand == "probe-ui":
             return cmd_probe_ui(args)
@@ -4428,6 +4734,14 @@ def main() -> int:
             return cmd_wait(args)
         if args.subcommand == "status":
             return cmd_status(args)
+        if args.subcommand == "slot":
+            return _dispatch_slot_subcommand(list(getattr(args, "slot_args", []) or []))
+        if args.subcommand == "factory":
+            return _dispatch_delegate_subcommand("factory_scheduler", list(getattr(args, "factory_args", []) or []))
+        if args.subcommand == "api":
+            return _dispatch_delegate_subcommand("api_pool", list(getattr(args, "api_args", []) or []))
+        if args.subcommand == "dashboard":
+            return _dispatch_delegate_subcommand("dashboard_renderer", list(getattr(args, "dashboard_args", []) or []))
         return 1
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))

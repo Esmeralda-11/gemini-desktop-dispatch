@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression unit tests for v1.3.2 Windows 11, security, glob, macOS recovery, and MCP protocol hardening."""
+"""Regression unit tests for v1.4.0 Windows 11, security, glob, macOS recovery, and MCP protocol hardening."""
 
 from __future__ import annotations
 
@@ -1619,6 +1619,449 @@ console.log('OK');
             text = "\n".join(str(x.get("text", "")) for x in (resp.get("result", {}).get("content") or []))
             self.assertIn("无效的任务批次编号", text)
             self.assertNotIn("Microsoft Store", text)
+
+    # ------------------------------------------------------------------
+    # 6. Disjoint-folder Task-mode concurrency, shortcut approval cards & slow chip polling
+    # ------------------------------------------------------------------
+    def test_macos_multi_folder_disjoint_allowed_and_overlapping_blocked(self) -> None:
+        dir_a = self._make_temp_dir(prefix="gdd_fold_a_")
+        dir_b = self._make_temp_dir(prefix="gdd_fold_b_")
+        dir_a_sub = dir_a / "nested_sub"
+        dir_a_sub.mkdir()
+
+        with mock.patch.object(dispatcher, "IS_MACOS", True), mock.patch.object(dispatcher, "IS_WINDOWS", False):
+            # 1) Two strictly disjoint folders with mixed Neon + Carbon -> ALLOWED
+            specs = dispatcher.normalize_tasks_input(
+                [
+                    {"title": "目录A", "prompt": "分析A", "mode": "task", "model": "neon", "folder": str(dir_a)},
+                    {"title": "目录B", "prompt": "分析B", "mode": "task", "model": "carbon", "folder": str(dir_b)},
+                ]
+            )
+            self.assertEqual(len(specs), 2)
+            self.assertEqual(specs[0]["mode"], "task")
+            self.assertEqual(specs[1]["mode"], "task")
+            self.assertEqual(specs[0]["folder"], str(dir_a))
+            self.assertEqual(specs[1]["folder"], str(dir_b))
+
+            # 2) Identical folder paths -> BLOCKED
+            with self.assertRaises(ValueError):
+                dispatcher.normalize_tasks_input(
+                    [
+                        {"prompt": "任务1", "folder": str(dir_a)},
+                        {"prompt": "任务2", "folder": str(dir_a)},
+                    ]
+                )
+
+            # 3) Parent-child overlapping folders (both parent->child and child->parent) -> BLOCKED
+            with self.assertRaises(ValueError):
+                dispatcher.normalize_tasks_input(
+                    [
+                        {"prompt": "父目录", "folder": str(dir_a)},
+                        {"prompt": "子目录", "folder": str(dir_a_sub)},
+                    ]
+                )
+            with self.assertRaises(ValueError):
+                dispatcher.normalize_tasks_input(
+                    [
+                        {"prompt": "子目录", "folder": str(dir_a_sub)},
+                        {"prompt": "父目录", "folder": str(dir_a)},
+                    ]
+                )
+
+            # 4) Identical short folder names (case-insensitive) & broadcast global_folder -> BLOCKED
+            with self.assertRaises(ValueError):
+                dispatcher.normalize_tasks_input(
+                    [
+                        {"prompt": "任务1", "folder": "Desktop"},
+                        {"prompt": "任务2", "folder": "desktop"},
+                    ]
+                )
+            with self.assertRaises(ValueError):
+                dispatcher.normalize_tasks_input(
+                    [{"prompt": "任务1"}, {"prompt": "任务2"}],
+                    global_folder=str(dir_a),
+                )
+
+            # 5) Runtime defense-in-depth: short-name alias resolving inside disallowed_folders -> BLOCKED BEFORE CLICK
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = 0
+            menu_entries = [
+                {"name": "NestedAlias", "value": str(dir_a_sub), "resolved": str(dir_a_sub.resolve()), "ref_id": "@m:1"}
+            ]
+            with (
+                mock.patch.object(dispatcher, "detect_attached_folder", return_value=None),
+                mock.patch.object(dispatcher, "_open_folder_menu_macos", return_value=(fake_proc, menu_entries)),
+                mock.patch.object(dispatcher, "_dismiss_folder_menu_macos") as m_dismiss,
+                mock.patch.object(dispatcher, "run_ad") as m_click,
+            ):
+                with self.assertRaises(ValueError) as ctx_overlap:
+                    dispatcher.attach_folder_macos(
+                        "w-1",
+                        "NestedAlias",
+                        skel={"role": "window", "children": []},
+                        disallowed_folders=[str(dir_a.resolve())],
+                    )
+                self.assertIn("父子包含", str(ctx_overlap.exception))
+                m_dismiss.assert_called_once()
+                m_click.assert_not_called()
+
+    def test_macos_approval_detection_shortcut_buttons_and_prompt_extraction(self) -> None:
+        # Exact AX tree shape captured live from macOS Gemini.app Task mode on external drive backup alert
+        win_skel = {
+            "role": "window",
+            "name": "Gemini",
+            "children": [
+                {"role": "splitter", "value": "198"},
+                {
+                    "role": "group",
+                    "children": [
+                        {"role": "scrollarea", "ref_id": "sa_in", "children": [{"role": "textfield", "name": "接下来做什么？"}]},
+                        {"role": "scrollarea", "ref_id": "sa_msg", "children": []},
+                    ],
+                },
+            ],
+        }
+        approval_msg_tree = {
+            "role": "scrollarea",
+            "ref_id": "sa_msg",
+            "children": [
+                {
+                    "role": "group",
+                    "children": [
+                        {
+                            "role": "row",
+                            "children": [
+                                {
+                                    "role": "cell",
+                                    "children": [
+                                        {"role": "group", "children": [{"role": "heading", "name": "只读查看当前挂载目录"}]}
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "role": "row",
+                            "children": [
+                                {
+                                    "role": "cell",
+                                    "name": "正在等待输入",
+                                    "children": [
+                                        {
+                                            "role": "group",
+                                            "children": [
+                                                {
+                                                    "role": "group",
+                                                    "name": "Backup can’t be completed",
+                                                    "children": [
+                                                        {"role": "heading", "name": "Backup can’t be completed"},
+                                                        {
+                                                            "role": "statictext",
+                                                            "name": "“Gemini” is on a drive that doesn’t support backups",
+                                                        },
+                                                        {
+                                                            "role": "button",
+                                                            "name": "停止，键盘快捷键为 Escape",
+                                                            "native_id": {"value": "tab_stop_停止"},
+                                                            "states": [],
+                                                        },
+                                                        {
+                                                            "role": "button",
+                                                            "name": "继续，键盘快捷键为 Command Return",
+                                                            "native_id": {"value": "tab_stop_继续"},
+                                                            "states": [],
+                                                        },
+                                                    ],
+                                                },
+                                                {"role": "statictext", "name": "正在等待输入"},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        with (
+            mock.patch.object(dispatcher, "IS_MACOS", True),
+            mock.patch.object(dispatcher, "IS_WINDOWS", False),
+            mock.patch.object(dispatcher, "get_window_skeleton", return_value=win_skel),
+            mock.patch.object(dispatcher, "_run_ad_read_retry", return_value={"ok": True, "data": {"tree": approval_msg_tree}}),
+        ):
+            snap = dispatcher.inspect_open_conversation("w-1", min_headings=1)
+
+        self.assertFalse(snap["completed"])
+        self.assertTrue(snap["needs_approval"])
+        self.assertIn("继续，键盘快捷键为 Command Return", snap["approval_buttons"])
+        self.assertIn("Backup can’t be completed", snap["approval_prompt"])
+
+        # public_job_view must surface structured approval_required & next_action for Swarm bridge workers
+        view = dispatcher.public_job_view(
+            {
+                "job_id": "20261202-224000-abc123",
+                "status": "needs_approval",
+                "mode": "task",
+                "model": "mixed",
+                "folder": None,
+                "focus_preserved": True,
+                "tasks": [
+                    {
+                        "index": 1,
+                        "title": "目录A",
+                        "conv_id": "sidebar.conversation.c_111",
+                        "mode": "task",
+                        "model": "Neon",
+                        "folder": "/tmp/a",
+                        "status": "completed",
+                        "markdown": "done",
+                        "duration_sec": 12.0,
+                    },
+                    {
+                        "index": 2,
+                        "title": "目录B",
+                        "conv_id": "sidebar.conversation.c_222",
+                        "mode": "task",
+                        "model": "Carbon",
+                        "folder": "/tmp/b",
+                        "status": "needs_approval",
+                        "approval_buttons": snap["approval_buttons"],
+                        "approval_prompt": snap["approval_prompt"],
+                        "duration_sec": None,
+                    },
+                ],
+            }
+        )
+        self.assertEqual(view["folders"], ["/tmp/a", "/tmp/b"])
+        self.assertEqual(len(view["approval_required"]), 1)
+        self.assertEqual(view["approval_required"][0]["index"], 2)
+        self.assertIn("Backup can’t be completed", view["approval_required"][0]["approval_prompt"])
+        self.assertIn("20261202-224000-abc123", view["next_action"])
+
+    def test_macos_attach_folder_polls_slow_chip_render(self) -> None:
+        dir_a = self._make_temp_dir(prefix="gdd_chip_")
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        menu_entries = [{"name": dir_a.name, "value": str(dir_a), "resolved": str(dir_a.resolve()), "ref_id": "@m:chip"}]
+        # Initial check (detach? None), then 2 slow polls returning None, then 3rd poll detects mounted chip!
+        detect_seq = [None, None, None, dir_a.name]
+        with (
+            mock.patch.object(dispatcher, "IS_MACOS", True),
+            mock.patch.object(dispatcher, "IS_WINDOWS", False),
+            mock.patch.object(dispatcher, "detect_attached_folder", side_effect=detect_seq),
+            mock.patch.object(dispatcher, "_open_folder_menu_macos", return_value=(fake_proc, menu_entries)),
+            mock.patch.object(dispatcher, "run_ad", return_value={"ok": True}),
+            mock.patch.object(dispatcher, "get_window_skeleton", return_value={"role": "window", "children": []}),
+            mock.patch.object(dispatcher.time, "sleep"),
+        ):
+            attached_path, _ = dispatcher.attach_folder_macos("w-1", str(dir_a), skel={"role": "window", "children": []})
+        self.assertEqual(attached_path, str(dir_a.resolve()))
+
+    # ------------------------------------------------------------------
+    # 7. M1: .env template exemptions & Seatbelt 7 toolchain dir guards
+    # ------------------------------------------------------------------
+    def test_env_template_exemptions_and_strict_secret_blocks(self) -> None:
+        self._init_git_identity(self.proj)
+        (self.proj / "README.md").write_text("# Env Template Test\n", encoding="utf-8")
+        (self.proj / ".env.example").write_text("PUBLIC_HOST=localhost\n", encoding="utf-8")
+        (self.proj / ".env.sample").write_text("SAMPLE_MODE=dev\n", encoding="utf-8")
+        (self.proj / ".env.template").write_text("TEMPLATE_PORT=8080\n", encoding="utf-8")
+        (self.proj / "config").mkdir()
+        (self.proj / "config" / ".ENV.EXAMPLE").write_text("UPPER_TEMPLATE=1\n", encoding="utf-8")
+
+        # True secret files that MUST stay strictly blocked
+        (self.proj / ".env").write_text("REAL_SECRET=do-not-leak-1\n", encoding="utf-8")
+        (self.proj / ".env.local").write_text("LOCAL_SECRET=do-not-leak-2\n", encoding="utf-8")
+        (self.proj / ".env.production").write_text("PROD_SECRET=do-not-leak-3\n", encoding="utf-8")
+        (self.proj / ".env.example.local").write_text("EX_LOCAL=do-not-leak-4\n", encoding="utf-8")
+        (self.proj / ".env.example.bak").write_text("EX_BAK=do-not-leak-5\n", encoding="utf-8")
+        (self.proj / ".ssh").mkdir()
+        (self.proj / ".ssh" / ".env.example").write_text("SSH_DIR_LEAK=do-not-leak-6\n", encoding="utf-8")
+        (self.proj / "secrets").mkdir()
+        (self.proj / "secrets" / ".env.template").write_text("SECRETS_DIR_LEAK=do-not-leak-7\n", encoding="utf-8")
+
+        # Direct _is_sensitive_path assertions
+        for allowed in (
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "config/.ENV.EXAMPLE",
+            "/tmp/proj/.Env.Sample",
+            r"C:\proj\.env.TEMPLATE",
+            ".venv/bin/python",
+        ):
+            self.assertFalse(dispatcher._is_sensitive_path(allowed), f"Should allow template {allowed}")
+
+        for blocked in (
+            ".env",
+            ".env/foo.txt",
+            ".env/.env.example",
+            "sub/.env/bar.txt",
+            r"sub\.env\bar.txt",
+            ".env.local",
+            ".env.production",
+            ".env.example.local",
+            ".env.example.bak",
+            ".envrc",
+            "prod.env",
+            ".ssh/.env.example",
+            "secrets/.env.template",
+            "api_key/.env.sample",
+            ".env.example/nested.txt",
+        ):
+            self.assertTrue(dispatcher._is_sensitive_path(blocked), f"Should block sensitive path {blocked}")
+
+        # context_files allows .env.example/.env.sample/.env.template and blocks .env / .env.example.local / .ssh/.env.example
+        merged_ctx, attached_ctx = dispatcher.build_prompt_with_context_files(
+            "检查模板",
+            [
+                str(self.proj / ".env.example"),
+                str(self.proj / ".env.sample"),
+                str(self.proj / ".env.template"),
+            ],
+        )
+        self.assertEqual(len(attached_ctx), 3)
+        self.assertIn("PUBLIC_HOST=localhost", merged_ctx)
+        self.assertIn("SAMPLE_MODE=dev", merged_ctx)
+        self.assertIn("TEMPLATE_PORT=8080", merged_ctx)
+
+        for bad_ctx in (
+            self.proj / ".env",
+            self.proj / ".env.local",
+            self.proj / ".env.example.local",
+            self.proj / ".ssh" / ".env.example",
+            self.proj / "secrets" / ".env.template",
+        ):
+            with self.assertRaises(ValueError):
+                dispatcher.build_prompt_with_context_files("坏文件", [str(bad_ctx)])
+
+        # Symlink .env.example -> .env MUST be blocked in both context_files and repo_dir
+        if sys.platform != "win32":
+            sym_dir = self.proj / "symcheck"
+            sym_dir.mkdir()
+            sym_link = sym_dir / ".env.example"
+            sym_link.symlink_to(self.proj / ".env")
+            with self.assertRaises(ValueError):
+                dispatcher.build_prompt_with_context_files("符号链接逃逸", [str(sym_link)])
+
+        # Git repo_dir + git_diff: allows .env.{example,sample,template} & blocks all 7+ sensitive variants
+        _git(
+            self.proj,
+            "add",
+            "README.md",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "config/.ENV.EXAMPLE",
+            ceiling=self._ceiling,
+        )
+        _git(self.proj, "commit", "-m", "init templates", ceiling=self._ceiling)
+        (self.proj / ".env.example").write_text("PUBLIC_HOST=0.0.0.0\n", encoding="utf-8")
+        _git(
+            self.proj,
+            "add",
+            "-f",
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example.local",
+            ".env.example.bak",
+            ".ssh/.env.example",
+            "secrets/.env.template",
+            ".env.example",
+            ceiling=self._ceiling,
+        )
+        merged_repo, _, meta = dispatcher.build_prompt_with_contexts(
+            "审查环境模板变更",
+            [],
+            repo_dir=str(self.proj),
+            git_diff="staged",
+        )
+        assert meta is not None
+        self.assertTrue(meta["git_diff_included"])
+        self.assertIn("+PUBLIC_HOST=0.0.0.0", merged_repo)
+        self.assertIn("SAMPLE_MODE=dev", merged_repo)
+        self.assertIn("TEMPLATE_PORT=8080", merged_repo)
+        self.assertIn("UPPER_TEMPLATE=1", merged_repo)
+        for leak in (
+            "do-not-leak-1",
+            "do-not-leak-2",
+            "do-not-leak-3",
+            "do-not-leak-4",
+            "do-not-leak-5",
+            "do-not-leak-6",
+            "do-not-leak-7",
+        ):
+            self.assertNotIn(leak, merged_repo)
+        self.assertGreaterEqual(meta["skipped_sensitive_count"], 7)
+
+        # Renaming a committed .env -> .env.example MUST still be blocked in git_diff (old path is sensitive)
+        _git(self.proj, "commit", "-m", "commit secrets for rename test", ceiling=self._ceiling)
+        (self.proj / "renamed_dir").mkdir(exist_ok=True)
+        _git(self.proj, "mv", "-f", ".env", "renamed_dir/.env.example", ceiling=self._ceiling)
+        (self.proj / "renamed_dir" / ".env.example").write_text("SAFE_NOW=1\n", encoding="utf-8")
+        _git(self.proj, "add", "renamed_dir/.env.example", ceiling=self._ceiling)
+        _git(self.proj, "commit", "-m", "rename env to env.example", ceiling=self._ceiling)
+        merged_ren, _, meta_ren = dispatcher.build_prompt_with_contexts(
+            "检查重命名",
+            [],
+            repo_dir=str(self.proj),
+            git_diff="HEAD~1..HEAD",
+        )
+        assert meta_ren is not None
+        self.assertNotIn("do-not-leak-1", merged_ren)
+        self.assertGreaterEqual(meta_ren["skipped_sensitive_diff_count"], 1)
+
+    def test_validate_mount_folder_blocks_seven_seatbelt_toolchain_dirs(self) -> None:
+        fake_home = self._make_temp_dir(prefix="gdd_home_")
+        with mock.patch.object(dispatcher.Path, "home", return_value=fake_home):
+            for blocked_name in (".local", ".npm", ".nvm", ".cache", ".cargo", ".bun", ".deno"):
+                top_dir = fake_home / blocked_name
+                sub_dir = top_dir / "bin" / "nested"
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                with self.assertRaises(ValueError, msg=f"Must block ~/{blocked_name}"):
+                    dispatcher.validate_mount_folder_path(str(top_dir))
+                with self.assertRaises(ValueError, msg=f"Must block ~/{blocked_name}/bin/nested"):
+                    dispatcher.validate_mount_folder_path(str(sub_dir))
+
+            if sys.platform == "darwin":
+                with self.assertRaises(ValueError):
+                    dispatcher.validate_mount_folder_path(str(fake_home / ".Local" / "share"))
+
+            # Normal slot dir under $HOME MUST remain allowed
+            slot_dir = fake_home / "gemini-slots" / "slot-1"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(dispatcher.validate_mount_folder_path(str(slot_dir)), str(slot_dir.resolve()))
+
+    def test_paths_overlap_case_insensitive_on_macos_and_windows(self) -> None:
+        # [M-8] macOS APFS & Windows are case-insensitive; os.path.normcase is a no-op on macOS
+        with mock.patch.object(dispatcher, "IS_MACOS", True), mock.patch.object(dispatcher, "IS_WINDOWS", False):
+            self.assertTrue(dispatcher._paths_overlap("/Users/Alice/Project", "/Users/Alice/project/sub"))
+            self.assertTrue(dispatcher._paths_overlap("/Users/Alice/Project", "/users/alice/PROJECT"))
+            self.assertTrue(dispatcher._paths_overlap("/Users/Alice/Project/sub", "/Users/Alice/project"))
+            self.assertFalse(dispatcher._paths_overlap("/Users/Alice/Project", "/Users/Alice/project2"))
+            self.assertFalse(dispatcher._paths_overlap("/Users/Alice/Project", "/Users/Bob/Project"))
+
+        # Linux remains case-sensitive
+        with mock.patch.object(dispatcher, "IS_MACOS", False), mock.patch.object(dispatcher, "IS_WINDOWS", False):
+            self.assertFalse(dispatcher._paths_overlap("/home/alice/Project", "/home/alice/project/sub"))
+            self.assertTrue(dispatcher._paths_overlap("/home/alice/Project", "/home/alice/Project/sub"))
+
+    def test_atomic_write_json_rejects_nan_and_inf(self) -> None:
+        # [M-7] Non-finite floats must never be serialized into JSON state files
+        target = self.proj / "state_guard.json"
+        initial = {"ok": True, "value": 42}
+        dispatcher.atomic_write_json(target, initial)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), initial)
+
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError, msg=f"atomic_write_json must reject {bad_val!r}"):
+                dispatcher.atomic_write_json(target, {"bad": bad_val})
+
+        # Existing file must stay intact and zero leftover .tmp files
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), initial)
+        leftover_tmps = [p for p in self.proj.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftover_tmps, [])
 
 
 if __name__ == "__main__":

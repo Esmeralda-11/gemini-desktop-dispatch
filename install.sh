@@ -10,7 +10,7 @@ if [[ "${1:-}" == "--check" ]]; then
 fi
 
 echo "========================================================"
-echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.3.2)"
+echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.4.0)"
 echo "========================================================"
 
 # 1. OS check (install.sh is for macOS; Windows uses install-windows.bat)
@@ -88,15 +88,22 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
     cp "${SCRIPT_DIR}/LICENSE" "${STAGE_DIR}/"
   fi
   rm -rf "${STAGE_DIR}/scripts/__pycache__"
-  find "${STAGE_DIR}" -name '*.pyc' -o -name '.DS_Store' | xargs rm -f 2>/dev/null || true
+  find "${STAGE_DIR}" \( -name '*.pyc' -o -name '.DS_Store' \) -delete 2>/dev/null || true
 
   rm -rf "${TARGET_DIR}"
   mv "${STAGE_DIR}" "${TARGET_DIR}"
   trap - EXIT
 fi
 
-chmod +x "${TARGET_DIR}/scripts/dispatcher.py" "${TARGET_DIR}/scripts/mcp-server.mjs"
+chmod +x \
+  "${TARGET_DIR}/scripts/dispatcher.py" \
+  "${TARGET_DIR}/scripts/slot_manager.py" \
+  "${TARGET_DIR}/scripts/factory_scheduler.py" \
+  "${TARGET_DIR}/scripts/api_pool.py" \
+  "${TARGET_DIR}/scripts/dashboard_renderer.py" \
+  "${TARGET_DIR}/scripts/mcp-server.mjs"
 echo "✓ 插件已安装至: ${TARGET_DIR}"
+echo "  - 含桌面端沙盒技能包与配置指南: ${TARGET_DIR}/assets/gemini-app-skills/"
 
 # 6. Run live doctor check
 echo ""

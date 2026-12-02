@@ -6,7 +6,7 @@ set PYTHONIOENCODING=utf-8
 cd /d "%~dp0"
 
 echo ========================================================
-echo   桌面 Gemini 并行派单插件 - Windows 一键安装器 (v1.3.2)
+echo   桌面 Gemini 并行派单插件 - Windows 一键安装器 (v1.4.0)
 echo ========================================================
 echo.
 
@@ -42,32 +42,74 @@ if errorlevel 1 (
 
 set "SRC_DIR=%~dp0"
 if "%SRC_DIR:~-1%"=="\" set "SRC_DIR=%SRC_DIR:~0,-1%"
-set "TARGET_DIR=%USERPROFILE%\.gemini\config\plugins\gemini-desktop-dispatch"
+set "PLUGINS_DIR=%USERPROFILE%\.gemini\config\plugins"
+set "TARGET_DIR=%PLUGINS_DIR%\gemini-desktop-dispatch"
+set "STAMP=%RANDOM%_%RANDOM%"
+set "STAGE_DIR=%PLUGINS_DIR%\.gemini-desktop-dispatch.stage.%STAMP%"
+set "BACKUP_DIR=%PLUGINS_DIR%\.gemini-desktop-dispatch.backup.%STAMP%"
 
 if /i "%SRC_DIR%"=="%TARGET_DIR%" (
     echo [提示] 当前脚本位于插件安装目录本身，跳过文件覆盖复制。
-) else (
-    echo 正在安装插件至: "%TARGET_DIR%"
-    if exist "%TARGET_DIR%" (
-        rmdir /s /q "%TARGET_DIR%"
-        if exist "%TARGET_DIR%" (
-            echo [错误] 无法清理旧目录 "%TARGET_DIR%"，请先关闭占用文件的 Antigravity 进程后重试。
-            pause
-            exit /b 1
-        )
-    )
-    mkdir "%TARGET_DIR%" || (echo [错误] 创建目标目录失败。 & pause & exit /b 1)
-    xcopy /e /i /y "assets" "%TARGET_DIR%\assets" >nul || (echo [错误] 复制 assets 失败。 & pause & exit /b 1)
-    xcopy /e /i /y "rules" "%TARGET_DIR%\rules" >nul || (echo [错误] 复制 rules 失败。 & pause & exit /b 1)
-    xcopy /e /i /y "scripts" "%TARGET_DIR%\scripts" >nul || (echo [错误] 复制 scripts 失败。 & pause & exit /b 1)
-    xcopy /e /i /y "skills" "%TARGET_DIR%\skills" >nul || (echo [错误] 复制 skills 失败。 & pause & exit /b 1)
-    if exist "%TARGET_DIR%\scripts\__pycache__" rmdir /s /q "%TARGET_DIR%\scripts\__pycache__"
-    copy /y "plugin.json" "%TARGET_DIR%\" >nul || (echo [错误] 复制 plugin.json 失败。 & pause & exit /b 1)
-    copy /y "mcp_config.json" "%TARGET_DIR%\" >nul || (echo [错误] 复制 mcp_config.json 失败。 & pause & exit /b 1)
-    copy /y "README.md" "%TARGET_DIR%\" >nul || (echo [错误] 复制 README.md 失败。 & pause & exit /b 1)
-    if exist "LICENSE" copy /y "LICENSE" "%TARGET_DIR%\" >nul
+    goto :after_copy
 )
 
+echo 正在安装插件至: "%TARGET_DIR%"
+if not exist "%PLUGINS_DIR%" (
+    mkdir "%PLUGINS_DIR%" || (echo [错误] 创建插件父目录失败。 & pause & exit /b 1)
+)
+if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%" >nul 2>nul
+mkdir "%STAGE_DIR%" || (echo [错误] 创建临时暂存目录失败。 & pause & exit /b 1)
+
+xcopy /e /i /y "assets" "%STAGE_DIR%\assets" >nul || goto :stage_fail
+xcopy /e /i /y "rules" "%STAGE_DIR%\rules" >nul || goto :stage_fail
+xcopy /e /i /y "scripts" "%STAGE_DIR%\scripts" >nul || goto :stage_fail
+xcopy /e /i /y "skills" "%STAGE_DIR%\skills" >nul || goto :stage_fail
+if exist "%STAGE_DIR%\scripts\__pycache__" rmdir /s /q "%STAGE_DIR%\scripts\__pycache__" >nul 2>nul
+del /s /q /f /a "%STAGE_DIR%\*.pyc" >nul 2>nul
+del /s /q /f /a "%STAGE_DIR%\.DS_Store" >nul 2>nul
+copy /y "plugin.json" "%STAGE_DIR%\" >nul || goto :stage_fail
+copy /y "mcp_config.json" "%STAGE_DIR%\" >nul || goto :stage_fail
+copy /y "README.md" "%STAGE_DIR%\" >nul || goto :stage_fail
+if exist "LICENSE" (
+    copy /y "LICENSE" "%STAGE_DIR%\" >nul || goto :stage_fail
+)
+
+set "HAS_BACKUP=0"
+if exist "%TARGET_DIR%" (
+    if exist "%BACKUP_DIR%" rmdir /s /q "%BACKUP_DIR%" >nul 2>nul
+    move "%TARGET_DIR%" "%BACKUP_DIR%" >nul
+    if errorlevel 1 (
+        echo [错误] 无法暂移旧目录 "%TARGET_DIR%"，原有安装已保持完好。请先关闭占用文件的 Antigravity 进程后重试。
+        if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%" >nul 2>nul
+        pause
+        exit /b 1
+    )
+    set "HAS_BACKUP=1"
+)
+
+move "%STAGE_DIR%" "%TARGET_DIR%" >nul
+if errorlevel 1 (
+    echo [错误] 切换到目标目录 "%TARGET_DIR%" 失败，正在自动回滚原有安装...
+    if "%HAS_BACKUP%"=="1" (
+        if exist "%BACKUP_DIR%" move "%BACKUP_DIR%" "%TARGET_DIR%" >nul
+    )
+    if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%" >nul 2>nul
+    pause
+    exit /b 1
+)
+
+if "%HAS_BACKUP%"=="1" (
+    if exist "%BACKUP_DIR%" rmdir /s /q "%BACKUP_DIR%" >nul 2>nul
+)
+goto :after_copy
+
+:stage_fail
+echo [错误] 复制插件文件到暂存目录失败，原有安装未被修改。
+if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%" >nul 2>nul
+pause
+exit /b 1
+
+:after_copy
 echo [完成] 插件文件已部署。
 echo.
 echo 正在执行桌面端 Gemini 连通自检（首次连接 Electron 渲染器约需 10~20 秒，请保持 Gemini 窗口已登录且未被全屏遮盖）...
