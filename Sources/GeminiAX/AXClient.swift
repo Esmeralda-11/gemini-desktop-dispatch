@@ -65,11 +65,33 @@ public struct AXClient: Sendable {
         return AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
     }
 
-    /// Ensures `Gemini.app` is running without stealing focus from the frontmost application.
+    /// Ensures `Gemini.app` is running and has an unhidden window without stealing focus
+    /// from the frontmost application.
     public func ensureRunningInBackground() async throws -> pid_t {
+        let previousFrontmost = NSWorkspace.shared.frontmostApplication
+        defer { restoreFocusIfStolen(previousFrontmost: previousFrontmost) }
+
         if let existing = runningApp() {
-            return existing.processIdentifier
+            let pid = existing.processIdentifier
+            let appEl = appElement(for: pid)
+            let hasWindow = (copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement])?.isEmpty == false
+            if !existing.isHidden && hasWindow {
+                return pid
+            }
+            // Gemini is running but hidden or has 0 AX windows: unhide in background via `open -g`.
+            try await runOpenBackground()
+            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+            let deadline = Date().addingTimeInterval(6.0)
+            while Date() < deadline {
+                if let wins = copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty {
+                    restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+                    return pid
+                }
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+            return pid
         }
+
         guard let url = installedAppURL() else {
             throw DriverError.unavailable("Gemini.app is not installed in /Applications or ~/Applications.")
         }
@@ -80,17 +102,44 @@ public struct AXClient: Sendable {
 
         let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         let pid = launched.processIdentifier
+        restoreFocusIfStolen(previousFrontmost: previousFrontmost)
 
         // Wait up to 8 seconds for at least one window to appear without activating Gemini.app.
         let deadline = Date().addingTimeInterval(8.0)
         let appEl = appElement(for: pid)
         while Date() < deadline {
             if let wins = copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty {
+                restoreFocusIfStolen(previousFrontmost: previousFrontmost)
                 return pid
             }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
         return pid
+    }
+
+    /// Restores the prior frontmost app if macOS activated `Gemini.app` during a background launch/unhide.
+    public func restoreFocusIfStolen(previousFrontmost: NSRunningApplication?) {
+        guard let previousFrontmost,
+              !previousFrontmost.isTerminated,
+              previousFrontmost.bundleIdentifier != Self.geminiBundleIdentifier else {
+            return
+        }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.geminiBundleIdentifier {
+            previousFrontmost.activate()
+        }
+    }
+
+    private func runOpenBackground() async throws {
+        guard let url = installedAppURL() else {
+            throw DriverError.unavailable("Gemini.app is not installed in /Applications or ~/Applications.")
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", "-a", url.path]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        proc.waitUntilExit()
     }
 
     public func appElement(for pid: pid_t) -> AXUIElement {
