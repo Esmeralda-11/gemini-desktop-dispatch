@@ -224,6 +224,24 @@ struct GeminiAXTests {
         #expect(GeminiSelectors.detectMode(in: pane) == .task)
         #expect(GeminiSelectors.isTempChatActive(in: pane) == true)
         #expect(GeminiSelectors.detectAttachedFolderName(in: pane) == "my-repo")
+
+        // Ensure collapse_button with "Temporary chat" description is ignored in favor of tempChat_button.
+        let toolbar = AXNode(
+            role: "AXToolbar",
+            children: [
+                AXNode(role: "AXButton", identifier: "collapse_button", description: "Temporary chat"),
+                AXNode(role: "AXButton", identifier: "tempChat_button", description: "Temporary chat"),
+            ]
+        )
+        #expect(GeminiSelectors.findTempChatButton(in: toolbar)?.identifier == "tempChat_button")
+        let tempPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXTextArea", description: "Ask questions in a temporary chat"),
+            ]
+        )
+        #expect(GeminiSelectors.findComposerInput(in: tempPane)?.description == "Ask questions in a temporary chat")
+
         #expect(TurnObserver.backoffDuration(attempt: 0) == 0.2)
         #expect(TurnObserver.backoffDuration(attempt: 1) == 0.4)
         #expect(TurnObserver.backoffDuration(attempt: 2) == 0.8)

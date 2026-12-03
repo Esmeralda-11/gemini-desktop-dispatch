@@ -107,31 +107,37 @@ public struct GeminiDriver: GeminiDriving {
             )
         }
 
+        let previousFrontmost = NSWorkspace.shared.frontmostApplication
+        defer { ax.restoreFocusIfStolen(previousFrontmost: previousFrontmost) }
+
         let pid = try await ax.ensureRunningInBackground()
+        ax.restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+
         let appEl = ax.appElement(for: pid)
         let window = try await ax.findMainWindow(appEl: appEl)
 
+        let result: SubmitResult
         if let approvalBtnLabel = req.approvalButton {
-            return try await submitApproval(
+            result = try await submitApproval(
                 approvalBtnLabel,
                 req: req,
                 pid: pid,
                 appEl: appEl,
                 window: window
             )
-        }
-
-        if let existingConv = req.conversation {
-            return try await submitFollowUp(
+        } else if let existingConv = req.conversation {
+            result = try await submitFollowUp(
                 existingConv,
                 req: req,
                 pid: pid,
                 appEl: appEl,
                 window: window
             )
+        } else {
+            result = try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window)
         }
-
-        return try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window)
+        ax.restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+        return result
     }
 
     public func read(_ conv: ConversationRef) async throws -> TurnState {
@@ -435,20 +441,34 @@ public struct GeminiDriver: GeminiDriving {
             maxDepth: 7,
             outlineRowLimit: 1,
             skipMessageListRows: true,
+            matching: { $0.identifier == "tempChat_button" }
+        ) ?? ax.findFirstElement(
+            in: window,
+            maxDepth: 7,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
             matching: { node in
-                if node.identifier == "tempChat_button" { return true }
-                guard node.role == "AXButton" else { return false }
+                guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
                 let label = (node.primaryLabel ?? "").lowercased()
                 return label == "temporary chat" || label == "exit temporary chat"
                     || label == "开启临时对话" || label == "关闭临时对话"
             }
         ) else {
-            // If Temporary chat button is absent in current UI layout, keep going without crashing when keepHistory == true.
             if !active { return }
             return
         }
         _ = ax.press(tempBtn)
-        await settleAfterAction(pid: pid, element: rightPane, duration: 0.35)
+        // Wait for Temporary Chat UI state to settle (avoid exiting early on intermediate layout notifications).
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            let updatedPane = ax.findRightPaneElement(in: window) ?? window
+            if let snap = try? await ax.snapshotTree(updatedPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true),
+               GeminiSelectors.isTempChatActive(in: snap) == active,
+               findComposerLiveElement(in: updatedPane) != nil {
+                return
+            }
+        }
     }
 
     private func ensureTaskFolder(_ folder: String?, in window: AXUIElement, appEl: AXUIElement, pid: pid_t) async throws {
@@ -514,8 +534,18 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     private func enterPromptAndSend(_ prompt: String, in window: AXUIElement, pid: pid_t) async throws {
-        let rightPane = ax.findRightPaneElement(in: window) ?? window
-        guard let composer = findComposerLiveElement(in: rightPane) else {
+        var composer: AXUIElement? = nil
+        var activeRightPane: AXUIElement = ax.findRightPaneElement(in: window) ?? window
+        let composerDeadline = Date().addingTimeInterval(3.0)
+        while Date() < composerDeadline {
+            activeRightPane = ax.findRightPaneElement(in: window) ?? window
+            if let hit = findComposerLiveElement(in: activeRightPane) ?? findComposerLiveElement(in: window) {
+                composer = hit
+                break
+            }
+            try await Task.sleep(nanoseconds: 150_000_000)
+        }
+        guard let composer else {
             throw DriverError.unavailable("Could not find Gemini composer input ('AXTextArea').")
         }
 
@@ -526,7 +556,8 @@ public struct GeminiDriver: GeminiDriving {
             var sendReady = false
             for _ in 0..<4 {
                 try await Task.sleep(nanoseconds: 350_000_000)
-                if let sendBtn = findSendLiveButton(in: rightPane),
+                activeRightPane = ax.findRightPaneElement(in: window) ?? window
+                if let sendBtn = findSendLiveButton(in: activeRightPane),
                    ax.readShallowNode(sendBtn).enabled != false {
                     sendReady = true
                     break
@@ -541,8 +572,9 @@ public struct GeminiDriver: GeminiDriving {
 
         // Wait briefly for send_button to appear/enable after setting value
         var sendBtn: AXUIElement?
-        for _ in 0..<6 {
-            if let candidate = findSendLiveButton(in: rightPane),
+        for _ in 0..<12 {
+            activeRightPane = ax.findRightPaneElement(in: window) ?? window
+            if let candidate = findSendLiveButton(in: activeRightPane),
                ax.readShallowNode(candidate).enabled != false {
                 sendBtn = candidate
                 break
@@ -560,7 +592,8 @@ public struct GeminiDriver: GeminiDriving {
             var confirmed = false
             for _ in 0..<5 {
                 try await Task.sleep(nanoseconds: 400_000_000)
-                if findStopLiveButton(in: rightPane) != nil || findSendLiveButton(in: rightPane) == nil {
+                activeRightPane = ax.findRightPaneElement(in: window) ?? window
+                if findStopLiveButton(in: activeRightPane) != nil || findSendLiveButton(in: activeRightPane) == nil {
                     confirmed = true
                     break
                 }
@@ -569,7 +602,7 @@ public struct GeminiDriver: GeminiDriving {
                 throw DriverError.submissionFailed("Failed to click Gemini send button (AXError \(pressErr.rawValue)).")
             }
         } else {
-            _ = await TurnObserver.waitForChange(pid: pid, element: rightPane, timeout: 0.4)
+            _ = await TurnObserver.waitForChange(pid: pid, element: activeRightPane, timeout: 0.4)
         }
     }
 
@@ -677,13 +710,14 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    private func findComposerLiveElement(in rightPane: AXUIElement) -> AXUIElement? {
-        let candidates = ax.findAllElements(in: rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true) { node in
+    private func findComposerLiveElement(in root: AXUIElement) -> AXUIElement? {
+        let candidates = ax.findAllElements(in: root, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true) { node in
             node.role == "AXTextArea" || node.role == "AXTextField"
         }
         let preferred: [String] = [
-            "问问 gemini", "ask gemini", "分配任务", "assign a task",
-            "接下来做什么？", "what's next?", "向 gemini 输入提示", "为 gemini 输入提示",
+            "问问 gemini", "ask gemini", "ask questions in a temporary chat",
+            "分配任务", "assign a task", "接下来做什么？", "what's next?",
+            "向 gemini 输入提示", "为 gemini 输入提示",
         ]
         if let hit = candidates.first(where: { el in
             let n = ax.readShallowNode(el)
