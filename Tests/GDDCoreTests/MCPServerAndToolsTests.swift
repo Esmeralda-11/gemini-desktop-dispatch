@@ -1,0 +1,279 @@
+import Foundation
+import Testing
+@testable import GDDCore
+
+private actor MockDriverState {
+    var doctorReport: DoctorReport
+    var submittedRequests: [SubmitRequest] = []
+    var turnScript: [String: [TurnState]] = [:]
+    var convCounter = 0
+
+    init(doctorReport: DoctorReport) {
+        self.doctorReport = doctorReport
+    }
+
+    func setTurnScript(convId: String, states: [TurnState]) {
+        turnScript[convId] = states
+    }
+
+    func nextSubmit(_ req: SubmitRequest) -> SubmitResult {
+        submittedRequests.append(req)
+        let conv: ConversationRef
+        if let existing = req.conversation {
+            conv = existing
+        } else {
+            convCounter += 1
+            conv = ConversationRef(id: "conv-\(convCounter)", title: "Test", isTemporary: !req.keepHistory)
+        }
+        return SubmitResult(
+            conversation: conv,
+            appliedModel: req.model,
+            appliedLevel: req.level,
+            note: nil
+        )
+    }
+
+    func nextRead(_ conv: ConversationRef) -> TurnState {
+        guard var list = turnScript[conv.id], !list.isEmpty else {
+            return .done(markdown: "Mock answer for \(conv.id)", steps: [])
+        }
+        let head = list.removeFirst()
+        if list.isEmpty {
+            turnScript[conv.id] = [head]
+        } else {
+            turnScript[conv.id] = list
+        }
+        return head
+    }
+}
+
+private struct MockDriver: GeminiDriving {
+    let state: MockDriverState
+
+    init(
+        availableModels: [String] = ["auto", "hydrogen", "neon", "carbon"],
+        availableLevelsByModel: [String: [String]] = [
+            "auto": [],
+            "hydrogen": ["low", "medium", "high"],
+            "neon": ["low", "medium", "high"],
+            "carbon": ["low", "medium", "high"],
+        ]
+    ) {
+        self.state = MockDriverState(
+            doctorReport: DoctorReport(
+                ok: true,
+                appInstalled: true,
+                appRunning: true,
+                axTrusted: true,
+                availableModels: availableModels,
+                availableLevelsByModel: availableLevelsByModel,
+                notes: []
+            )
+        )
+    }
+
+    func doctor(includeModels: Bool) async -> DoctorReport {
+        await state.doctorReport
+    }
+
+    func submit(_ req: SubmitRequest) async throws -> SubmitResult {
+        await state.nextSubmit(req)
+    }
+
+    func read(_ conv: ConversationRef) async throws -> TurnState {
+        await state.nextRead(conv)
+    }
+}
+
+@Suite("MCPServer JSON-RPC and 4 Tools Validation")
+struct MCPServerAndToolsTests {
+    @Test("JSON-RPC initialize, ping, tools/list, notifications, and error codes")
+    func jsonRpcLifecycle() async throws {
+        let driver = MockDriver()
+        let executor = ToolExecutor(driver: driver, pollIntervalNanoseconds: 1_000_000)
+        let server = MCPServer(executor: executor)
+
+        // 1. initialize
+        let initRespRaw = await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#)
+        let initResp = try #require(initRespRaw)
+        let initData = try #require(initResp.data(using: .utf8))
+        let initRPC = try JSONDecoder().decode(RPCResponse.self, from: initData)
+        #expect(initRPC.id == .int(1))
+        #expect(initRPC.error == nil)
+        #expect(initRPC.result?["serverInfo"]?["name"]?.stringValue == "gemini-desktop-dispatch")
+
+        // 2. notification (no id -> nil response)
+        let notifResp = await server.handleLine(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        #expect(notifResp == nil)
+
+        // 3. ping
+        let pingRespRaw = await server.handleLine(#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)
+        let pingRPC = try JSONDecoder().decode(RPCResponse.self, from: Data(#require(pingRespRaw).utf8))
+        #expect(pingRPC.id == .string("p1"))
+        #expect(pingRPC.result == .object([:]))
+
+        // 4. tools/list exposes exactly ask, wait, reply, status
+        let listRespRaw = await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        let listRPC = try JSONDecoder().decode(RPCResponse.self, from: Data(#require(listRespRaw).utf8))
+        let tools = listRPC.result?["tools"]?.arrayValue ?? []
+        let names = tools.compactMap { $0["name"]?.stringValue }
+        #expect(names == ["ask", "wait", "reply", "status"])
+
+        // 5. unknown method -> -32601
+        let unknownRaw = await server.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/bogus"}"#)
+        let unknownRPC = try JSONDecoder().decode(RPCResponse.self, from: Data(#require(unknownRaw).utf8))
+        #expect(unknownRPC.error?.code == RPCCode.methodNotFound)
+
+        // 6. malformed JSON -> -32700
+        let parseErrRaw = await server.handleLine("{bad json")
+        let parseErrRPC = try JSONDecoder().decode(RPCResponse.self, from: Data(#require(parseErrRaw).utf8))
+        #expect(parseErrRPC.error?.code == RPCCode.parseError)
+    }
+
+    @Test("MCPServer streams newline-delimited JSON-RPC over Pipe and exits cleanly on EOF")
+    func stdioPipeRoundTripAndEOF() async throws {
+        let driver = MockDriver()
+        let server = MCPServer(executor: ToolExecutor(driver: driver, pollIntervalNanoseconds: 1_000_000))
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+
+        let serverTask = Task {
+            await server.run(input: inPipe.fileHandleForReading, output: outPipe.fileHandleForWriting)
+            try? outPipe.fileHandleForWriting.close()
+        }
+
+        let requests = [
+            #"{"jsonrpc":"2.0","id":10,"method":"ping"}"#,
+            #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"status","arguments":{"include_models":true}}}"#,
+        ].joined(separator: "\n") + "\n"
+
+        inPipe.fileHandleForWriting.write(Data(requests.utf8))
+        try inPipe.fileHandleForWriting.close()
+
+        await serverTask.value
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let outText = String(decoding: outData, as: UTF8.self)
+        let lines = outText.split(separator: "\n").map(String.init)
+        #expect(lines.count == 2)
+
+        let resp1 = try JSONDecoder().decode(RPCResponse.self, from: Data(lines[0].utf8))
+        #expect(resp1.id == .int(10))
+
+        let resp2 = try JSONDecoder().decode(RPCResponse.self, from: Data(lines[1].utf8))
+        #expect(resp2.id == .int(11))
+        #expect(resp2.result?["isError"]?.boolValue == false)
+        let text = resp2.result?["content"]?.arrayValue?.first?["text"]?.stringValue ?? ""
+        #expect(text.contains("hydrogen"))
+    }
+
+    @Test("4 tools validation: NUL rejection, strict vs degraded level, compare, wait, approval+reply, output_file")
+    func toolsExecutionAndValidation() async throws {
+        let driver = MockDriver(
+            availableModels: ["auto", "hydrogen", "neon", "carbon"],
+            availableLevelsByModel: [
+                "auto": [],
+                "hydrogen": ["low"],
+                "neon": ["low", "medium"],
+                "carbon": ["low", "medium", "high"],
+            ]
+        )
+        let jobStore = JobStore()
+        let executor = ToolExecutor(
+            driver: driver,
+            jobStore: jobStore,
+            pollIntervalNanoseconds: 1_000_000,
+            deadlineOverrideSeconds: 0.05
+        )
+
+        // 1. NUL byte rejection
+        let nulOutcome = await executor.execute(name: "ask", arguments: .object(["prompt": .string("hi\0there")]))
+        #expect(nulOutcome.isError == true)
+
+        // 2. Preset degradation when level unavailable (think requests neon + high, neon only has [low, medium])
+        let degraded = await executor.execute(name: "ask", arguments: .object(["prompt": .string("@g2 think why?")]))
+        #expect(degraded.isError == false)
+        #expect(degraded.payload["level"]?.stringValue == "medium")
+        #expect(degraded.payload["note"]?.stringValue == "high unavailable → medium")
+
+        // 3. Strict manual override fails with English error listing available options
+        let strictFail = await executor.execute(name: "ask", arguments: .object(["prompt": .string("@g2[neon high] why?")]))
+        #expect(strictFail.isError == true)
+        let errText = strictFail.payload["error"]?.stringValue ?? ""
+        #expect(errText.contains("low, medium"))
+
+        // 4. Parallel compare (>4 rejected, 2 succeeds)
+        let tooMany = await executor.execute(
+            name: "ask",
+            arguments: .object(["tasks": .array(["1", "2", "3", "4", "5"].map(JSONValue.string))])
+        )
+        #expect(tooMany.isError == true)
+
+        let compareOk = await executor.execute(
+            name: "ask",
+            arguments: .object(["prompt": .string("@g2 compare Redis vs SQLite")])
+        )
+        #expect(compareOk.isError == false)
+        #expect(compareOk.payload["parallel"]?.boolValue == true)
+        #expect(compareOk.payload["results"]?.arrayValue?.count == 2)
+
+        // 5. wait on running job + approval card + reply
+        // Pre-seed script for the next conversation (conv-4)
+        await driver.state.setTurnScript(
+            convId: "conv-4",
+            states: [
+                .running(elapsed: 0.1),
+                .running(elapsed: 0.2),
+            ]
+        )
+        let runningAsk = await executor.execute(
+            name: "ask",
+            arguments: .object(["prompt": .string("@g2 code edit config")])
+        )
+        #expect(runningAsk.payload["status"]?.stringValue == "running")
+        let jobId = try #require(runningAsk.payload["job_id"]?.stringValue)
+
+        // Now driver requests approval
+        await driver.state.setTurnScript(
+            convId: "conv-4",
+            states: [.needsApproval(prompt: "Run swift test?", buttons: ["Allow", "Deny"])]
+        )
+        let waitedApproval = await executor.execute(
+            name: "wait",
+            arguments: .object(["job_id": .string(jobId)])
+        )
+        #expect(waitedApproval.payload["status"]?.stringValue == "needs_approval")
+        #expect(waitedApproval.payload["approval_buttons"]?.arrayValue?.map(\.stringValue) == ["Allow", "Deny"])
+
+        // Reply clicking Allow -> done, plus explicit output_file write
+        await driver.state.setTurnScript(
+            convId: "conv-4",
+            states: [.done(markdown: "All checks passed.", steps: ["Ran swift test"])]
+        )
+        let outFile = "/tmp/gdd-tool-out-\(UUID().uuidString)/ans.md"
+        defer { try? FileManager.default.removeItem(atPath: (outFile as NSString).deletingLastPathComponent) }
+
+        let replied = await executor.execute(
+            name: "reply",
+            arguments: .object([
+                "job_id": .string(jobId),
+                "approve_button": .string("Allow"),
+                "output_file": .string(outFile),
+            ])
+        )
+        #expect(replied.isError == false)
+        #expect(replied.payload["status"]?.stringValue == "done")
+        #expect(replied.payload["markdown"]?.stringValue == "All checks passed.")
+        let writtenText = try String(contentsOfFile: outFile, encoding: .utf8)
+        #expect(writtenText.contains("All checks passed."))
+        #expect(writtenText.contains("— Gemini ·"))
+
+        // 6. status shows recorded turns in session metrics
+        let statusOutcome = await executor.execute(name: "status", arguments: .object(["include_models": .bool(true)]))
+        #expect(statusOutcome.isError == false)
+        let recorded = statusOutcome.payload["session_metrics"]?["recordedTurnsCount"]?.intValue ?? 0
+        #expect(recorded >= 1)
+    }
+}
