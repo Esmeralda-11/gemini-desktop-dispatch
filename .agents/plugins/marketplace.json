@@ -1,13 +1,13 @@
 {
   "name": "gemini-desktop-dispatch",
   "interface": {
-    "displayName": "桌面 Gemini 并行派单"
+    "displayName": "Gemini Desktop Dispatch"
   },
   "plugins": [
     {
       "name": "gemini-desktop-dispatch",
-      "version": "1.4.0",
-      "description": "由 Antigravity 主控后台无感并发调用本机桌面端 Gemini 与官方接口池（完整支持 macOS Gemini.app 与 Windows 11 Gemini.exe；含常驻四槽位自治编码工坊 slot-1..4、macOS 沙盒槽位技能包 assets/gemini-app-skills/、异步本地质检与自动返工调度器、离线静态实时监控看板（可选挂载本机预览服务）、官方接口池 gemini-api 双引擎分流，以及本地目录与 Git 变更自动打包直塞 repo_dir / repo_globs / git_diff）。",
+      "version": "2.0.0",
+      "description": "Mac-only Swift MCP router that dispatches Antigravity prompts to local Gemini.app via native AXUIElement with zero SSD runtime state.",
       "source": {
         "source": "local",
         "path": "./"
