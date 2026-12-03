@@ -29,13 +29,15 @@ public final class MCPServer: @unchecked Sendable {
 
         var buffer = Data()
         let chunkSize = 64 * 1024
+        let inputFD = input.fileDescriptor
+        let readQueue = DispatchQueue(label: "gdd.mcp.stdin")
 
         while true {
-            let chunk: Data
-            do {
-                chunk = try input.read(upToCount: chunkSize) ?? Data()
-            } catch {
-                StderrLog.write("stdin read error: \(error.localizedDescription)")
+            let readResult = await readAvailableChunk(fd: inputFD, maxBytes: chunkSize, queue: readQueue)
+            guard case .success(let chunk) = readResult else {
+                if case .failure(let err) = readResult {
+                    StderrLog.write("stdin read error: \(err.localizedDescription)")
+                }
                 break
             }
 
@@ -61,6 +63,35 @@ public final class MCPServer: @unchecked Sendable {
         }
 
         StderrLog.write("MCP server exiting cleanly on EOF.")
+    }
+
+    private func readAvailableChunk(
+        fd: Int32,
+        maxBytes: Int,
+        queue: DispatchQueue
+    ) async -> Result<Data, NSError> {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                var buf = [UInt8](repeating: 0, count: maxBytes)
+                while true {
+                    let n = Darwin.read(fd, &buf, maxBytes)
+                    if n > 0 {
+                        continuation.resume(returning: .success(Data(buf.prefix(n))))
+                        return
+                    }
+                    if n == 0 {
+                        continuation.resume(returning: .success(Data()))
+                        return
+                    }
+                    if errno == EINTR {
+                        continue
+                    }
+                    let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    continuation.resume(returning: .failure(err))
+                    return
+                }
+            }
+        }
     }
 
     /// Processes a single JSON-RPC 2.0 line and returns a single-line JSON response, or `nil` for notifications/blank lines.

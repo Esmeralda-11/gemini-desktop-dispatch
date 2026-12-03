@@ -169,6 +169,80 @@ struct MCPServerAndToolsTests {
         #expect(text.contains("hydrogen"))
     }
 
+    @Test("MCPServer responds immediately over open Pipe without waiting for stdin EOF")
+    func streamingPipeBeforeEOF() async throws {
+        let driver = MockDriver()
+        let server = MCPServer(executor: ToolExecutor(driver: driver, pollIntervalNanoseconds: 1_000_000))
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+
+        let serverTask = Task {
+            await server.run(input: inPipe.fileHandleForReading, output: outPipe.fileHandleForWriting)
+            try? outPipe.fileHandleForWriting.close()
+        }
+
+        // Send initialize WITHOUT closing stdin
+        let initReq = #"{"jsonrpc":"2.0","id":101,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"# + "\n"
+        inPipe.fileHandleForWriting.write(Data(initReq.utf8))
+
+        let line1 = try await readSingleLineWithTimeout(from: outPipe.fileHandleForReading, timeoutSeconds: 2.0)
+        let rpc1 = try JSONDecoder().decode(RPCResponse.self, from: Data(line1.utf8))
+        #expect(rpc1.id == .int(101))
+        #expect(rpc1.result?["serverInfo"]?["name"]?.stringValue == "gemini-desktop-dispatch")
+
+        // Send second request while stdin is STILL open
+        let pingReq = #"{"jsonrpc":"2.0","id":102,"method":"ping"}"# + "\n"
+        inPipe.fileHandleForWriting.write(Data(pingReq.utf8))
+
+        let line2 = try await readSingleLineWithTimeout(from: outPipe.fileHandleForReading, timeoutSeconds: 2.0)
+        let rpc2 = try JSONDecoder().decode(RPCResponse.self, from: Data(line2.utf8))
+        #expect(rpc2.id == .int(102))
+        #expect(rpc2.result == .object([:]))
+
+        // Now close stdin -> server exits cleanly
+        try inPipe.fileHandleForWriting.close()
+        await serverTask.value
+    }
+
+    private func readSingleLineWithTimeout(from handle: FileHandle, timeoutSeconds: TimeInterval) async throws -> String {
+        let fd = handle.fileDescriptor
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = Date().addingTimeInterval(timeoutSeconds)
+                var lineBytes: [UInt8] = []
+                var byte: UInt8 = 0
+                while Date() < deadline {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000))
+                    let pollRes = Darwin.poll(&pfd, 1, remainingMs)
+                    if pollRes > 0 {
+                        let n = Darwin.read(fd, &byte, 1)
+                        if n == 1 {
+                            if byte == 0x0A {
+                                continuation.resume(returning: String(decoding: lineBytes, as: UTF8.self))
+                                return
+                            }
+                            lineBytes.append(byte)
+                        } else if n == 0 {
+                            continuation.resume(returning: String(decoding: lineBytes, as: UTF8.self))
+                            return
+                        } else if errno != EINTR {
+                            continuation.resume(throwing: NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+                            return
+                        }
+                    } else if pollRes == 0 {
+                        break
+                    } else if errno != EINTR {
+                        continuation.resume(throwing: NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+                        return
+                    }
+                }
+                continuation.resume(throwing: NSError(domain: "TestTimeout", code: 1))
+            }
+        }
+    }
+
     @Test("4 tools validation: NUL rejection, strict vs degraded level, compare, wait, approval+reply, output_file")
     func toolsExecutionAndValidation() async throws {
         let driver = MockDriver(
