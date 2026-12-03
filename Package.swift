@@ -21,13 +21,22 @@ let package = Package(
         .target(
             name: "GDDCore"
         ),
+        .target(
+            name: "GeminiAX",
+            dependencies: ["GDDCore"]
+        ),
         .executableTarget(
             name: "gdd",
-            dependencies: ["GDDCore"]
+            dependencies: ["GDDCore", "GeminiAX"]
         ),
         .testTarget(
             name: "GDDCoreTests",
             dependencies: ["GDDCore"]
+        ),
+        .testTarget(
+            name: "GeminiAXTests",
+            dependencies: ["GeminiAX", "GDDCore"],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )
