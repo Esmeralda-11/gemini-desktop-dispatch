@@ -38,26 +38,26 @@ agy plugin install .
 
 ---
 
-## `@g` Command Quickstart
+## `@g2` Command Quickstart
 
-Only the **first word** after `@g` is interpreted as an intent keyword; everything else stays part of your prompt.
+Only the **first word** after `@g2` is interpreted as an intent keyword; everything else stays part of your prompt. (`@g2` keeps v2.0 distinct from legacy v1.4.0 `@g`.)
 
 | Command | Route | Model / Thinking Level |
 |---|---|---|
-| `@g <question>` | `ask` (default) | `Hydrogen` / `low` |
-| `@g think <question>` | `ask` (`preset: "think"`) | `Neon` / `high` |
-| `@g code <task>` | `ask` (`preset: "code"`) | `Carbon` / `medium` |
-| `@g review [staged\|HEAD~1..HEAD]` | `ask` (`preset: "review"`, packs repo diff) | `Carbon` / `high` |
-| `@g compare A vs B` | `ask` (`preset: "compare"`, 2–4 parallel tasks) | `Neon` / `medium` |
-| `@g status` | `status` | — |
-| `@g[model level] <prompt>` | `ask` (strict manual override) | Explicit `model` & `level` |
+| `@g2 <question>` | `ask` (default) | `Hydrogen` / `low` |
+| `@g2 think <question>` | `ask` (`preset: "think"`) | `Neon` / `high` |
+| `@g2 code <task>` | `ask` (`preset: "code"`) | `Carbon` / `medium` |
+| `@g2 review [staged\|HEAD~1..HEAD]` | `ask` (`preset: "review"`, packs repo diff) | `Carbon` / `high` |
+| `@g2 compare A vs B` | `ask` (`preset: "compare"`, 2–4 parallel tasks) | `Neon` / `medium` |
+| `@g2 status` | `status` | — |
+| `@g2[model level] <prompt>` | `ask` (strict manual override) | Explicit `model` & `level` |
 
 Examples:
-- `@g what is a mutex?`
-- `@g think why does my cache hit rate drop at night?`
-- `@g review staged`
-- `@g compare Redis vs SQLite for a local cache`
-- `@g[carbon high] find concurrency bugs in this actor`
+- `@g2 what is a mutex?`
+- `@g2 think why does my cache hit rate drop at night?`
+- `@g2 review staged`
+- `@g2 compare Redis vs SQLite for a local cache`
+- `@g2[carbon high] find concurrency bugs in this actor`
 
 Single `ask` calls default to **Temporary Chat** so your sidebar stays clean. Every response ends with a status footer:
 

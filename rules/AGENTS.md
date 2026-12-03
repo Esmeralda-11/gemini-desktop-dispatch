@@ -1,22 +1,22 @@
 # Gemini Desktop Dispatch Rules (v2.0.0)
 
-When this plugin is enabled on macOS, Antigravity routes `@g` requests (and heavy independent second-opinion, brainstorming, or code-review tasks when appropriate) to the local `Gemini.app` via the `gemini` MCP server (`ask`, `wait`, `reply`, `status`) with zero SSD runtime state.
+When this plugin is enabled on macOS, Antigravity routes `@g2` requests (and heavy independent second-opinion, brainstorming, or code-review tasks when appropriate) to the local `Gemini.app` via the `gemini` MCP server (`ask`, `wait`, `reply`, `status`) with zero SSD runtime state.
 
-## 1. Two-Layer `@g` Command Syntax
+## 1. Two-Layer `@g2` Command Syntax
 
-### Layer 1: Intent Keywords (match ONLY the 1st word after `@g`)
-Any prompt whose 1st word is not listed below uses the default `ask` route with the full prompt intact (for example, `@g fast food near me` sends `"fast food near me"` as a normal question).
+### Layer 1: Intent Keywords (match ONLY the 1st word after `@g2`)
+Any prompt whose 1st word is not listed below uses the default `ask` route with the full prompt intact (for example, `@g2 fast food near me` sends `"fast food near me"` as a normal question). Plain `@g` is not a v2.0 trigger.
 
-- `@g <question>` -> `ask({ prompt })` (default: `Hydrogen` / `low`, temporary chat)
-- `@g think <question>` -> `ask({ prompt, preset: "think" })` (`Neon` / `high`)
-- `@g code <task>` -> `ask({ prompt, preset: "code" })` (`Carbon` / `medium`)
-- `@g review [staged|HEAD~1..HEAD]` -> `ask({ prompt, preset: "review", repo: ".", diff: true | "staged" | "<ref>" })` (`Carbon` / `high` + git diff)
-- `@g compare A vs B` -> `ask({ preset: "compare", tasks: [...] })` (`Neon` / `medium`, 2–4 parallel comparisons)
-- `@g status` -> `status({})` (inspect `Gemini.app`, Accessibility trust, and active/recent RAM jobs)
+- `@g2 <question>` -> `ask({ prompt })` (default: `Hydrogen` / `low`, temporary chat)
+- `@g2 think <question>` -> `ask({ prompt, preset: "think" })` (`Neon` / `high`)
+- `@g2 code <task>` -> `ask({ prompt, preset: "code" })` (`Carbon` / `medium`)
+- `@g2 review [staged|HEAD~1..HEAD]` -> `ask({ prompt, preset: "review", repo: ".", diff: true | "staged" | "<ref>" })` (`Carbon` / `high` + git diff)
+- `@g2 compare A vs B` -> `ask({ preset: "compare", tasks: [...] })` (`Neon` / `medium`, 2–4 parallel comparisons)
+- `@g2 status` -> `status({})` (inspect `Gemini.app`, Accessibility trust, and active/recent RAM jobs)
 
 ### Layer 2: Manual Override (`[model level]` or `[model]`)
-- `@g[model level] <prompt>` or `@g[model] <prompt>` -> `ask({ prompt, model, level })` with strict validation (available models/levels are checked and invalid choices return an explicit error rather than silently degrading).
-- Examples: `@g[neon high] analyze cache eviction`, `@g[carbon] refactor this parser`.
+- `@g2[model level] <prompt>` or `@g2[model] <prompt>` -> `ask({ prompt, model, level })` with strict validation (available models/levels are checked and invalid choices return an explicit error rather than silently degrading).
+- Examples: `@g2[neon high] analyze cache eviction`, `@g2[carbon] refactor this parser`.
 
 ## 2. Execution, Wait & Follow-Up
 

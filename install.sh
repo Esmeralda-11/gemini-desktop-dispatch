@@ -94,7 +94,7 @@ echo ""
 echo "Running gdd doctor..."
 if "${TARGET_DIR}/bin/gdd" doctor; then
   echo ""
-  echo "Install and doctor check passed. Restart or open a new Antigravity chat to use @g."
+  echo "Install and doctor check passed. Restart or open a new Antigravity chat to use @g2."
 else
   echo ""
   echo "Plugin installed, but gdd doctor reported an issue."

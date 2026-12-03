@@ -14,10 +14,10 @@
     "url": "https://github.com/Esmeralda-11/gemini-desktop-dispatch.git"
   },
   "suggestedPrompts": [
-    "@g what is a mutex?",
-    "@g think why does my cache hit rate drop at night?",
-    "@g review",
-    "@g compare Redis vs SQLite for a local cache",
-    "@g status"
+    "@g2 what is a mutex?",
+    "@g2 think why does my cache hit rate drop at night?",
+    "@g2 review",
+    "@g2 compare Redis vs SQLite for a local cache",
+    "@g2 status"
   ]
 }
