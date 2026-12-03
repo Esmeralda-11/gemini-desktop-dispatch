@@ -1,0 +1,165 @@
+{
+  "children" : [
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "children" : [
+                {
+                  "description" : "[REDACTED_USER_PROMPT]",
+                  "enabled" : true,
+                  "role" : "AXHeading"
+                }
+              ],
+              "role" : "AXGroup",
+              "subrole" : "AXHostingView"
+            }
+          ],
+          "enabled" : true,
+          "role" : "AXCell",
+          "selected" : false
+        }
+      ],
+      "role" : "AXRow",
+      "selected" : false,
+      "subrole" : "AXTableRow"
+    },
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "children" : [
+                {
+                  "children" : [
+                    {
+                      "children" : [
+                        {
+                          "enabled" : true,
+                          "role" : "AXUnknown",
+                          "subrole" : "AXTextAttachment"
+                        }
+                      ],
+                      "role" : "AXTextArea",
+                      "value" : "[REDACTED_TEXT]"
+                    },
+                    {
+                      "enabled" : true,
+                      "role" : "AXStaticText",
+                      "value" : "[REDACTED_TEXT]"
+                    },
+                    {
+                      "description" : "[REDACTED_SUGGESTION_OR_ITEM]",
+                      "enabled" : true,
+                      "role" : "AXButton"
+                    },
+                    {
+                      "description" : "[REDACTED_SUGGESTION_OR_ITEM]",
+                      "enabled" : true,
+                      "role" : "AXButton"
+                    }
+                  ],
+                  "description" : "[REDACTED]",
+                  "enabled" : true,
+                  "role" : "AXGroup"
+                },
+                {
+                  "children" : [
+                    {
+                      "description" : "Good response",
+                      "enabled" : true,
+                      "help" : "Good response",
+                      "identifier" : "thumb-up-unselected",
+                      "role" : "AXButton"
+                    },
+                    {
+                      "description" : "Bad response",
+                      "enabled" : true,
+                      "help" : "Bad response",
+                      "identifier" : "thumb-down-unselected",
+                      "role" : "AXButton"
+                    },
+                    {
+                      "description" : "Regenerate",
+                      "enabled" : true,
+                      "help" : "Regenerate",
+                      "role" : "AXButton"
+                    },
+                    {
+                      "description" : "Copy response",
+                      "enabled" : true,
+                      "help" : "Copy response",
+                      "identifier" : "copy-button",
+                      "role" : "AXButton"
+                    },
+                    {
+                      "description" : "More actions",
+                      "enabled" : true,
+                      "help" : "More actions",
+                      "role" : "AXButton"
+                    }
+                  ],
+                  "enabled" : true,
+                  "role" : "AXGroup"
+                }
+              ],
+              "role" : "AXGroup",
+              "subrole" : "AXHostingView"
+            }
+          ],
+          "enabled" : true,
+          "role" : "AXCell",
+          "selected" : false
+        }
+      ],
+      "role" : "AXRow",
+      "selected" : false,
+      "subrole" : "AXTableRow"
+    },
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "children" : [
+                {
+                  "description" : "Gemini is AI and can make mistakes.",
+                  "role" : "AXGroup",
+                  "value" : "Gemini is AI and can make mistakes."
+                }
+              ],
+              "role" : "AXGroup",
+              "subrole" : "AXHostingView"
+            }
+          ],
+          "enabled" : true,
+          "role" : "AXCell",
+          "selected" : false
+        }
+      ],
+      "role" : "AXRow",
+      "selected" : false,
+      "subrole" : "AXTableRow"
+    },
+    {
+      "children" : [
+        {
+          "enabled" : true,
+          "role" : "AXCell",
+          "selected" : false
+        }
+      ],
+      "role" : "AXRow",
+      "selected" : false,
+      "subrole" : "AXTableRow"
+    },
+    {
+      "identifier" : "content",
+      "role" : "AXColumn",
+      "selected" : false
+    }
+  ],
+  "enabled" : true,
+  "role" : "AXGroup"
+}
