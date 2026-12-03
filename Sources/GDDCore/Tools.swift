@@ -301,6 +301,7 @@ public struct ToolExecutor: Sendable {
             }
 
             let keepHistory = args["keep_history"]?.boolValue ?? false
+            let effectiveKeepHistory = keepHistory || taskPrompts.count > 1 || mode == .task
             let waitSeconds = JobStore.clampWaitSeconds(args["wait_seconds"]?.intValue)
 
             let outputFileRaw = args["output_file"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -373,7 +374,7 @@ public struct ToolExecutor: Sendable {
                     mode: mode,
                     model: resolvedModel,
                     level: resolvedLevel,
-                    keepHistory: keepHistory,
+                    keepHistory: effectiveKeepHistory,
                     folder: validatedFolder
                 )
                 let submitRes = try await uiLock.withLock {
@@ -388,7 +389,7 @@ public struct ToolExecutor: Sendable {
                     model: submitRes.appliedModel,
                     level: submitRes.appliedLevel,
                     mode: mode,
-                    keepHistory: keepHistory,
+                    keepHistory: effectiveKeepHistory,
                     note: combinedNote.isEmpty ? nil : combinedNote
                 )
                 submittedJobs.append(job)
