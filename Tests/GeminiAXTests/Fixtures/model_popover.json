@@ -1,0 +1,38 @@
+{
+  "children" : [
+    {
+      "children" : [
+        {
+          "description" : "Auto, Adapts to your needs",
+          "enabled" : true,
+          "role" : "AXButton"
+        },
+        {
+          "description" : "Everyday help, 4 Hydrogen",
+          "enabled" : true,
+          "role" : "AXButton",
+          "selected" : true
+        },
+        {
+          "description" : "Deeper analysis, 4 Neon",
+          "enabled" : true,
+          "role" : "AXButton"
+        },
+        {
+          "description" : "Code & complex work, 4 Carbon",
+          "enabled" : true,
+          "role" : "AXButton"
+        },
+        {
+          "description" : "Thinking level",
+          "enabled" : true,
+          "role" : "AXButton",
+          "value" : "High"
+        }
+      ],
+      "role" : "AXGroup",
+      "subrole" : "AXHostingView"
+    }
+  ],
+  "role" : "AXPopover"
+}
