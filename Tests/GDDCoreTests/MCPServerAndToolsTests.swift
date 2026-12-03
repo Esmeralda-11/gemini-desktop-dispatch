@@ -197,6 +197,7 @@ struct MCPServerAndToolsTests {
         #expect(degraded.isError == false)
         #expect(degraded.payload["level"]?.stringValue == "medium")
         #expect(degraded.payload["note"]?.stringValue == "high unavailable → medium")
+        #expect(degraded.payload["temporary_chat"]?.boolValue == true)
 
         // 3. Strict manual override fails with English error listing available options
         let strictFail = await executor.execute(name: "ask", arguments: .object(["prompt": .string("@g2[neon high] why?")]))
@@ -204,7 +205,7 @@ struct MCPServerAndToolsTests {
         let errText = strictFail.payload["error"]?.stringValue ?? ""
         #expect(errText.contains("low, medium"))
 
-        // 4. Parallel compare (>4 rejected, 2 succeeds)
+        // 4. Parallel compare (>4 rejected, 2 succeeds and forces keepHistory == true)
         let tooMany = await executor.execute(
             name: "ask",
             arguments: .object(["tasks": .array(["1", "2", "3", "4", "5"].map(JSONValue.string))])
@@ -217,12 +218,32 @@ struct MCPServerAndToolsTests {
         )
         #expect(compareOk.isError == false)
         #expect(compareOk.payload["parallel"]?.boolValue == true)
-        #expect(compareOk.payload["results"]?.arrayValue?.count == 2)
+        let compareResults = compareOk.payload["results"]?.arrayValue ?? []
+        #expect(compareResults.count == 2)
+        for item in compareResults {
+            #expect(item["temporary_chat"]?.boolValue == false)
+            if let jid = item["job_id"]?.stringValue {
+                let job = await jobStore.getJob(jid)
+                #expect(job?.keepHistory == true)
+            }
+        }
+        let submittedReqs = await driver.state.submittedRequests
+        #expect(submittedReqs.suffix(2).allSatisfy { $0.keepHistory == true })
+
+        // Task mode also forces keepHistory == true
+        let taskModeAsk = await executor.execute(
+            name: "ask",
+            arguments: .object(["prompt": .string("inspect files"), "mode": .string("task")])
+        )
+        #expect(taskModeAsk.isError == false)
+        #expect(taskModeAsk.payload["temporary_chat"]?.boolValue == false)
+        let taskReqs = await driver.state.submittedRequests
+        #expect(taskReqs.last?.keepHistory == true)
 
         // 5. wait on running job + approval card + reply
-        // Pre-seed script for the next conversation (conv-4)
+        // Pre-seed script for the next conversation (conv-5)
         await driver.state.setTurnScript(
-            convId: "conv-4",
+            convId: "conv-5",
             states: [
                 .running(elapsed: 0.1),
                 .running(elapsed: 0.2),
@@ -237,7 +258,7 @@ struct MCPServerAndToolsTests {
 
         // Now driver requests approval
         await driver.state.setTurnScript(
-            convId: "conv-4",
+            convId: "conv-5",
             states: [.needsApproval(prompt: "Run swift test?", buttons: ["Allow", "Deny"])]
         )
         let waitedApproval = await executor.execute(
@@ -249,7 +270,7 @@ struct MCPServerAndToolsTests {
 
         // Reply clicking Allow -> done, plus explicit output_file write
         await driver.state.setTurnScript(
-            convId: "conv-4",
+            convId: "conv-5",
             states: [.done(markdown: "All checks passed.", steps: ["Ran swift test"])]
         )
         let outFile = "/tmp/gdd-tool-out-\(UUID().uuidString)/ans.md"
