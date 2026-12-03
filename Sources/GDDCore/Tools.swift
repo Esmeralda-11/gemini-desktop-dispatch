@@ -37,7 +37,7 @@ public enum Tools {
     public static let definitions: [MCPToolDefinition] = [
         MCPToolDefinition(
             name: "ask",
-            description: "Send a prompt or compare tasks (1-4) to Gemini.app with optional files, repo, globs, and git diff context.",
+            description: "Dispatch a prompt or compare tasks (1-4) to Gemini.app Task mode with optional files, repo, globs, and git diff context.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -65,7 +65,7 @@ public enum Tools {
                     "mode": .object([
                         "type": .string("string"),
                         "enum": .array([.string("ask"), .string("task")]),
-                        "description": .string("Gemini.app mode: ask (default) or task."),
+                        "description": .string("Gemini.app mode: task (default) or ask (only when user explicitly requests ask mode)."),
                     ]),
                     "files": .object([
                         "type": .string("array"),
@@ -89,7 +89,7 @@ public enum Tools {
                     ]),
                     "keep_history": .object([
                         "type": .string("boolean"),
-                        "description": .string("Keep chat in Gemini history instead of using temporary chat (default false)."),
+                        "description": .string("Keep chat in Gemini history instead of temporary chat (always true in task mode; default false in ask mode)."),
                     ]),
                     "output_file": .object([
                         "type": .string("string"),
@@ -424,7 +424,8 @@ public struct ToolExecutor: Sendable {
                         model: job.model,
                         level: job.level,
                         elapsedSeconds: job.elapsedSeconds,
-                        isTemporary: job.conversation.isTemporary
+                        isTemporary: job.conversation.isTemporary,
+                        mode: job.mode
                     )
                     writtenOutputPath = try Security.writeExplicitOutput(to: outputFileRaw, content: "\(md)\n\n\(footer)\n")
                 }
@@ -437,7 +438,8 @@ public struct ToolExecutor: Sendable {
                             model: job.model,
                             level: job.level,
                             elapsedSeconds: job.elapsedSeconds,
-                            isTemporary: job.conversation.isTemporary
+                            isTemporary: job.conversation.isTemporary,
+                            mode: job.mode
                         )
                         return "## Task \(idx + 1)\n\n\(job.markdown ?? "")\n\n\(footer)"
                     }
@@ -570,9 +572,10 @@ public struct ToolExecutor: Sendable {
                 finalPrompt = ""
             }
 
+            let replyMode = existingJob?.mode ?? IntentPreset.default.mode
             let req = SubmitRequest(
                 prompt: finalPrompt,
-                mode: existingJob?.mode ?? .ask,
+                mode: replyMode,
                 model: model,
                 level: level,
                 keepHistory: existingJob?.keepHistory ?? !convRef.isTemporary,
@@ -597,7 +600,7 @@ public struct ToolExecutor: Sendable {
                     conversation: submitRes.conversation,
                     model: submitRes.appliedModel,
                     level: submitRes.appliedLevel,
-                    mode: .ask,
+                    mode: replyMode,
                     keepHistory: !submitRes.conversation.isTemporary,
                     note: submitRes.note
                 )
@@ -620,7 +623,8 @@ public struct ToolExecutor: Sendable {
                     model: updated.model,
                     level: updated.level,
                     elapsedSeconds: updated.elapsedSeconds,
-                    isTemporary: updated.conversation.isTemporary
+                    isTemporary: updated.conversation.isTemporary,
+                    mode: updated.mode
                 )
                 writtenOutputPath = try Security.writeExplicitOutput(to: outputFileRaw, content: "\(md)\n\n\(footer)\n")
             }
@@ -747,13 +751,15 @@ public struct ToolExecutor: Sendable {
             model: job.model,
             level: job.level,
             elapsedSeconds: job.elapsedSeconds,
-            isTemporary: job.conversation.isTemporary
+            isTemporary: job.conversation.isTemporary,
+            mode: job.mode
         )
         var obj: [String: JSONValue] = [
             "ok": .bool(job.status != .failed),
             "job_id": .string(job.jobId),
             "conversation_id": .string(job.conversation.id),
             "status": .string(job.status.rawValue),
+            "mode": .string(job.mode.rawValue),
             "model": .string(job.model),
             "level": job.level.map(JSONValue.string) ?? .null,
             "elapsed_seconds": .double((job.elapsedSeconds * 10).rounded() / 10),

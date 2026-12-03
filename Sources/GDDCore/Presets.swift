@@ -29,7 +29,7 @@ public enum IntentPreset: String, Codable, Sendable, CaseIterable, Equatable {
     }
 
     public var mode: GeminiMode {
-        .ask
+        .task
     }
 
     public var attachDiff: Bool {
