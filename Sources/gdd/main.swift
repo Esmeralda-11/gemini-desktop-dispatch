@@ -1,9 +1,9 @@
 import Foundation
 import GDDCore
+import GeminiAX
 
-// WAVE 2 (ax-author): Import `GeminiAX` and replace `PlaceholderDriver()` below with `GeminiDriver()`.
 func makeActiveDriver() -> any GeminiDriving {
-    PlaceholderDriver()
+    GeminiDriver()
 }
 
 func printUsage() {
