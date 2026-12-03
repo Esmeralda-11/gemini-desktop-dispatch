@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Input specification for an explicit reference file attached to a prompt.
@@ -750,10 +751,22 @@ public enum ContextPacker {
         var stdoutData: Data
     }
 
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
     private static func findGitBinary() -> String? {
         let candidates = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]
         for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
             return c
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = (String(dir) as NSString).appendingPathComponent("git")
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
         }
         return nil
     }
@@ -795,7 +808,7 @@ public enum ContextPacker {
             return GitResult(exitCode: -1, stdoutData: Data())
         }
 
-        // Read stdout before waitUntilExit to avoid pipe buffer deadlock, with simple timeout timer.
+        // Drain stdout AND stderr concurrently to avoid 64KB pipe buffer deadlock, with bounded timeout.
         let deadline = DispatchTime.now() + timeoutSeconds
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: deadline)
@@ -807,9 +820,36 @@ public enum ContextPacker {
         timer.resume()
         defer { timer.cancel() }
 
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let outBox = DataBox()
+        let group = DispatchGroup()
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outHandle.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            withExtendedLifetime(errHandle) {
+                let errFD = errHandle.fileDescriptor
+                var buf = [UInt8](repeating: 0, count: 16_384)
+                while true {
+                    let n = Darwin.read(errFD, &buf, buf.count)
+                    if n > 0 { continue }
+                    if n == 0 { break }
+                    if errno == EINTR { continue }
+                    break
+                }
+            }
+            group.leave()
+        }
+
+        group.wait()
         proc.waitUntilExit()
-        return GitResult(exitCode: proc.terminationStatus, stdoutData: data)
+        return GitResult(exitCode: proc.terminationStatus, stdoutData: outBox.data)
     }
 
     private static func collectGitContext(
@@ -995,6 +1035,11 @@ public enum ContextPacker {
                     if isIgnoredRepoFile(newNorm) { continue }
                     if !globs.isEmpty && !GlobMatcher.matches(path: newNorm, globs: globs) { continue }
 
+                    if let oldNorm, (globs.isEmpty || GlobMatcher.matches(path: oldNorm, globs: globs)) {
+                        if passSeen.insert(oldNorm).inserted {
+                            safePaths.append(oldNorm)
+                        }
+                    }
                     if passSeen.insert(newNorm).inserted {
                         safePaths.append(newNorm)
                     }

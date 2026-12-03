@@ -47,8 +47,8 @@ struct ContextPackerTests {
         #expect(ContextPacker.makeSafeFence(for: "````nested````") == "`````")
     }
 
-    @Test("Git diff, staged, range, rename sensitive filtering, and secret scrubbing")
-    func gitDiffAndRenameFiltering() throws {
+    @Test("Git diff includes deleted and safely renamed files while blocking sensitive renames and scrubbing secrets")
+    func gitDiffDeletedAndRenamedFiles() throws {
         let repo = "/tmp/gdd-packer-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: repo) }
@@ -57,8 +57,14 @@ struct ContextPackerTests {
         try runGit(repo, ["config", "user.email", "test@example.com"])
         try runGit(repo, ["config", "user.name", "Tester"])
 
-        try "let x = 1\n".write(toFile: "\(repo)/app.swift", atomically: true, encoding: .utf8)
+        try "let x = 1\nlet worker = \"task-scheduler-1234567890abcdef\"\n".write(
+            toFile: "\(repo)/app.swift",
+            atomically: true,
+            encoding: .utf8
+        )
         try "old_secret_value\n".write(toFile: "\(repo)/plain.txt", atomically: true, encoding: .utf8)
+        try "func obsoleteHelper() -> Int { 42 }\n".write(toFile: "\(repo)/obsolete.swift", atomically: true, encoding: .utf8)
+        try "func originalNamedFunc() -> String { \"moved\" }\n".write(toFile: "\(repo)/old_name.swift", atomically: true, encoding: .utf8)
         try "````\nbackticks inside file\n````\n".write(toFile: "\(repo)/fenced.md", atomically: true, encoding: .utf8)
         try "initial docs\n".write(toFile: "\(repo)/docs.md", atomically: true, encoding: .utf8)
         try "EXAMPLE=1\n".write(toFile: "\(repo)/.env.example", atomically: true, encoding: .utf8)
@@ -66,7 +72,7 @@ struct ContextPackerTests {
         try runGit(repo, ["commit", "-q", "-m", "initial"])
 
         // Commit 2: update app.swift and introduce a token that must be scrubbed on egress
-        try "let x = 2\nlet token = \"AIzaSySecretKey1234567890abcdef\"\n".write(
+        try "let x = 2\nlet worker = \"task-scheduler-1234567890abcdef\"\nlet token = \"AIzaSySecretKey1234567890abcdef\"\n".write(
             toFile: "\(repo)/app.swift",
             atomically: true,
             encoding: .utf8
@@ -74,9 +80,14 @@ struct ContextPackerTests {
         try runGit(repo, ["add", "app.swift"])
         try runGit(repo, ["commit", "-q", "-m", "update app"])
 
-        // Staged rename from plain.txt -> .env (sensitive on new side, must be filtered out of diff!)
+        // Stage:
+        // 1) Sensitive rename plain.txt -> .env (MUST be blocked!)
         try runGit(repo, ["mv", "plain.txt", ".env"])
-        // Also stage a safe file edit
+        // 2) Safe deletion obsolete.swift (MUST be included in diff!)
+        try runGit(repo, ["rm", "-q", "obsolete.swift"])
+        // 3) Safe rename old_name.swift -> new_name.swift (MUST be included in diff!)
+        try runGit(repo, ["mv", "old_name.swift", "new_name.swift"])
+        // 4) Safe edit with secret token
         try "staged change ghp_1234567890abcdef12345678\n".write(
             toFile: "\(repo)/docs.md",
             atomically: true,
@@ -93,10 +104,19 @@ struct ContextPackerTests {
         #expect(stagedRes.repoSummary?.isGitRepo == true)
         #expect(stagedRes.repoSummary?.gitDiffIncluded == true)
         #expect(stagedRes.repoSummary?.skippedSensitiveDiffCount == 1)
+        // Sensitive rename excluded
         #expect(!stagedRes.prompt.contains("old_secret_value"))
+        // Deleted file IS included in git diff
+        #expect(stagedRes.prompt.contains("obsolete.swift"))
+        #expect(stagedRes.prompt.contains("obsoleteHelper"))
+        // Renamed file IS included in git diff
+        #expect(stagedRes.prompt.contains("new_name.swift"))
+        #expect(stagedRes.prompt.contains("originalNamedFunc"))
+        // Secret scrubbed, benign sk- identifier preserved
         #expect(!stagedRes.prompt.contains("ghp_1234567890abcdef12345678"))
+        #expect(stagedRes.prompt.contains("task-scheduler-1234567890abcdef"))
         #expect(stagedRes.prompt.contains("[REDACTED]"))
-        #expect(stagedRes.prompt.contains("`````text")) // fenced.md has ```` so fence must be 5 backticks
+        #expect(stagedRes.prompt.contains("`````text"))
 
         // Test commit range diff HEAD~1..HEAD
         let rangeRes = try ContextPacker.pack(
@@ -106,6 +126,7 @@ struct ContextPackerTests {
         )
         #expect(rangeRes.repoSummary?.gitDiffIncluded == true)
         #expect(rangeRes.prompt.contains("let x = 2"))
+        #expect(rangeRes.prompt.contains("task-scheduler-1234567890abcdef"))
         #expect(!rangeRes.prompt.contains("AIzaSySecretKey"))
         #expect(rangeRes.prompt.contains("[REDACTED]"))
         #expect(rangeRes.prompt.contains(".env.example"))

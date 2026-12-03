@@ -3,4 +3,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bash ./install.sh
 echo ""
-read -r -p "Press Enter to close this window..." _
+read -r -p "安装流程已结束，按回车键关闭此窗口..." _

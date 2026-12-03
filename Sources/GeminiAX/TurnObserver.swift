@@ -10,30 +10,46 @@ public enum TurnObserver {
         let loop: CFRunLoop
     }
 
-    private actor WaitGate {
-        private var continuation: CheckedContinuation<Bool, Never>?
-        private var resolved = false
+    /// Thread-safe one-shot continuation gate that preserves the real resolution value across all
+    /// `install`/`finish` race orderings and never resumes a continuation under a lock.
+    internal final class WaitGate: Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<Bool, Never>?
+            var resolved: Bool = false
+            var result: Bool = false
+        }
+
+        private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
         func install(_ cont: CheckedContinuation<Bool, Never>) {
-            if resolved {
-                cont.resume(returning: true)
-            } else {
-                continuation = cont
+            let immediateResult: Bool? = lock.withLock { state in
+                if state.resolved {
+                    return state.result
+                }
+                state.continuation = cont
+                return nil
+            }
+            if let immediateResult {
+                cont.resume(returning: immediateResult)
             }
         }
 
         func finish(changed: Bool) {
-            guard !resolved else { return }
-            resolved = true
-            let cont = continuation
-            continuation = nil
+            let cont: CheckedContinuation<Bool, Never>? = lock.withLock { state in
+                guard !state.resolved else { return nil }
+                state.resolved = true
+                state.result = changed
+                let existing = state.continuation
+                state.continuation = nil
+                return existing
+            }
             cont?.resume(returning: changed)
         }
     }
 
     private final class ObserverContext: Sendable {
         let gate: WaitGate
-        private let stateLock = OSAllocatedUnfairLock<(runLoop: RunLoopBox?, cancelled: Bool)>(
+        private let stateLock = OSAllocatedUnfairLock<(runLoop: RunLoopBox?, stopped: Bool)>(
             initialState: (nil, false)
         )
 
@@ -41,110 +57,194 @@ public enum TurnObserver {
             self.gate = gate
         }
 
-        /// Registers the worker thread's `CFRunLoop`; returns `false` if already cancelled.
+        var isStopped: Bool {
+            stateLock.withLock { $0.stopped }
+        }
+
+        /// Publishes the worker thread's `CFRunLoop`; returns `false` if already cancelled or signalled.
         func registerRunLoop(_ loop: CFRunLoop) -> Bool {
             stateLock.withLock { state in
-                if state.cancelled { return false }
+                if state.stopped { return false }
                 state.runLoop = RunLoopBox(loop: loop)
                 return true
             }
         }
 
-        func signalChanged() {
-            let box = stateLock.withLock { $0.runLoop }
-            Task {
-                await gate.finish(changed: true)
+        /// Clears the stored `CFRunLoop` reference before the worker thread tears down its run loop.
+        func clearRunLoop() {
+            stateLock.withLock { state in
+                state.runLoop = nil
             }
-            if let box {
-                CFRunLoopStop(box.loop)
+        }
+
+        func signalChanged() {
+            let loopBox = stateLock.withLock { state -> RunLoopBox? in
+                state.stopped = true
+                return state.runLoop
+            }
+            gate.finish(changed: true)
+            if let loopBox {
+                CFRunLoopStop(loopBox.loop)
+                CFRunLoopWakeUp(loopBox.loop)
             }
         }
 
         func cancel() {
-            let box = stateLock.withLock { state -> RunLoopBox? in
-                state.cancelled = true
+            let loopBox = stateLock.withLock { state -> RunLoopBox? in
+                state.stopped = true
                 return state.runLoop
             }
-            if let box {
-                CFRunLoopStop(box.loop)
+            if let loopBox {
+                CFRunLoopStop(loopBox.loop)
+                CFRunLoopWakeUp(loopBox.loop)
             }
-            Task {
-                await gate.finish(changed: false)
-            }
+            gate.finish(changed: false)
         }
     }
 
+    public static let defaultNotifications: [String] = [
+        kAXValueChangedNotification,
+        kAXTitleChangedNotification,
+        kAXLayoutChangedNotification,
+        kAXUIElementDestroyedNotification,
+        kAXCreatedNotification,
+    ]
+
     /// Waits up to `timeout` seconds for an Accessibility notification on `element`,
-    /// returning `true` if a UI change notification arrived or `false` on timeout/failure.
+    /// returning `true` if a UI change notification arrived or `false` on timeout/cancellation/failure.
     public static func waitForChange(
         pid: pid_t,
         element: AXUIElement,
-        notifications: [String] = [
-            kAXValueChangedNotification,
-            kAXTitleChangedNotification,
-            kAXLayoutChangedNotification,
-            kAXUIElementDestroyedNotification,
-            kAXCreatedNotification,
-        ],
+        notifications: [String] = defaultNotifications,
         timeout: TimeInterval
     ) async -> Bool {
-        let boundedTimeout = max(0.05, timeout)
+        await waitForChange(
+            pid: pid,
+            elements: [element],
+            notifications: notifications,
+            timeout: timeout
+        )
+    }
+
+    /// Waits up to `timeout` seconds for any of `notifications` on any of `elements` using a single
+    /// `AXObserver` + `CFRunLoop` thread, returning `true` if a UI change arrived or `false` on
+    /// timeout, cancellation, or registration failure.
+    public static func waitForChange(
+        pid: pid_t,
+        elements: [AXUIElement],
+        notifications: [String] = defaultNotifications,
+        timeout: TimeInterval
+    ) async -> Bool {
+        if Task.isCancelled || elements.isEmpty || notifications.isEmpty {
+            return false
+        }
+
+        // Deduplicate target elements by CFEqual so we never double-register identical AX refs.
+        var uniqueElements: [AXUIElement] = []
+        uniqueElements.reserveCapacity(elements.count)
+        for el in elements {
+            if !uniqueElements.contains(where: { CFEqual($0, el) }) {
+                uniqueElements.append(el)
+            }
+        }
+
+        let boundedTimeout = max(0.01, timeout)
         let gate = WaitGate()
         let box = ObserverContext(gate: gate)
-        let elementHandle = AXElementHandle(element)
+        let elementHandles = uniqueElements.map(AXElementHandle.init)
 
         let thread = Thread {
-            let rawPtr = Unmanaged.passUnretained(box).toOpaque()
-            var observer: AXObserver?
-            let err = AXObserverCreate(pid, { _, _, _, refcon in
-                guard let refcon else { return }
-                let ctx = Unmanaged<ObserverContext>.fromOpaque(refcon).takeUnretainedValue()
-                ctx.signalChanged()
-            }, &observer)
-
-            guard err == .success, let observer else {
-                Task { await gate.finish(changed: false) }
-                return
+            // Balanced +1 retain across the entire AXObserver + CFRunLoopObserver lifetime so `-O`
+            // release builds can never release `box` while a C callback still holds `retainedPtr`.
+            let retainedPtr = Unmanaged.passRetained(box).toOpaque()
+            defer {
+                Unmanaged<ObserverContext>.fromOpaque(retainedPtr).release()
             }
 
-            let loop = CFRunLoopGetCurrent()
-            guard let loop, box.registerRunLoop(loop) else {
-                Task { await gate.finish(changed: false) }
-                return
-            }
+            withExtendedLifetime(box) {
+                var observer: AXObserver?
+                let err = AXObserverCreate(pid, { _, _, _, refcon in
+                    guard let refcon else { return }
+                    let ctx = Unmanaged<ObserverContext>.fromOpaque(refcon).takeUnretainedValue()
+                    ctx.signalChanged()
+                }, &observer)
 
-            let source = AXObserverGetRunLoopSource(observer)
-            CFRunLoopAddSource(loop, source, .defaultMode)
-
-            var registered: [String] = []
-            for name in notifications {
-                if AXObserverAddNotification(observer, elementHandle.element, name as CFString, rawPtr) == .success {
-                    registered.append(name)
+                guard err == .success, let observer, let loop = CFRunLoopGetCurrent() else {
+                    gate.finish(changed: false)
+                    return
                 }
-            }
 
-            if registered.isEmpty {
-                CFRunLoopRemoveSource(loop, source, .defaultMode)
-                Task { await gate.finish(changed: false) }
-                return
-            }
+                let source = AXObserverGetRunLoopSource(observer)
+                CFRunLoopAddSource(loop, source, .defaultMode)
 
-            CFRunLoopRunInMode(.defaultMode, boundedTimeout, false)
+                var registered: [(handle: AXElementHandle, name: String)] = []
+                registered.reserveCapacity(elementHandles.count * notifications.count)
+                for handle in elementHandles {
+                    for name in notifications {
+                        if AXObserverAddNotification(observer, handle.element, name as CFString, retainedPtr) == .success {
+                            registered.append((handle, name))
+                        }
+                    }
+                }
 
-            for name in registered {
-                AXObserverRemoveNotification(observer, elementHandle.element, name as CFString)
+                defer {
+                    box.clearRunLoop()
+                    for entry in registered {
+                        AXObserverRemoveNotification(observer, entry.handle.element, entry.name as CFString)
+                    }
+                    CFRunLoopRemoveSource(loop, source, .defaultMode)
+                    gate.finish(changed: false)
+                }
+
+                guard !registered.isEmpty else {
+                    return
+                }
+
+                // Entry observer eliminates the race where `CFRunLoopStop` is invoked after
+                // `registerRunLoop` succeeds but before `CFRunLoopRunInMode` enters its wait loop.
+                var observerCtx = CFRunLoopObserverContext(
+                    version: 0,
+                    info: retainedPtr,
+                    retain: nil,
+                    release: nil,
+                    copyDescription: nil
+                )
+                let entryObserver = CFRunLoopObserverCreate(
+                    kCFAllocatorDefault,
+                    CFRunLoopActivity.entry.rawValue,
+                    false,
+                    0,
+                    { _, _, info in
+                        guard let info else { return }
+                        let ctx = Unmanaged<ObserverContext>.fromOpaque(info).takeUnretainedValue()
+                        if ctx.isStopped, let current = CFRunLoopGetCurrent() {
+                            CFRunLoopStop(current)
+                        }
+                    },
+                    &observerCtx
+                )
+                if let entryObserver {
+                    CFRunLoopAddObserver(loop, entryObserver, .defaultMode)
+                }
+                defer {
+                    if let entryObserver {
+                        CFRunLoopRemoveObserver(loop, entryObserver, .defaultMode)
+                    }
+                }
+
+                guard box.registerRunLoop(loop) else {
+                    return
+                }
+
+                CFRunLoopRunInMode(.defaultMode, boundedTimeout, false)
             }
-            CFRunLoopRemoveSource(loop, source, .defaultMode)
-            Task { await gate.finish(changed: false) }
         }
         thread.name = "com.gdd.ax-observer"
         thread.start()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
-                Task {
-                    await gate.install(cont)
-                }
+                gate.install(cont)
             }
         } onCancel: {
             box.cancel()

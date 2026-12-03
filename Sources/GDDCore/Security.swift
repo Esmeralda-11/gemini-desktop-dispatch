@@ -65,6 +65,7 @@ public enum Security {
         "/Applications",
     ]
 
+    /// 7 macOS Seatbelt toolchain directories blocked from mounting.
     public static let forbiddenHomeSubdirs: [String] = [
         ".local",
         ".npm",
@@ -101,30 +102,31 @@ public enum Security {
     private static let forbiddenOutputRegex = try! NSRegularExpression(
         pattern: [
             #"(^|[\\/])(\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.gitconfig|\.ssh|"#,
-            #"Microsoft\.PowerShell_profile\.ps1|Microsoft\.VSCode_profile\.ps1|profile\.ps1|"#,
-            #"Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons|"#,
-            #"Start Menu[\\/]Programs[\\/]Startup)([\\/]|$)"#,
+            #"Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons)([\\/]|$)"#,
         ].joined(),
         options: [.caseInsensitive]
     )
 
     private static let pemPrivateKeyRegex = try! NSRegularExpression(
-        pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+        pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"#,
         options: []
     )
 
     private static let tokenSecretRegex = try! NSRegularExpression(
         pattern: [
-            #"(AIza[0-9A-Za-z\-_]{16,}|"#,
-            #"Bearer\s+[0-9A-Za-z\-._~+/]+=*|"#,
-            #"x-goog-api-key\s*[:=]\s*\S+|"#,
+            #"(?<![A-Za-z0-9_-])(?:"#,
+            #"AIza[0-9A-Za-z\-_]{16,}|"#,
             #"ya29\.[0-9A-Za-z\-_]+|"#,
             #"sk-[0-9A-Za-z\-_]{16,}|"#,
-            #"ghp_[0-9A-Za-z_]{16,}|"#,
+            #"gh[pousr]_[0-9A-Za-z_]{16,}|"#,
             #"github_pat_[0-9A-Za-z_]{16,}|"#,
-            #"AKIA[0-9A-Z]{16})"#,
+            #"(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])|"#,
+            #"xox[baprs]-[0-9A-Za-z\-]{10,}"#,
+            #")|"#,
+            #"\b(?i:Bearer)\s+[0-9A-Za-z\-._~+/]+=*|"#,
+            #"\b(?i:x-goog-api-key)\s*[:=]\s*\S+"#,
         ].joined(),
-        options: [.caseInsensitive]
+        options: []
     )
 
     public static func containsNul(_ value: String) -> Bool {
@@ -229,6 +231,13 @@ public enum Security {
         return c.hasPrefix(p + "/")
     }
 
+    /// Case-insensitive on macOS: returns `true` when two paths are equal or one contains the other.
+    public static func pathsOverlap(_ pathA: String, _ pathB: String) -> Bool {
+        let a = canonicalizePath(pathA)
+        let b = canonicalizePath(pathB)
+        return isSubpath(a, of: b) || isSubpath(b, of: a)
+    }
+
     private static func normalizeForMacCompare(_ path: String) -> String {
         var trimmed = path
         while trimmed.count > 1 && trimmed.hasSuffix("/") {
@@ -326,7 +335,7 @@ public enum Security {
     }
 
     /// Classifies a repo-relative path, enforcing `lstat` symlink rejection on every segment
-    /// and `realpath` containment inside `repoRootResolved`.
+    /// and canonical containment inside `repoRootResolved` (supporting deleted & renamed diff files).
     public static func classifyRepoRelativePath(
         repoRootResolved: String,
         rawRelative: String
@@ -345,17 +354,8 @@ public enum Security {
         guard !rel.isEmpty else { return (nil, .unsafe) }
         if rel.hasPrefix("/") { return (nil, .unsafe) }
 
-        // Reject Windows drive prefix (e.g. C:...)
-        if rel.count >= 2 {
-            let first = rel[rel.startIndex]
-            let second = rel[rel.index(after: rel.startIndex)]
-            if first.isASCII && first.isLetter && second == ":" {
-                return (nil, .unsafe)
-            }
-        }
-
         let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        if parts.contains("..") || parts.contains("") {
+        if parts.contains("..") || parts.contains(".") || parts.contains("") {
             return (nil, .unsafe)
         }
 
@@ -363,7 +363,8 @@ public enum Security {
             return (rel, .sensitive)
         }
 
-        var current = repoRootResolved
+        let canonRoot = canonicalizePath(repoRootResolved)
+        var current = canonRoot
         var hasSymlink = false
         for part in parts {
             current = (current as NSString).appendingPathComponent(part)
@@ -373,20 +374,18 @@ public enum Security {
             }
         }
 
-        let candidate = (repoRootResolved as NSString).appendingPathComponent(rel)
-        guard let resolved = resolveRealPath(candidate) else {
-            return (nil, .unsafe)
-        }
+        let candidate = (canonRoot as NSString).appendingPathComponent(rel)
+        let resolved = canonicalizePath(candidate)
 
-        if hasSymlink || !isSubpath(resolved, of: repoRootResolved) {
+        if hasSymlink || !isSubpath(resolved, of: canonRoot) {
             if isSensitivePath(resolved) {
                 return (rel, .sensitive)
             }
             return (nil, .unsafe)
         }
 
-        // Compute resolved relative path from repoRootResolved
-        let normRoot = normalizeForMacCompare(repoRootResolved)
+        // Compute resolved relative path from canonRoot
+        let normRoot = normalizeForMacCompare(canonRoot)
         let normRes = normalizeForMacCompare(resolved)
         let resolvedRel: String
         if normRes == normRoot {
@@ -394,7 +393,7 @@ public enum Security {
         } else if normRoot == "/" {
             resolvedRel = String(resolved.dropFirst())
         } else {
-            let prefixLen = repoRootResolved.hasSuffix("/") ? repoRootResolved.count : repoRootResolved.count + 1
+            let prefixLen = canonRoot.hasSuffix("/") ? canonRoot.count : canonRoot.count + 1
             resolvedRel = resolved.count >= prefixLen ? String(resolved.dropFirst(prefixLen)) : ""
         }
 
@@ -449,7 +448,6 @@ public enum Security {
     }
 
     /// Single explicit output-file writer gated by `validateOutputPath`.
-    /// No other disk writes are permitted anywhere in GDD.
     @discardableResult
     public static func writeExplicitOutput(to path: String, content: String) throws -> String {
         let validatedPath = try validateOutputPath(path)
@@ -463,7 +461,7 @@ public enum Security {
         return validatedPath
     }
 
-    /// Scrubs API keys, OAuth/Bearer tokens, GitHub PATs, AWS keys, and PEM private key blocks.
+    /// Scrubs API keys, OAuth/Bearer tokens, GitHub PATs, AWS keys, Slack tokens, and PEM/PGP private key blocks.
     public static func scrubSecrets(_ text: String) -> String {
         guard !text.isEmpty else { return text }
         var result = text

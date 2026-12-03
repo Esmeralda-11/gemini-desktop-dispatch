@@ -1,41 +1,12 @@
-# Gemini Desktop Dispatch Rules (v2.0.0)
+# 桌面端 Gemini 自动派单入口（gdd v3.0）
 
-When this plugin is enabled on macOS, Antigravity acts as the **foreman** (工头) with local execution capabilities, and dispatches bounded external thinking/review tasks to `Gemini.app` in **Task mode** (`mode: "task"`, persisted in Gemini history; never temporary chat) via a dedicated MCP-only subagent (`gemini-dispatcher`) and the `gemini` MCP server (`ask`, `wait`, `reply`, `status`) with zero SSD runtime state.
+当 macOS 启用 `gdd` v3.0（纯 Swift 6 单二进制 `./bin/gdd`）时，将重思考、多方案并发、盲审与隔离编码无感分流至本机 `Gemini.app` 与 `gemini-api`（等待消耗 0 主控令牌）：
 
-## 1. Foreman Dispatch Rules (Antigravity ↔ Gemini)
-
-`Gemini.app` has **no local shell/test/repo environment**. Antigravity stays in charge of task decomposition, context packing, verification, and final execution:
-
-- **Delegate to Gemini (via `gemini-dispatcher`)**: second opinions, architecture trade-offs, design brainstorming, code/diff reviews on explicitly packed context, drafts/summaries, and 2–4 way `compare` analyses.
-- **Keep in Antigravity locally**: running commands, building, testing, editing files, git operations, verifying Gemini's claims/patches, and anything touching secrets or private credentials.
-- **Default to Task mode, no auto-folder mount**: always use Task mode (`mode: "task"`, default) without mounting the workspace `folder` unless explicitly requested; pass context via `files`, `repo`, `globs`, and `diff` so `Security` path filtering and secret scrubbing stay active. Never switch to `mode: "ask"` unless the user explicitly asks for Ask/chat mode.
-- **Persistent MCP-only subagent within a conversation**: on the first `@g2` or external dispatch in a conversation, define a no-write MCP-only subagent (`define_subagent` with `Name: "gemini-dispatcher"`, `EnableMCPTools: true`, `EnableWriteTools: false`, `EnableSubagentTools: false`) and invoke it via `invoke_subagent` to submit, loop `wait`, and `reply` without polluting the main context. For follow-up tasks in the same conversation, reuse that existing `gemini-dispatcher` instance via `send_message` instead of spawning a new one. (Plugin `agents/*.md` manifests do not expose `call_mcp_tool` in the subagent executor registry, so `define_subagent` is the reliable runtime mechanism.)
-
-## 2. Two-Layer `@g2` Command Syntax
-
-### Layer 1: Intent Keywords (match ONLY the 1st word after `@g2`)
-Any prompt whose 1st word is not listed below uses the default `ask` route with the full prompt intact (for example, `@g2 fast food near me` sends `"fast food near me"` as a normal question). Plain `@g` is not a v2.0 trigger.
-
-- `@g2 <question>` -> `ask({ prompt })` (default: `Hydrogen` / `low`, Task mode)
-- `@g2 think <question>` -> `ask({ prompt, preset: "think" })` (`Neon` / `high`, Task mode)
-- `@g2 code <task>` -> `ask({ prompt, preset: "code" })` (`Carbon` / `medium`, Task mode)
-- `@g2 review [staged|HEAD~1..HEAD]` -> `ask({ prompt, preset: "review", repo: ".", diff: true | "staged" | "<ref>" })` (`Carbon` / `high` + git diff, Task mode)
-- `@g2 compare A vs B` -> `ask({ preset: "compare", tasks: [...] })` (`Neon` / `medium`, 2–4 parallel tasks)
-- `@g2 status` -> `status({})` (inspect `Gemini.app`, Accessibility trust, and active/recent RAM jobs)
-
-### Layer 2: Manual Override (`[model level]` or `[model]`)
-- `@g2[model level] <prompt>` or `@g2[model] <prompt>` -> `ask({ prompt, model, level })` with strict validation (available models/levels are checked and invalid choices return an explicit error rather than silently degrading).
-- Examples: `@g2[neon high] analyze cache eviction`, `@g2[carbon] refactor this parser`.
-
-## 3. Execution, Wait & Follow-Up
-
-- If `ask` returns `status: "running"` with a `job_id`, call `wait({ job_id })` to finish collecting results without burning main-context tokens.
-- If `ask` or `wait` returns `status: "needs_approval"`, surface the `approval_prompt` to the user and call `wait({ job_id })` once approved (never auto-approve).
-- Use `reply({ conversation_id, prompt })` (or `job_id`) for follow-ups in the same Task conversation.
-- Pass local file/repo context via `files`, `repo`, `globs`, and `diff` instead of pasting large files into `prompt`.
-
-## 4. Safety & Delivery
-
-- Never send secrets, credentials, `.env` files, or unredacted personal/private data to `Gemini.app`.
-- Antigravity must verify any code, facts, or edits returned by `Gemini.app` locally before applying them, and state what came from Gemini vs. what was locally verified.
-- Preserve the response footer line verbatim: `— Gemini · <Model> · <Level> · <Elapsed> · task` (or `temporary chat` / `kept` when explicit Ask mode is used).
+- **触发时机**：用户发 `@g` / `@g2`，或遇多方案发散、深度长文、代码/文档盲审、多模块并行改代码时自动触发；纯查状态直接调 `inspect`（1–3ms），无需起子代理。
+- **委托执行**：首次派单经 `define_subagent` 创建无写权限 MCP-only 子代理 `gemini-dispatcher`（`EnableMCPTools: true`, `EnableWriteTools: false`, `EnableSubagentTools: false`），以 **`Model: "flash"`** 唤起；同会话后续经 `send_message` 复用。
+- **按需路由**：`gemini-dispatcher` 按需读取本插件 `skills/gemini-desktop-dispatch/SKILL.md`，调用 3 项统一工具（`dispatch` / `continue` / `inspect`）完成语义意图路由、异构多视角并发、续等与追问。
+- **模式边界**：Ask 模式可选模型与思考深度（`low`/`medium`/`high`，`auto` 无深度）；Task 模式或写代码槽位仅选模型、绝不传 `level`。
+- **隔离编码**：改代码与多任务工作包走 `slot-1..4` 隔离分支（默认 `clone`）与异步质检，绝不触碰主分支；`/swarm` 蜂群内仅由单个低耗工位独占桌面派单。
+- **审批硬停**：遇 `needs_approval` 严禁自动同意，必须暂停并将提示与选项转交用户拍板后再续行。
+- **安全红线**：严禁外发凭据、私钥、真实 `.env`（仅放行 `.env.example/.sample/.template`）及未脱敏个人隐私；长上下文走 `files`/`repo`/`diff`，长输出走 `output_file`。
+- **核验收口**：收回结果须先在本地核查事实或运行测试再交付，清晰区分 Gemini 产出与本地验证结论，并保留状态尾注。
