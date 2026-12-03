@@ -1,11 +1,5 @@
+.build/
+.swiftpm/
+bin/
+.idea/
 .DS_Store
-._*
-Thumbs.db
-__pycache__/
-.pytest_cache/
-*.pyc
-*.pyo
-*.tmp
-*.log
-node_modules/
-gemini-ui-probe.json

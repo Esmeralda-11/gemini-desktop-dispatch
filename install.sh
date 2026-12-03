@@ -10,66 +10,54 @@ if [[ "${1:-}" == "--check" ]]; then
 fi
 
 echo "========================================================"
-echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v1.4.0)"
+echo "  Gemini Desktop Dispatch (gemini-desktop-dispatch v2.0.0)"
 echo "========================================================"
 
-# 1. OS check (install.sh is for macOS; Windows uses install-windows.bat)
+# 1. OS check (Mac-only)
 OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
 if [[ "${OS_NAME}" != "Darwin" ]]; then
-  echo ""
-  echo "ℹ️  当前脚本 install.sh 专用于 macOS（检测到当前系统为 ${OS_NAME}）。"
-  echo "   若你在 Windows 10/11 上安装，请直接双击运行同目录下的 install-windows.bat，或克隆后执行 agy plugin install。"
+  echo "Error: gemini-desktop-dispatch v2.0.0 is macOS-only (detected: ${OS_NAME})."
   exit 1
 fi
 
-# 2. Check node & python3
-if ! command -v node >/dev/null 2>&1; then
-  echo "❌ 未检测到 Node.js，请先安装 Node.js (建议 v18 及以上)。"
+# 2. Swift toolchain check
+if ! command -v swift >/dev/null 2>&1; then
+  echo "Error: Swift toolchain not found. Install Xcode Command Line Tools first:"
+  echo "  xcode-select --install"
   exit 1
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "❌ 未检测到 python3，请先运行 xcode-select --install 或安装 Python 3。"
-  exit 1
-fi
+SWIFT_VER="$(swift --version 2>&1 | head -n 1)"
+echo "Environment check passed:"
+echo "  - os:    ${OS_NAME}"
+echo "  - swift: $(command -v swift) (${SWIFT_VER})"
 
-# 3. Check Gemini.app
 if [[ ! -d "/Applications/Gemini.app" && ! -d "${HOME}/Applications/Gemini.app" ]]; then
-  echo "⚠️  未在 /Applications 检测到谷歌官方桌面端 Gemini.app。"
-  echo "   请先前往 https://gemini.google/desktop 下载安装并登录账号后再试。"
-  exit 1
-fi
-
-# 4. Check agent-desktop
-export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
-if ! command -v agent-desktop >/dev/null 2>&1; then
-  echo "⚠️  未检测到桌面无障碍工具 agent-desktop。"
-  echo "   请先在终端执行以下命令安装，并在『系统设置 → 隐私与安全性 → 辅助功能』开启权限："
-  echo ""
-  echo "     npm install -g agent-desktop"
-  echo ""
-  exit 1
-fi
-
-AD_VER_RAW="$(agent-desktop --version 2>&1 || true)"
-AD_VER_LINE="${AD_VER_RAW%%$'\n'*}"
-
-echo "✓ 环境检查通过："
-echo "  - node:          $(command -v node) ($(node --version))"
-echo "  - python3:       $(command -v python3) ($(python3 --version 2>&1))"
-echo "  - agent-desktop: $(command -v agent-desktop) (${AD_VER_LINE:-unknown})"
-if xcode-select -p >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
-  echo "  - git:           $(command -v git) ($(git --version 2>&1))"
-else
-  echo "  - git:           未检测到可用 git / Xcode CLT（普通目录打包可用，但 .gitignore 与 git_diff 需先运行 xcode-select --install）"
+  echo "  - warn:  Gemini.app not found in /Applications or ~/Applications (install from https://gemini.google/desktop)"
 fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-  echo "✓ 预检模式 (--check) 完成，未写入目标目录。"
+  echo "Dry-run (--check) complete; no files built or written."
   exit 0
 fi
 
-# 5. Copy plugin files cleanly into ~/.gemini/config/plugins/gemini-desktop-dispatch
+# 3. Build release binary and stage ./bin/gdd inside the repo
+echo ""
+echo "Building gdd (release)..."
+(cd "${SCRIPT_DIR}" && swift build -c release)
+
+BUILD_BIN="${SCRIPT_DIR}/.build/release/gdd"
+if [[ ! -x "${BUILD_BIN}" ]]; then
+  echo "Error: expected release binary not found at ${BUILD_BIN}"
+  exit 1
+fi
+
+mkdir -p "${SCRIPT_DIR}/bin"
+cp "${BUILD_BIN}" "${SCRIPT_DIR}/bin/gdd"
+chmod +x "${SCRIPT_DIR}/bin/gdd"
+echo "Built ${SCRIPT_DIR}/bin/gdd"
+
+# 4. Deploy plugin files to ~/.gemini/config/plugins/gemini-desktop-dispatch
 mkdir -p "${HOME}/.gemini/config/plugins"
 RESOLVED_TARGET="${TARGET_DIR}"
 if [[ -e "${TARGET_DIR}" ]]; then
@@ -79,41 +67,37 @@ fi
 if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
   trap 'rm -rf "${STAGE_DIR}"' EXIT
-  cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
-  cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
-  cp -R "${SCRIPT_DIR}/scripts" "${STAGE_DIR}/"
-  cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
+
+  mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/assets"
+  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
   cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/"
   if [[ -f "${SCRIPT_DIR}/LICENSE" ]]; then
     cp "${SCRIPT_DIR}/LICENSE" "${STAGE_DIR}/"
   fi
-  rm -rf "${STAGE_DIR}/scripts/__pycache__"
-  find "${STAGE_DIR}" \( -name '*.pyc' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+  if [[ -f "${SCRIPT_DIR}/assets/logo.svg" ]]; then
+    cp "${SCRIPT_DIR}/assets/logo.svg" "${STAGE_DIR}/assets/logo.svg"
+  fi
+  cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
+  cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
+  find "${STAGE_DIR}" -name '.DS_Store' -delete 2>/dev/null || true
 
   rm -rf "${TARGET_DIR}"
   mv "${STAGE_DIR}" "${TARGET_DIR}"
   trap - EXIT
 fi
 
-chmod +x \
-  "${TARGET_DIR}/scripts/dispatcher.py" \
-  "${TARGET_DIR}/scripts/slot_manager.py" \
-  "${TARGET_DIR}/scripts/factory_scheduler.py" \
-  "${TARGET_DIR}/scripts/api_pool.py" \
-  "${TARGET_DIR}/scripts/dashboard_renderer.py" \
-  "${TARGET_DIR}/scripts/mcp-server.mjs"
-echo "✓ 插件已安装至: ${TARGET_DIR}"
-echo "  - 含桌面端沙盒技能包与配置指南: ${TARGET_DIR}/assets/gemini-app-skills/"
+chmod +x "${TARGET_DIR}/bin/gdd"
+echo "Installed plugin to ${TARGET_DIR}"
 
-# 6. Run live doctor check
+# 5. Verify live Gemini.app connectivity
 echo ""
-echo "正在执行桌面端 Gemini.app 无感连通自检..."
-if python3 "${TARGET_DIR}/scripts/dispatcher.py" doctor; then
+echo "Running gdd doctor..."
+if "${TARGET_DIR}/bin/gdd" doctor; then
   echo ""
-  echo "🎉 安装与连通自检全部通过！打开 Antigravity 新建对话即可自动生效。"
+  echo "Install and doctor check passed. Restart or open a new Antigravity chat to use @g."
 else
   echo ""
-  echo "⚠️  插件文件已装好，但自检未通过。"
-  echo "   请检查：① Gemini.app 是否已登录；②『系统设置 → 隐私与安全性 → 辅助功能』是否已勾选终端与 Antigravity。"
+  echo "Plugin installed, but gdd doctor reported an issue."
+  echo "Check that Gemini.app is signed in and Accessibility permission is enabled for Terminal and Antigravity."
   exit 1
 fi

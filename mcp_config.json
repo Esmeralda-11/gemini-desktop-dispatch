@@ -1,8 +1,10 @@
 {
   "mcpServers": {
-    "gdd": {
-      "command": "node",
-      "args": ["./scripts/mcp-server.mjs"]
+    "gemini": {
+      "command": "./bin/gdd",
+      "args": [
+        "mcp"
+      ]
     }
   }
 }
