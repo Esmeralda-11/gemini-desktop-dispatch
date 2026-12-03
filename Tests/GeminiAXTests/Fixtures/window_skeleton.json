@@ -1,0 +1,334 @@
+{
+  "children" : [
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "children" : [
+                {
+                  "description" : "Search",
+                  "enabled" : true,
+                  "help" : "Search chats (⇧⌘F)",
+                  "identifier" : "sidebar_header_search",
+                  "role" : "AXButton"
+                },
+                {
+                  "description" : "Toggle Sidebar",
+                  "enabled" : true,
+                  "help" : "Toggle Sidebar (⌃⌘S)",
+                  "identifier" : "sidebar_toggle",
+                  "role" : "AXButton"
+                },
+                {
+                  "description" : "Gemini",
+                  "enabled" : true,
+                  "help" : "New chat (⇧⌘O)",
+                  "role" : "AXButton"
+                },
+                {
+                  "description" : "New chat",
+                  "enabled" : true,
+                  "help" : "New chat (⇧⌘O)",
+                  "role" : "AXButton"
+                },
+                {
+                  "children" : [
+                    {
+                      "children" : [
+                        {
+                          "children" : [
+                            {
+                              "children" : [
+                                {
+                                  "description" : "Library",
+                                  "enabled" : true,
+                                  "role" : "AXButton"
+                                }
+                              ],
+                              "enabled" : true,
+                              "role" : "AXCell",
+                              "selected" : false
+                            }
+                          ],
+                          "role" : "AXRow",
+                          "selected" : false,
+                          "subrole" : "AXOutlineRow"
+                        },
+                        {
+                          "children" : [
+                            {
+                              "children" : [
+                                {
+                                  "description" : "Images",
+                                  "enabled" : true,
+                                  "role" : "AXButton"
+                                }
+                              ],
+                              "enabled" : true,
+                              "role" : "AXCell",
+                              "selected" : false
+                            }
+                          ],
+                          "role" : "AXRow",
+                          "selected" : false,
+                          "subrole" : "AXOutlineRow"
+                        },
+                        {
+                          "children" : [
+                            {
+                              "children" : [
+                                {
+                                  "description" : "Videos",
+                                  "enabled" : true,
+                                  "role" : "AXButton"
+                                }
+                              ],
+                              "enabled" : true,
+                              "role" : "AXCell",
+                              "selected" : false
+                            }
+                          ],
+                          "role" : "AXRow",
+                          "selected" : false,
+                          "subrole" : "AXOutlineRow"
+                        },
+                        {
+                          "children" : [
+                            {
+                              "children" : [
+                                {
+                                  "description" : "[REDACTED_SUGGESTION_OR_ITEM]",
+                                  "enabled" : true,
+                                  "role" : "AXButton"
+                                }
+                              ],
+                              "enabled" : true,
+                              "role" : "AXCell",
+                              "selected" : false
+                            }
+                          ],
+                          "role" : "AXRow",
+                          "selected" : false,
+                          "subrole" : "AXOutlineRow"
+                        },
+                        {
+                          "children" : [
+                            {
+                              "children" : [
+                                {
+                                  "description" : "[REDACTED_CONVERSATION]",
+                                  "enabled" : true,
+                                  "identifier" : "sidebar.conversation.[REDACTED_ID]",
+                                  "role" : "AXButton",
+                                  "selected" : true
+                                }
+                              ],
+                              "enabled" : true,
+                              "role" : "AXCell",
+                              "selected" : true
+                            }
+                          ],
+                          "role" : "AXRow",
+                          "selected" : true,
+                          "subrole" : "AXOutlineRow"
+                        }
+                      ],
+                      "description" : "Sidebar",
+                      "enabled" : true,
+                      "role" : "AXOutline"
+                    },
+                    {
+                      "children" : [
+                        {
+                          "role" : "AXValueIndicator"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXIncrementArrow"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXDecrementArrow"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXIncrementPage"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXDecrementPage"
+                        }
+                      ],
+                      "enabled" : true,
+                      "role" : "AXScrollBar"
+                    }
+                  ],
+                  "role" : "AXScrollArea"
+                },
+                {
+                  "enabled" : true,
+                  "role" : "AXMenuButton",
+                  "title" : "Account and settings"
+                }
+              ],
+              "role" : "AXGroup",
+              "subrole" : "AXHostingView"
+            },
+            {
+              "enabled" : false,
+              "role" : "AXSplitter",
+              "selected" : false
+            },
+            {
+              "children" : [
+                {
+                  "description" : "Scroll to bottom",
+                  "enabled" : true,
+                  "identifier" : "chat.scrollToBottomButton",
+                  "role" : "AXButton"
+                },
+                {
+                  "children" : [
+                    {
+                      "description" : "Ask Gemini",
+                      "role" : "AXTextArea"
+                    }
+                  ],
+                  "role" : "AXScrollArea",
+                  "value" : "Ask Gemini"
+                },
+                {
+                  "description" : "Attach",
+                  "enabled" : true,
+                  "help" : "Add files and tools (⌘U)",
+                  "role" : "AXButton"
+                },
+                {
+                  "description" : "Share screen",
+                  "enabled" : true,
+                  "role" : "AXButton"
+                },
+                {
+                  "description" : "Hydrogen High, Choose model",
+                  "enabled" : true,
+                  "help" : "Next model (⇧⌘]), Next model (⇧⌘])",
+                  "identifier" : "tab_stop_model_selector",
+                  "role" : "AXButton"
+                },
+                {
+                  "description" : "Use microphone (⌘D)",
+                  "enabled" : true,
+                  "help" : "Use microphone (⌘D)",
+                  "identifier" : "mic_button",
+                  "role" : "AXButton"
+                },
+                {
+                  "children" : [
+                    {
+                      "enabled" : true,
+                      "note" : "message_list_container (see response_turn.json)",
+                      "role" : "AXGroup"
+                    },
+                    {
+                      "children" : [
+                        {
+                          "role" : "AXValueIndicator"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXIncrementArrow"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXDecrementArrow"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXIncrementPage"
+                        },
+                        {
+                          "role" : "AXButton",
+                          "subrole" : "AXDecrementPage"
+                        }
+                      ],
+                      "enabled" : true,
+                      "role" : "AXScrollBar"
+                    }
+                  ],
+                  "role" : "AXScrollArea"
+                }
+              ],
+              "role" : "AXGroup",
+              "subrole" : "AXHostingView"
+            }
+          ],
+          "role" : "AXSplitGroup"
+        },
+        {
+          "enabled" : true,
+          "role" : "AXUnknown"
+        },
+        {
+          "enabled" : true,
+          "role" : "AXUnknown"
+        }
+      ],
+      "role" : "AXGroup",
+      "subrole" : "AXHostingView"
+    },
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "description" : "Share conversation",
+              "enabled" : true,
+              "identifier" : "share_button",
+              "role" : "AXButton"
+            },
+            {
+              "description" : "Share conversation",
+              "enabled" : true,
+              "help" : "Toggle mini chat (⌘\\)",
+              "identifier" : "collapse_button",
+              "role" : "AXButton"
+            },
+            {
+              "description" : "Share conversation",
+              "enabled" : true,
+              "help" : "More actions",
+              "identifier" : "more_button",
+              "role" : "AXButton"
+            }
+          ],
+          "role" : "AXGroup"
+        }
+      ],
+      "role" : "AXToolbar"
+    },
+    {
+      "enabled" : true,
+      "role" : "AXButton",
+      "subrole" : "AXCloseButton"
+    },
+    {
+      "children" : [
+        {
+          "role" : "AXGroup"
+        }
+      ],
+      "enabled" : true,
+      "role" : "AXButton",
+      "subrole" : "AXFullScreenButton"
+    },
+    {
+      "enabled" : true,
+      "role" : "AXButton",
+      "subrole" : "AXMinimizeButton"
+    }
+  ],
+  "role" : "AXWindow",
+  "subrole" : "AXStandardWindow",
+  "title" : "Gemini — [REDACTED]"
+}

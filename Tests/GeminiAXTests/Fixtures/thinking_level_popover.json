@@ -1,0 +1,27 @@
+{
+  "children" : [
+    {
+      "children" : [
+        {
+          "description" : "Low, Fast and efficient",
+          "enabled" : true,
+          "role" : "AXButton"
+        },
+        {
+          "description" : "Medium, Balanced depth",
+          "enabled" : true,
+          "role" : "AXButton"
+        },
+        {
+          "description" : "High, Extra thorough",
+          "enabled" : true,
+          "role" : "AXButton",
+          "selected" : true
+        }
+      ],
+      "role" : "AXGroup",
+      "subrole" : "AXHostingView"
+    }
+  ],
+  "role" : "AXPopover"
+}
