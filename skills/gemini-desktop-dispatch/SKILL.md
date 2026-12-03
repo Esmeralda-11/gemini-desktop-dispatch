@@ -7,17 +7,17 @@ description: Mac-only Swift MCP router for dispatching Antigravity prompts, repo
 
 Native macOS Swift router (`gdd`) connecting Antigravity to local `Gemini.app` over stdio MCP pipes with `AXUIElement` automation — zero clipboard usage, zero focus stealing, and zero SSD runtime state (locks, job state, and metrics stay in RAM only).
 
-## `@g` Quickstart
+## `@g2` Quickstart
 
-- `@g <question>` — quick Q&A (`Hydrogen` / `low`, temporary chat)
-- `@g think <question>` — deeper reasoning (`Neon` / `high`)
-- `@g code <task>` — implementation or debugging (`Carbon` / `medium`)
-- `@g review [staged|HEAD~1..HEAD]` — code review (`Carbon` / `high`, packs repo diff via `repo: "."`, `diff`)
-- `@g compare A vs B` — up to 4 parallel comparisons (`Neon` / `medium`)
-- `@g status` — check `Gemini.app`, Accessibility trust, and in-memory job status
-- `@g[model level] <prompt>` / `@g[model] <prompt>` — strict manual model/level override (e.g. `@g[neon high] ...`)
+- `@g2 <question>` — quick Q&A (`Hydrogen` / `low`, temporary chat)
+- `@g2 think <question>` — deeper reasoning (`Neon` / `high`)
+- `@g2 code <task>` — implementation or debugging (`Carbon` / `medium`)
+- `@g2 review [staged|HEAD~1..HEAD]` — code review (`Carbon` / `high`, packs repo diff via `repo: "."`, `diff`)
+- `@g2 compare A vs B` — up to 4 parallel comparisons (`Neon` / `medium`)
+- `@g2 status` — check `Gemini.app`, Accessibility trust, and in-memory job status
+- `@g2[model level] <prompt>` / `@g2[model] <prompt>` — strict manual model/level override (e.g. `@g2[neon high] ...`)
 
-Only the 1st word after `@g` is matched as an intent keyword; anything else stays part of the prompt.
+Only the 1st word after `@g2` is matched as an intent keyword; anything else stays part of the prompt. Plain `@g` is ignored by v2.0.
 
 ## MCP Tools (4 Total)
 
@@ -36,7 +36,7 @@ Only the 1st word after `@g` is matched as an intent keyword; anything else stay
 ./bin/gdd mcp              # Start stdio MCP server (default)
 ./bin/gdd doctor           # Check Gemini.app and Accessibility trust
 ./bin/gdd doctor --models  # Also inspect available models/levels
-./bin/gdd ask "@g think why did this deadlock?"
+./bin/gdd ask "@g2 think why did this deadlock?"
 ```
 
 ## Notes & Safety
