@@ -9,24 +9,29 @@ Native macOS Swift router (`gdd`) connecting Antigravity to local `Gemini.app` o
 
 ## `@g2` Quickstart
 
-- `@g2 <question>` — quick Q&A (`Hydrogen` / `low`, temporary chat)
-- `@g2 think <question>` — deeper reasoning (`Neon` / `high`)
-- `@g2 code <task>` — implementation or debugging (`Carbon` / `medium`)
-- `@g2 review [staged|HEAD~1..HEAD]` — code review (`Carbon` / `high`, packs repo diff via `repo: "."`, `diff`)
-- `@g2 compare A vs B` — up to 4 parallel comparisons (`Neon` / `medium`)
+- `@g2 <question>` — quick task (`Hydrogen` / `low`, Task mode)
+- `@g2 think <question>` — deeper reasoning (`Neon` / `high`, Task mode)
+- `@g2 code <task>` — implementation or debugging (`Carbon` / `medium`, Task mode)
+- `@g2 review [staged|HEAD~1..HEAD]` — code review (`Carbon` / `high`, packs repo diff via `repo: "."`, `diff`, Task mode)
+- `@g2 compare A vs B` — up to 4 parallel task comparisons (`Neon` / `medium`)
 - `@g2 status` — check `Gemini.app`, Accessibility trust, and in-memory job status
 - `@g2[model level] <prompt>` / `@g2[model] <prompt>` — strict manual model/level override (e.g. `@g2[neon high] ...`)
 
 Only the 1st word after `@g2` is matched as an intent keyword; anything else stays part of the prompt. Plain `@g` is ignored by v2.0.
 
+## Foreman Workflow & Persistent Subagent (`gemini-dispatcher`)
+
+- `Gemini.app` has no local execution environment. Antigravity acts as the **foreman** (breaks down work, packs `files`/`repo`/`globs`/`diff`, avoids mounting `folder` by default so secret/path guards stay active, verifies and tests Gemini outputs locally).
+- On first dispatch in a conversation, define an MCP-only, no-write `gemini-dispatcher` subagent via `define_subagent` (`EnableMCPTools: true`, `EnableWriteTools: false`) and reuse the same instance within that conversation via `send_message`.
+
 ## MCP Tools (4 Total)
 
-1. **`ask`** — Submit 1 prompt or up to 4 parallel tasks to `Gemini.app`.
-   - Common args: `prompt`, `preset` (`default` | `think` | `code` | `review` | `compare`), `tasks` (for `compare` / multi-task batches), `model` (`auto` | `hydrogen` | `neon` | `carbon`), `level` (`low` | `medium` | `high`), `mode` (`ask` | `task`), `folder`, `keep_history`, `files`, `repo`, `globs`, `diff`, `output_file`, `wait_seconds` (capped at `120`).
+1. **`ask`** — Submit 1 prompt or up to 4 parallel tasks to `Gemini.app` Task mode (default).
+   - Common args: `prompt`, `preset` (`default` | `think` | `code` | `review` | `compare`), `tasks` (for `compare` / multi-task batches), `model` (`auto` | `hydrogen` | `neon` | `carbon`), `level` (`low` | `medium` | `high`), `mode` (`task` default | `ask` explicit only), `folder`, `keep_history`, `files`, `repo`, `globs`, `diff`, `output_file`, `wait_seconds` (capped at `120`).
 2. **`wait`** — Resume waiting on an in-flight `job_id` (or continue after user approves a `needs_approval` prompt).
    - Args: `job_id`, `wait_seconds?`
-3. **`reply`** — Send a follow-up to an existing non-temporary conversation (`conv_id`).
-   - Args: `conv_id`, `prompt`, `model?`, `level?`, `files?`, `repo?`, `globs?`, `diff?`, `output_file?`, `wait_seconds?`
+3. **`reply`** — Send a follow-up to an existing conversation (`job_id` or `conversation_id`).
+   - Args: `job_id?`, `conversation_id?`, `prompt`, `approve_button?`, `model?`, `level?`, `files?`, `repo?`, `globs?`, `diff?`, `output_file?`, `wait_seconds?`
 4. **`status`** — Report `Gemini.app` availability, Accessibility trust (`AXIsProcessTrusted`), current/available models, and active/recent RAM-only job metrics.
    - Args: `include_models?`
 
@@ -41,6 +46,6 @@ Only the 1st word after `@g2` is matched as an intent keyword; anything else sta
 
 ## Notes & Safety
 
-- Preserve the footer returned by `ask`/`reply`/`wait`: `— Gemini · <Model> · <Level> · <Elapsed> · temporary chat` (or `kept`).
+- Preserve the footer returned by `ask`/`reply`/`wait`: `— Gemini · <Model> · <Level> · <Elapsed> · task` (or `temporary chat` / `kept` when explicit Ask mode is used).
 - Never pass secrets, `.ssh`, `.aws`, `.env` files, or unredacted private data; secret scrubbing and path validation run before dispatch (`*.env.example`, `*.env.sample`, `*.env.template` are allowed).
 - Verify all code and factual claims locally before applying edits.

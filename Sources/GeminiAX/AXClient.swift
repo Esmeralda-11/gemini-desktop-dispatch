@@ -55,8 +55,8 @@ public struct AXClient: Sendable {
     }
 
     public func runningApp() -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first {
-            $0.bundleIdentifier == Self.geminiBundleIdentifier && !$0.isTerminated
+        NSRunningApplication.runningApplications(withBundleIdentifier: Self.geminiBundleIdentifier).first {
+            !$0.isTerminated
         }
     }
 
@@ -65,8 +65,8 @@ public struct AXClient: Sendable {
         return AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
     }
 
-    /// Ensures `Gemini.app` is running and has an unhidden window without stealing focus
-    /// from the frontmost application.
+    /// Ensures `Gemini.app` is running and has an accessible window without stealing focus
+    /// or unhiding an already-accessible hidden window.
     public func ensureRunningInBackground() async throws -> pid_t {
         let previousFrontmost = NSWorkspace.shared.frontmostApplication
         defer { restoreFocusIfStolen(previousFrontmost: previousFrontmost) }
@@ -74,20 +74,30 @@ public struct AXClient: Sendable {
         if let existing = runningApp() {
             let pid = existing.processIdentifier
             let appEl = appElement(for: pid)
-            let hasWindow = (copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement])?.isEmpty == false
-            if !existing.isHidden && hasWindow {
+            if hasAccessibleWindow(appEl: appEl) {
                 return pid
             }
-            // Gemini is running but hidden or has 0 AX windows: unhide in background via `open -g`.
+
+            // Gemini is running with 0 AX windows: try NSRunningApplication.unhide() first
+            // (avoids `open -g`, which activates Gemini.app), then fall back if needed.
+            let wasHidden = existing.isHidden
+            _ = existing.unhide()
+            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+
+            if await waitForAccessibleWindow(appEl: appEl, timeout: 2.0, previousFrontmost: previousFrontmost) {
+                if wasHidden {
+                    restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+                    existing.hide()
+                }
+                return pid
+            }
+
             try await runOpenBackground()
             restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-            let deadline = Date().addingTimeInterval(6.0)
-            while Date() < deadline {
-                if let wins = copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty {
-                    restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-                    return pid
-                }
-                try await Task.sleep(nanoseconds: 200_000_000)
+            _ = await waitForAccessibleWindow(appEl: appEl, timeout: 4.0, previousFrontmost: previousFrontmost)
+            if wasHidden {
+                restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+                existing.hide()
             }
             return pid
         }
@@ -97,24 +107,48 @@ public struct AXClient: Sendable {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
-        config.hides = false
+        config.hides = true
         config.addsToRecentItems = false
 
         let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         let pid = launched.processIdentifier
         restoreFocusIfStolen(previousFrontmost: previousFrontmost)
 
-        // Wait up to 8 seconds for at least one window to appear without activating Gemini.app.
-        let deadline = Date().addingTimeInterval(8.0)
         let appEl = appElement(for: pid)
-        while Date() < deadline {
-            if let wins = copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty {
-                restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-                return pid
-            }
-            try await Task.sleep(nanoseconds: 250_000_000)
+        if await waitForAccessibleWindow(appEl: appEl, timeout: 3.0, previousFrontmost: previousFrontmost) {
+            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+            launched.hide()
+            return pid
         }
+
+        // Some SwiftUI builds defer creating AX windows while initially hidden;
+        // briefly unhide without activating, wait for window creation, then hide again.
+        _ = launched.unhide()
+        restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+        _ = await waitForAccessibleWindow(appEl: appEl, timeout: 5.0, previousFrontmost: previousFrontmost)
+        restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+        launched.hide()
         return pid
+    }
+
+    private func hasAccessibleWindow(appEl: AXUIElement) -> Bool {
+        (copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement])?.isEmpty == false
+    }
+
+    private func waitForAccessibleWindow(
+        appEl: AXUIElement,
+        timeout: TimeInterval,
+        previousFrontmost: NSRunningApplication?
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if hasAccessibleWindow(appEl: appEl) {
+                restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return false
     }
 
     /// Restores the prior frontmost app if macOS activated `Gemini.app` during a background launch/unhide.
@@ -288,8 +322,12 @@ public struct AXClient: Sendable {
     }
 
     @discardableResult
-    public func press(_ element: AXUIElement) -> AXError {
-        AXUIElementPerformAction(element, kAXPressAction as CFString)
+    public func press(_ element: AXUIElement, restoreFocusTo previousFrontmost: NSRunningApplication? = nil) -> AXError {
+        let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        if let previousFrontmost {
+            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+        }
+        return err
     }
 
     @discardableResult

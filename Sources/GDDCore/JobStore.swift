@@ -143,12 +143,13 @@ public actor JobStore {
     }
 
     /// Formats the concise response footer:
-    /// `— Gemini · <Model> · <Level> · <Elapsed>s · <temporary chat|kept>`
+    /// `— Gemini · <Model> · <Level> · <Elapsed>s · <task|temporary chat|kept>`
     public static func formatFooter(
         model: String,
         level: String?,
         elapsedSeconds: Double,
-        isTemporary: Bool
+        isTemporary: Bool,
+        mode: GeminiMode = .ask
     ) -> String {
         let modelDisplay = Presets.displayName(for: model)
         let levelDisplay: String
@@ -158,7 +159,7 @@ public actor JobStore {
             levelDisplay = "Auto"
         }
         let elapsedStr = String(format: "%.1f", max(0, elapsedSeconds))
-        let chatMode = isTemporary ? "temporary chat" : "kept"
+        let chatMode = mode == .task ? "task" : (isTemporary ? "temporary chat" : "kept")
         return "— Gemini · \(modelDisplay) · \(levelDisplay) · \(elapsedStr)s · \(chatMode)"
     }
 

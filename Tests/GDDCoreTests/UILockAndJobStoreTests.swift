@@ -97,8 +97,11 @@ struct UILockAndJobStoreTests {
         }
     }
 
-    @Test("JobStore formats concise footer for temporary and kept chats")
+    @Test("JobStore formats concise footer for task, temporary, and kept chats")
     func footerFormatting() {
+        let task = JobStore.formatFooter(model: "hydrogen", level: "low", elapsedSeconds: 2.36, isTemporary: false, mode: .task)
+        #expect(task == "— Gemini · Hydrogen · Low · 2.4s · task")
+
         let temp = JobStore.formatFooter(model: "hydrogen", level: "low", elapsedSeconds: 2.36, isTemporary: true)
         #expect(temp == "— Gemini · Hydrogen · Low · 2.4s · temporary chat")
 

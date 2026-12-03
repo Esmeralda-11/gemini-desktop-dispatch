@@ -174,4 +174,11 @@ struct CommandParserAndPresetsTests {
             #expect(msg.contains("low, medium"))
         }
     }
+
+    @Test("All presets default to Task mode")
+    func allPresetsDefaultToTaskMode() {
+        for preset in IntentPreset.allCases {
+            #expect(preset.mode == .task)
+        }
+    }
 }

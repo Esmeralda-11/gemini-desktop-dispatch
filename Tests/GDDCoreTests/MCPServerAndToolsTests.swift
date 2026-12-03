@@ -267,11 +267,17 @@ struct MCPServerAndToolsTests {
         #expect(nulOutcome.isError == true)
 
         // 2. Preset degradation when level unavailable (think requests neon + high, neon only has [low, medium])
+        // Defaults to Task mode (keepHistory == true, temporary_chat == false, footer ends with `task`)
         let degraded = await executor.execute(name: "ask", arguments: .object(["prompt": .string("@g2 think why?")]))
         #expect(degraded.isError == false)
         #expect(degraded.payload["level"]?.stringValue == "medium")
         #expect(degraded.payload["note"]?.stringValue == "high unavailable → medium")
-        #expect(degraded.payload["temporary_chat"]?.boolValue == true)
+        #expect(degraded.payload["mode"]?.stringValue == "task")
+        #expect(degraded.payload["temporary_chat"]?.boolValue == false)
+        #expect(degraded.payload["footer"]?.stringValue?.hasSuffix("· task") == true)
+        let firstSubmitted = await driver.state.submittedRequests.first
+        #expect(firstSubmitted?.mode == .task)
+        #expect(firstSubmitted?.keepHistory == true)
 
         // 3. Strict manual override fails with English error listing available options
         let strictFail = await executor.execute(name: "ask", arguments: .object(["prompt": .string("@g2[neon high] why?")]))
@@ -370,5 +376,24 @@ struct MCPServerAndToolsTests {
         #expect(statusOutcome.isError == false)
         let recorded = statusOutcome.payload["session_metrics"]?["recordedTurnsCount"]?.intValue ?? 0
         #expect(recorded >= 1)
+
+        // 7. Explicit mode: "ask" remains available as opt-in escape hatch
+        let explicitAsk = await executor.execute(
+            name: "ask",
+            arguments: .object(["prompt": .string("quick chat"), "mode": .string("ask")])
+        )
+        #expect(explicitAsk.isError == false)
+        #expect(explicitAsk.payload["mode"]?.stringValue == "ask")
+        #expect(explicitAsk.payload["temporary_chat"]?.boolValue == true)
+        #expect(explicitAsk.payload["footer"]?.stringValue?.hasSuffix("· temporary chat") == true)
+
+        // 8. Reply by unknown conversation_id (e.g., cross-session) defaults to Task mode
+        let replyByConv = await executor.execute(
+            name: "reply",
+            arguments: .object(["conversation_id": .string("c_external_task"), "prompt": .string("follow up")])
+        )
+        #expect(replyByConv.isError == false)
+        #expect(replyByConv.payload["mode"]?.stringValue == "task")
+        #expect(replyByConv.payload["footer"]?.stringValue?.hasSuffix("· task") == true)
     }
 }

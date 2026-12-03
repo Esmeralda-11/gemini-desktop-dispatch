@@ -59,10 +59,10 @@ Examples:
 - `@g2 compare Redis vs SQLite for a local cache`
 - `@g2[carbon high] find concurrency bugs in this actor`
 
-Single `ask` calls default to **Temporary Chat** so your sidebar stays clean. Every response ends with a status footer:
+All `@g2` calls default to **Task mode** (`mode: "task"`, persisted in Gemini history; no temporary chat), and Antigravity acts as the **foreman** packing context via `files`/`repo`/`globs`/`diff` and dispatching via a conversation-scoped MCP-only `gemini-dispatcher` subagent (`define_subagent` + `send_message`). Every response ends with a status footer:
 
 ```text
-— Gemini · Hydrogen · low · 4.2s · temporary chat
+— Gemini · Hydrogen · Low · 4.2s · task
 ```
 
 ---
@@ -71,9 +71,9 @@ Single `ask` calls default to **Temporary Chat** so your sidebar stays clean. Ev
 
 Configured in `mcp_config.json` as server `gemini` (`./bin/gdd mcp`):
 
-1. **`ask`** — Dispatch a single prompt or 2–4 parallel tasks (`prompt`, `preset`, `tasks`, `model`, `level`, `mode`, `folder`, `keep_history`, `files`, `repo`, `globs`, `diff`, `output_file`, `wait_seconds`). Bounded wait caps at `120s`; longer jobs return `status: "running"` with a `job_id`.
+1. **`ask`** — Dispatch a single prompt or 2–4 parallel tasks in Task mode (`prompt`, `preset`, `tasks`, `model`, `level`, `mode`, `folder`, `keep_history`, `files`, `repo`, `globs`, `diff`, `output_file`, `wait_seconds`). Bounded wait caps at `120s`; longer jobs return `status: "running"` with a `job_id`.
 2. **`wait`** — Continue waiting on a running `job_id` (or resume after confirming a `needs_approval` dialog).
-3. **`reply`** — Follow up in an existing conversation (`conv_id`) when `keep_history: true` or multi-task batches were used.
+3. **`reply`** — Follow up in an existing conversation (`job_id` or `conversation_id`).
 4. **`status`** — Check `Gemini.app` status, Accessibility trust, available models/levels (`include_models`), and in-memory job metrics.
 
 ---
