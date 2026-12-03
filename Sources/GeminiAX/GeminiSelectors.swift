@@ -68,8 +68,9 @@ public enum GeminiSelectors {
     ]
 
     private static let composerPreferredNames: [String] = [
-        "问问 gemini", "ask gemini", "分配任务", "assign a task",
-        "接下来做什么？", "what's next?", "向 gemini 输入提示", "为 gemini 输入提示",
+        "问问 gemini", "ask gemini", "ask questions in a temporary chat",
+        "分配任务", "assign a task", "接下来做什么？", "what's next?",
+        "向 gemini 输入提示", "为 gemini 输入提示",
     ]
 
     private static let approvalLabels: [String] = [
@@ -278,9 +279,11 @@ public enum GeminiSelectors {
     }
 
     public static func findTempChatButton(in root: AXNode) -> AXNode? {
-        root.firstDescendant { node in
-            if node.identifier == "tempChat_button" { return true }
-            guard node.role == "AXButton" else { return false }
+        if let byID = root.firstDescendant(where: { $0.identifier == "tempChat_button" }) {
+            return byID
+        }
+        return root.firstDescendant { node in
+            guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
             let label = (node.primaryLabel ?? "").lowercased()
             return label == "temporary chat" || label == "exit temporary chat"
                 || label == "开启临时对话" || label == "关闭临时对话"
