@@ -1,6 +1,6 @@
 import Foundation
 
-/// Parsed representation of an `@g2 ...` invocation or plain prompt.
+/// Parsed representation of an `@g ...` / `@g2 ...` invocation or plain prompt.
 public enum ParsedCommand: Sendable, Equatable {
     case status(includeModels: Bool)
     case ask(ParsedAsk)
@@ -12,6 +12,7 @@ public struct ParsedAsk: Sendable, Equatable {
     public let level: String?
     public let strictModel: Bool
     public let strictLevel: Bool
+    public let hasExplicitIntent: Bool
     public let prompt: String
     public let tasks: [String]
     public let diff: String?
@@ -22,6 +23,7 @@ public struct ParsedAsk: Sendable, Equatable {
         level: String?,
         strictModel: Bool,
         strictLevel: Bool,
+        hasExplicitIntent: Bool = false,
         prompt: String,
         tasks: [String],
         diff: String? = nil
@@ -31,6 +33,7 @@ public struct ParsedAsk: Sendable, Equatable {
         self.level = level
         self.strictModel = strictModel
         self.strictLevel = strictLevel
+        self.hasExplicitIntent = hasExplicitIntent
         self.prompt = prompt
         self.tasks = tasks
         self.diff = diff
@@ -46,9 +49,9 @@ public enum CommandParseError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .emptyPrompt:
-            return "Prompt cannot be empty. Example: @g2 what is a mutex?"
+            return "Prompt cannot be empty. Example: @g what is a mutex? or @g2 what is a mutex?"
         case .invalidOverride(let detail):
-            return "Invalid @g2[...] override: \(detail)"
+            return "Invalid @g[...]/@g2[...] override: \(detail)"
         case .tooManyCompareTasks(let count):
             return "Compare supports at most 4 items (got \(count))."
         case .invalidInput(let detail):
@@ -61,14 +64,15 @@ public enum CommandParser {
     public static let maxCompareTasks = 4
     private static let defaultReviewPrompt = "Review the changes for bugs, edge cases, security issues, and regressions."
 
-    /// Parses `@g2 ...` commands (or plain prompts without `@g2`) into `ParsedCommand`.
+    /// Parses `@g ...` or `@g2 ...` commands (or plain prompts) into `ParsedCommand`.
     ///
     /// Rules:
-    /// - `@g2[model level] <prompt>` or `@g2[model] <prompt>`: explicit override (`strictLevel = true` when level is given).
-    /// - `@g2 <firstWord> ...`: recognizes only the 1st word (`think`, `code`, `review`, `compare`, `status`).
-    ///   Anything else (e.g. `@g2 fast food near me`) stays `.default` with the full prompt intact.
-    /// - `@g2 compare A vs B ...`: splits on `vs` / `versus` up to 4 tasks.
-    /// - `@g` (without `2`) is NOT matched as a v2 trigger and is treated as plain text.
+    /// - Accepts both `@g` and `@g2` prefixes (case-insensitive), when followed by `[` or whitespace.
+    /// - `@g[model level] <prompt>` / `@g2[model level] <prompt>` (or `[model]` / `[level]`): explicit strict override.
+    /// - `@g <firstWord> ...` / `@g2 <firstWord> ...`: recognizes only the 1st word (`think`, `code`, `review`, `compare`, `status`).
+    ///   Anything else (e.g. `@g fast food near me`) stays `.default` with `hasExplicitIntent = false` and full prompt intact.
+    /// - `@g compare A vs B ...`: splits on `vs` / `versus` up to 4 tasks.
+    /// - Words like `@github` or `@google` are NOT matched as triggers and pass through as plain text.
     public static func parse(_ rawInput: String) throws -> ParsedCommand {
         if rawInput.contains("\0") {
             throw CommandParseError.invalidInput("Input contains illegal NUL byte.")
@@ -79,28 +83,29 @@ public enum CommandParser {
             throw CommandParseError.emptyPrompt
         }
 
-        // Check for `@g2` prefix (case-insensitive). `@g2` must be followed by `[`, whitespace, or end-of-string.
         let lower = trimmed.lowercased()
-        if lower == "@g2" {
-            throw CommandParseError.emptyPrompt
-        }
 
-        if lower.hasPrefix("@g2[") {
-            return try parseBracketOverride(trimmed)
-        }
-
-        if lower.hasPrefix("@g2") {
-            let afterPrefix = trimmed.dropFirst(3)
-            if let firstChar = afterPrefix.first, firstChar.isWhitespace {
-                let body = String(afterPrefix).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !body.isEmpty else {
-                    throw CommandParseError.emptyPrompt
+        // Match `@g2` before `@g` so `@g2` isn't partially matched as `@g` + `2`.
+        for prefix in ["@g2", "@g"] {
+            if lower == prefix {
+                throw CommandParseError.emptyPrompt
+            }
+            if lower.hasPrefix(prefix + "[") {
+                return try parseBracketOverride(trimmed, prefixLength: prefix.count)
+            }
+            if lower.hasPrefix(prefix) {
+                let afterPrefix = trimmed.dropFirst(prefix.count)
+                if let firstChar = afterPrefix.first, firstChar.isWhitespace {
+                    let body = String(afterPrefix).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !body.isEmpty else {
+                        throw CommandParseError.emptyPrompt
+                    }
+                    return try parseIntentBody(body)
                 }
-                return try parseIntentBody(body)
             }
         }
 
-        // Non-@g2 plain text (including legacy `@g`) -> default preset with full text.
+        // Plain text without `@g` / `@g2` prefix -> default preset with `hasExplicitIntent = false`.
         return .ask(
             ParsedAsk(
                 preset: .default,
@@ -108,6 +113,7 @@ public enum CommandParser {
                 level: IntentPreset.default.level,
                 strictModel: false,
                 strictLevel: false,
+                hasExplicitIntent: false,
                 prompt: trimmed,
                 tasks: [trimmed],
                 diff: nil
@@ -115,17 +121,17 @@ public enum CommandParser {
         )
     }
 
-    private static func parseBracketOverride(_ input: String) throws -> ParsedCommand {
-        // Starts with `@g2[` (case-insensitive)
-        let afterOpen = input.dropFirst(4)
+    private static func parseBracketOverride(_ input: String, prefixLength: Int) throws -> ParsedCommand {
+        // Starts with `@g[` (prefixLength == 2) or `@g2[` (prefixLength == 3)
+        let afterOpen = input.dropFirst(prefixLength + 1)
         guard let closeIdx = afterOpen.firstIndex(of: "]") else {
-            throw CommandParseError.invalidOverride("Missing closing ']' in @g2[...] override.")
+            throw CommandParseError.invalidOverride("Missing closing ']' in bracket override.")
         }
 
         let spec = String(afterOpen[..<closeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
         let rest = String(afterOpen[afterOpen.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spec.isEmpty else {
-            throw CommandParseError.invalidOverride("Empty @g2[] override. Example: @g2[neon high] <prompt>")
+            throw CommandParseError.invalidOverride("Empty bracket override. Example: @g[neon high] <prompt>")
         }
         guard !rest.isEmpty else {
             throw CommandParseError.emptyPrompt
@@ -181,6 +187,7 @@ public enum CommandParser {
                 level: chosenLevel,
                 strictModel: strictModel,
                 strictLevel: strictLevel,
+                hasExplicitIntent: false,
                 prompt: rest,
                 tasks: [rest],
                 diff: nil
@@ -207,6 +214,7 @@ public enum CommandParser {
                     level: IntentPreset.think.level,
                     strictModel: false,
                     strictLevel: false,
+                    hasExplicitIntent: true,
                     prompt: remainder,
                     tasks: [remainder],
                     diff: nil
@@ -222,6 +230,7 @@ public enum CommandParser {
                     level: IntentPreset.code.level,
                     strictModel: false,
                     strictLevel: false,
+                    hasExplicitIntent: true,
                     prompt: remainder,
                     tasks: [remainder],
                     diff: nil
@@ -237,6 +246,7 @@ public enum CommandParser {
                     level: IntentPreset.review.level,
                     strictModel: false,
                     strictLevel: false,
+                    hasExplicitIntent: true,
                     prompt: reviewPrompt,
                     tasks: [reviewPrompt],
                     diff: diffSpec
@@ -254,6 +264,7 @@ public enum CommandParser {
                     level: IntentPreset.compare.level,
                     strictModel: false,
                     strictLevel: false,
+                    hasExplicitIntent: true,
                     prompt: combined,
                     tasks: tasks,
                     diff: nil
@@ -261,7 +272,7 @@ public enum CommandParser {
             )
 
         default:
-            // Anything else (e.g., "@g2 fast food near me") stays default with full prompt.
+            // Anything else (e.g., "@g fast food near me") stays default with full prompt.
             return .ask(
                 ParsedAsk(
                     preset: .default,
@@ -269,6 +280,7 @@ public enum CommandParser {
                     level: IntentPreset.default.level,
                     strictModel: false,
                     strictLevel: false,
+                    hasExplicitIntent: false,
                     prompt: body,
                     tasks: [body],
                     diff: nil

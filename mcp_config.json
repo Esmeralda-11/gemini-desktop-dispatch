@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "gemini": {
+    "gdd": {
       "command": "./bin/gdd",
       "args": [
         "mcp"

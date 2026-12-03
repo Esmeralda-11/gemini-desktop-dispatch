@@ -44,6 +44,16 @@ public struct ThinkingLevelOption: Sendable, Equatable {
     }
 }
 
+/// Result of a fast shallow accessibility probe on `rightPane`.
+public enum QuickTurnProbeResult: Sendable, Equatable {
+    /// Generation is actively running (`stop_button` present) with no approval buttons or
+    /// terminal markers detected; caller can return `.running` without a 25-deep message read.
+    case generating
+    /// Generation is not active, or approval buttons / waiting text / terminal markers appeared;
+    /// caller must perform the full 25-deep tree extraction.
+    case needsFullRead
+}
+
 /// Pure functions over `AXNode` snapshots encoding `Gemini.app`'s macOS Accessibility tree.
 public enum GeminiSelectors {
     private static let modelKeywords: [String] = [
@@ -61,21 +71,32 @@ public enum GeminiSelectors {
         "分享和导出",
     ]
 
+    private static let ignoredThinkingStepLabels: Set<String> = [
+        "show thinking", "hide thinking", "显示思考过程", "隐藏思考过程",
+    ]
+
     private static let disclaimerSubstrings: [String] = [
         "gemini is ai and can make mistakes",
         "gemini 可能会出错",
         "gemini can make mistakes",
+        "gemini 是一款 ai 工具",
+        "其回答未必正确无误",
     ]
 
-    private static let composerPreferredNames: [String] = [
-        "问问 gemini", "ask gemini", "ask questions in a temporary chat",
+    internal static let composerPreferredNames: [String] = [
+        "问问 gemini", "ask gemini",
+        "在临时对话中提问", "ask questions in a temporary chat",
         "分配任务", "assign a task", "接下来做什么？", "what's next?",
         "向 gemini 输入提示", "为 gemini 输入提示",
     ]
 
-    private static let approvalLabels: [String] = [
+    private static let englishApprovalLabels: [String] = [
         "always allow", "allow", "approve", "continue", "run",
+    ]
+
+    private static let chineseApprovalLabels: [String] = [
         "始终允许", "允许", "批准", "继续", "运行",
+        "允许一次", "允许此操作", "始终允许此操作", "允许此工具", "始终允许此工具",
     ]
 
     // MARK: - Window Skeleton & Panes
@@ -151,13 +172,13 @@ public enum GeminiSelectors {
     }
 
     /// Parses `"Hydrogen High, Choose model"` -> `("hydrogen", "high")`,
-    /// `"Auto, Choose model"` -> `("auto", nil)`.
+    /// `"Neon 高，选择模型"` -> `("neon", "high")`, `"Auto, Choose model"` -> `("auto", nil)`.
     public static func parseModelSelectorDescription(_ raw: String) -> (model: String?, level: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (nil, nil) }
 
         var prefix = trimmed
-        for sep in [", Choose model", ", Select model", "，选择模型", ", select model"] {
+        for sep in [", Choose model", ", Select model", "，选择模型", "、选择模型", ", select model"] {
             if let range = prefix.range(of: sep, options: .caseInsensitive) {
                 prefix = String(prefix[..<range.lowerBound])
                 break
@@ -185,6 +206,17 @@ public enum GeminiSelectors {
         }
         if detectedModel == nil {
             detectedModel = Presets.normalizeModel(prefix)
+        }
+        // Handle unspaced Chinese level suffix like "Hydrogen高" or "Neon低".
+        if detectedModel == nil && detectedLevel == nil && tokens.count == 1, let lastChar = prefix.last {
+            let suffix = String(lastChar)
+            if let normLevel = normalizeLocalizedLevel(suffix) {
+                let head = String(prefix.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let normModel = Presets.normalizeModel(head) {
+                    detectedModel = normModel
+                    detectedLevel = normLevel
+                }
+            }
         }
         return (detectedModel, detectedLevel)
     }
@@ -259,12 +291,20 @@ public enum GeminiSelectors {
 
     private static func matchLevelCanonical(from desc: String) -> String? {
         let lower = desc.lowercased()
-        let head = lower.split(separator: ",").first.map(String.init) ?? lower
-        let cleanHead = head.split(separator: "，").first.map(String.init) ?? head
+        let cleanHead = lower
+            .components(separatedBy: CharacterSet(charactersIn: ",，、"))
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? lower
         if let norm = normalizeLocalizedLevel(cleanHead) { return norm }
-        if lower.hasPrefix("low") || lower.contains("快速") { return "low" }
-        if lower.hasPrefix("medium") || lower.contains("均衡") || lower.contains("中等") { return "medium" }
-        if lower.hasPrefix("high") || lower.contains("彻底") || lower.contains("深入") { return "high" }
+        if lower.hasPrefix("low") || lower.contains("快速") || lower.contains("高效") { return "low" }
+        if lower.hasPrefix("medium") || lower.contains("均衡") || lower.contains("中等")
+            || lower.contains("深度适中") || lower.contains("适中") {
+            return "medium"
+        }
+        if lower.hasPrefix("high") || lower.contains("彻底") || lower.contains("深入")
+            || lower.contains("超级详尽") || lower.contains("详尽") {
+            return "high"
+        }
         return nil
     }
 
@@ -290,16 +330,24 @@ public enum GeminiSelectors {
         }
     }
 
-    public static func isTempChatActive(in rightPane: AXNode) -> Bool {
-        if let btn = findTempChatButton(in: rightPane) {
+    public static func isTempChatActive(in root: AXNode) -> Bool {
+        if let btn = findTempChatButton(in: root) {
             if btn.selected == true { return true }
             let label = (btn.primaryLabel ?? "").lowercased()
             if label == "关闭临时对话" || label == "exit temporary chat" { return true }
         }
-        return rightPane.firstDescendant { node in
+        // Check composer placeholder for Chinese & English temporary chat prompts.
+        if root.firstDescendant(where: { node in
+            guard node.role == "AXTextArea" || node.role == "AXTextField" else { return false }
+            let label = (node.description ?? node.title ?? node.value ?? "").lowercased()
+            return label.contains("在临时对话中提问") || label.contains("ask questions in a temporary chat")
+        }) != nil {
+            return true
+        }
+        return root.firstDescendant { node in
             guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
             let text = (node.primaryLabel ?? "").lowercased()
-            return text == "临时对话" || text.contains("temporary chats")
+            return text == "临时对话" || text == "temporary chat" || text.contains("temporary chats")
                 || text.contains("不会出现在近期对话") || text.contains("won't appear in recent chats")
         } != nil
     }
@@ -326,13 +374,23 @@ public enum GeminiSelectors {
         }
     }
 
+    private static let stopGeneratingLabels: Set<String> = [
+        "stop", "stop generating", "stop response", "cancel generating",
+        "停止", "停止生成", "取消生成",
+    ]
+
+    public static func isStopGeneratingButton(_ node: AXNode) -> Bool {
+        guard node.enabled != false else { return false }
+        if node.identifier == "stop_button" { return true }
+        guard node.role == "AXButton" else { return false }
+        let label = stripShortcutSuffix(node.primaryLabel ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return stopGeneratingLabels.contains(label)
+    }
+
     public static func findStopButton(in rightPane: AXNode) -> AXNode? {
-        rightPane.firstDescendant { node in
-            if node.identifier == "stop_button" { return true }
-            guard node.role == "AXButton" else { return false }
-            let label = (node.primaryLabel ?? "").lowercased()
-            return label == "stop" || label == "停止"
-        }
+        rightPane.firstDescendant { isStopGeneratingButton($0) }
     }
 
     public static func findFolderAttachButton(in rightPane: AXNode) -> AXNode? {
@@ -358,6 +416,70 @@ public enum GeminiSelectors {
             }
         }
         return nil
+    }
+
+    /// Returns `true` iff the currently attached folder chip uniquely and unambiguously identifies `targetFolder`
+    /// among all authorized folders (allowing a 0-menu-open fast skip).
+    public static func canFastSkipAttachedFolder(
+        currentAttachedName: String?,
+        targetFolder: AuthorizedFolderEntry,
+        authorizedFolders: [AuthorizedFolderEntry]
+    ) -> Bool {
+        guard let attached = currentAttachedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !attached.isEmpty else {
+            return false
+        }
+        let targetNorm = BookmarkReader.normalizePath(targetFolder.path)
+        let sameNameEntries = authorizedFolders.filter {
+            $0.name.caseInsensitiveCompare(attached) == .orderedSame
+        }
+        return sameNameEntries.count == 1
+            && BookmarkReader.normalizePath(sameNameEntries[0].path) == targetNorm
+    }
+
+    /// Extracts `AXMenuItem` nodes belonging ONLY to popup `AXMenu` subtrees, strictly skipping
+    /// top-level `AXMenuBar` and `AXMenuBarItem` subtrees so the global macOS menu bar is never touched.
+    public static func extractPopupMenuFolderItems(from root: AXNode) -> [AXNode] {
+        var results: [AXNode] = []
+
+        func walk(_ node: AXNode, insidePopupMenu: Bool) {
+            if node.role == "AXMenuBar" || node.role == "AXMenuBarItem" {
+                return
+            }
+            if insidePopupMenu && node.role == "AXMenuItem" {
+                let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.hasPrefix("/") || val.hasPrefix("~") {
+                    if node.identifier != "performAction" && node.enabled != false {
+                        results.append(node)
+                    }
+                    return
+                }
+                // Non-path wrapper `AXMenuItem` (e.g. containing `AXScrollArea` -> folder `AXMenuItem`s):
+                // keep descending into its children so nested scrollable items are never pruned.
+            }
+            let nowInMenu = insidePopupMenu || node.role == "AXMenu"
+            guard let children = node.children else { return }
+            for child in children {
+                walk(child, insidePopupMenu: nowInMenu)
+            }
+        }
+
+        walk(root, insidePopupMenu: false)
+        return results
+    }
+
+    /// Matches a popup `AXMenuItem` strictly by exact normalized path (NEVER basename).
+    public static func matchFolderMenuItem(_ node: AXNode, normalizedTargetPath: String) -> Bool {
+        guard node.role == "AXMenuItem",
+              node.identifier != "performAction",
+              node.enabled != false else {
+            return false
+        }
+        let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard val.hasPrefix("/") || val.hasPrefix("~") else {
+            return false
+        }
+        return BookmarkReader.normalizePath(val) == normalizedTargetPath
     }
 
     // MARK: - Sidebar Conversations
@@ -391,29 +513,149 @@ public enum GeminiSelectors {
 
     // MARK: - Response Extraction, Completion & Approval Cards
 
+    /// Fast shallow probe over `rightPane` (and optionally trailing `AXRow`s) to decide whether
+    /// generation is actively streaming without needing a full 25-deep message tree traversal.
+    ///
+    /// Returns `.generating` ONLY when a Stop/Cancel Generating button is present AND no approval
+    /// action buttons, waiting-for-input prompts, completion copy buttons, or latest-turn error
+    /// views are detected. Otherwise returns `.needsFullRead`.
+    public static func quickTurnProbe(
+        in shallowSnap: AXNode,
+        expectedPromptPrefix: String? = nil
+    ) -> QuickTurnProbeResult {
+        guard findStopButton(in: shallowSnap) != nil else {
+            return .needsFullRead
+        }
+
+        let rows = collectMessageRows(from: shallowSnap)
+        if !rows.isEmpty {
+            let trailingRows = sliceTrailingAssistantRows(from: rows, expectedPromptPrefix: expectedPromptPrefix)
+            let activeRows = trailingRows.filter { !isDisclaimerOrEmptyRow($0) }
+            if !activeRows.isEmpty {
+                if activeRows.contains(where: { $0.firstDescendant { $0.identifier == "chat.failedTurnErrorView" } != nil }) {
+                    return .needsFullRead
+                }
+                if hasResponseCopyButton(in: activeRows) {
+                    return .needsFullRead
+                }
+                if findApprovalInfo(in: activeRows) != nil {
+                    return .needsFullRead
+                }
+            }
+        }
+
+        // Also inspect non-row controls in `shallowSnap` (catches floating approval overlays and
+        // row-less shallow snapshots while skipping historical `AXRow`s and attached folder chips).
+        if hasNonRowInterruptionSignal(in: shallowSnap, checkCopyButton: rows.isEmpty) {
+            return .needsFullRead
+        }
+
+        return .generating
+    }
+
+    private static func hasNonRowInterruptionSignal(in root: AXNode, checkCopyButton: Bool) -> Bool {
+        let attachedFolderLower = detectNonRowAttachedFolderName(in: root)?.lowercased()
+
+        func walk(_ node: AXNode) -> Bool {
+            if node.role == "AXRow" {
+                return false
+            }
+            if node.identifier == "chat.failedTurnErrorView" {
+                return true
+            }
+            if node.role == "AXButton", node.enabled != false {
+                let ident = node.identifier ?? ""
+                if ident != "tab_stop_model_selector" && !isStopGeneratingButton(node) {
+                    let rawLabel = node.title ?? node.description ?? ""
+                    let stripped = stripShortcutSuffix(rawLabel)
+                    let strippedLow = stripped.lowercased()
+                    if let folderLow = attachedFolderLower, strippedLow == folderLow {
+                        // Attached Task-mode folder chip (e.g. a directory literally named "Run") is not an approval button.
+                    } else if matchesApprovalLabel(stripped) {
+                        return true
+                    }
+                    if checkCopyButton {
+                        let titleLow = (node.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let descLow = (node.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let isTableCopy = titleLow == "copy table" || titleLow == "复制表格"
+                            || descLow == "copy table" || descLow == "复制表格"
+                        if !isTableCopy && (ident == "copy-button"
+                            || titleLow == "copy response" || titleLow == "复制回答"
+                            || descLow == "copy response" || descLow == "复制回答") {
+                            return true
+                        }
+                    }
+                }
+            }
+            if node.role == "AXStaticText" || node.role == "AXHeading" {
+                if let text = node.primaryLabel {
+                    let low = text.lowercased()
+                    if low.contains("waiting for input") || text.contains("正在等待输入") {
+                        return true
+                    }
+                }
+            }
+            guard let children = node.children else { return false }
+            for child in children where walk(child) {
+                return true
+            }
+            return false
+        }
+
+        return walk(root)
+    }
+
+    private static func detectNonRowAttachedFolderName(in root: AXNode) -> String? {
+        var buttons: [AXNode] = []
+        func collect(_ node: AXNode) {
+            if node.role == "AXRow" { return }
+            if node.role == "AXButton" {
+                buttons.append(node)
+            }
+            guard let children = node.children else { return }
+            for child in children {
+                collect(child)
+            }
+        }
+        collect(root)
+
+        let excluded: Set<String> = [
+            "移除", "remove", "共享屏幕", "share screen", "文件夹", "folder", "folders", "附加", "attach",
+        ]
+        for (idx, btn) in buttons.enumerated() {
+            let label = (btn.primaryLabel ?? "").lowercased()
+            if (label == "移除" || label == "remove"), idx + 1 < buttons.count {
+                let nextLabel = (buttons[idx + 1].primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !nextLabel.isEmpty && !excluded.contains(nextLabel.lowercased()) {
+                    return nextLabel
+                }
+            }
+        }
+        return nil
+    }
+
     public static func extractTurnState(
         from root: AXNode,
         expectedPromptPrefix: String? = nil,
         elapsed: TimeInterval = 0
     ) -> TurnState {
-        // Check explicit failure node anywhere in message area.
-        if let errNode = root.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) {
-            let reason = errNode.longestText ?? "Gemini reported a failed turn."
-            return .failed(reason: reason)
-        }
-
         let rows = collectMessageRows(from: root)
         guard !rows.isEmpty else {
+            // Only fall back to root-level failure view when there are zero message rows.
+            if let errNode = root.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) {
+                return .failed(reason: errNode.longestText ?? "Gemini reported a failed turn.")
+            }
             return .running(elapsed: elapsed)
         }
 
-        // Partition rows after the matching user turn (or last user turn).
+        // Partition rows strictly after the matching user turn (or last user turn).
         let trailingRows = sliceTrailingAssistantRows(from: rows, expectedPromptPrefix: expectedPromptPrefix)
         let activeRows = trailingRows.filter { !isDisclaimerOrEmptyRow($0) }
         guard !activeRows.isEmpty else {
             return .running(elapsed: elapsed)
         }
 
+        // Scope `chat.failedTurnErrorView` strictly to the latest turn (ignore historical failed turns).
         if let errNode = activeRows.lazy.compactMap({ $0.firstDescendant { $0.identifier == "chat.failedTurnErrorView" } }).first {
             return .failed(reason: errNode.longestText ?? "Gemini reported a failed turn.")
         }
@@ -495,6 +737,9 @@ public enum GeminiSelectors {
     }
 
     private static func isDisclaimerOrEmptyRow(_ row: AXNode) -> Bool {
+        if row.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) != nil {
+            return false
+        }
         let texts = row.descendants { !$0.textCandidates.isEmpty }.flatMap(\.textCandidates)
         if texts.isEmpty {
             return row.firstDescendant { $0.role == "AXButton" } == nil
@@ -528,6 +773,27 @@ public enum GeminiSelectors {
         return false
     }
 
+    /// Exact or start-anchored word-boundary match for approval action labels.
+    /// Prevents false positives like `"Running..."`, `"Continuing..."`, `"Allowed"`, or `"运行中..."`.
+    public static func matchesApprovalLabel(_ rawLabel: String) -> Bool {
+        let lower = stripShortcutSuffix(rawLabel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !lower.isEmpty else { return false }
+
+        for kw in englishApprovalLabels {
+            if lower == kw || lower.hasPrefix(kw + " ") {
+                return true
+            }
+        }
+        for kw in chineseApprovalLabels {
+            if lower == kw || lower.hasPrefix(kw + " ") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Detects pending tool/task approval cards in trailing assistant rows.
     public static func findApprovalInfo(in rows: [AXNode]) -> (prompt: String, buttons: [String])? {
         var buttons: [String] = []
@@ -539,15 +805,12 @@ public enum GeminiSelectors {
             for btn in rowButtons {
                 let rawLabel = btn.title ?? btn.description ?? ""
                 let stripped = stripShortcutSuffix(rawLabel)
-                let lower = stripped.lowercased()
                 let ident = btn.identifier ?? ""
+                if ident == "tab_stop_model_selector" {
+                    continue
+                }
 
-                let isTabStopApproval = ident.hasPrefix("tab_stop_")
-                    && ident != "tab_stop_model_selector"
-                    && approvalLabels.contains(where: { lower.contains($0) })
-                let isLabelApproval = approvalLabels.contains(where: { lower == $0 || lower.hasPrefix($0) })
-
-                if (isTabStopApproval || isLabelApproval), !stripped.isEmpty {
+                if matchesApprovalLabel(stripped), !stripped.isEmpty {
                     if !buttons.contains(stripped) {
                         buttons.append(stripped)
                     }
@@ -642,18 +905,25 @@ public enum GeminiSelectors {
 
             if let ident = node.identifier,
                (ident == "thinkingBubbleHeader" || ident.hasPrefix("task-step")) {
-                if let stepText = node.longestText, !stepText.isEmpty, !steps.contains(stepText) {
-                    steps.append(stepText)
+                let rawStep = node.longestText
+                    ?? node.descendants(where: { $0.role == "AXStaticText" || $0.role == "AXHeading" })
+                        .compactMap(\.longestText)
+                        .joined(separator: " ")
+                let trimmedStep = rawStep.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedStep.isEmpty,
+                   !ignoredThinkingStepLabels.contains(trimmedStep.lowercased()),
+                   !steps.contains(trimmedStep) {
+                    steps.append(trimmedStep)
                 }
                 return
             }
 
             if node.role == "AXButton" {
                 let ident = node.identifier ?? ""
-                let best = node.longestText ?? ""
+                let best = (node.longestText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let lowBest = best.lowercased()
-                if pureUIButtonLabels.contains(lowBest) { return }
-                if (ident == "code-widget" || ident.hasPrefix("copy-button-")), best.count >= 16 {
+                if best.isEmpty || pureUIButtonLabels.contains(lowBest) { return }
+                if ident == "code-widget" || ident.hasPrefix("copy-button-") {
                     appendPart(best)
                     return
                 }

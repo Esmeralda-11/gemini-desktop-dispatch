@@ -4,45 +4,80 @@ import Testing
 
 @Suite("CommandParser and Presets")
 struct CommandParserAndPresetsTests {
-    @Test("Default @g2 unknown first word keeps full prompt")
+    @Test("Default @g and @g2 unknown first word keeps full prompt")
     func defaultUnknownFirstWord() throws {
-        let cmd = try CommandParser.parse("@g2 fast food near me")
-        guard case .ask(let ask) = cmd else {
-            Issue.record("Expected .ask command")
-            return
+        for input in ["@g fast food near me", "@g2 fast food near me", "@G fast food near me", "@G2 fast food near me"] {
+            let cmd = try CommandParser.parse(input)
+            guard case .ask(let ask) = cmd else {
+                Issue.record("Expected .ask command for \(input)")
+                return
+            }
+            #expect(ask.preset == .default)
+            #expect(ask.model == "hydrogen")
+            #expect(ask.level == "low")
+            #expect(ask.strictModel == false)
+            #expect(ask.strictLevel == false)
+            #expect(ask.hasExplicitIntent == false)
+            #expect(ask.prompt == "fast food near me")
+            #expect(ask.tasks == ["fast food near me"])
+            #expect(ask.diff == nil)
         }
-        #expect(ask.preset == .default)
-        #expect(ask.model == "hydrogen")
-        #expect(ask.level == "low")
-        #expect(ask.strictLevel == false)
-        #expect(ask.prompt == "fast food near me")
-        #expect(ask.tasks == ["fast food near me"])
-        #expect(ask.diff == nil)
     }
 
-    @Test("Legacy @g without 2 is not matched as v2 trigger")
-    func legacyPrefixIgnored() throws {
-        let cmd1 = try CommandParser.parse("@g think why is the sky blue")
-        guard case .ask(let ask1) = cmd1 else {
-            Issue.record("Expected .ask command")
-            return
+    @Test("Dual @g and @g2 prefixes work identically for intents, brackets, and status")
+    func dualPrefixesWorkIdentically() throws {
+        let gThink = try CommandParser.parse("@g think why is the sky blue")
+        let g2Think = try CommandParser.parse("@g2 think why is the sky blue")
+        #expect(gThink == g2Think)
+        if case .ask(let ask) = gThink {
+            #expect(ask.preset == .think)
+            #expect(ask.model == "neon")
+            #expect(ask.level == "high")
+            #expect(ask.hasExplicitIntent == true)
+            #expect(ask.prompt == "why is the sky blue")
+        } else {
+            Issue.record("Expected .ask")
         }
-        #expect(ask1.preset == .default)
-        #expect(ask1.model == "hydrogen")
-        #expect(ask1.level == "low")
-        #expect(ask1.prompt == "@g think why is the sky blue")
 
-        let cmd2 = try CommandParser.parse("@g[neon high] hello")
-        guard case .ask(let ask2) = cmd2 else {
-            Issue.record("Expected .ask command")
-            return
+        let gBracket = try CommandParser.parse("@g[neon high] hello world")
+        let g2Bracket = try CommandParser.parse("@g2[neon high] hello world")
+        #expect(gBracket == g2Bracket)
+        if case .ask(let ask) = gBracket {
+            #expect(ask.model == "neon")
+            #expect(ask.level == "high")
+            #expect(ask.strictModel == true)
+            #expect(ask.strictLevel == true)
+            #expect(ask.prompt == "hello world")
+        } else {
+            Issue.record("Expected .ask")
         }
-        #expect(ask2.preset == .default)
-        #expect(ask2.strictLevel == false)
-        #expect(ask2.prompt == "@g[neon high] hello")
+
+        let gStatus = try CommandParser.parse("@g status --models")
+        let g2Status = try CommandParser.parse("@g2 status --models")
+        #expect(gStatus == .status(includeModels: true))
+        #expect(g2Status == .status(includeModels: true))
+
+        // Bare prefixes throw emptyPrompt
+        #expect(throws: CommandParseError.emptyPrompt) {
+            _ = try CommandParser.parse("@g")
+        }
+        #expect(throws: CommandParseError.emptyPrompt) {
+            _ = try CommandParser.parse("@g2")
+        }
+
+        // Non-triggers like @github, @google, @g3 pass through as plain text
+        for nonTrigger in ["@github check PR", "@google search docs", "@g3 hello"] {
+            if case .ask(let ask) = try CommandParser.parse(nonTrigger) {
+                #expect(ask.preset == .default)
+                #expect(ask.hasExplicitIntent == false)
+                #expect(ask.prompt == nonTrigger)
+            } else {
+                Issue.record("Expected plain text .ask for \(nonTrigger)")
+            }
+        }
     }
 
-    @Test("Bracket overrides set strictLevel and resolve aliases")
+    @Test("Bracket overrides set strictModel/strictLevel and resolve aliases for @g and @g2")
     func bracketOverrides() throws {
         let cmd1 = try CommandParser.parse("@g2[neon high] explain actor reentrancy")
         guard case .ask(let ask1) = cmd1 else {
@@ -55,7 +90,7 @@ struct CommandParserAndPresetsTests {
         #expect(ask1.strictLevel == true)
         #expect(ask1.prompt == "explain actor reentrancy")
 
-        let cmd2 = try CommandParser.parse("@g2[carbon] refactor this")
+        let cmd2 = try CommandParser.parse("@g[carbon] refactor this")
         guard case .ask(let ask2) = cmd2 else {
             Issue.record("Expected .ask")
             return
@@ -66,7 +101,7 @@ struct CommandParserAndPresetsTests {
         #expect(ask2.strictLevel == false)
         #expect(ask2.prompt == "refactor this")
 
-        let cmd3 = try CommandParser.parse("@g2[deep hi] why")
+        let cmd3 = try CommandParser.parse("@G[deep hi] why")
         guard case .ask(let ask3) = cmd3 else {
             Issue.record("Expected .ask")
             return
@@ -83,15 +118,17 @@ struct CommandParserAndPresetsTests {
             #expect(think.model == "neon")
             #expect(think.level == "high")
             #expect(think.strictLevel == false)
+            #expect(think.hasExplicitIntent == true)
             #expect(think.prompt == "why does cache drop?")
         } else {
             Issue.record("Expected think .ask")
         }
 
-        if case .ask(let code) = try CommandParser.parse("@g2 code write binary search") {
+        if case .ask(let code) = try CommandParser.parse("@g code write binary search") {
             #expect(code.preset == .code)
             #expect(code.model == "carbon")
             #expect(code.level == "medium")
+            #expect(code.hasExplicitIntent == true)
         } else {
             Issue.record("Expected code .ask")
         }
@@ -101,11 +138,12 @@ struct CommandParserAndPresetsTests {
             #expect(rev1.model == "carbon")
             #expect(rev1.level == "high")
             #expect(rev1.diff == "working")
+            #expect(rev1.hasExplicitIntent == true)
         } else {
             Issue.record("Expected review .ask")
         }
 
-        if case .ask(let rev2) = try CommandParser.parse("@g2 review staged") {
+        if case .ask(let rev2) = try CommandParser.parse("@g review staged") {
             #expect(rev2.diff == "staged")
         } else {
             Issue.record("Expected review staged")
@@ -127,7 +165,7 @@ struct CommandParserAndPresetsTests {
 
     @Test("Compare splits vs/versus up to 4 tasks and rejects >4")
     func compareSplitting() throws {
-        if case .ask(let cmp) = try CommandParser.parse("@g2 compare Redis vs SQLite versus Memcached") {
+        if case .ask(let cmp) = try CommandParser.parse("@g compare Redis vs SQLite versus Memcached") {
             #expect(cmp.preset == .compare)
             #expect(cmp.model == "neon")
             #expect(cmp.level == "medium")
@@ -143,7 +181,6 @@ struct CommandParserAndPresetsTests {
 
     @Test("Preset degradation vs strict manual error on unavailable level")
     func levelResolution() throws {
-        // Non-strict preset degrades gracefully with note
         let degraded = try Presets.resolveLevel(
             requested: "high",
             available: ["low", "medium"],
@@ -160,7 +197,6 @@ struct CommandParserAndPresetsTests {
         #expect(degradedEmpty.chosen == nil)
         #expect(degradedEmpty.note == "high unavailable → none")
 
-        // Strict manual throws English error listing available options
         do {
             _ = try Presets.resolveLevel(
                 requested: "high",
@@ -175,10 +211,11 @@ struct CommandParserAndPresetsTests {
         }
     }
 
-    @Test("All presets default to Task mode")
-    func allPresetsDefaultToTaskMode() {
+    @Test("All 5 presets default to Ask mode (reverts a002161 Task-by-default regression)")
+    func allPresetsDefaultToAskMode() {
+        #expect(IntentPreset.allCases.count == 5)
         for preset in IntentPreset.allCases {
-            #expect(preset.mode == .task)
+            #expect(preset.mode == .ask)
         }
     }
 }

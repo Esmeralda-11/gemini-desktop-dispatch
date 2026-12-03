@@ -1,6 +1,6 @@
 import Foundation
 
-/// High-level routing presets mapped from `@g2` intent words.
+/// High-level routing presets mapped from `@g` / `@g2` intent words.
 public enum IntentPreset: String, Codable, Sendable, CaseIterable, Equatable {
     case `default`
     case think
@@ -29,7 +29,7 @@ public enum IntentPreset: String, Codable, Sendable, CaseIterable, Equatable {
     }
 
     public var mode: GeminiMode {
-        .task
+        .ask
     }
 
     public var attachDiff: Bool {

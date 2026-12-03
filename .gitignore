@@ -1,5 +1,6 @@
 .build/
 .swiftpm/
 bin/
+dist/
 .idea/
 .DS_Store

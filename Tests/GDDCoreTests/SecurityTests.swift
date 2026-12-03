@@ -4,14 +4,16 @@ import Testing
 
 @Suite("Security Redlines and Scrubbing")
 struct SecurityTests {
-    @Test("Sensitive path blocks .env variants while exempting examples")
+    @Test("Sensitive path blocks .env variants and .env/ directory while exempting examples")
     func envSensitivePatterns() {
         #expect(Security.isSensitivePath(".env") == true)
         #expect(Security.isSensitivePath("/repo/.env") == true)
+        #expect(Security.isSensitivePath("/repo/.env/config.txt") == true)
         #expect(Security.isSensitivePath("/repo/.env.local") == true)
         #expect(Security.isSensitivePath("/repo/.env.production") == true)
         #expect(Security.isSensitivePath("/repo/prod.env") == true)
         #expect(Security.isSensitivePath("/repo/.envrc") == true)
+        #expect(Security.isSensitivePath("/repo/.env.example/nested.txt") == true)
 
         #expect(Security.isSensitivePath(".env.example") == false)
         #expect(Security.isSensitivePath("/repo/.env.sample") == false)
@@ -29,7 +31,7 @@ struct SecurityTests {
         #expect(Security.isSensitivePath("/repo/my_api_key.txt") == true)
     }
 
-    @Test("Forbidden mount trees and exact roots block system paths and allow /tmp")
+    @Test("Forbidden mount trees, exact roots, and all 7 Seatbelt dirs are blocked while /tmp is allowed")
     func mountFolderRedlines() throws {
         for forbidden in ["/", "/Users", "/Volumes", "/Applications", "/etc", "/private/var", "/var", "/usr", "/System", "/Library"] {
             #expect(throws: SecurityError.self) {
@@ -42,8 +44,13 @@ struct SecurityTests {
         #expect(throws: SecurityError.self) {
             _ = try Security.validateMountFolderPath("~/.ssh")
         }
-        #expect(throws: SecurityError.self) {
-            _ = try Security.validateMountFolderPath("~/.local/share")
+        for seatbeltDir in [".local", ".npm", ".nvm", ".cache", ".cargo", ".bun", ".deno"] {
+            #expect(throws: SecurityError.self) {
+                _ = try Security.validateMountFolderPath("~/\(seatbeltDir)")
+            }
+            #expect(throws: SecurityError.self) {
+                _ = try Security.validateMountFolderPath("~/\(seatbeltDir)/subdir")
+            }
         }
 
         // /tmp resolves to /private/tmp which is NOT in /private/var
@@ -54,20 +61,29 @@ struct SecurityTests {
         #expect(validated.hasPrefix("/private/tmp/"))
     }
 
-    @Test("Forbidden output patterns block shell RCs and LaunchAgents/Daemons")
+    @Test("Forbidden output patterns block macOS shell RCs and LaunchAgents/Daemons only")
     func outputPathRedlines() throws {
         for badOut in [
             "~/.zshrc",
             "~/.bashrc",
             "~/.zprofile",
+            "~/.zshenv",
+            "~/.bash_profile",
+            "~/.profile",
+            "~/.gitconfig",
             "~/Library/LaunchAgents/com.evil.plist",
             "/Library/LaunchDaemons/com.evil.plist",
             "/tmp/out.txt\0evil",
+            "/tmp/out\nnewline.md",
         ] {
             #expect(throws: SecurityError.self) {
                 _ = try Security.validateOutputPath(badOut)
             }
         }
+
+        // Non-macOS script/startup filenames are not blocked on macOS-only build.
+        #expect(Security.isForbiddenOutputPath("/tmp/docs/profile.ps1") == false)
+        #expect(Security.isForbiddenOutputPath("/tmp/docs/Start Menu/Programs/Startup/note.md") == false)
 
         let goodOut = "/tmp/gdd-out-\(UUID().uuidString)/result.md"
         let resolved = try Security.validateOutputPath(goodOut)
@@ -78,8 +94,8 @@ struct SecurityTests {
         #expect(try String(contentsOfFile: written, encoding: .utf8) == "hello")
     }
 
-    @Test("lstat symlink rejection and realpath repo containment")
-    func symlinkAndContainment() throws {
+    @Test("classifyRepoRelativePath handles deleted/renamed non-existent files via canonicalizePath while blocking symlinks")
+    func symlinkContainmentAndDeletedPaths() throws {
         let base = "/tmp/gdd-sec-\(UUID().uuidString)"
         let repo = "\(base)/repo"
         let outside = "\(base)/outside.txt"
@@ -87,6 +103,7 @@ struct SecurityTests {
         try "secret-outside".write(toFile: outside, atomically: true, encoding: .utf8)
         try "safe-inside".write(toFile: "\(repo)/safe.txt", atomically: true, encoding: .utf8)
         try FileManager.default.createSymbolicLink(atPath: "\(repo)/escape_link.txt", withDestinationPath: outside)
+        try FileManager.default.createSymbolicLink(atPath: "\(repo)/escape_dir", withDestinationPath: base)
         defer { try? FileManager.default.removeItem(atPath: base) }
 
         let repoReal = try Security.validateMountFolderPath(repo)
@@ -94,8 +111,25 @@ struct SecurityTests {
         let safeRes = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: "safe.txt")
         #expect(safeRes.kind == .ok)
 
+        // Deleted file & deleted nested directory must still classify as `.ok` (not dropped!)
+        let deletedRes = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: "deleted.swift")
+        #expect(deletedRes.kind == .ok)
+        #expect(deletedRes.relativePath == "deleted.swift")
+
+        let deletedNestedRes = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: "removed_dir/old_name.swift")
+        #expect(deletedNestedRes.kind == .ok)
+        #expect(deletedNestedRes.relativePath == "removed_dir/old_name.swift")
+
+        // Deleted sensitive file must still classify as `.sensitive`
+        let deletedEnv = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: ".env")
+        #expect(deletedEnv.kind == .sensitive)
+
+        // Symlinks (leaf or intermediate dir, existing or non-existent target) must remain `.unsafe`
         let linkRes = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: "escape_link.txt")
         #expect(linkRes.kind == .unsafe)
+
+        let linkDirMissing = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: "escape_dir/missing.txt")
+        #expect(linkDirMissing.kind == .unsafe)
 
         let traversalRes = Security.classifyRepoRelativePath(repoRootResolved: repoReal, rawRelative: "../outside.txt")
         #expect(traversalRes.kind == .unsafe)
@@ -104,6 +138,27 @@ struct SecurityTests {
         #expect(throws: SecurityError.symlinkRejected("\(repo)/escape_link.txt")) {
             _ = try Security.validateInputFile("\(repo)/escape_link.txt")
         }
+    }
+
+    @Test("pathsOverlap detects case-insensitive exact and parent-child overlap without false positives")
+    func pathsOverlapChecks() throws {
+        let base = "/tmp/gdd-overlap-\(UUID().uuidString)"
+        let slot1 = "\(base)/slot-1"
+        let slot1Sub = "\(base)/slot-1/workspace"
+        let slot2 = "\(base)/slot-2"
+        let slot10 = "\(base)/slot-10"
+        try FileManager.default.createDirectory(atPath: slot1Sub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: slot2, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: slot10, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: base) }
+
+        #expect(Security.pathsOverlap(slot1, slot1) == true)
+        #expect(Security.pathsOverlap(slot1, slot1.uppercased()) == true)
+        #expect(Security.pathsOverlap(slot1, "/private" + slot1) == true)
+        #expect(Security.pathsOverlap(slot1, slot1Sub) == true)
+        #expect(Security.pathsOverlap(slot1Sub, slot1) == true)
+        #expect(Security.pathsOverlap(slot1, slot2) == false)
+        #expect(Security.pathsOverlap(slot1, slot10) == false)
     }
 
     @Test("NUL bytes are rejected across Security validators")
@@ -117,32 +172,54 @@ struct SecurityTests {
         }
     }
 
-    @Test("scrubSecrets redacts all token formats and PEM private key blocks")
-    func secretScrubbing() {
+    @Test("scrubSecrets redacts tokens and PEM blocks without corrupting identifiers containing sk-")
+    func secretScrubbingAnchoredSk() {
+        // Legitimate source identifiers containing `sk-` must NEVER be corrupted!
+        let benignCode = """
+        let scheduler = "task-scheduler-1234567890abcdef"
+        let cache = "disk-cache-directory-1234567890"
+        let ext = "flask-sqlalchemy-extension"
+        let img = "mask-image-composite-1234567890"
+        let region = "asianfooddelivery123456"
+        """
+        #expect(Security.scrubSecrets(benignCode) == benignCode)
+
         let input = """
         google=AIzaSyDummyKey1234567890abcdef
         auth=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def=
         oauth=ya29.a0AfH6SMBxDummyToken12345
         openai=sk-proj-1234567890abcdef123456
+        bare_sk="sk-1234567890abcdef123456"
         gh1=ghp_1234567890abcdef12345678
-        gh2=github_pat_11ABCDEF0123456789_xyz
-        aws=AKIAIOSFODNN7EXAMPLE
+        gh2=gho_1234567890abcdef12345678
+        gh3=github_pat_11ABCDEF0123456789_xyz
+        aws1=AKIAIOSFODNN7EXAMPLE
+        aws2=ASIAIOSFODNN7EXAMPLE
+        slack=xoxb-1234567890-abcdef123456
         header=x-goog-api-key: supersecretvalue
         -----BEGIN RSA PRIVATE KEY-----
         MIIEowIBAAKCAQEAtestkeyline1
         testkeyline2
         -----END RSA PRIVATE KEY-----
+        -----BEGIN PGP PRIVATE KEY BLOCK-----
+        lQOYBFtestpgpkeyblock
+        -----END PGP PRIVATE KEY BLOCK-----
         """
         let scrubbed = Security.scrubSecrets(input)
         #expect(!scrubbed.contains("AIzaSyDummyKey"))
         #expect(!scrubbed.contains("eyJhbGci"))
         #expect(!scrubbed.contains("ya29.a0Af"))
         #expect(!scrubbed.contains("sk-proj-"))
+        #expect(!scrubbed.contains("sk-123456"))
         #expect(!scrubbed.contains("ghp_12345"))
+        #expect(!scrubbed.contains("gho_12345"))
         #expect(!scrubbed.contains("github_pat_11"))
         #expect(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!scrubbed.contains("ASIAIOSFODNN7EXAMPLE"))
+        #expect(!scrubbed.contains("xoxb-1234567890"))
         #expect(!scrubbed.contains("supersecretvalue"))
         #expect(!scrubbed.contains("MIIEowIBAAKCAQEAtestkeyline1"))
+        #expect(!scrubbed.contains("lQOYBFtestpgpkeyblock"))
         #expect(scrubbed.contains("[REDACTED]"))
     }
 }

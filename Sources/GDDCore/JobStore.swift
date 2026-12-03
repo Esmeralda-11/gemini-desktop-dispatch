@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum JobStatus: String, Codable, Sendable, Equatable {
@@ -7,7 +8,7 @@ public enum JobStatus: String, Codable, Sendable, Equatable {
     case failed
 }
 
-/// In-memory job state (never persisted to disk and never stores user prompts).
+/// Job state stored in memory and optionally persisted atomically (`0600`) without any user prompt text.
 public struct JobState: Codable, Sendable, Equatable {
     public var jobId: String
     public var conversation: ConversationRef
@@ -25,6 +26,10 @@ public struct JobState: Codable, Sendable, Equatable {
     public var approvalButtons: [String]
     public var errorReason: String?
     public var note: String?
+    public var folder: String?
+    public var outputFile: String?
+    public var savedTo: String?
+    public var title: String?
 
     public init(
         jobId: String,
@@ -42,7 +47,11 @@ public struct JobState: Codable, Sendable, Equatable {
         approvalPrompt: String? = nil,
         approvalButtons: [String] = [],
         errorReason: String? = nil,
-        note: String? = nil
+        note: String? = nil,
+        folder: String? = nil,
+        outputFile: String? = nil,
+        savedTo: String? = nil,
+        title: String? = nil
     ) {
         self.jobId = jobId
         self.conversation = conversation
@@ -60,6 +69,10 @@ public struct JobState: Codable, Sendable, Equatable {
         self.approvalButtons = approvalButtons
         self.errorReason = errorReason
         self.note = note
+        self.folder = folder
+        self.outputFile = outputFile
+        self.savedTo = savedTo
+        self.title = title
     }
 }
 
@@ -113,12 +126,13 @@ public enum JobStoreError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .jobNotFound(let id):
-            return "Job '\(id)' was not found in memory."
+            return "Job '\(id)' was not found."
         }
     }
 }
 
-/// In-memory actor storing active/completed jobs and a bounded ring buffer of redacted session metrics.
+/// Actor storing active/completed jobs (with optional atomic `0600` disk persistence)
+/// and a bounded ring buffer of redacted session metrics.
 public actor JobStore {
     public static let defaultWaitSeconds = 100
     public static let minWaitSeconds = 15
@@ -131,9 +145,24 @@ public actor JobStore {
     private var totalMetricsRecorded: Int = 0
     private let maxMetrics: Int
     private var recordedTerminalJobs: Set<String> = []
+    private let persistenceDirectory: URL?
 
-    public init(maxMetrics: Int = JobStore.defaultMaxMetrics) {
+    public init(
+        maxMetrics: Int = JobStore.defaultMaxMetrics,
+        persistenceDirectory: URL? = nil
+    ) {
         self.maxMetrics = max(1, maxMetrics)
+        self.persistenceDirectory = persistenceDirectory
+    }
+
+    /// Creates a `JobStore` persisted atomically (`0600`) to `<state_dir>/jobs/` (honoring `GDD_STATE_DIR`).
+    public static func persistent(
+        maxMetrics: Int = JobStore.defaultMaxMetrics,
+        stateDir: URL? = nil
+    ) -> JobStore {
+        let dir = stateDir?.appendingPathComponent("jobs", isDirectory: true)
+            ?? GDDPaths.defaultJobsDirectoryURL
+        return JobStore(maxMetrics: maxMetrics, persistenceDirectory: dir)
     }
 
     /// Clamps wait timeout into `15...120` seconds (default `100`).
@@ -170,7 +199,10 @@ public actor JobStore {
         level: String?,
         mode: GeminiMode,
         keepHistory: Bool,
-        note: String? = nil
+        note: String? = nil,
+        folder: String? = nil,
+        outputFile: String? = nil,
+        title: String? = nil
     ) -> JobState {
         let id = jobId ?? "job-\(UUID().uuidString.prefix(12).lowercased())"
         let now = Date()
@@ -186,49 +218,101 @@ public actor JobStore {
             createdAt: now,
             updatedAt: now,
             elapsedSeconds: 0,
-            note: scrubbedNote
+            note: scrubbedNote,
+            folder: folder,
+            outputFile: outputFile,
+            savedTo: nil,
+            title: title
         )
         jobs[id] = state
         recordedTerminalJobs.remove(id)
+        persistJobToDisk(state)
         return state
     }
 
     public func getJob(_ jobId: String) -> JobState? {
-        jobs[jobId]
+        if let diskJob = loadJobFromDisk(jobId) {
+            if let memJob = jobs[jobId] {
+                if diskJob.updatedAt > memJob.updatedAt {
+                    jobs[jobId] = diskJob
+                    return diskJob
+                }
+                return memJob
+            }
+            jobs[jobId] = diskJob
+            return diskJob
+        }
+        return jobs[jobId]
     }
 
     public func findJob(byConversationId convId: String) -> JobState? {
-        jobs.values
+        var best = jobs.values
             .filter { $0.conversation.id == convId }
             .max(by: { $0.updatedAt < $1.updatedAt })
+
+        if let dir = persistenceDirectory,
+           let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            for entry in entries where entry.hasSuffix(".json") && !entry.hasPrefix(".") {
+                let jobId = String(entry.dropLast(5))
+                if let diskJob = loadJobFromDisk(jobId), diskJob.conversation.id == convId {
+                    if best == nil || diskJob.updatedAt > best!.updatedAt {
+                        best = diskJob
+                        jobs[diskJob.jobId] = diskJob
+                    }
+                }
+            }
+        }
+        return best
     }
 
-    /// Marks an existing job as running again (e.g., on follow-up `reply`).
+    /// Marks an existing job as running again (e.g., on follow-up `reply`/`followup`).
     public func reopenJob(
         _ jobId: String,
         model: String? = nil,
         level: String?? = nil,
-        note: String? = nil
+        note: String? = nil,
+        outputFile: String?? = nil
     ) throws -> JobState {
-        guard var job = jobs[jobId] else {
+        guard var job = getJob(jobId) else {
             throw JobStoreError.jobNotFound(jobId)
         }
+        let now = Date()
         if let model { job.model = model }
         if let level { job.level = level }
         if let note { job.note = Security.scrubSecrets(note) }
+        if let outputFile {
+            job.outputFile = outputFile
+            job.savedTo = nil
+        } else {
+            job.savedTo = nil
+        }
         job.status = .running
-        job.updatedAt = Date()
+        job.createdAt = now
+        job.updatedAt = now
+        job.elapsedSeconds = 0
         job.approvalPrompt = nil
         job.approvalButtons = []
         job.errorReason = nil
         jobs[jobId] = job
         recordedTerminalJobs.remove(jobId)
+        persistJobToDisk(job)
+        return job
+    }
+
+    /// Records the canonical path where `output_file` was atomically written.
+    @discardableResult
+    public func markOutputWritten(jobId: String, savedTo path: String) -> JobState? {
+        guard var job = getJob(jobId) else { return nil }
+        job.savedTo = path
+        job.updatedAt = Date()
+        jobs[jobId] = job
+        persistJobToDisk(job)
         return job
     }
 
     @discardableResult
     public func applyTurnState(jobId: String, state: TurnState, elapsedOverride: Double? = nil) throws -> JobState {
-        guard var job = jobs[jobId] else {
+        guard var job = getJob(jobId) else {
             throw JobStoreError.jobNotFound(jobId)
         }
         let now = Date()
@@ -239,6 +323,9 @@ public actor JobStore {
         case .running(let elapsed):
             job.status = .running
             job.elapsedSeconds = elapsedOverride ?? max(elapsed, wallElapsed)
+            job.approvalPrompt = nil
+            job.approvalButtons = []
+            job.errorReason = nil
 
         case .needsApproval(let prompt, let buttons):
             job.status = .needsApproval
@@ -291,6 +378,7 @@ public actor JobStore {
         }
 
         jobs[jobId] = job
+        persistJobToDisk(job)
         return job
     }
 
@@ -336,6 +424,93 @@ public actor JobStore {
             recentMetrics: recentMetrics(limit: limit)
         )
     }
+
+    // MARK: - Optional Atomic Disk Persistence (`0600`, zero user prompt text)
+
+    private func makeDiskEncoder() -> JSONEncoder {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .secondsSince1970
+        return enc
+    }
+
+    private func makeDiskDecoder() -> JSONDecoder {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .secondsSince1970
+        return dec
+    }
+
+    private func jobFileURL(for jobId: String) -> URL? {
+        guard let dir = persistenceDirectory else { return nil }
+        guard let safeId = try? Security.validateJobId(jobId) else { return nil }
+        return dir.appendingPathComponent("\(safeId).json")
+    }
+
+    private func persistJobToDisk(_ job: JobState) {
+        guard let dir = persistenceDirectory,
+              let targetURL = jobFileURL(for: job.jobId) else {
+            return
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let data = try makeDiskEncoder().encode(job)
+            let tmpURL = dir.appendingPathComponent(".\(job.jobId).\(UUID().uuidString).tmp")
+            let tmpPath = tmpURL.path
+            let finalPath = targetURL.path
+
+            let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                StderrLog.write("JobStore failed to open temp file for '\(job.jobId)' (errno=\(errno)).")
+                return
+            }
+
+            var writeOk = true
+            data.withUnsafeBytes { rawBuf in
+                guard let basePtr = rawBuf.baseAddress else { return }
+                var offset = 0
+                let total = rawBuf.count
+                while offset < total {
+                    let n = Darwin.write(fd, basePtr.advanced(by: offset), total - offset)
+                    if n > 0 {
+                        offset += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        writeOk = false
+                        break
+                    }
+                }
+            }
+            _ = Darwin.close(fd)
+
+            if !writeOk {
+                _ = Darwin.unlink(tmpPath)
+                StderrLog.write("JobStore failed to write temp file for '\(job.jobId)'.")
+                return
+            }
+
+            if Darwin.rename(tmpPath, finalPath) != 0 {
+                _ = Darwin.unlink(tmpPath)
+                StderrLog.write("JobStore failed atomic rename for '\(job.jobId)' (errno=\(errno)).")
+                return
+            }
+            _ = Darwin.chmod(finalPath, 0o600)
+        } catch {
+            StderrLog.write("JobStore persistence error for '\(job.jobId)': \(error.localizedDescription)")
+        }
+    }
+
+    private func loadJobFromDisk(_ jobId: String) -> JobState? {
+        guard let targetURL = jobFileURL(for: jobId) else { return nil }
+        guard !Security.isSymlink(targetURL.path) else { return nil }
+        guard let data = try? Data(contentsOf: targetURL) else { return nil }
+        return try? makeDiskDecoder().decode(JobState.self, from: data)
+    }
 }
 
 /// Polls a `GeminiDriving` driver under `UILock` until terminal state, approval request, or bounded timeout.
@@ -352,7 +527,9 @@ public enum JobWaiter {
         guard let initial = await jobStore.getJob(jobId) else {
             throw JobStoreError.jobNotFound(jobId)
         }
-        if initial.status == .done || initial.status == .failed || initial.status == .needsApproval {
+        // Only short-circuit on truly terminal states. For `.needsApproval`, poll `driver.read`
+        // so manual approval in Gemini.app resumes and completes cleanly.
+        if initial.status == .done || initial.status == .failed {
             return initial
         }
 
@@ -360,6 +537,8 @@ public enum JobWaiter {
         let budget = deadlineOverrideSeconds ?? clampedWait
         let start = Date()
         let deadline = start.addingTimeInterval(budget)
+        let baseInterval = max(0.001, Double(pollIntervalNanoseconds) / 1_000_000_000.0)
+        var runningPolls = 0
 
         while true {
             let turnState = try await uiLock.withLock {
@@ -373,9 +552,19 @@ public enum JobWaiter {
                 if Date() >= deadline {
                     return updated
                 }
-                let remainingNs = UInt64(max(0.01, deadline.timeIntervalSinceNow) * 1_000_000_000)
-                let sleepNs = min(pollIntervalNanoseconds, remainingNs)
-                try await Task.sleep(nanoseconds: sleepNs)
+                runningPolls += 1
+                let multiplier: Double
+                switch runningPolls {
+                case 1: multiplier = 1.0
+                case 2: multiplier = 2.0
+                default: multiplier = 3.0
+                }
+                let adaptiveWait = min(1.5, baseInterval * multiplier)
+                let remaining = max(0.001, deadline.timeIntervalSinceNow)
+                let sleepSec = min(adaptiveWait, remaining)
+                try Task.checkCancellation()
+                await driver.waitForTurnSignal(initial.conversation, maxWait: sleepSec)
+                try Task.checkCancellation()
             }
         }
     }

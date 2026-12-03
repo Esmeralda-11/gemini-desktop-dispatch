@@ -4,7 +4,7 @@ import Foundation
 /// Newline-delimited JSON-RPC 2.0 MCP server over stdio pipes (RAM-only, logs to stderr).
 public final class MCPServer: @unchecked Sendable {
     public static let serverName = "gemini-desktop-dispatch"
-    public static let serverVersion = "2.0.0"
+    public static let serverVersion = "3.0.0"
 
     private let executor: ToolExecutor
     private let encoder: JSONEncoder
@@ -29,6 +29,7 @@ public final class MCPServer: @unchecked Sendable {
 
         var buffer = Data()
         let chunkSize = 64 * 1024
+        let maxLineBytes = 32 * 1024 * 1024
         let inputFD = input.fileDescriptor
         let readQueue = DispatchQueue(label: "gdd.mcp.stdin")
 
@@ -52,6 +53,20 @@ public final class MCPServer: @unchecked Sendable {
             }
 
             buffer.append(chunk)
+            if buffer.count > maxLineBytes && buffer.firstIndex(of: 0x0A) == nil {
+                StderrLog.write("stdin line exceeded \(maxLineBytes) bytes; resetting buffer.")
+                buffer.removeAll(keepingCapacity: false)
+                writeLine(
+                    encodeResponse(
+                        RPCResponse(
+                            id: nil,
+                            error: RPCErrorPayload(code: RPCCode.invalidRequest, message: "Request line exceeds 32MB limit.")
+                        )
+                    ),
+                    to: output
+                )
+                continue
+            }
             while let newlineIdx = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer[..<newlineIdx]
                 buffer.removeSubrange(...newlineIdx)

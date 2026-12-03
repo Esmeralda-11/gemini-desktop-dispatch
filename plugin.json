@@ -1,8 +1,8 @@
 {
   "name": "gemini-desktop-dispatch",
-  "displayName": "Gemini Desktop Dispatch",
-  "version": "2.0.0",
-  "description": "Mac-only Swift MCP router that dispatches Antigravity prompts to local Gemini.app via native AXUIElement with zero SSD runtime state.",
+  "displayName": "桌面 Gemini 并行派单",
+  "version": "3.0.0",
+  "description": "macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，零 Python/Node 依赖）：以 3 项精简 Diamond MCP 工具（dispatch / continue / inspect）减少约 75% 工具上下文开销，配合 12 行极简全局规则与按需加载的 flash 子代理，实现 6 大语义意图智能路由、双语异构多视角并发、严格 Ask/Task 能力边界、事件驱动 AXObserver + 浅层探针 + PID 能力缓存、3 套零代码预设档（balanced/power/fast）、30 秒 gdd setup 向导、四槽位隔离工坊与 gemini-api 双引擎分流。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Esmeralda-11",
@@ -14,10 +14,9 @@
     "url": "https://github.com/Esmeralda-11/gemini-desktop-dispatch.git"
   },
   "suggestedPrompts": [
-    "@g2 what is a mutex?",
-    "@g2 think why does my cache hit rate drop at night?",
-    "@g2 review",
-    "@g2 compare Redis vs SQLite for a local cache",
-    "@g2 status"
+    "@g 帮我从三个不同视角头脑风暴这个产品的首屏改版方案并对比取舍",
+    "@g 盲审当前仓库的暂存改动，重点排查逻辑边界、并发竞态与安全隐患",
+    "@g Brainstorm three distinct architectures for this macOS plugin and critique trade-offs",
+    "@g 状态 — 查看当前预设档、四槽位占用、异步工坊待审批项与官方接口池状态"
   ]
 }

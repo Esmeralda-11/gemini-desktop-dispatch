@@ -1,7 +1,9 @@
 @preconcurrency import AppKit
 @preconcurrency import ApplicationServices
+import CoreGraphics
 import Foundation
 import GDDCore
+import os
 
 /// Sendable wrapper around a macOS `AXUIElement` reference for Swift 6 concurrency.
 public struct AXElementHandle: @unchecked Sendable {
@@ -18,11 +20,39 @@ public enum AXWriteDisposition: Sendable, Equatable {
     case deliveredUnverified(AXError)
 }
 
+/// Completion handle for an asynchronous background `AXPress` action (used for modal `NSMenu`s).
+public final class AXAsyncPressToken: Sendable {
+    private let state = OSAllocatedUnfairLock<(finished: Bool, error: AXError?)>(initialState: (false, nil))
+
+    public init() {}
+
+    public var isFinished: Bool {
+        state.withLock { $0.finished }
+    }
+
+    public var resultError: AXError? {
+        state.withLock { $0.error }
+    }
+
+    internal func complete(with error: AXError) {
+        state.withLock { s in
+            s.finished = true
+            s.error = error
+        }
+    }
+}
+
 /// Low-level macOS Accessibility (`AXUIElement`) client for `Gemini.app`.
 /// Uses batched `AXUIElementCopyMultipleAttributeValues`, background-only launching
-/// (`activates = false`), zero clipboard access, and zero disk writes.
+/// (`activates = false, hides = false`), zero clipboard access, and zero disk writes.
 public struct AXClient: Sendable {
     public static let geminiBundleIdentifier = "com.google.GeminiMacOS"
+
+    private static let asyncPressQueue = DispatchQueue(
+        label: "com.gdd.ax-async-press",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     private static let nodeAttributes: [String] = [
         kAXRoleAttribute,
@@ -36,6 +66,12 @@ public struct AXClient: Sendable {
         kAXHelpAttribute,
         kAXChildrenAttribute,
     ]
+
+    internal struct WindowCandidate: Sendable, Equatable {
+        let index: Int
+        let size: CGSize?
+        let isMinimized: Bool
+    }
 
     public init() {}
 
@@ -65,40 +101,39 @@ public struct AXClient: Sendable {
         return AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
     }
 
-    /// Ensures `Gemini.app` is running and has an accessible window without stealing focus
-    /// or unhiding an already-accessible hidden window.
+    /// Ensures `Gemini.app` is running with a usable, non-minimized window in the background.
+    /// Never activates `Gemini.app`, never calls `hide()` before returning, and never steals focus.
     public func ensureRunningInBackground() async throws -> pid_t {
-        let previousFrontmost = NSWorkspace.shared.frontmostApplication
-        defer { restoreFocusIfStolen(previousFrontmost: previousFrontmost) }
+        try Task.checkCancellation()
 
         if let existing = runningApp() {
             let pid = existing.processIdentifier
             let appEl = appElement(for: pid)
-            if hasAccessibleWindow(appEl: appEl) {
+
+            if !existing.isHidden && hasUsableWindow(appEl: appEl) {
                 return pid
             }
 
-            // Gemini is running with 0 AX windows: try NSRunningApplication.unhide() first
-            // (avoids `open -g`, which activates Gemini.app), then fall back if needed.
-            let wasHidden = existing.isHidden
-            _ = existing.unhide()
-            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-
-            if await waitForAccessibleWindow(appEl: appEl, timeout: 2.0, previousFrontmost: previousFrontmost) {
-                if wasHidden {
-                    restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-                    existing.hide()
+            if existing.isHidden {
+                _ = existing.unhide()
+                if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
+                    return pid
                 }
+            }
+
+            if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
+                if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
+                    return pid
+                }
+            }
+
+            if hasUsableWindow(appEl: appEl) {
                 return pid
             }
 
+            // Gemini is running with 0 accessible windows (e.g. closed with Cmd+W): reopen in background.
             try await runOpenBackground()
-            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-            _ = await waitForAccessibleWindow(appEl: appEl, timeout: 4.0, previousFrontmost: previousFrontmost)
-            if wasHidden {
-                restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-                existing.hide()
-            }
+            _ = try await waitForAccessibleWindow(appEl: appEl, timeout: 4.0)
             return pid
         }
 
@@ -107,73 +142,157 @@ public struct AXClient: Sendable {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
-        config.hides = true
+        config.hides = false
         config.addsToRecentItems = false
 
         let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         let pid = launched.processIdentifier
-        restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-
         let appEl = appElement(for: pid)
-        if await waitForAccessibleWindow(appEl: appEl, timeout: 3.0, previousFrontmost: previousFrontmost) {
-            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-            launched.hide()
-            return pid
-        }
-
-        // Some SwiftUI builds defer creating AX windows while initially hidden;
-        // briefly unhide without activating, wait for window creation, then hide again.
-        _ = launched.unhide()
-        restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-        _ = await waitForAccessibleWindow(appEl: appEl, timeout: 5.0, previousFrontmost: previousFrontmost)
-        restoreFocusIfStolen(previousFrontmost: previousFrontmost)
-        launched.hide()
+        _ = try await waitForAccessibleWindow(appEl: appEl, timeout: 8.0)
         return pid
     }
 
-    private func hasAccessibleWindow(appEl: AXUIElement) -> Bool {
-        (copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement])?.isEmpty == false
+    /// Attempts background window recovery for an already-running `Gemini.app` without activating or hiding.
+    public func tryRecoverWindowInBackground(for running: NSRunningApplication) async throws {
+        try Task.checkCancellation()
+        let appEl = appElement(for: running.processIdentifier)
+        if !running.isHidden && hasUsableWindow(appEl: appEl) {
+            return
+        }
+        if running.isHidden {
+            _ = running.unhide()
+            if try await waitForAccessibleWindow(appEl: appEl, timeout: 0.6) {
+                return
+            }
+        }
+        if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
+            if try await waitForAccessibleWindow(appEl: appEl, timeout: 0.6) {
+                return
+            }
+        }
+        if !hasUsableWindow(appEl: appEl) {
+            try await runOpenBackground()
+            _ = try await waitForAccessibleWindow(appEl: appEl, timeout: 1.5)
+        }
+    }
+
+    private func windowCandidates(for appEl: AXUIElement) -> (windows: [AXUIElement], candidates: [WindowCandidate]) {
+        guard let windows = copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement],
+              !windows.isEmpty else {
+            return ([], [])
+        }
+        let candidates = windows.enumerated().map { idx, win in
+            WindowCandidate(
+                index: idx,
+                size: copySize(win),
+                isMinimized: isWindowMinimized(win)
+            )
+        }
+        return (windows, candidates)
+    }
+
+    internal static func selectBestWindowIndex(from candidates: [WindowCandidate]) -> Int? {
+        if let large = candidates.first(where: {
+            !$0.isMinimized && ($0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false)
+        }) {
+            return large.index
+        }
+        if let usable = candidates.first(where: { !$0.isMinimized }) {
+            return usable.index
+        }
+        return nil
+    }
+
+    private func hasUsableWindow(appEl: AXUIElement) -> Bool {
+        let (_, candidates) = windowCandidates(for: appEl)
+        return Self.selectBestWindowIndex(from: candidates) != nil
+    }
+
+    @discardableResult
+    private func unminimizePrimaryWindowIfNeeded(appEl: AXUIElement) -> Bool {
+        let (windows, candidates) = windowCandidates(for: appEl)
+        guard !windows.isEmpty, Self.selectBestWindowIndex(from: candidates) == nil else {
+            return false
+        }
+        let targetIndex = candidates.first(where: {
+            $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false
+        })?.index ?? 0
+        let err = AXUIElementSetAttributeValue(
+            windows[targetIndex],
+            kAXMinimizedAttribute as CFString,
+            kCFBooleanFalse
+        )
+        return err == .success
     }
 
     private func waitForAccessibleWindow(
         appEl: AXUIElement,
-        timeout: TimeInterval,
-        previousFrontmost: NSRunningApplication?
-    ) async -> Bool {
+        timeout: TimeInterval
+    ) async throws -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if hasAccessibleWindow(appEl: appEl) {
-                restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+            try Task.checkCancellation()
+            if hasUsableWindow(appEl: appEl) {
                 return true
             }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            try await Task.sleep(nanoseconds: 200_000_000)
         }
-        return false
-    }
-
-    /// Restores the prior frontmost app if macOS activated `Gemini.app` during a background launch/unhide.
-    public func restoreFocusIfStolen(previousFrontmost: NSRunningApplication?) {
-        guard let previousFrontmost,
-              !previousFrontmost.isTerminated,
-              previousFrontmost.bundleIdentifier != Self.geminiBundleIdentifier else {
-            return
-        }
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.geminiBundleIdentifier {
-            previousFrontmost.activate()
-        }
+        try Task.checkCancellation()
+        return hasUsableWindow(appEl: appEl)
     }
 
     private func runOpenBackground() async throws {
         guard let url = installedAppURL() else {
             throw DriverError.unavailable("Gemini.app is not installed in /Applications or ~/Applications.")
         }
+        try await Self.runProcessAsync(
+            executablePath: "/usr/bin/open",
+            arguments: ["-g", "-a", url.path]
+        )
+    }
+
+    /// Runs a child process asynchronously using `terminationHandler` so Swift's cooperative
+    /// thread pool is never blocked by synchronous `Process.waitUntilExit()`.
+    internal static func runProcessAsync(executablePath: String, arguments: [String]) async throws {
+        try Task.checkCancellation()
+
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-g", "-a", url.path]
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
-        try proc.run()
-        proc.waitUntilExit()
+
+        let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                proc.terminationHandler = { _ in
+                    let shouldResume = resumed.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldResume {
+                        cont.resume(returning: ())
+                    }
+                }
+                do {
+                    try proc.run()
+                } catch {
+                    let shouldResume = resumed.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldResume {
+                        cont.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            if proc.isRunning {
+                proc.terminate()
+            }
+        }
     }
 
     public func appElement(for pid: pid_t) -> AXUIElement {
@@ -182,43 +301,65 @@ public struct AXClient: Sendable {
         return appEl
     }
 
-    /// Finds the main Gemini window (bounds >= 400x300), retrying transient `-25204` errors.
-    public func findMainWindow(appEl: AXUIElement) async throws -> AXUIElement {
-        for attempt in 0..<3 {
+    public func setMessagingTimeout(_ element: AXUIElement, seconds: Float) {
+        AXUIElementSetMessagingTimeout(element, seconds)
+    }
+
+    /// Finds a usable, non-minimized main Gemini window (preferring bounds >= 400x300),
+    /// retrying transient `-25204` errors up to `maxAttempts`.
+    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3) async throws -> AXUIElement {
+        let attempts = max(1, maxAttempts)
+        var lastError: AXError = .failure
+        var triedUnminimize = false
+
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
             var raw: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &raw)
+            lastError = err
+
             if err == .success, let windows = raw as? [AXUIElement], !windows.isEmpty {
-                for win in windows {
-                    if let size = copySize(win), size.width >= 400, size.height >= 300 {
-                        return win
+                let candidates = windows.enumerated().map { idx, win in
+                    WindowCandidate(index: idx, size: copySize(win), isMinimized: isWindowMinimized(win))
+                }
+                if let bestIdx = Self.selectBestWindowIndex(from: candidates) {
+                    return windows[bestIdx]
+                }
+                // All windows are minimized: try unminimizing once in the background without activating.
+                if !triedUnminimize {
+                    triedUnminimize = true
+                    _ = unminimizePrimaryWindowIfNeeded(appEl: appEl)
+                    try await Task.sleep(nanoseconds: 150_000_000)
+                    let (_, refreshedCandidates) = windowCandidates(for: appEl)
+                    if let bestIdx = Self.selectBestWindowIndex(from: refreshedCandidates),
+                       let refreshedWindows = copyAttribute(appEl, attribute: kAXWindowsAttribute) as? [AXUIElement],
+                       bestIdx < refreshedWindows.count {
+                        return refreshedWindows[bestIdx]
                     }
                 }
-                return windows[0]
+                lastError = .cannotComplete
             }
-            if err == .cannotComplete || err == .apiDisabled || err == .failure {
-                if attempt < 2 {
-                    let delayNs = UInt64(Double(attempt + 1) * 350_000_000)
-                    try await Task.sleep(nanoseconds: delayNs)
-                    continue
-                }
+
+            if attempt + 1 < attempts {
+                let delayNs = UInt64(Double(attempt + 1) * 350_000_000)
+                try await Task.sleep(nanoseconds: delayNs)
             }
-            if attempt == 2 {
-                throw DriverError.unavailable("Gemini.app window is not accessible (AXError \(err.rawValue)).")
-            }
-            try await Task.sleep(nanoseconds: UInt64(Double(attempt + 1) * 350_000_000))
         }
-        throw DriverError.unavailable("No accessible Gemini.app window found.")
+        throw DriverError.unavailable("Gemini.app window is not accessible (AXError \(lastError.rawValue)).")
     }
 
     /// Reads an `AXNode` subtree using batched `AXUIElementCopyMultipleAttributeValues`,
-    /// retrying transient `-25204` (`cannotComplete`) errors up to 3 attempts.
+    /// retrying transient `-25204` (`cannotComplete`) errors up to `maxAttempts`.
     public func snapshotTree(
         _ root: AXUIElement,
         maxDepth: Int,
         outlineRowLimit: Int = 16,
-        skipMessageListRows: Bool = false
+        skipMessageListRows: Bool = false,
+        maxAttempts: Int = 3
     ) async throws -> AXNode {
-        for attempt in 0..<3 {
+        let attempts = max(1, maxAttempts)
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
             if let node = buildNode(
                 root,
                 depth: 0,
@@ -228,7 +369,7 @@ public struct AXClient: Sendable {
             ) {
                 return node
             }
-            if attempt < 2 {
+            if attempt + 1 < attempts {
                 try await Task.sleep(nanoseconds: UInt64(Double(attempt + 1) * 350_000_000))
             }
         }
@@ -248,8 +389,7 @@ public struct AXClient: Sendable {
         }
         let children = copyChildren(splitGroup)
         for (idx, child) in children.enumerated() {
-            let info = readShallowNode(child)
-            if info.role == "AXSplitter", idx + 1 < children.count {
+            if readRole(child) == "AXSplitter", idx + 1 < children.count {
                 return children[idx + 1]
             }
         }
@@ -273,6 +413,7 @@ public struct AXClient: Sendable {
         maxDepth: Int = 10,
         outlineRowLimit: Int = 16,
         skipMessageListRows: Bool = false,
+        skipRoles: Set<String> = [],
         matching predicate: (AXNode) -> Bool
     ) -> AXUIElement? {
         var found: AXUIElement?
@@ -281,7 +422,8 @@ public struct AXClient: Sendable {
             depth: 0,
             maxDepth: maxDepth,
             outlineRowLimit: outlineRowLimit,
-            skipMessageListRows: skipMessageListRows
+            skipMessageListRows: skipMessageListRows,
+            skipRoles: skipRoles
         ) { el, node in
             if predicate(node) {
                 found = el
@@ -298,6 +440,7 @@ public struct AXClient: Sendable {
         maxDepth: Int = 10,
         outlineRowLimit: Int = 16,
         skipMessageListRows: Bool = false,
+        skipRoles: Set<String> = [],
         matching predicate: (AXNode) -> Bool
     ) -> [AXUIElement] {
         var matches: [AXUIElement] = []
@@ -306,7 +449,8 @@ public struct AXClient: Sendable {
             depth: 0,
             maxDepth: maxDepth,
             outlineRowLimit: outlineRowLimit,
-            skipMessageListRows: skipMessageListRows
+            skipMessageListRows: skipMessageListRows,
+            skipRoles: skipRoles
         ) { el, node in
             if predicate(node) {
                 matches.append(el)
@@ -321,18 +465,253 @@ public struct AXClient: Sendable {
         return makeNode(from: attrs, children: nil)
     }
 
-    @discardableResult
-    public func press(_ element: AXUIElement, restoreFocusTo previousFrontmost: NSRunningApplication? = nil) -> AXError {
-        let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
-        if let previousFrontmost {
-            restoreFocusIfStolen(previousFrontmost: previousFrontmost)
+    /// Lightweight liveness check for a cached `AXWindow` handle (1 IPC call).
+    public func isWindowElementAlive(_ element: AXUIElement) -> Bool {
+        readRole(element) == "AXWindow"
+    }
+
+    /// Snapshots ONLY the last `trailingCount` `AXRow` nodes inside `messageRoot` at a bounded
+    /// shallow `maxDepth` (default 8), avoiding full 25-deep traversal of historical messages.
+    public func snapshotTrailingMessageRows(
+        in messageRoot: AXUIElement,
+        trailingCount: Int = 4,
+        maxDepth: Int = 8
+    ) -> [AXNode] {
+        guard trailingCount > 0, maxDepth > 0 else { return [] }
+        guard let rowChildren = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3) else {
+            return []
         }
-        return err
+
+        // Scan backwards from the end so trailing `AXColumn` siblings are skipped in O(1)
+        // without walking older conversation history.
+        var trailingRowElements: [AXUIElement] = []
+        trailingRowElements.reserveCapacity(trailingCount)
+        var nonRowSkipped = 0
+        let maxTrailingNonRows = 6
+
+        for idx in stride(from: rowChildren.count - 1, through: 0, by: -1) {
+            let child = rowChildren[idx]
+            if readRole(child) == "AXRow" {
+                trailingRowElements.append(child)
+                if trailingRowElements.count >= trailingCount {
+                    break
+                }
+            } else {
+                nonRowSkipped += 1
+                if nonRowSkipped >= maxTrailingNonRows && !trailingRowElements.isEmpty {
+                    break
+                }
+            }
+        }
+
+        guard !trailingRowElements.isEmpty else { return [] }
+        trailingRowElements.reverse()
+
+        var nodes: [AXNode] = []
+        nodes.reserveCapacity(trailingRowElements.count)
+        for rowEl in trailingRowElements {
+            if let node = buildNode(
+                rowEl,
+                depth: 0,
+                maxDepth: maxDepth,
+                outlineRowLimit: 1,
+                skipMessageListRows: false
+            ) {
+                nodes.append(node)
+            }
+        }
+        return nodes
+    }
+
+    private func findMessageRowContainerChildren(
+        in element: AXUIElement,
+        depth: Int,
+        maxSearchDepth: Int
+    ) -> [AXUIElement]? {
+        let role = readRole(element)
+        if role == kAXOutlineRole || role == "AXScrollBar" || role == "AXMenuBar" || role == "AXMenuBarItem" {
+            return nil
+        }
+        let rawChildren = copyChildren(element)
+        guard !rawChildren.isEmpty else { return nil }
+        if firstChildIsAXRow(rawChildren) {
+            return rawChildren
+        }
+        guard depth < maxSearchDepth else { return nil }
+        for child in rawChildren {
+            if let found = findMessageRowContainerChildren(
+                in: child,
+                depth: depth + 1,
+                maxSearchDepth: maxSearchDepth
+            ) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// Performs `kAXPressAction` directly in the background without activating or stealing focus.
+    @discardableResult
+    public func press(_ element: AXUIElement) -> AXError {
+        AXUIElementPerformAction(element, kAXPressAction as CFString)
+    }
+
+    /// Dispatches `kAXPressAction` asynchronously on a background `DispatchQueue` so modal menus
+    /// (`ConnectedFolderNSMenu` / `CarbonMenuTrack`) NEVER block Swift concurrency or `UILock`.
+    @discardableResult
+    public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
+        let token = AXAsyncPressToken()
+        let handle = AXElementHandle(element)
+        Self.asyncPressQueue.async {
+            AXUIElementSetMessagingTimeout(handle.element, timeout)
+            let err = AXUIElementPerformAction(handle.element, kAXPressAction as CFString)
+            token.complete(with: err)
+        }
+        return token
     }
 
     @discardableResult
     public func cancel(_ element: AXUIElement) -> AXError {
         AXUIElementPerformAction(element, kAXCancelAction as CFString)
+    }
+
+    /// Finds open popup `AXMenu` surfaces strictly scoped to `Gemini.app`'s open menu/window.
+    /// Explicitly excludes `AXMenuBar` and `AXMenuBarItem` so the top macOS menu bar is NEVER scanned.
+    public func findOpenPopupMenus(
+        appEl: AXUIElement,
+        window: AXUIElement,
+        anchor: AXUIElement? = nil
+    ) -> [AXUIElement] {
+        let menuBarRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem"]
+        var found: [AXUIElement] = []
+
+        func appendUnique(_ el: AXUIElement) {
+            if !found.contains(where: { CFEqual($0, el) }) {
+                found.append(el)
+            }
+        }
+
+        // 1. Popup menu attached directly to the triggering button (e.g. Folder button).
+        if let anchor {
+            let anchorMenus = findAllElements(
+                in: anchor,
+                maxDepth: 4,
+                outlineRowLimit: 1,
+                skipMessageListRows: true,
+                skipRoles: menuBarRoles.union(["AXScrollBar"])
+            ) { $0.role == "AXMenu" }
+            for m in anchorMenus { appendUnique(m) }
+        }
+
+        // 2. Popup menu inside the Gemini main window (e.g. depth 5 under AXSplitGroup -> AXGroup -> AXScrollArea -> AXMenu),
+        //    strictly skipping global menu bar, sidebar outline, scrollbars & message list rows.
+        let windowMenus = findAllElements(
+            in: window,
+            maxDepth: 8,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            skipRoles: menuBarRoles.union([kAXOutlineRole, "AXScrollBar"])
+        ) { $0.role == "AXMenu" }
+        for m in windowMenus { appendUnique(m) }
+
+        // 3. Popup menu floating directly under `appEl` or inside a floating menu child of `appEl`,
+        //    STRICTLY skipping `AXMenuBar` and `AXMenuBarItem`.
+        let appChildren = copyChildren(appEl)
+        for child in appChildren {
+            let role = readRole(child)
+            if menuBarRoles.contains(role) { continue }
+            if role == "AXMenu" {
+                appendUnique(child)
+            } else if role == "AXWindow" && !CFEqual(child, window) {
+                for grandChild in copyChildren(child) {
+                    let gRole = readRole(grandChild)
+                    if menuBarRoles.contains(gRole) { continue }
+                    if gRole == "AXMenu" {
+                        appendUnique(grandChild)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Reads `AXMenuItem` entries strictly inside the given popup `AXMenu` elements (never the global menu bar).
+    /// Descends through non-path wrapper `AXMenuItem`s (such as scrollable `ConnectedFolderNSMenu` wrappers
+    /// `AXMenu -> AXMenuItem -> AXScrollArea -> AXMenuItem`) so nested folder items are never pruned.
+    public func findPopupMenuItems(in menus: [AXUIElement]) -> [(element: AXUIElement, node: AXNode)] {
+        var results: [(element: AXUIElement, node: AXNode)] = []
+        let skipRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
+        for menu in menus {
+            walkElements(
+                menu,
+                depth: 0,
+                maxDepth: 5,
+                outlineRowLimit: 1,
+                skipMessageListRows: true,
+                skipRoles: skipRoles
+            ) { el, node in
+                if node.role == "AXMenuItem" {
+                    let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if val.hasPrefix("/") || val.hasPrefix("~") {
+                        results.append((el, node))
+                        return false
+                    }
+                    return true
+                }
+                return true
+            }
+        }
+        return results
+    }
+
+    /// Cancels any open popup `AXMenu` or `AXPopover` inside `Gemini.app` via semantic `AXCancel`.
+    @discardableResult
+    public func cancelOpenMenus(
+        appEl: AXUIElement,
+        window: AXUIElement,
+        anchor: AXUIElement? = nil
+    ) -> Bool {
+        var cancelled = false
+        let menus = findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor)
+        for menu in menus {
+            setMessagingTimeout(menu, seconds: 0.8)
+            if cancel(menu) == .success {
+                cancelled = true
+            }
+        }
+        return cancelled
+    }
+
+    /// Sends a PID-targeted Escape keyDown/keyUp event directly to `pid` without activating or moving the mouse.
+    public func postEscapeToPid(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        let escapeKeyCode: CGKeyCode = 53 // kVK_Escape
+        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: escapeKeyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: escapeKeyCode, keyDown: false) else {
+            return
+        }
+        keyDown.flags = []
+        keyUp.flags = []
+        keyDown.postToPid(pid)
+        usleep(15_000)
+        keyUp.postToPid(pid)
+    }
+
+    /// Guaranteed two-tier menu dismissal for `defer` blocks:
+    /// Tier 1: semantic `AXCancel` on open popup menus.
+    /// Tier 2: PID-targeted `CGEventPostToPid(pid, Escape keyDown/keyUp)` whenever a menu may still be open.
+    public func dismissMenuSafely(
+        appEl: AXUIElement,
+        window: AXUIElement,
+        anchor: AXUIElement? = nil,
+        pid: pid_t,
+        alwaysSendEscapeFallback: Bool = true
+    ) {
+        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        if alwaysSendEscapeFallback || cancelled || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty {
+            postEscapeToPid(pid)
+        }
     }
 
     /// Sets `AXValue` directly via `CFString` (zero clipboard).
@@ -349,6 +728,11 @@ public struct AXClient: Sendable {
     }
 
     // MARK: - Private Batched AX Helpers
+
+    private func firstChildIsAXRow(_ rawChildren: [AXUIElement]) -> Bool {
+        guard let first = rawChildren.first else { return false }
+        return readRole(first) == "AXRow"
+    }
 
     private func buildNode(
         _ element: AXUIElement,
@@ -368,7 +752,7 @@ public struct AXClient: Sendable {
         let role = attrs[kAXRoleAttribute] as? String ?? ""
         var childNodes: [AXNode]? = nil
         if depth < maxDepth, let rawChildren = attrs[kAXChildrenAttribute] as? [AXUIElement], !rawChildren.isEmpty {
-            if skipMessageListRows && role == "AXGroup" && rawChildren.contains(where: { (readRole($0)) == "AXRow" }) {
+            if skipMessageListRows && role == "AXGroup" && firstChildIsAXRow(rawChildren) {
                 childNodes = nil
             } else {
                 let limit = role == kAXOutlineRole ? min(rawChildren.count, outlineRowLimit) : rawChildren.count
@@ -397,6 +781,7 @@ public struct AXClient: Sendable {
         maxDepth: Int,
         outlineRowLimit: Int,
         skipMessageListRows: Bool,
+        skipRoles: Set<String> = [],
         visitor: (AXUIElement, AXNode) -> Bool
     ) {
         let attrsToFetch = depth < maxDepth
@@ -404,11 +789,14 @@ public struct AXClient: Sendable {
             : Array(Self.nodeAttributes.dropLast())
         let attrs = copyMultiple(element, attributes: attrsToFetch)
         let node = makeNode(from: attrs, children: nil)
+        if !skipRoles.isEmpty && skipRoles.contains(node.role) {
+            return
+        }
         guard visitor(element, node) else { return }
         guard depth < maxDepth, let rawChildren = attrs[kAXChildrenAttribute] as? [AXUIElement], !rawChildren.isEmpty else {
             return
         }
-        if skipMessageListRows && node.role == "AXGroup" && rawChildren.contains(where: { readRole($0) == "AXRow" }) {
+        if skipMessageListRows && node.role == "AXGroup" && firstChildIsAXRow(rawChildren) {
             return
         }
         let limit = node.role == kAXOutlineRole ? min(rawChildren.count, outlineRowLimit) : rawChildren.count
@@ -419,6 +807,7 @@ public struct AXClient: Sendable {
                 maxDepth: maxDepth,
                 outlineRowLimit: outlineRowLimit,
                 skipMessageListRows: skipMessageListRows,
+                skipRoles: skipRoles,
                 visitor: visitor
             )
         }
@@ -471,6 +860,10 @@ public struct AXClient: Sendable {
 
     private func readRole(_ element: AXUIElement) -> String {
         (copyAttribute(element, attribute: kAXRoleAttribute) as? String) ?? ""
+    }
+
+    private func isWindowMinimized(_ element: AXUIElement) -> Bool {
+        boolValue(copyAttribute(element, attribute: kAXMinimizedAttribute)) == true
     }
 
     private func copySize(_ element: AXUIElement) -> CGSize? {
