@@ -37,11 +37,11 @@ description: Mac Gemini 任务模式自主编程与产品工作包交付规范�
 ## 3. 工作包模式收尾（`outputs/` 与 `STATUS.json`）
 
 1. 将全部交付物（文档草稿、静态网页、结构化表格、评审报告等）写入产物输出目录 `outputs/`，并在回复中列出准确相对路径。
-2. 完成后更新根目录状态清单文件 `STATUS.json`：保持协议标识字段 `schema` 为 `"gdd-slot-pack/v1"`，更新任务状态字段 `state`（`completed` 或 `blocked`）、产出清单数组 `artifacts`、结果摘要 `summary` 与待确认问题 `open_questions`。
+2. 完成后在槽位根目录写入状态清单文件 `STATUS.json`：保持 `schema` 为 `"gdd-slot-pack/v1"`，原样填入 `BRIEF.md` 中的 `run_nonce`，并更新 `status`（`done` / `needs_approval` / `blocked` / `failed`）、`summary`（1–2 句结论）、`outputs`（产出相对路径数组）以及可选的 `blocking_issues`。
 3. 严禁删除或重命名槽位根目录（`slot-1` 至 `slot-4`），以免破坏 macOS 文件夹持久化授权标识。
 
 ## 4. 不可逾越的安全红线与真实汇报
 
-1. **严禁触碰主分支与远端仓库**：仅在当前隔离开发分支（如 `gdd/slot-*`）修改，严禁执行远端推送 `git push`、合并到 `main`/`master`、变基 `git rebase` 或强制删分支 `git branch -D`。
+1. **严禁触碰主分支与远端仓库**：仅在当前隔离开发分支（如 `gemini/slot-*`）修改，严禁执行远端推送 `git push`、合并到 `main`/`master`、变基 `git rebase` 或强制删分支 `git branch -D`。
 2. **严禁读取或泄露凭据与敏感路径**：禁止读取环境变量密钥文件 `.env`（仅安全模板文件 `.env.example`、`.env.sample`、`.env.template` 例外）、私钥/证书（`*.pem`、`*.key`、`id_rsa` 等）、凭证文件 `credentials.json`，以及 `~/.ssh`、`~/.local`、`$HOME` 等宿主机受限目录；禁止执行提权命令 `sudo` 或系统级修改命令。
 3. **只报实测结果，绝不编造**：交付总结仅陈述实际读取与修改的文件路径、真实工具返回值与命令退出码；未执行的测试不宣称通过。若遇沙盒拒绝错误 `WORKSPACE_SANDBOX_DENIED` 或缺失前提，如实说明阻塞点与下一步所需条件。

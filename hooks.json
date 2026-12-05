@@ -1,0 +1,19 @@
+{
+  "gemini-desktop-dispatch-lifecycle": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/gdd hook PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/gdd hook Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

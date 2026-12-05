@@ -6,8 +6,8 @@
   "plugins": [
     {
       "name": "gemini-desktop-dispatch",
-      "version": "3.0.0",
-      "description": "macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，零外部脚本运行时）：3 项精简 Diamond MCP 工具（dispatch / continue / inspect，上下文开销降低约 75%）、12 行全局规则 + flash 按需调度子代理、6 大语义意图与双语异构多视角并发、严格 Ask/Task 能力边界、事件驱动 AXObserver 与浅层探针、PID 能力缓存、3 套零代码配置档（balanced/power/fast）、30 秒 gdd setup 向导、四槽位隔离编码工坊与 gemini-api 双引擎分流。",
+      "version": "4.1.0",
+      "description": "macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，零外部依赖）：提供 dispatch / continue / inspect 三项紧凑 MCP 工具、SQLite WAL 跨端共享账本、原生生命周期钩子、四槽位 File Bus 并发隔离与闭集校验。",
       "source": {
         "source": "local",
         "path": "./"

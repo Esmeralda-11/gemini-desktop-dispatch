@@ -1,23 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.0"
+VERSION="4.1.0"
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
+PREBUILT_ONLY=0
 
 for arg in "$@"; do
   case "${arg}" in
     --check)
       DRY_RUN=1
       ;;
+    --prebuilt)
+      PREBUILT_ONLY=1
+      ;;
     -h|--help)
-      echo "Usage: ./install.sh [--check]"
-      echo "  --check   Validate macOS & Swift 6 prerequisites without building or deploying."
+      echo "Usage: ./install.sh [--check] [--prebuilt]"
+      echo "  --check     Validate prerequisites without building or deploying."
+      echo "  --prebuilt  Install bundled ./bin/gdd directly without invoking swift build."
       exit 0
       ;;
     *)
-      echo "❌ 未知参数: ${arg}（仅支持 --check / --help）" >&2
+      echo "❌ 未知参数: ${arg}（仅支持 --check / --prebuilt / --help）" >&2
       exit 1
       ;;
   esac
@@ -25,7 +30,7 @@ done
 
 echo "========================================================"
 echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v${VERSION})"
-echo "  Pure macOS Swift 6 Single-Binary Plugin (./bin/gdd)"
+echo "  Pure macOS Swift 6.4 Single-Binary Plugin (./bin/gdd)"
 echo "========================================================"
 
 # 1. OS check (macOS only)
@@ -35,26 +40,41 @@ if [[ "${OS_NAME}" != "Darwin" ]]; then
   echo "❌ gemini-desktop-dispatch v${VERSION} 仅支持 macOS 14+（Gemini.app），检测到当前系统为 ${OS_NAME}。"
   exit 1
 fi
-
-# 2. Swift toolchain check ONLY (zero Python / Node / external runtime dependency)
-if ! command -v swift >/dev/null 2>&1; then
-  echo "❌ 未检测到 Swift 工具链，请先安装 Xcode Command Line Tools："
-  echo "   xcode-select --install"
-  exit 1
-fi
-
-SWIFT_VER="$(swift --version 2>&1 | head -n 1)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
-echo "✓ 环境检查通过："
-echo "  - os:     ${OS_NAME} (${HOST_ARCH})"
-echo "  - swift:  $(command -v swift) (${SWIFT_VER})"
-echo "  - target: ${TARGET_DIR}"
+# 2. Auto-detect prebuilt release archive vs source checkout
+USE_PREBUILT=0
+if [[ "${PREBUILT_ONLY}" -eq 1 ]]; then
+  if [[ ! -x "${SCRIPT_DIR}/bin/gdd" ]]; then
+    echo "❌ 指定了 --prebuilt，但未找到可执行文件：${SCRIPT_DIR}/bin/gdd" >&2
+    exit 1
+  fi
+  USE_PREBUILT=1
+elif [[ ! -f "${SCRIPT_DIR}/Package.swift" && -x "${SCRIPT_DIR}/bin/gdd" ]]; then
+  USE_PREBUILT=1
+fi
+
+if [[ "${USE_PREBUILT}" -eq 0 ]]; then
+  if ! command -v swift >/dev/null 2>&1; then
+    echo "❌ 未检测到 Swift 工具链，且当前目录不含预编译 ./bin/gdd。请先运行：xcode-select --install" >&2
+    exit 1
+  fi
+  SWIFT_VER="$(swift --version 2>&1 | head -n 1)"
+  echo "✓ 环境检查通过（源码编译模式）："
+  echo "  - os:     ${OS_NAME} (${HOST_ARCH})"
+  echo "  - swift:  $(command -v swift) (${SWIFT_VER})"
+  echo "  - target: ${TARGET_DIR}"
+else
+  echo "✓ 环境检查通过（预编译直装模式，免 Xcode/Swift 编译）："
+  echo "  - os:     ${OS_NAME} (${HOST_ARCH})"
+  echo "  - binary: ${SCRIPT_DIR}/bin/gdd"
+  echo "  - target: ${TARGET_DIR}"
+fi
 
 if command -v git >/dev/null 2>&1; then
   echo "  - git:    $(command -v git) ($(git --version 2>&1 | head -n 1))"
 else
-  echo "  - git:    未检测到 git（普通对话可用；代码库打包与四槽位 git 模式需先运行 xcode-select --install）"
+  echo "  - git:    未检测到 git（普通对话可用；代码库四槽位隔离需 xcode-select --install）"
 fi
 
 if [[ ! -d "/Applications/Gemini.app" && ! -d "${HOME}/Applications/Gemini.app" ]]; then
@@ -66,34 +86,44 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
 
-# 3. Build pure Swift 6 release binary & stage ./bin/gdd inside the repo
-echo ""
-echo "正在编译纯原生 Swift 6 单二进制核心 (swift build -c release)..."
-(cd "${SCRIPT_DIR}" && swift build -c release)
+# 3. Build or reuse prebuilt single binary
+if [[ "${USE_PREBUILT}" -eq 0 ]]; then
+  echo ""
+  echo "正在编译纯原生 Swift 6.4 单二进制核心 (swift build -c release)..."
+  (cd "${SCRIPT_DIR}" && swift build -c release)
 
-BUILD_BIN=""
-BIN_DIR="$(cd "${SCRIPT_DIR}" && swift build -c release --show-bin-path 2>/dev/null | tail -n 1 || true)"
-for candidate in \
-  "${BIN_DIR}/gdd" \
-  "${SCRIPT_DIR}/.build/release/gdd" \
-  "${SCRIPT_DIR}/.build/out/Products/Release/gdd"; do
-  if [[ -n "${candidate}" && -x "${candidate}" ]]; then
-    BUILD_BIN="${candidate}"
-    break
+  BUILD_BIN=""
+  BIN_DIR="$(cd "${SCRIPT_DIR}" && swift build -c release --show-bin-path 2>/dev/null | tail -n 1 || true)"
+  for candidate in \
+    "${BIN_DIR}/gdd" \
+    "${SCRIPT_DIR}/.build/release/gdd" \
+    "${SCRIPT_DIR}/.build/out/Products/Release/gdd"; do
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+      BUILD_BIN="${candidate}"
+      break
+    fi
+  done
+
+  if [[ -z "${BUILD_BIN}" ]]; then
+    echo "❌ 编译完成但未找到可执行产物 gdd（已检查 ${BIN_DIR:-.build/release}）" >&2
+    exit 1
   fi
-done
 
-if [[ -z "${BUILD_BIN}" ]]; then
-  echo "❌ 编译完成但未找到可执行产物 gdd（已检查 ${BIN_DIR:-.build/release}）"
-  exit 1
+  mkdir -p "${SCRIPT_DIR}/bin"
+  cp "${BUILD_BIN}" "${SCRIPT_DIR}/bin/gdd"
+  chmod +x "${SCRIPT_DIR}/bin/gdd"
+  echo "✓ 已生成原生单二进制: ${SCRIPT_DIR}/bin/gdd"
+else
+  echo ""
+  echo "✓ 直接复用发布包内预编译单二进制: ${SCRIPT_DIR}/bin/gdd"
 fi
 
-mkdir -p "${SCRIPT_DIR}/bin"
-cp "${BUILD_BIN}" "${SCRIPT_DIR}/bin/gdd"
-chmod +x "${SCRIPT_DIR}/bin/gdd"
-echo "✓ 已生成原生单二进制: ${SCRIPT_DIR}/bin/gdd"
+# Strip macOS quarantine attribute if present (downloaded release archives)
+if command -v xattr >/dev/null 2>&1; then
+  xattr -d com.apple.quarantine "${SCRIPT_DIR}/bin/gdd" 2>/dev/null || true
+fi
 
-# 4. Atomically stage and deploy pure-Swift plugin bundle (zero scripts/ or external runtimes)
+# 4. Atomically stage and deploy pure-Swift plugin bundle (including hooks.json!)
 mkdir -p "${HOME}/.gemini/config/plugins"
 RESOLVED_TARGET="${TARGET_DIR}"
 if [[ -e "${TARGET_DIR}" ]]; then
@@ -106,16 +136,21 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
 
   mkdir -p "${STAGE_DIR}/bin"
   cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
-
   cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
   cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/"
+  if [[ -f "${SCRIPT_DIR}/hooks.json" ]]; then
+    cp "${SCRIPT_DIR}/hooks.json" "${STAGE_DIR}/hooks.json"
+  fi
   if [[ -f "${SCRIPT_DIR}/LICENSE" ]]; then
     cp "${SCRIPT_DIR}/LICENSE" "${STAGE_DIR}/"
   fi
 
   find "${STAGE_DIR}" -name '.DS_Store' -delete 2>/dev/null || true
+  if command -v xattr >/dev/null 2>&1; then
+    xattr -dr com.apple.quarantine "${STAGE_DIR}" 2>/dev/null || true
+  fi
 
   rm -rf "${TARGET_DIR}"
   mv "${STAGE_DIR}" "${TARGET_DIR}"
@@ -126,11 +161,14 @@ chmod +x "${TARGET_DIR}/bin/gdd"
 
 echo "✓ 插件已安装至: ${TARGET_DIR}"
 echo "  - 纯原生单二进制: ${TARGET_DIR}/bin/gdd"
+echo "  - 生命周期钩子:   ${TARGET_DIR}/hooks.json"
 echo "  - 沙盒技能与指南: ${TARGET_DIR}/assets/gemini-app-skills/"
 
-# 5. Run 30-second non-interactive setup wizard (falling back gracefully to doctor --list-folders)
+# 5. Run self-test + non-interactive setup wizard
 echo ""
-echo "正在执行原生环境初始化自检 (gdd setup --non-interactive)..."
+echo "正在执行原生自检与环境初始化 (gdd doctor --self-test & gdd setup --non-interactive)..."
+"${TARGET_DIR}/bin/gdd" doctor --self-test || true
+echo ""
 if "${TARGET_DIR}/bin/gdd" setup --non-interactive; then
   echo ""
   echo "🎉 v${VERSION} 安装与初始化自检全部通过！"
@@ -151,7 +189,7 @@ fi
 
 echo ""
 echo "下一步建议："
+echo "  - 重启 Antigravity（Cmd+Q 后重新打开）以加载新版二进制与 hooks.json 生命周期钩子"
 echo "  - 30 秒交互向导（辅助功能 / 4 槽位核对 / 选档）：\"${TARGET_DIR}/bin/gdd\" setup"
-echo "  - 随时切换零代码路由档位（默认 balanced）：        \"${TARGET_DIR}/bin/gdd\" profile balanced|power|fast"
-echo "  - 1–3 ms 极速总览状态检查：                       \"${TARGET_DIR}/bin/gdd\" inspect summary"
-echo "  - 打开 Antigravity 新建对话，直接输入 @g 开始派单。"
+echo "  - 随时切换零代码路由档位（power / balanced / fast）：\"${TARGET_DIR}/bin/gdd\" profile power"
+echo "  - SQLite WAL 总览状态检查（~10 ms）：              \"${TARGET_DIR}/bin/gdd\" inspect summary"

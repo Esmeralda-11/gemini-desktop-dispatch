@@ -10,7 +10,7 @@ HOST_ONLY=0
 if [[ -z "${VERSION}" && -f "${SCRIPT_DIR}/plugin.json" ]]; then
   VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/plugin.json" | head -n 1)"
 fi
-VERSION="${VERSION:-3.0.0}"
+VERSION="${VERSION:-4.1.0}"
 
 for arg in "$@"; do
   case "${arg}" in
@@ -189,7 +189,7 @@ mkdir -p "${BUNDLE_DIR}/bin"
 cp "${BUILD_BIN}" "${BUNDLE_DIR}/bin/gdd"
 chmod +x "${BUNDLE_DIR}/bin/gdd"
 
-cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${BUNDLE_DIR}/"
+cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/hooks.json" "${SCRIPT_DIR}/README.md" "${BUNDLE_DIR}/"
 if [[ -f "${SCRIPT_DIR}/LICENSE" ]]; then
   cp "${SCRIPT_DIR}/LICENSE" "${BUNDLE_DIR}/"
 fi
