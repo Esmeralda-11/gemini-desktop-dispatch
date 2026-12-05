@@ -119,7 +119,7 @@ struct WorkspaceAndPipelineTests {
         // Modify tracked file in source repo to verify v4.1 stages BOTH `inputFiles` and `inputs/DIFF.patch` in git slot!
         try "hello world v2\n".write(to: sourceRepo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
         let extraBriefFile = root.appendingPathComponent("extra-notes.md")
-        try "Context brief notes\n".write(to: extraBriefFile, atomically: true, encoding: .utf8)
+        try "Line 1 header\nLine 2 token=sk-secret1234567890abcdef123456\nLine 3 footer\n".write(to: extraBriefFile, atomically: true, encoding: .utf8)
 
         let acq = try await ws.acquireSlot(
             mode: "git",
@@ -127,7 +127,7 @@ struct WorkspaceAndPipelineTests {
             runNonce: "nonce-test-001",
             brief: "Update README",
             sourceRepo: sourceRepo.path,
-            inputFiles: [ContextFileSpec(path: extraBriefFile.path)],
+            inputFiles: [ContextFileSpec(path: extraBriefFile.path, startLine: 2, endLine: 2)],
             diff: "working"
         )
         #expect(acq.slotId == "slot-1")
@@ -135,7 +135,12 @@ struct WorkspaceAndPipelineTests {
         // Dirty worktree warning surfaced cleanly.
         #expect(acq.warnings.contains { $0.contains("uncommitted changes") })
         let inputsDirURL = URL(fileURLWithPath: acq.slotPath, isDirectory: true).appendingPathComponent("inputs", isDirectory: true)
-        #expect(FileManager.default.fileExists(atPath: inputsDirURL.appendingPathComponent("extra-notes.md").path))
+        let stagedNotePath = inputsDirURL.appendingPathComponent("extra-notes.md").path
+        #expect(FileManager.default.fileExists(atPath: stagedNotePath))
+        let stagedNote = try String(contentsOfFile: stagedNotePath, encoding: .utf8)
+        #expect(!stagedNote.contains("Line 1 header"))
+        #expect(!stagedNote.contains("sk-secret1234567890abcdef123456"))
+        #expect(stagedNote.contains("[REDACTED]"))
         #expect(FileManager.default.fileExists(atPath: inputsDirURL.appendingPathComponent("DIFF.patch").path))
         let briefText = try String(contentsOf: URL(fileURLWithPath: acq.slotPath).appendingPathComponent("BRIEF.md"), encoding: .utf8)
         #expect(briefText.contains("inputs/extra-notes.md"))
@@ -225,7 +230,7 @@ struct WorkspaceAndPipelineTests {
         #expect(schemaData.count < 7_500)
 
         let driver = MockGeminiDriver()
-        let executor = ToolExecutor(
+        let executor = try ToolExecutor(
             driver: driver,
             uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
@@ -262,7 +267,7 @@ struct WorkspaceAndPipelineTests {
         try ProfileStore.save(.power, stateDir: stateDir)
 
         let driver = MockGeminiDriver()
-        let executor = ToolExecutor(
+        let executor = try ToolExecutor(
             driver: driver,
             uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
@@ -318,7 +323,7 @@ struct WorkspaceAndPipelineTests {
         // 3. DriverError.emptyResponse must mark run as failed (never done).
         let emptyDriver = MockGeminiDriver()
         await emptyDriver.setReadError(for: "conv-mock-1", error: DriverError.emptyResponse("empty"))
-        let emptyExec = ToolExecutor(
+        let emptyExec = try ToolExecutor(
             driver: emptyDriver,
             uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 10_000_000,
@@ -354,7 +359,7 @@ struct WorkspaceAndPipelineTests {
         let fwState = root.appendingPathComponent("state-fw", isDirectory: true)
         let fwSlots = root.appendingPathComponent("slots-fw", isDirectory: true)
         try ProfileStore.save(.power, stateDir: fwState)
-        let fwExec = ToolExecutor(
+        let fwExec = try ToolExecutor(
             driver: fwDriver,
             uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-fw.lock").path),
             pollIntervalNanoseconds: 10_000_000,
@@ -371,8 +376,8 @@ struct WorkspaceAndPipelineTests {
         #expect(fwOut.isError == false)
         #expect(fwOut.payload["status"]?.stringValue == "done")
         #expect(fwOut.payload["verify"]?["passed"]?.boolValue == true)
-        #expect(fwOut.payload["flywheel_review"] != nil)
-        #expect(fwOut.payload["flywheel_review"]?["review_model"]?.stringValue == "neon")
+        #expect(fwOut.payload["blind_review"] != nil)
+        #expect(fwOut.payload["blind_review"]?["review_model"]?.stringValue == "neon")
         // Verify slot was cleanly released (no deadlock or lingering busy slot!).
         let slotSummary = await fwExec.execute(name: "inspect", arguments: .object(["scope": .string("slots")]))
         #expect(slotSummary.payload["idle"]?.intValue == 4)
@@ -385,5 +390,39 @@ struct WorkspaceAndPipelineTests {
         #expect(fwReqs[1].mode == .ask)
         #expect(fwReqs[1].model == "neon")
         #expect(fwReqs[1].level == "high")
+
+        // 5. Active slot follow-up rotates `run_nonce` AND propagates the new nonce into BOTH `BRIEF.md` and the follow-up prompt.
+        let followDriver = MockGeminiDriver()
+        let followState = root.appendingPathComponent("state-follow", isDirectory: true)
+        let followSlots = root.appendingPathComponent("slots-follow", isDirectory: true)
+        let followExec = try ToolExecutor(
+            driver: followDriver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-follow.lock").path),
+            pollIntervalNanoseconds: 10_000_000,
+            profileStateDir: followState,
+            slotsRoot: followSlots
+        )
+        let launchDetached = await followExec.execute(name: "dispatch", arguments: .object([
+            "prompt": .string("搭建页面初稿"),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        let liveJobId = try #require(launchDetached.payload["job_id"]?.stringValue)
+        let beforeFollow = try #require(followExec.pipeline.ledger.getRun(liveJobId))
+        let oldNonce = beforeFollow.runNonce
+        _ = await followExec.execute(name: "continue", arguments: .object([
+            "action": .string("reply"),
+            "job_id": .string(liveJobId),
+            "prompt": .string("补充导出按钮"),
+            "no_wait": .bool(true),
+        ]))
+        let afterFollow = try #require(followExec.pipeline.ledger.getRun(liveJobId))
+        #expect(afterFollow.runNonce != oldNonce)
+        let followReqs = await followDriver.allRequests()
+        #expect(followReqs.count == 2)
+        #expect(followReqs[1].prompt.contains(afterFollow.runNonce))
+        let updatedBrief = try String(contentsOf: URL(fileURLWithPath: try #require(afterFollow.folder)).appendingPathComponent("BRIEF.md"), encoding: .utf8)
+        #expect(updatedBrief.contains(afterFollow.runNonce))
     }
 }

@@ -12,10 +12,9 @@ public enum RoutingProfile: String, Codable, Sendable, CaseIterable, Equatable {
     public var defaultDesktopModel: String { self == .fast ? "hydrogen" : "carbon" }
 }
 
-/// Quota preference controlling whether `engine: "auto"` prioritizes Desktop Ultra quota first.
+/// Quota preference controlling whether `engine: "auto"` prioritizes desktop execution first.
 public enum QuotaPolicy: String, Codable, Sendable, CaseIterable, Equatable {
     case desktopFirst = "desktop_first"
-    case apiPreferred = "api_preferred"
 }
 
 public enum ProfileStore {
@@ -316,12 +315,12 @@ public struct CompiledPlan: Sendable, Equatable {
     public var escalationReason: String?
 }
 
-/// Pure deterministic v4.1 route compiler & Single Source of Truth for heavy-task cues:
-/// - Single unified classifier (shared by HookEngine + RouteCompiler so trigger & route never drift!)
-/// - Compile-time typed `RunStrategyKind` (impossible to drop `usesSlot`)
-/// - Zero-trust anti-downgrade guard (blocks sneaky `hydrogen`/`low` unless human explicitly wrote `[...]`)
+/// Pure deterministic route compiler & Single Source of Truth for heavy-task cues:
+/// - Single unified classifier shared by HookEngine and RouteCompiler
+/// - Compile-time typed `RunStrategyKind`
+/// - Zero-trust anti-downgrade guard (blocks unauthorized `hydrogen`/`low` unless human explicitly wrote `[...]`)
 /// - Auto-slot escalation + multi-slot parallel fan-out for build/review/brainstorm workloads
-/// - Desktop-first quota policy maximizing Google AI Ultra 20x independent quota
+/// - Desktop-first quota policy prioritizing local Gemini.app execution for text/code tasks
 public enum RouteCompiler {
     /// Context payload threshold above which repo/file tasks auto-escalate to File Bus slots (zero 110KB truncation!).
     public static let autoSlotEscalationBytes = 16_384

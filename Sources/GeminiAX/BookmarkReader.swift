@@ -328,9 +328,9 @@ public enum BookmarkReader {
             || trimmed == "." else {
             return nil
         }
-        let targetNorm = normalizePath(trimmed)
+        let targetNorm = normalizePath(trimmed).lowercased()
         guard !targetNorm.isEmpty else { return nil }
-        return authorizedFolders.first { normalizePath($0.path) == targetNorm }
+        return authorizedFolders.first { normalizePath($0.path).lowercased() == targetNorm }
     }
 
     /// Pre-validates `requestedFolder` against `authorizedFolders` via normalized exact path comparison.
@@ -354,9 +354,9 @@ public enum BookmarkReader {
 
         var parentHint = ""
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
-            let normTarget = normalizePath(trimmed)
+            let normTarget = normalizePath(trimmed).lowercased()
             if let parent = authorizedFolders.first(where: { entry in
-                let pNorm = normalizePath(entry.path)
+                let pNorm = normalizePath(entry.path).lowercased()
                 let prefix = pNorm == "/" ? "/" : (pNorm + "/")
                 return normTarget.hasPrefix(prefix)
             }) {

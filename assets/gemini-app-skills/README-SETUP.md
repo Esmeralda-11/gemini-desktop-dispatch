@@ -61,14 +61,11 @@ Gemini Coding Harness
 - `~/gemini-slots/slot-3`
 - `~/gemini-slots/slot-4`
 
-> 提示：即便当前账号曾授权过主目录 `~`，仍须分别选中上述 4 个独立子槽位目录，确保多任务并发时各槽位目录完全互斥且沙盒权限收敛到单个槽位。
+> 提示：即便当前账号曾授权过主目录 `~` 或父目录 `~/gemini-slots`，仍须在 `Gemini.app` 中**分别选中上述 4 个独立子槽位目录**（驱动按精确路径校验书签），确保多任务并发时各槽位完全互斥且沙盒权限收敛到单个槽位。
 
-### 代码槽位隔离策略说明（`clone` 与 `worktree`）
+### 代码槽位隔离说明
 
-| 代码隔离策略参数（`--git-strategy`） | 沙盒内 Git 工具表现（`workspace_explore` / `git_diff_summary`） | 适用场景与宿主侧回收（`harvest`） |
-|---|---|---|
-| 独立克隆模式 **`clone`**（`macOS` `Gemini.app` 默认沙盒推荐） | 工作区内含自包含 `.git/` 目录，配合沙盒 Git 环境变量，沙盒内分支状态、行级差异与变更摘要工具 `git_diff_summary` **100% 正常** | 日常自主编程、需要模型在沙盒内查看提交历史与实时 diff 复核的任务；宿主侧回收自动拉回隔离分支且不触碰主分支 `main` |
-| 轻量工作树模式 **`worktree`**（快速 / 宿主回收模式） | `workspace/.git` 指向槽位外的源仓库，`macOS` 默认沙盒会拒绝沙盒内 `git` 访问外部路径（导致 `git_diff_summary` 返回空差异/`(clean)`，但文件编辑与 `verify_run` 正常） | 追求极速建槽与最小磁盘占用、依赖宿主侧回收（`continue` / `gdd wait` 自动回收）生成隔离分支与补丁文件 `changes.patch` 的场景 |
+`gdd` 的代码槽位统一采用自包含的独立本地克隆（`git clone --local --no-hardlinks`），工作区位于槽位内的 `workspace/` 目录，含完整 `.git/` 仓库与独立分支 `gemini/slot-<n>-<id>`。配合上述沙盒 Git 环境变量，沙盒内 `workspace_explore`、`git_diff_summary` 与宿主侧回收（自动拉回分支并生成 `changes.patch`）均可正常工作，且绝不触碰源仓库 `main`/`master`。
 
 ---
 

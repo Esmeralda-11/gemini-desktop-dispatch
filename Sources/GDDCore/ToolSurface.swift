@@ -60,8 +60,8 @@ public enum Tools {
                     "source_repo": .object(["type": .string("string"), "description": .string("Local git repo for isolated 4-slot clone branch.")]),
                     "slot_mode": .object(["type": .string("string"), "enum": .array(["git", "pack", "none"].map(JSONValue.string)), "description": .string("Isolated slot mode: git | pack | none.")]),
                     "engine": .object(["type": .string("string"), "enum": .array(["auto", "desktop", "api"].map(JSONValue.string)), "description": .string("Engine (default auto = desktop_first).")]),
-                    "verify": .object(["type": .string("string"), "enum": .array(["none", "auto", "build", "test", "html_check", "ai_tone"].map(JSONValue.string)), "description": .string("Closed-set host verification profile (replaces freeform commands).")]),
-                    "review_gate": .object(["type": .string("boolean"), "description": .string("Enable Carbon build -> VerifyGate -> Neon High independent blind review.")]),
+                    "verify": .object(["type": .string("string"), "enum": .array(["none", "auto", "build", "test", "html_check"].map(JSONValue.string)), "description": .string("Closed-set host verification profile (replaces freeform commands).")]),
+                    "review_gate": .object(["type": .string("boolean"), "description": .string("Dispatch an independent Neon High blind-review run after verification and return its review_run_id.")]),
                     "detach": .object(["type": .string("boolean"), "description": .string("Run detached in background without waiting.")]),
                     "files": .object(["type": .string("array"), "description": .string("Context file paths or {path, start_line?, end_line?} objects.")]),
                     "repo": .object(["type": .string("string"), "description": .string("Local repo path (auto-escalates >16KB into zero-truncation File Bus slot).")]),
@@ -128,16 +128,12 @@ public struct ToolExecutor: Sendable {
         deadlineOverrideSeconds: TimeInterval? = nil,
         profileStateDir: URL? = nil,
         slotsRoot: URL? = nil
-    ) {
+    ) throws {
         let resolvedLedger: LedgerStore
         if let ledger {
             resolvedLedger = ledger
-        } else if let opened = try? LedgerStore.persistent(stateDir: profileStateDir) {
-            resolvedLedger = opened
         } else {
-            // Graceful fallback to a private temporary ledger directory if the default path is unwritable.
-            let fallbackDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-fallback-\(getpid())", isDirectory: true)
-            resolvedLedger = try! LedgerStore.persistent(stateDir: fallbackDir)
+            resolvedLedger = try LedgerStore.persistent(stateDir: profileStateDir)
         }
         let resolvedWS = workspace ?? WorkspaceEngine(
             ledger: resolvedLedger,
@@ -506,7 +502,11 @@ public struct ToolExecutor: Sendable {
             let listFolders = args["list_folders"]?.boolValue ?? false
             let doc: DoctorReport
             if incModels {
-                doc = await pipeline.uiLock.withLock { await pipeline.driver.doctor(includeModels: true, includeFolders: listFolders) }
+                do {
+                    doc = try await pipeline.uiLock.withLock { await pipeline.driver.doctor(includeModels: true, includeFolders: listFolders) }
+                } catch {
+                    return .fromError(error)
+                }
             } else {
                 doc = await pipeline.driver.doctor(includeModels: false, includeFolders: listFolders)
             }
@@ -677,7 +677,7 @@ public struct ToolExecutor: Sendable {
         if let note = r.note { obj["note"] = .string(note) }
         if let v = r.verifyJSON, let d = v.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["verify"] = j }
         if let h = r.harvestJSON, let d = h.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["harvest"] = j }
-        if let rv = r.reviewJSON, let d = rv.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["flywheel_review"] = j }
+        if let rv = r.reviewJSON, let d = rv.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["blind_review"] = j }
         return obj
     }
 

@@ -5,7 +5,7 @@ description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，�
 
 # `gemini-desktop-dispatch`（`gdd` v4.1.0）调度手册
 
-所有功能由纯原生 macOS Swift 6 单二进制 **`./bin/gdd`** 进程内执行：SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），零界面书签读取 `~75–90 ms`，File Bus 通过内核 `DispatchSource` 零轮询唤醒，后台等待期消耗 `0` 主控令牌。
+所有功能由纯原生 macOS Swift 6 单二进制 **`./bin/gdd`** 进程内执行：SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），零界面书签读取 `~75–90 ms`，File Bus 通过内核 `DispatchSource` 事件唤醒（配合低频无障碍兜底探测），后台等待期消耗 `0` 主控令牌。
 
 ---
 
@@ -39,7 +39,7 @@ description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，�
   - `intent`（`auto` | `quick` | `deep` | `brainstorm` | `review` | `build`）
   - `parallel`（`bool`）、`mode`（`ask` | `task`）、`model`、`level`（Task 模式自动跳过）
   - `folder`（已授权目录直挂）、`source_repo`（隔离 Git 克隆分支）、`slot_mode`（`git` | `pack` | `none`）
-  - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check` | `ai_tone`）、`review_gate`（先 APFS 快照释槽，再派独立 `Neon High` 盲审）
+  - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽，再异步派发独立 `Neon High` 盲审并返回 `review_run_id`）
   - `detach`（`bool`：长任务推荐开启，配合 `gdd wait` 零令牌等回）
   - `files`、`repo`、`diff`、`output_file`、`session_id`（留空自动绑定当前活跃人类会话）、`wait_seconds`（`15..120`，默认 `100`）
 

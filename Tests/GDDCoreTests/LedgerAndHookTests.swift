@@ -132,10 +132,15 @@ struct LedgerAndHookTests {
         #expect(ledger.latestActiveHumanConversationId() == "parent-1")
         #expect(ledger.latestActiveTurnIntent()?.allowDowngrade == true)
 
-        // 2. Non-@g composite heavy prompt (even concise ~24-char Chinese optimization+proposal) triggers imperative directive;
-        //    short lookup prompt stays strictly silent.
-        let heavyNoAtG = Data(#"{"hookEventName":"PreInvocation","conversationId":"c-heavy","invocationNum":0,"lastUserInput":"帮我整体优化一下全局规则，先出一个方案分析一下怎么提速。"}"#.utf8)
-        let heavyOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "PreInvocation", stdinData: heavyNoAtG, stateDir: dir, slotsRoot: slots))
+        // 2a. Under default `balanced` profile, non-@g heavy prompts stay unobtrusive (silent) for open-source users.
+        let heavyNoAtG = Data(#"{"hookEventName":"PreInvocation","conversationId":"c-heavy-bal","invocationNum":0,"lastUserInput":"帮我整体优化一下全局规则，先出一个方案分析一下怎么提速。"}"#.utf8)
+        let balancedOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "PreInvocation", stdinData: heavyNoAtG, stateDir: dir, slotsRoot: slots))
+        #expect(balancedOut["injectSteps"] == nil)
+
+        // 2b. Under `power` profile, non-@g composite heavy prompts trigger proactive escalation while short lookups stay silent.
+        try ProfileStore.save(.power, stateDir: dir)
+        let heavyPowerReq = Data(#"{"hookEventName":"PreInvocation","conversationId":"c-heavy","invocationNum":0,"lastUserInput":"帮我整体优化一下全局规则，先出一个方案分析一下怎么提速。"}"#.utf8)
+        let heavyOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "PreInvocation", stdinData: heavyPowerReq, stateDir: dir, slotsRoot: slots))
         let heavyMsg = heavyOut["injectSteps"]?.arrayValue?.first?["systemMessage"]?["systemMessage"]?.stringValue ?? ""
         #expect(heavyMsg.contains("命中重活"))
         #expect(heavyMsg.contains("dispatch"))
@@ -295,7 +300,7 @@ struct LedgerAndHookTests {
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<5 {
                 group.addTask {
-                    await lock.withLock {
+                    try? await lock.withLock {
                         await counter.enter()
                         try? await Task.sleep(nanoseconds: 15_000_000)
                         await counter.leave()
@@ -304,5 +309,12 @@ struct LedgerAndHookTests {
             }
         }
         #expect(await counter.maxObserved == 1)
+
+        // Verify bounded timeout prevents infinite hang when lock is held.
+        try await lock.acquire()
+        defer { Task { await lock.release() } }
+        await #expect(throws: UILockError.self) {
+            try await lock.acquire(timeoutSeconds: 0.08)
+        }
     }
 }

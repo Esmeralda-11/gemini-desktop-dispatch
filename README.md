@@ -10,8 +10,8 @@ Antigravity / Codex / Claude Desktop / Cursor
    ▼
 ./bin/gdd  (macOS Swift 6 单二进制 · SQLite3 WAL 跨端共享账本)
    ├─ 轻量问答 / 追问 ──▶ Gemini.app Ask 模式（模型 + 思考深度，AXObserver 事件唤醒）
-   ├─ 隔离编码 / 工作包 ─▶ ~/gemini-slots/slot-1..4（git clone / pack File Bus + DispatchSource 零轮询）
-   │                      └─ 可选宿主机闭集校验（VerifyGate）与独立 Neon 盲审
+   ├─ 隔离编码 / 工作包 ─▶ ~/gemini-slots/slot-1..4（git clone / pack File Bus + DispatchSource 事件唤醒）
+   │                      └─ 可选宿主机闭集校验（VerifyGate）与异步独立 Neon 盲审
    └─ 多媒体 / 显式 API ─▶ 官方 gemini-api（仅按需路由，纯文本始终优先桌面端）
 ```
 
@@ -20,10 +20,10 @@ Antigravity / Codex / Claude Desktop / Cursor
 ## 设计要点
 
 - **零仪式直连与零令牌等待**：主控直接调用 `dispatch`；长任务传 `detach: true` 后，由后台命令 `gdd wait --job-ids ...` 监听内核文件事件等回并自动落盘，等待期间不消耗主控上下文令牌。
-- **两段式精准触发与退场**：`PreInvocation` 钩子仅在首步与第 5 步介入，日常中间步骤零数据库快返；支持 `@g` / `@g2`、非 `@g` 复合重活自动提示、`@g + /swarm` 与 `@g + /grill-me` 指令协调，确认收口时静默退场。
+- **两段式精准触发与退场**：`PreInvocation` 钩子仅在首步与第 5 步介入，日常中间步骤零数据库快返；默认 `balanced` / `fast` 档位保持克制，仅响应显式 `@g` / `@g2`、待人工审批与未回收产物提醒；切至 `power` 档（或设 `GDD_PROACTIVE_HOOK=1`）后自动开启非 `@g` 复合重活提示与第 5 步升级，确认收口时静默退场。
 - **跨客户端共享账本**：所有运行记录、槽位租约与审批状态统一落盘在 `0600` 权限的 `SQLite3 WAL` 数据库（`gdd.sqlite3`），Antigravity、Codex、Claude Desktop 共用同一槽位池与 `ui.lock` 串行锁，重启不丢单。
 - **多槽位并发与 File Bus 上下文**：超过 `16 KB` 的仓库或文件分析自动升级到隔离槽位，原样写入 `inputs/` 与脱敏差异补丁 `inputs/DIFF.patch`，避免剪贴板/上下文截断；`review` 与 `brainstorm` 在空闲槽位充足时自动 2–3 路并行。
-- **闭集校验与可选独立盲审**：`verify` 仅接受闭集枚举（`auto` / `build` / `test` / `html_check` / `ai_tone`），拒绝任意外部命令注入；开启 `review_gate: true` 时先用 APFS 写时复制快照 `cp -cR` 释放槽位，再派发独立 `Neon` 盲审，避免槽位互锁。
+- **闭集校验与可选独立盲审**：`verify` 仅接受闭集枚举（`auto` / `build` / `test` / `html_check`），拒绝任意外部命令注入；开启 `review_gate: true` 时先用 APFS 写时复制快照 `cp -cR` 释放原槽位，再异步派发一条独立 `Neon` 盲审任务并返回 `review_run_id`（可由 `gdd wait` 或 `continue` 回收裁决），避免槽位互锁。
 - **实测开销（Apple Silicon 本机 CLI 中位数）**：中间步骤快返钩子 `~7 ms`（不打开数据库），首步重活识别钩子 `~13–14 ms`，空闲结束钩子 `~9.5 ms`，`gdd inspect summary` 命令行 `~10 ms`（常驻 MCP 进程内查询约 `1–3 ms`）。
 
 ---
@@ -44,7 +44,7 @@ git clone https://github.com/Esmeralda-11/gemini-desktop-dispatch.git
 cd gemini-desktop-dispatch
 
 ./install.sh --check   # 仅检查环境与工具链，不写入
-./install.sh           # Release 编译并原子部署至 ~/.gemini/config/plugins/gemini-desktop-dispatch
+./install.sh           # Release 编译并带备份回滚切换部署至 ~/.gemini/config/plugins/gemini-desktop-dispatch
 ```
 
 也可以在访达（Finder）中双击 **`install-mac.command`** 完成安装；打包通用二进制归档（`arm64 + x86_64` + `.sha256`）请运行 `./build-universal.sh`。
@@ -78,11 +78,12 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
 | 配置档 | 默认并发 | `quick` | `deep` | `brainstorm` | `review` | `build`（Task 模式，不传 `level`） |
 |---|---|---|---|---|---|---|
-| **`balanced`** | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3 路 `Neon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon` |
+| **`balanced`** | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3 路 `Neon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
 | **`power`** | `4` | `Carbon` · `medium` | `Neon` · `high` | 3 路 `Carbon` + `Neon` + `Carbon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
-| **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2 路 `Hydrogen` · `medium` | 1 路 `Carbon` · `medium` | `Hydrogen` |
+| **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2 路 `Hydrogen` · `medium` | 1 路 `Carbon` · `medium` | `Hydrogen`（自动入槽） |
 
-- **Ask vs Task 边界**：Ask 模式同时选择模型与思考深度（`auto` 档无深度）；Task 模式与隔离槽位只选模型，永远跳过 `level`。
+- **模型名称说明**：`Hydrogen`（轻量日常）、`Neon`（深度分析）、`Carbon`（代码与复杂任务）对应桌面端 `Gemini.app` 模型选择器中的各档模型，也支持传 `fast` / `deep` / `code` 别名。
+- **Ask vs Task 边界**：Ask 模式同时选择模型与思考深度（`auto` 档无深度）；Task 模式与隔离槽位只选模型，永远跳过 `level`。所有档位下的 `build` 意图在未强制指定 `mode: "ask"` 或 `slot_mode: "none"` 时均自动入槽隔离执行。
 - **手动覆盖语法**：自然语言加 `@g` 即可自动路由；需要显式锁定模型或深度时，可用 `@g[carbon high] <内容>` 或 `@g[neon high] review staged <内容>`。未写方括号时，服务端拒绝非人工发起的降档请求。
 
 ---
@@ -139,7 +140,7 @@ args = ["mcp"]
 - **严禁自动审批**：遇到 `Gemini.app` 工具/写入授权提示时立即暂停并置顶暴露弹窗正文与按钮，必须人工确认后才按完整按钮名精确点击（绝不把 `"允许"` 误点为 `"始终允许"`）。
 - **路径、软链与 Seatbelt 校验**：基于 `lstat` 拒绝符号链接越界、并发目录重叠、系统目录、`LaunchAgents`、Shell 启动文件，以及 `Gemini.app` 沙盒默认放行的 7 个工具链目录（`~/.local`、`~/.npm`、`~/.nvm`、`~/.cache`、`~/.cargo`、`~/.bun`、`~/.deno`）。
 - **凭据隔离与脱敏**：拦截 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥与真实 `.env*` 文件（仅放行 `.env.example` / `.env.sample` / `.env.template`）；出站补丁与本地 `0600` 状态日志自动脱敏密钥为 `[REDACTED]`。
-- **宿主机命令安全**：闭集验证拒绝自定义命令与可执行路径，剥离宿主机密钥环境变量，若槽位改动构建/依赖清单文件则拒绝自动执行并交人工复核。
+- **宿主机校验边界说明**：闭集验证拒绝自定义命令与可执行路径，执行前会剥离宿主机密钥环境变量并检查构建/依赖清单是否被篡改；注意 `build` / `test` 仍在宿主机用户态运行（非系统沙盒），若处理完全不可信的第三方仓库，建议先人工审阅补丁后再执行宿主机测试。
 - **主分支只读隔离**：代码槽位通过独立 `git clone` 在 `~/gemini-slots/slot-1..4` 的 `gemini/slot-<n>-<slug>` 分支工作，不直接改动源仓库当前工作区或主分支。
 
 ---

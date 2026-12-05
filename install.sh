@@ -30,7 +30,7 @@ done
 
 echo "========================================================"
 echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v${VERSION})"
-echo "  Pure macOS Swift 6.4 Single-Binary Plugin (./bin/gdd)"
+echo "  Pure macOS Swift 6 Single-Binary Plugin (./bin/gdd)"
 echo "========================================================"
 
 # 1. OS check (macOS only)
@@ -89,7 +89,7 @@ fi
 # 3. Build or reuse prebuilt single binary
 if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   echo ""
-  echo "正在编译纯原生 Swift 6.4 单二进制核心 (swift build -c release)..."
+  echo "正在编译纯原生 Swift 6 单二进制核心 (swift build -c release)..."
   (cd "${SCRIPT_DIR}" && swift build -c release)
 
   BUILD_BIN=""
@@ -123,7 +123,7 @@ if command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "${SCRIPT_DIR}/bin/gdd" 2>/dev/null || true
 fi
 
-# 4. Atomically stage and deploy pure-Swift plugin bundle (including hooks.json!)
+# 4. Stage and deploy pure-Swift plugin bundle with backup-swap rollback
 mkdir -p "${HOME}/.gemini/config/plugins"
 RESOLVED_TARGET="${TARGET_DIR}"
 if [[ -e "${TARGET_DIR}" ]]; then
@@ -132,7 +132,14 @@ fi
 
 if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
-  trap 'rm -rf "${STAGE_DIR}"' EXIT
+  BACKUP_DIR=""
+  cleanup_deploy() {
+    rm -rf "${STAGE_DIR}"
+    if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" && ! -e "${TARGET_DIR}" ]]; then
+      mv "${BACKUP_DIR}" "${TARGET_DIR}" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_deploy EXIT
 
   mkdir -p "${STAGE_DIR}/bin"
   cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
@@ -152,8 +159,16 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
     xattr -dr com.apple.quarantine "${STAGE_DIR}" 2>/dev/null || true
   fi
 
-  rm -rf "${TARGET_DIR}"
+  if [[ -e "${TARGET_DIR}" ]]; then
+    BACKUP_DIR="${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.prev.$$"
+    rm -rf "${BACKUP_DIR}"
+    mv "${TARGET_DIR}" "${BACKUP_DIR}"
+  fi
   mv "${STAGE_DIR}" "${TARGET_DIR}"
+  if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" ]]; then
+    rm -rf "${BACKUP_DIR}"
+  fi
+  BACKUP_DIR=""
   trap - EXIT
 fi
 
@@ -190,6 +205,6 @@ fi
 echo ""
 echo "下一步建议："
 echo "  - 重启 Antigravity（Cmd+Q 后重新打开）以加载新版二进制与 hooks.json 生命周期钩子"
-echo "  - 30 秒交互向导（辅助功能 / 4 槽位核对 / 选档）：\"${TARGET_DIR}/bin/gdd\" setup"
+echo "  - 交互向导（辅助功能 / 4 槽位核对 / 选档）：       \"${TARGET_DIR}/bin/gdd\" setup"
 echo "  - 随时切换零代码路由档位（power / balanced / fast）：\"${TARGET_DIR}/bin/gdd\" profile power"
 echo "  - SQLite WAL 总览状态检查（~10 ms）：              \"${TARGET_DIR}/bin/gdd\" inspect summary"
