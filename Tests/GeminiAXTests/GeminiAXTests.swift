@@ -1328,4 +1328,59 @@ struct GeminiAXTests {
             #expect(p1Idx < codeIdx && codeIdx < p2Idx)
         }
     }
+
+    @Test("FocusGuard restores frontmost app when Gemini steals focus, re-hides when previously hidden, and never hijacks a third app")
+    func focusGuardRestorationDecisions() {
+        let prevSnap = FocusSnapshot(
+            previousAppPID: 1234,
+            previousBundleIdentifier: "com.google.antigravity",
+            previousWindow: nil,
+            geminiWasHidden: true
+        )
+
+        // 1. Gemini stole focus -> restore frontmost + raise window + re-hide Gemini at end of submit.
+        let stole = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            rehideIfWasHidden: true,
+            autoHideEnabled: false
+        )
+        #expect(stole.shouldRestoreFrontmost == true)
+        #expect(stole.shouldRaisePreviousWindow == true)
+        #expect(stole.shouldHideGemini == true)
+
+        // 2. User manually switched to a third app (e.g. Brave Browser) -> NEVER yank them back to Antigravity!
+        let switchedThird = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: "com.brave.Browser",
+            rehideIfWasHidden: true,
+            autoHideEnabled: false
+        )
+        #expect(switchedThird.shouldRestoreFrontmost == false)
+        #expect(switchedThird.shouldRaisePreviousWindow == false)
+        #expect(switchedThird.shouldHideGemini == true)
+
+        // 3. User was already inside Gemini.app before dispatch -> do nothing.
+        let alreadyInGemini = FocusSnapshot(
+            previousAppPID: nil,
+            previousBundleIdentifier: nil,
+            previousWindow: nil,
+            geminiWasHidden: false
+        )
+        let noop = FocusGuard.restorationPlan(
+            snapshot: alreadyInGemini,
+            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            rehideIfWasHidden: true,
+            autoHideEnabled: true
+        )
+        #expect(noop.shouldRestoreFrontmost == false)
+        #expect(noop.shouldRaisePreviousWindow == false)
+        #expect(noop.shouldHideGemini == false)
+
+        // 4. Environment flag parsing for opt-in auto-hide.
+        #expect(FocusGuard.isAutoHideEnabled(environment: [:]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "1"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "true"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "0"]) == false)
+    }
 }

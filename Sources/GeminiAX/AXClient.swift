@@ -101,8 +101,8 @@ public struct AXClient: Sendable {
         return AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
     }
 
-    /// Ensures `Gemini.app` is running with a usable, non-minimized window in the background.
-    /// Never activates `Gemini.app`, never calls `hide()` before returning, and never steals focus.
+    /// Ensures `Gemini.app` is running with a usable, non-minimized window in the background,
+    /// immediately restoring the user's prior active app if macOS activates `Gemini.app` during unhide/open.
     public func ensureRunningInBackground() async throws -> pid_t {
         try Task.checkCancellation()
 
@@ -114,14 +114,19 @@ public struct AXClient: Sendable {
                 return pid
             }
 
+            let focusSnap = FocusGuard.capture(geminiApp: existing)
+            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false) }
+
             if existing.isHidden {
                 _ = existing.unhide()
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
                 if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
                     return pid
                 }
             }
 
             if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
                 if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
                     return pid
                 }
@@ -133,9 +138,13 @@ public struct AXClient: Sendable {
 
             // Gemini is running with 0 accessible windows (e.g. closed with Cmd+W): reopen in background.
             try await runOpenBackground()
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
             _ = try await waitForAccessibleWindow(appEl: appEl, timeout: 4.0)
             return pid
         }
+
+        let focusSnap = FocusGuard.capture(geminiApp: nil)
+        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false) }
 
         guard let url = installedAppURL() else {
             throw DriverError.unavailable("Gemini.app is not installed in /Applications or ~/Applications.")
@@ -147,31 +156,38 @@ public struct AXClient: Sendable {
 
         let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         let pid = launched.processIdentifier
+        FocusGuard.restoreIfStolen(focusSnap, geminiApp: launched, rehideIfWasHidden: false)
         let appEl = appElement(for: pid)
         _ = try await waitForAccessibleWindow(appEl: appEl, timeout: 8.0)
         return pid
     }
 
-    /// Attempts background window recovery for an already-running `Gemini.app` without activating or hiding.
+    /// Attempts background window recovery for an already-running `Gemini.app` while restoring prior focus.
     public func tryRecoverWindowInBackground(for running: NSRunningApplication) async throws {
         try Task.checkCancellation()
         let appEl = appElement(for: running.processIdentifier)
         if !running.isHidden && hasUsableWindow(appEl: appEl) {
             return
         }
+        let focusSnap = FocusGuard.capture(geminiApp: running)
+        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false) }
+
         if running.isHidden {
             _ = running.unhide()
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false)
             if try await waitForAccessibleWindow(appEl: appEl, timeout: 0.6) {
                 return
             }
         }
         if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false)
             if try await waitForAccessibleWindow(appEl: appEl, timeout: 0.6) {
                 return
             }
         }
         if !hasUsableWindow(appEl: appEl) {
             try await runOpenBackground()
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false)
             _ = try await waitForAccessibleWindow(appEl: appEl, timeout: 1.5)
         }
     }

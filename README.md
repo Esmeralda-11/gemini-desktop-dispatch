@@ -2,7 +2,7 @@
 
 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单二进制工具与 MCP 插件（`./bin/gdd`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端 `Gemini.app` 并发执行。
 
-零 Python、零 Node、零外部运行时依赖。通过 3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、跨客户端共享的 SQLite WAL 账本、原生生命周期钩子（`hooks.json`）与 4 个隔离工作槽位（`~/gemini-slots/slot-1..4`），在不抢占前台焦点与剪贴板的前提下完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
+零 Python、零 Node、零外部运行时依赖。通过 3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、跨客户端共享的 SQLite WAL 账本、原生生命周期钩子（`hooks.json`）、窗口焦点守卫（`FocusGuard`）与 4 个隔离工作槽位（`~/gemini-slots/slot-1..4`），尽量无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
 
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
@@ -142,6 +142,7 @@ args = ["mcp"]
 - **凭据隔离与脱敏**：拦截 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥与真实 `.env*` 文件（仅放行 `.env.example` / `.env.sample` / `.env.template`）；出站补丁与本地 `0600` 状态日志自动脱敏密钥为 `[REDACTED]`。
 - **宿主机校验边界说明**：闭集验证拒绝自定义命令与可执行路径，执行前会剥离宿主机密钥环境变量并检查构建/依赖清单是否被篡改；注意 `build` / `test` 仍在宿主机用户态运行（非系统沙盒），若处理完全不可信的第三方仓库，建议先人工审阅补丁后再执行宿主机测试。
 - **主分支只读隔离**：代码槽位通过独立 `git clone` 在 `~/gemini-slots/slot-1..4` 的 `gemini/slot-<n>-<slug>` 分支工作，不直接改动源仓库当前工作区或主分支。
+- **前台焦点守卫（`FocusGuard`）**：纯文本输入与普通按钮通过无障碍直写后台执行；当槽位挂载文件夹菜单（`NSMenu`）或模型浮窗（`NSPopover`）触发 macOS 瞬时激活 `Gemini.app` 时，菜单关闭后立即归还你原先的前台应用与窗口层级（且绝不把你从刚切到的第三应用拉回）；若派单前已用 `⌘H` 隐藏 `Gemini.app`（或设置 `GDD_BACKGROUND_HIDE=1`），点火后自动重新隐藏。
 
 ---
 
