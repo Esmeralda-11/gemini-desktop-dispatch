@@ -9,7 +9,7 @@ description: Mac Gemini 任务模式自主编程与产品工作包交付规范�
 
 ## 1. 先识别槽位模式，再接入工作区
 
-1. **代码仓库模式（如独立 Git 仓库或工作树目录 `slot-<k>/workspace`）**：
+1. **代码仓库模式（独立克隆目录 `slot-<k>/workspace`）**：
    - 首步直接调用本地编码护栏 MCP 的工作区探查工具 `workspace_explore`，将当前关联文件夹的**完整本机绝对路径**传入工作区参数 `workspace`（沙盒直通模式 `--client-sandbox` 下无需先在控制台登记）。
    - 建立活跃工作区后，本会话后续工具调用可省略 `workspace` 参数；需要切换多仓库时，先调用工作区列表工具 `workspace_list` 核对当前工作区、动态模式与只读状态 `readOnly`。
    - 单次 `workspace_explore` 即可获取目录聚簇摘要、Git 状态、项目规范文档与自动探测的校验命令；大型仓库可传子目录参数 `subdir` 聚焦范围。
@@ -30,7 +30,7 @@ description: Mac Gemini 任务模式自主编程与产品工作包交付规范�
    - 若改动失误或测试破坏，直接调用 `checkpoint_manage`（传入动作 `action="revert"`）一键回滚，禁止手写 `git reset --hard`。
 4. **校验闭环与异步轮询**：
    - 每次修改完成后，必须依次执行项目校验工具 `verify_run` 与变更差异摘要工具 `git_diff_summary`。
-   - **沙盒 Git 策略边界**：本地启动器已内置注入 macOS 默认沙盒所需的 Git 环境变量（`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0`）。在独立克隆模式（`clone`）槽位中，`workspace_explore` 与 `git_diff_summary` 可直接返回完整分支与差异；若当前槽位以轻量工作树模式（`worktree`）挂载（`.git` 指针指向槽位外源仓库），默认沙盒会拦截沙盒内 `git` 访问并使 `git_diff_summary` 显示为空或 `"(clean)"`——切勿误判为未修改，应以 `file_read_batch` 复读目标文件与 `verify_run` 实测结果为准，最终差异与隔离分支交由宿主机回收流程（`harvest`）生成。
+   - **沙盒 Git 与 SwiftPM 说明**：本地启动器已注入 macOS 默认沙盒所需的 Git 环境变量（`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0`），独立克隆槽位 `workspace/` 含完整 `.git/` 目录，`workspace_explore` 与 `git_diff_summary` 可直接返回分支与差异；若在沙盒内验证 Swift 包项目，请使用 `swift test --disable-sandbox` 以避免嵌套沙盒报错。
    - 若 `verify_run` 或 `cmd_run` 超时转后台并返回运行中状态 `status: "running"` 与任务编号 `jobId`，调用后台轮询工具 `cmd_poll`（建议等待 `waitSeconds=5`）直至结束，不要重复启动同一命令；若终止卡死进程，使用停止工具 `cmd_stop`。
    - 若输出超长被截断并返回日志编号 `logId`，调用日志分页读取工具 `log_read` 按行查阅报错细节。
 

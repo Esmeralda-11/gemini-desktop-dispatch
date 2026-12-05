@@ -7,15 +7,10 @@ public final class MCPServer: @unchecked Sendable {
     public static let serverVersion = "4.1.0"
 
     private let executor: ToolExecutor
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private let writeLock = NSLock()
 
     public init(executor: ToolExecutor) {
         self.executor = executor
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.sortedKeys]
-        self.encoder = enc
-        self.decoder = JSONDecoder()
     }
 
     /// Runs the stdio loop until EOF on `input`, flushing each response immediately.
@@ -33,48 +28,56 @@ public final class MCPServer: @unchecked Sendable {
         let inputFD = input.fileDescriptor
         let readQueue = DispatchQueue(label: "gdd.mcp.stdin")
 
-        while true {
-            let readResult = await readAvailableChunk(fd: inputFD, maxBytes: chunkSize, queue: readQueue)
-            guard case .success(let chunk) = readResult else {
-                if case .failure(let err) = readResult {
-                    StderrLog.write("stdin read error: \(err.localizedDescription)")
+        await withTaskGroup(of: Void.self) { group in
+            while true {
+                let readResult = await readAvailableChunk(fd: inputFD, maxBytes: chunkSize, queue: readQueue)
+                guard case .success(let chunk) = readResult else {
+                    if case .failure(let err) = readResult {
+                        StderrLog.write("stdin read error: \(err.localizedDescription)")
+                    }
+                    break
                 }
-                break
-            }
 
-            if chunk.isEmpty {
-                // EOF reached: process any remaining buffered line, then exit cleanly.
-                if !buffer.isEmpty, let trailing = String(data: buffer, encoding: .utf8) {
-                    if let responseLine = await handleLine(trailing) {
-                        writeLine(responseLine, to: output)
+                if chunk.isEmpty {
+                    // EOF reached: process any remaining buffered line, then drain in-flight tasks cleanly.
+                    if !buffer.isEmpty, let trailing = String(data: buffer, encoding: .utf8) {
+                        group.addTask { [self] in
+                            if let responseLine = await self.handleLine(trailing) {
+                                self.writeLine(responseLine, to: output)
+                            }
+                        }
+                    }
+                    break
+                }
+
+                buffer.append(chunk)
+                if buffer.count > maxLineBytes && buffer.firstIndex(of: 0x0A) == nil {
+                    StderrLog.write("stdin line exceeded \(maxLineBytes) bytes; resetting buffer.")
+                    buffer.removeAll(keepingCapacity: false)
+                    writeLine(
+                        encodeResponse(
+                            RPCResponse(
+                                id: nil,
+                                error: RPCErrorPayload(code: RPCCode.invalidRequest, message: "Request line exceeds 32MB limit.")
+                            )
+                        ),
+                        to: output
+                    )
+                    continue
+                }
+                while let newlineIdx = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer[..<newlineIdx]
+                    buffer.removeSubrange(...newlineIdx)
+                    let rawLine = String(decoding: lineData, as: UTF8.self)
+                    // Dispatch concurrently so long-running `dispatch`/`continue` waits never block `ping` or `inspect`.
+                    group.addTask { [self] in
+                        if let responseLine = await self.handleLine(rawLine) {
+                            self.writeLine(responseLine, to: output)
+                        }
                     }
                 }
-                break
             }
-
-            buffer.append(chunk)
-            if buffer.count > maxLineBytes && buffer.firstIndex(of: 0x0A) == nil {
-                StderrLog.write("stdin line exceeded \(maxLineBytes) bytes; resetting buffer.")
-                buffer.removeAll(keepingCapacity: false)
-                writeLine(
-                    encodeResponse(
-                        RPCResponse(
-                            id: nil,
-                            error: RPCErrorPayload(code: RPCCode.invalidRequest, message: "Request line exceeds 32MB limit.")
-                        )
-                    ),
-                    to: output
-                )
-                continue
-            }
-            while let newlineIdx = buffer.firstIndex(of: 0x0A) {
-                let lineData = buffer[..<newlineIdx]
-                buffer.removeSubrange(...newlineIdx)
-                let rawLine = String(decoding: lineData, as: UTF8.self)
-                if let responseLine = await handleLine(rawLine) {
-                    writeLine(responseLine, to: output)
-                }
-            }
+            await group.waitForAll()
         }
 
         StderrLog.write("MCP server exiting cleanly on EOF.")
@@ -120,7 +123,7 @@ public final class MCPServer: @unchecked Sendable {
 
         let request: RPCRequest
         do {
-            request = try decoder.decode(RPCRequest.self, from: data)
+            request = try JSONDecoder().decode(RPCRequest.self, from: data)
         } catch {
             return encodeResponse(
                 RPCResponse(
@@ -198,7 +201,9 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     private func encodeResponse(_ response: RPCResponse) -> String {
-        guard let data = try? encoder.encode(response) else {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let data = try? enc.encode(response) else {
             return #"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Serialization error"}}"#
         }
         return String(decoding: data, as: UTF8.self)
@@ -206,7 +211,9 @@ public final class MCPServer: @unchecked Sendable {
 
     private func writeLine(_ line: String, to output: FileHandle) {
         guard let data = (line + "\n").data(using: .utf8) else { return }
-        // FileHandle.write(contentsOf:) writes directly to the underlying fd without stdio buffering.
+        // Serialize concurrent JSON-RPC responses so output lines never interleave.
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try? output.write(contentsOf: data)
     }
 }

@@ -198,6 +198,9 @@ chmod +x "${BUNDLE_DIR}/install.sh" "${BUNDLE_DIR}/install-mac.command"
 cp -R "${SCRIPT_DIR}/rules" "${BUNDLE_DIR}/"
 cp -R "${SCRIPT_DIR}/skills" "${BUNDLE_DIR}/"
 cp -R "${SCRIPT_DIR}/assets" "${BUNDLE_DIR}/"
+if [[ -d "${SCRIPT_DIR}/.agents" ]]; then
+  cp -R "${SCRIPT_DIR}/.agents" "${BUNDLE_DIR}/"
+fi
 
 find "${BUNDLE_DIR}" -name '.DS_Store' -delete 2>/dev/null || true
 

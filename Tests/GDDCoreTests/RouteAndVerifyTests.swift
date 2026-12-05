@@ -195,8 +195,8 @@ struct RouteAndVerifyTests {
         #expect(try VerifyProfile.parse(.string("test")) == .test)
         #expect(try VerifyProfile.parse(.string("code_test")) == .test)
         #expect(try VerifyProfile.parse(.string("html_check")) == .htmlCheck)
-        #expect(try VerifyProfile.parse(.string("ai_tone")) == .aiTone)
         #expect(try VerifyProfile.parse(nil) == .none)
+        #expect(throws: SecurityError.self) { _ = try VerifyProfile.parse(.string("ai_tone")) }
 
         // Security invariant: reject arbitrary shell commands / custom executable paths.
         for badKey in ["shell_command", "command", "cmd", "detect_py", "bin_path"] {
@@ -260,5 +260,19 @@ struct RouteAndVerifyTests {
         // Single-source-of-truth: composite heavy prompt classified as `.deep` (never `.quick`).
         let ssotIntent = RouteCompiler.classifyIntent(prompt: "帮我整体优化一下全局规则，先出一个方案分析一下怎么提速。")
         #expect(ssotIntent == .deep)
+
+        // VerifyGate detectSafeCommand: package.json takes priority over tests/ folder, and SwiftPM uses --disable-sandbox.
+        let mixedNodeDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-mixed-node-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: mixedNodeDir.appendingPathComponent("tests", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: mixedNodeDir) }
+        try #"{"scripts":{"test":"vitest"}}"#.write(to: mixedNodeDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        #expect(VerifyGate.detectSafeCommand(in: mixedNodeDir, buildOnly: false) == ["npm", "test"])
+
+        let swiftDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-swift-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: swiftDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: swiftDir) }
+        try "// swift-tools-version: 6.0\n".write(to: swiftDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        #expect(VerifyGate.detectSafeCommand(in: swiftDir, buildOnly: false) == ["swift", "test", "--disable-sandbox"])
+        #expect(VerifyGate.detectSafeCommand(in: swiftDir, buildOnly: true) == ["swift", "build", "--disable-sandbox"])
     }
 }

@@ -300,7 +300,7 @@ public struct WorkspaceEngine: Sendable {
                 resolvedRepo = repoRoot; baseCommit = commit; workDir = ws
             }
 
-            // v4.1: ALWAYS stage validated `inputFiles` + validated scrubbed `diff` in `inputs/`!
+            // Stage validated `inputFiles` (honoring optional line slices and scrubbing text secrets) + scrubbed `diff` in `inputs/`.
             var usedNames: Set<String> = Set(stagedInputNames.map { URL(fileURLWithPath: $0).lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
                 let valid = try Security.validateInputFile(item.path)
@@ -309,7 +309,25 @@ public struct WorkspaceEngine: Sendable {
                 usedNames.insert(dstName)
                 let dst = inputsDir.appendingPathComponent(dstName)
                 try? FileManager.default.removeItem(at: dst)
-                try FileManager.default.copyItem(atPath: valid, toPath: dst.path)
+                if let rawData = try? Data(contentsOf: URL(fileURLWithPath: valid)),
+                   !rawData.prefix(4096).contains(0),
+                   let text = String(data: rawData, encoding: .utf8) {
+                    var content = text
+                    if item.startLine != nil || item.endLine != nil {
+                        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+                        let s = max(1, item.startLine ?? 1)
+                        let e = min(lines.count, item.endLine ?? lines.count)
+                        if s <= e && !lines.isEmpty {
+                            content = lines[(s - 1)...(e - 1)].joined(separator: "\n")
+                        } else {
+                            content = ""
+                        }
+                    }
+                    let scrubbed = Security.scrubSecrets(content)
+                    try scrubbed.write(to: dst, atomically: true, encoding: .utf8)
+                } else {
+                    try FileManager.default.copyItem(atPath: valid, toPath: dst.path)
+                }
                 stagedInputNames.append("inputs/\(dstName)")
             }
             if let repoForDiff = resolvedRepo ?? sourceRepo,
@@ -370,6 +388,16 @@ public struct WorkspaceEngine: Sendable {
         try? ledger.withSlotTransaction { map in
             if var rec = map[slotId] { rec.convId = convId; map[slotId] = rec }
         }
+    }
+
+    /// Updates `BRIEF.md`'s recorded `run_nonce` in-place when a follow-up reply rotates the slot nonce.
+    public func updateBriefNonce(slotPath: String, oldNonce: String, newNonce: String) {
+        let briefURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("BRIEF.md")
+        guard !Security.isSymlink(briefURL.path),
+              let text = try? String(contentsOf: briefURL, encoding: .utf8),
+              !oldNonce.isEmpty else { return }
+        let updated = text.replacingOccurrences(of: oldNonce, with: newNonce)
+        try? updated.write(to: briefURL, atomically: true, encoding: .utf8)
     }
 
     // MARK: - Instant Same-Volume APFS Stage Snapshot & Slot Release
@@ -449,64 +477,104 @@ public struct WorkspaceEngine: Sendable {
     }
 
     private final class WatchSettleBox: @unchecked Sendable {
+        let lock = NSLock()
         var settled = false
         var sources: [DispatchSourceFileSystemObject] = []
+        var onCancel: (@Sendable () -> Void)?
     }
 
     public func waitForBeaconEvent(slotPath: String, expectedNonce: String, maxWait: TimeInterval) async -> StatusBeacon? {
+        if Task.isCancelled { return nil }
         if let existing = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce),
            Self.isTerminalOrAttentionBeacon(existing) {
             return existing
         }
         let bounded = max(0.05, maxWait)
-        let fd = Darwin.open(slotPath, O_EVTONLY)
-        guard fd >= 0 else {
+        let dirFD = Darwin.open(slotPath, O_EVTONLY)
+        guard dirFD >= 0 else {
             try? await Task.sleep(nanoseconds: UInt64(bounded * 1_000_000_000))
             return readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce)
         }
-        return await withCheckedContinuation { cont in
-            let queue = DispatchQueue(label: "com.gdd.filebus.watch", qos: .utility)
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .extend], queue: queue)
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            let box = WatchSettleBox()
-            box.sources = [source]
+        let statusPath = (slotPath as NSString).appendingPathComponent("STATUS.json")
+        let fileFD = Darwin.open(statusPath, O_EVTONLY)
+        let box = WatchSettleBox()
 
-            @Sendable func finish(_ beacon: StatusBeacon?) {
-                guard !box.settled else { return }
-                box.settled = true
-                timer.cancel()
-                for s in box.sources { s.cancel() }
-                cont.resume(returning: beacon)
-            }
-            source.setCancelHandler { _ = Darwin.close(fd) }
-            source.setEventHandler {
-                if let b = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce),
-                   Self.isTerminalOrAttentionBeacon(b) {
-                    finish(b)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let queue = DispatchQueue(label: "com.gdd.filebus.watch", qos: .utility)
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+
+                @Sendable func finish(_ beacon: StatusBeacon?) {
+                    box.lock.lock()
+                    guard !box.settled else { box.lock.unlock(); return }
+                    box.settled = true
+                    let srcs = box.sources
+                    box.sources = []
+                    box.onCancel = nil
+                    box.lock.unlock()
+                    timer.cancel()
+                    for s in srcs { s.cancel() }
+                    cont.resume(returning: beacon)
+                }
+
+                let dirSrc = DispatchSource.makeFileSystemObjectSource(fileDescriptor: dirFD, eventMask: [.write, .rename, .extend], queue: queue)
+                dirSrc.setCancelHandler { _ = Darwin.close(dirFD) }
+                dirSrc.setEventHandler {
+                    if let b = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce),
+                       Self.isTerminalOrAttentionBeacon(b) {
+                        finish(b)
+                    }
+                }
+                var allSources = [dirSrc]
+                if fileFD >= 0 {
+                    // Also watch STATUS.json directly so in-place O_TRUNC overwrites wake immediately.
+                    let fileSrc = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fileFD, eventMask: [.write, .extend, .attrib, .rename], queue: queue)
+                    fileSrc.setCancelHandler { _ = Darwin.close(fileFD) }
+                    fileSrc.setEventHandler {
+                        if let b = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce),
+                           Self.isTerminalOrAttentionBeacon(b) {
+                            finish(b)
+                        }
+                    }
+                    allSources.append(fileSrc)
+                }
+                box.lock.lock()
+                box.sources = allSources
+                box.onCancel = { finish(nil) }
+                box.lock.unlock()
+
+                timer.schedule(deadline: .now() + bounded)
+                timer.setEventHandler {
+                    finish(readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce))
+                }
+                for s in allSources { s.resume() }
+                timer.resume()
+                if Task.isCancelled {
+                    finish(nil)
+                    return
+                }
+                // Re-check the beacon after arming DispatchSource to close the open-to-resume TOCTOU window.
+                queue.async {
+                    if let b = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce),
+                       Self.isTerminalOrAttentionBeacon(b) {
+                        finish(b)
+                    }
                 }
             }
-            timer.schedule(deadline: .now() + bounded)
-            timer.setEventHandler {
-                finish(readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce))
-            }
-            source.resume()
-            timer.resume()
-            // Re-check the beacon after arming DispatchSource to close the open-to-resume TOCTOU window.
-            queue.async {
-                if let b = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce),
-                   Self.isTerminalOrAttentionBeacon(b) {
-                    finish(b)
-                }
-            }
+        } onCancel: {
+            box.lock.lock()
+            let cb = box.onCancel
+            box.lock.unlock()
+            cb?()
         }
     }
 
-    /// Watches ALL running slots simultaneously via kernel `DispatchSource`; wakes on the FIRST slot beacon change!
+    /// Watches ALL running slots simultaneously via kernel `DispatchSource`; wakes on the first slot beacon change or cancellation.
     public func waitForAnyBeaconEvent(
         slots: [(slotPath: String, expectedNonce: String)],
         maxWait: TimeInterval
     ) async {
-        guard !slots.isEmpty else { return }
+        guard !slots.isEmpty, !Task.isCancelled else { return }
         if slots.count == 1 {
             _ = await waitForBeaconEvent(slotPath: slots[0].slotPath, expectedNonce: slots[0].expectedNonce, maxWait: maxWait)
             return
@@ -519,45 +587,82 @@ public struct WorkspaceEngine: Sendable {
         }
         let bounded = max(0.05, maxWait)
         let snapshotSlots = slots
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            let queue = DispatchQueue(label: "com.gdd.filebus.multiwatch", qos: .utility)
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            let box = WatchSettleBox()
+        let box = WatchSettleBox()
 
-            @Sendable func finish() {
-                guard !box.settled else { return }
-                box.settled = true
-                timer.cancel()
-                for src in box.sources { src.cancel() }
-                cont.resume()
-            }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let queue = DispatchQueue(label: "com.gdd.filebus.multiwatch", qos: .utility)
+                let timer = DispatchSource.makeTimerSource(queue: queue)
 
-            for s in snapshotSlots {
-                let fd = Darwin.open(s.slotPath, O_EVTONLY)
-                guard fd >= 0 else { continue }
-                let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .extend], queue: queue)
-                src.setCancelHandler { _ = Darwin.close(fd) }
-                src.setEventHandler {
-                    if let b = readValidBeacon(slotPath: s.slotPath, expectedNonce: s.expectedNonce),
-                       Self.isTerminalOrAttentionBeacon(b) {
-                        finish()
-                    }
+                @Sendable func finish() {
+                    box.lock.lock()
+                    guard !box.settled else { box.lock.unlock(); return }
+                    box.settled = true
+                    let srcs = box.sources
+                    box.sources = []
+                    box.onCancel = nil
+                    box.lock.unlock()
+                    timer.cancel()
+                    for src in srcs { src.cancel() }
+                    cont.resume()
                 }
-                box.sources.append(src)
-            }
-            timer.schedule(deadline: .now() + bounded)
-            timer.setEventHandler { finish() }
-            for src in box.sources { src.resume() }
-            timer.resume()
-            queue.async {
+
+                var allSources: [DispatchSourceFileSystemObject] = []
                 for s in snapshotSlots {
-                    if let b = readValidBeacon(slotPath: s.slotPath, expectedNonce: s.expectedNonce),
-                       Self.isTerminalOrAttentionBeacon(b) {
-                        finish()
-                        return
+                    let fd = Darwin.open(s.slotPath, O_EVTONLY)
+                    if fd >= 0 {
+                        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .extend], queue: queue)
+                        src.setCancelHandler { _ = Darwin.close(fd) }
+                        src.setEventHandler {
+                            if let b = readValidBeacon(slotPath: s.slotPath, expectedNonce: s.expectedNonce),
+                               Self.isTerminalOrAttentionBeacon(b) {
+                                finish()
+                            }
+                        }
+                        allSources.append(src)
+                    }
+                    let statusPath = (s.slotPath as NSString).appendingPathComponent("STATUS.json")
+                    let ffd = Darwin.open(statusPath, O_EVTONLY)
+                    if ffd >= 0 {
+                        let fsrc = DispatchSource.makeFileSystemObjectSource(fileDescriptor: ffd, eventMask: [.write, .extend, .attrib, .rename], queue: queue)
+                        fsrc.setCancelHandler { _ = Darwin.close(ffd) }
+                        fsrc.setEventHandler {
+                            if let b = readValidBeacon(slotPath: s.slotPath, expectedNonce: s.expectedNonce),
+                               Self.isTerminalOrAttentionBeacon(b) {
+                                finish()
+                            }
+                        }
+                        allSources.append(fsrc)
+                    }
+                }
+                box.lock.lock()
+                box.sources = allSources
+                box.onCancel = { finish() }
+                box.lock.unlock()
+
+                timer.schedule(deadline: .now() + bounded)
+                timer.setEventHandler { finish() }
+                for src in allSources { src.resume() }
+                timer.resume()
+                if Task.isCancelled {
+                    finish()
+                    return
+                }
+                queue.async {
+                    for s in snapshotSlots {
+                        if let b = readValidBeacon(slotPath: s.slotPath, expectedNonce: s.expectedNonce),
+                           Self.isTerminalOrAttentionBeacon(b) {
+                            finish()
+                            return
+                        }
                     }
                 }
             }
+        } onCancel: {
+            box.lock.lock()
+            let cb = box.onCancel
+            box.lock.unlock()
+            cb?()
         }
     }
 

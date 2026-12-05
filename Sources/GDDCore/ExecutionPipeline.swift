@@ -65,7 +65,8 @@ public struct ExecutionPipeline: Sendable {
             }
         }
 
-        // Pre-check slot capacity before acquiring any slot to avoid partial-launch orphans.
+        // Pre-acquire ALL required slots BEFORE igniting any Gemini.app conversation so a
+        // mid-batch slot acquisition failure never leaves an orphaned chat writing into a released slot.
         let neededSlots = tracks.filter { $0.strategy.usesSlot }.count
         if neededSlots > 0 {
             let idleNow = workspace.idleSlotCount()
@@ -79,7 +80,18 @@ public struct ExecutionPipeline: Sendable {
         let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
         let batchOut: String? = tracks.count > 1 ? outputFile : nil
 
+        struct PreparedSlot {
+            let runId: String
+            let nonce: String
+            let slotMode: String
+            let acq: AcquiredWorkspace
+        }
+        var preparedSlots: [Int: PreparedSlot] = [:]
+
         func rollbackBatch() {
+            for (_, prep) in preparedSlots {
+                _ = try? workspace.releaseSlot(prep.acq.leaseId, force: true)
+            }
             for prev in launched {
                 if let lease = prev.leaseId ?? prev.slotId {
                     _ = try? workspace.releaseSlot(lease, force: true)
@@ -92,24 +104,33 @@ public struct ExecutionPipeline: Sendable {
         }
 
         do {
-            for (idx, track) in tracks.enumerated() {
+            for (idx, track) in tracks.enumerated() where track.strategy.usesSlot {
                 let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
                 let nonce = UUID().uuidString.lowercased()
+                let effectiveDiff = diff ?? (track.attachDiff && (track.sourceRepo ?? repoDir) != nil ? "working" : nil)
+                let slotMode: String = (track.strategy == .slotGit) ? "git" : (track.strategy == .slotReadOnly ? "readonly" : "pack")
+                let acq = try await workspace.acquireSlot(
+                    mode: slotMode,
+                    runId: runId,
+                    runNonce: nonce,
+                    brief: track.prompt,
+                    sourceRepo: track.sourceRepo ?? repoDir,
+                    inputFiles: files,
+                    diff: effectiveDiff
+                )
+                warnings.append(contentsOf: acq.warnings)
+                preparedSlots[idx] = PreparedSlot(runId: runId, nonce: nonce, slotMode: slotMode, acq: acq)
+            }
+
+            for (idx, track) in tracks.enumerated() {
                 let singleOut = (tracks.count == 1) ? outputFile : nil
                 let effectiveDiff = diff ?? (track.attachDiff && (track.sourceRepo ?? repoDir) != nil ? "working" : nil)
 
-                if track.strategy.usesSlot {
-                    let slotMode: String = (track.strategy == .slotGit) ? "git" : (track.strategy == .slotReadOnly ? "readonly" : "pack")
-                    let acq = try await workspace.acquireSlot(
-                        mode: slotMode,
-                        runId: runId,
-                        runNonce: nonce,
-                        brief: track.prompt,
-                        sourceRepo: track.sourceRepo ?? repoDir,
-                        inputFiles: files,
-                        diff: effectiveDiff
-                    )
-                    warnings.append(contentsOf: acq.warnings)
+                if track.strategy.usesSlot, let prep = preparedSlots.removeValue(forKey: idx) {
+                    let acq = prep.acq
+                    let runId = prep.runId
+                    let nonce = prep.nonce
+                    let slotMode = prep.slotMode
 
                     let ignitionPrompt = """
                     请读取当前关联文件夹根目录的 `BRIEF.md`，严格按其中要求在隔离目录内完成任务（运行校验令牌 `run_nonce`: `\(nonce)`）。
@@ -170,6 +191,8 @@ public struct ExecutionPipeline: Sendable {
                         throw error
                     }
                 } else {
+                    let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
+                    let nonce = UUID().uuidString.lowercased()
                     // Ephemeral Ask or Explicit Folder Task
                     let packed = try await WorkspaceEngine.packSmallContext(
                         basePrompt: track.prompt,
@@ -286,9 +309,8 @@ public struct ExecutionPipeline: Sendable {
             }
             polls += 1
             let remaining = max(0.01, deadline.timeIntervalSinceNow)
-            let waitSlice = min(remaining, min(2.0, baseSec * Double(min(3, polls))))
 
-            // Watch all running slots simultaneously via multi-slot DispatchSource.
+            // Watch all running slots simultaneously via multi-slot DispatchSource (up to 5s slice to minimize wakeups).
             let runningSlotTargets: [(slotPath: String, expectedNonce: String)] = runIds
                 .compactMap { states[$0] }
                 .compactMap { r in
@@ -296,10 +318,13 @@ public struct ExecutionPipeline: Sendable {
                     return (slotPath: f, expectedNonce: r.runNonce)
                 }
             if !runningSlotTargets.isEmpty {
-                await workspace.waitForAnyBeaconEvent(slots: runningSlotTargets, maxWait: waitSlice)
+                let slotSlice = min(remaining, min(5.0, baseSec * Double(min(12, polls))))
+                await workspace.waitForAnyBeaconEvent(slots: runningSlotTargets, maxWait: slotSlice)
             } else if let runningAsk = runIds.compactMap({ states[$0] }).first(where: { $0.status == .running }) {
-                await driver.waitForTurnSignal(runningAsk.conversationRef, maxWait: waitSlice)
+                let askSlice = min(remaining, min(2.0, baseSec * Double(min(3, polls))))
+                await driver.waitForTurnSignal(runningAsk.conversationRef, maxWait: askSlice)
             } else {
+                let waitSlice = min(remaining, min(2.0, baseSec * Double(min(3, polls))))
                 try? await Task.sleep(nanoseconds: UInt64(waitSlice * 1_000_000_000))
             }
         }
@@ -544,13 +569,14 @@ public struct ExecutionPipeline: Sendable {
             _ = try? workspace.releaseSlot(lease, force: true)
         }
 
-        // Stage 2 of Quality Flywheel: Independent Blind Review (Neon High, fallback to fresh Carbon if Neon cooling down).
+        // Stage 2: Optional independent blind review dispatch (Neon High, fallback to Carbon if Neon cooling down).
+        // Runs asynchronously so the primary slot is released immediately and callers collect the verdict via `gdd wait` / `continue`.
         var reviewSummaryJSON: String? = current.reviewJSON
         if current.reviewGate && current.stage == "build" && verifyOut.passed {
             let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
             let patchText: String = {
                 guard let p = harvest.patchPath, let d = try? Data(contentsOf: URL(fileURLWithPath: p)) else { return "" }
-                return String(decoding: d.prefix(40_000), as: UTF8.self)
+                return Security.scrubSecrets(String(decoding: d.prefix(40_000), as: UTF8.self))
             }()
             let reviewPrompt = """
             【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。
@@ -561,16 +587,17 @@ public struct ExecutionPipeline: Sendable {
 
             ### 代码变更补丁
             ```diff
-            \(patchText.isEmpty ? primaryMd.prefix(24_000) : Substring(patchText))
+            \(patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText)
             ```
             """
-            if let sub = try? await uiLock.withLock({
-                try await driver.submit(SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high", keepHistory: false))
-            }) {
+            do {
+                let sub = try await uiLock.withLock {
+                    try await driver.submit(SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high", keepHistory: false))
+                }
                 let revRec = RunRecord(
                     conversationId: sub.conversation.id,
                     sessionId: current.sessionId,
-                    title: "Flywheel Blind Review (\(current.runId))",
+                    title: "Independent Blind Review (\(current.runId))",
                     mode: .ask, strategy: .ephemeralAsk, model: sub.appliedModel, level: sub.appliedLevel,
                     status: .running, stage: "blind_review", keepHistory: false, isTemporary: true
                 )
@@ -581,6 +608,12 @@ public struct ExecutionPipeline: Sendable {
                     "review_model": .string(reviewModel),
                     "status": .string("dispatched"),
                     "next_action": .string("Call continue(wait, job_id: \"\(revRec.runId)\") or gdd wait --job-id \(revRec.runId) to collect blind review verdict."),
+                ]).prettyPrintedJSONString()
+            } catch {
+                reviewSummaryJSON = JSONValue.object([
+                    "review_model": .string(reviewModel),
+                    "status": .string("dispatch_failed"),
+                    "error": .string(Security.scrubSecrets(error.localizedDescription)),
                 ]).prettyPrintedJSONString()
             }
         }
@@ -648,11 +681,25 @@ public struct ExecutionPipeline: Sendable {
         let model = existing?.model ?? "carbon"
         let level = (mode == .task) ? nil : existing?.level
 
-        let finalPrompt: String
+        let detachReleasedSlot = existing.map { $0.strategy.usesSlot && ($0.harvested || $0.status.isTerminal) } ?? false
+        let rotateNonce = (existing?.strategy.usesSlot ?? false) && !detachReleasedSlot && approveButton == nil
+        let rotatedNonce: String? = rotateNonce ? UUID().uuidString.lowercased() : nil
+
+        var finalPrompt: String
         if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             finalPrompt = try await WorkspaceEngine.packSmallContext(basePrompt: prompt, files: files, repoDir: repoDir, diff: diff).prompt
         } else {
             finalPrompt = ""
+        }
+        // When rotating a live slot's `run_nonce`, sync BOTH `BRIEF.md` and the follow-up prompt so the
+        // File Bus beacon contract stays unbroken across multi-turn slot replies.
+        if let newNonce = rotatedNonce, let ex = existing {
+            if let slotPath = ex.folder {
+                workspace.updateBriefNonce(slotPath: slotPath, oldNonce: ex.runNonce, newNonce: newNonce)
+            }
+            if !finalPrompt.isEmpty {
+                finalPrompt += "\n\n（追问完成契约：更新产物后，请务必在槽位根目录重写 `STATUS.json` 并使用最新运行校验令牌 `run_nonce`: `\(newNonce)`，将 `status` 设为 `\"done\"`。）"
+            }
         }
 
         let req = SubmitRequest(
@@ -665,9 +712,7 @@ public struct ExecutionPipeline: Sendable {
         let target: RunRecord
         if let ex = existing {
             // Detach already-harvested/released slot runs so follow-up never reads a reused slot;
-            // for active slot non-approval follow-ups, rotate `runNonce` and reset `harvested`.
-            let detachReleasedSlot = ex.strategy.usesSlot && (ex.harvested || ex.status.isTerminal)
-            let rotateNonce = ex.strategy.usesSlot && !detachReleasedSlot && approveButton == nil
+            // for active slot non-approval follow-ups, persist the rotated `runNonce` and reset `harvested`.
             if ex.strategy.usesSlot, !detachReleasedSlot, let sid = ex.slotId {
                 workspace.renewSlotLease(slotId: sid)
             }
@@ -685,8 +730,8 @@ public struct ExecutionPipeline: Sendable {
                 if detachReleasedSlot {
                     $0.strategy = .ephemeralAsk
                     $0.slotId = nil; $0.leaseId = nil; $0.folder = nil; $0.workDir = nil
-                } else if rotateNonce {
-                    $0.runNonce = UUID().uuidString.lowercased()
+                } else if let newNonce = rotatedNonce {
+                    $0.runNonce = newNonce
                     $0.harvested = false
                 }
                 if let outputFile { $0.outputFile = outputFile; $0.savedTo = nil }

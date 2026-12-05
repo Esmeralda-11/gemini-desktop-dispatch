@@ -7,7 +7,6 @@ public enum VerifyProfile: String, Codable, Sendable, CaseIterable, Equatable {
     case build
     case test
     case htmlCheck = "html_check"
-    case aiTone = "ai_tone"
 
     public static func parse(_ raw: JSONValue?) throws -> VerifyProfile {
         guard let raw, raw != .null else { return .none }
@@ -15,14 +14,14 @@ public enum VerifyProfile: String, Codable, Sendable, CaseIterable, Equatable {
             if s.isEmpty || s == "none" { return .none }
             if s == "code_test" { return .test }
             if let p = VerifyProfile(rawValue: s) { return p }
-            throw SecurityError.invalidPath("Unsupported verify profile '\(s)'. Allowed: none, auto, build, test, html_check, ai_tone.")
+            throw SecurityError.invalidPath("Unsupported verify profile '\(s)'. Allowed: none, auto, build, test, html_check.")
         }
         if let obj = raw.objectValue {
             // Security invariant: reject arbitrary shell_command, command, cmd, or detect_py overrides.
             for forbidden in ["shell_command", "command", "cmd", "detect_py", "bin_path"] {
                 if obj[forbidden] != nil && obj[forbidden] != .null {
                     throw SecurityError.invalidPath(
-                        "Security redline: custom '\(forbidden)' is forbidden. Use closed-set verify profile: none, auto, build, test, html_check, or ai_tone."
+                        "Security redline: custom '\(forbidden)' is forbidden. Use closed-set verify profile: none, auto, build, test, or html_check."
                     )
                 }
             }
@@ -112,8 +111,6 @@ public enum VerifyGate {
             return await runSafeSubprocess(profile: .test, workDir: wd, buildOnly: false, changedFiles: changedFiles, timeoutSec: timeoutSec, start: start)
         case .htmlCheck:
             return runHTMLCheck(workDir: workDir, outputFile: outputFile, inlineMarkdown: inlineMarkdown, explicitRequired: true, start: start)
-        case .aiTone:
-            return await runAIToneCheck(workDir: workDir, outputFile: outputFile, inlineMarkdown: inlineMarkdown, timeoutSec: timeoutSec, start: start)
         }
     }
 
@@ -193,19 +190,19 @@ public enum VerifyGate {
     public static func detectSafeCommand(in dir: URL, buildOnly: Bool) -> [String]? {
         let fm = FileManager.default
         if fm.fileExists(atPath: dir.appendingPathComponent("Package.swift").path) {
-            return buildOnly ? ["swift", "build"] : ["swift", "test"]
+            return buildOnly ? ["swift", "build", "--disable-sandbox"] : ["swift", "test", "--disable-sandbox"]
         }
         if fm.fileExists(atPath: dir.appendingPathComponent("Cargo.toml").path) {
             return buildOnly ? ["cargo", "check"] : ["cargo", "test"]
-        }
-        if !buildOnly, isDir(dir.appendingPathComponent("tests").path) {
-            return ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
         }
         if let data = try? Data(contentsOf: dir.appendingPathComponent("package.json")),
            let pkg = try? JSONDecoder().decode(JSONValue.self, from: data),
            let scripts = pkg["scripts"]?.objectValue {
             if buildOnly, scripts["build"]?.stringValue != nil { return ["npm", "run", "build"] }
             if scripts["test"]?.stringValue != nil { return ["npm", "test"] }
+        }
+        if !buildOnly, isDir(dir.appendingPathComponent("tests").path) {
+            return ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
         }
         return nil
     }
@@ -285,60 +282,6 @@ public enum VerifyGate {
             command: nil, exitCode: nil, outputTail: nil, issues: issues,
             nonReworkable: false, durationSec: Date().timeIntervalSince(start)
         )
-    }
-
-    private static func runAIToneCheck(workDir: String?, outputFile: String?, inlineMarkdown: String?, timeoutSec: Double, start: Date) async -> VerifyOutcome {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let fixedCandidates = [
-            home.appendingPathComponent(".gemini/config/skills/lieflat-less-ai-tone/scripts/detect.py").path,
-            home.appendingPathComponent(".agents/skills/lieflat-less-ai-tone/scripts/detect.py").path,
-        ]
-        guard let script = fixedCandidates.first(where: { FileManager.default.fileExists(atPath: $0) && !Security.isSymlink($0) }) else {
-            return fail("ai_tone", "Trusted lieflat-less-ai-tone script not installed; skipped.", nonReworkable: true, start: start)
-        }
-        var target: String? = nil
-        var tmpURL: URL? = nil
-        defer { if let tmpURL { try? FileManager.default.removeItem(at: tmpURL) } }
-
-        if let out = outputFile, !Security.isSymlink(out), !Security.isSensitivePath(out), FileManager.default.fileExists(atPath: out) {
-            target = out
-        } else if let wd = workDir {
-            let outDir = URL(fileURLWithPath: wd).appendingPathComponent("outputs", isDirectory: true)
-            if let files = try? FileManager.default.contentsOfDirectory(at: outDir, includingPropertiesForKeys: nil) {
-                target = files
-                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                    .first {
-                        let ext = $0.pathExtension.lowercased()
-                        return (ext == "md" || ext == "txt") && !Security.isSymlink($0.path) && !Security.isSensitivePath($0.lastPathComponent)
-                    }?.path
-            }
-        }
-        if target == nil, let md = inlineMarkdown, !md.isEmpty {
-            let u = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-aitone-\(UUID().uuidString).md")
-            try? md.write(to: u, atomically: true, encoding: .utf8)
-            tmpURL = u; target = u.path
-        }
-        guard let target else {
-            return VerifyOutcome(profile: "ai_tone", passed: true, summary: "No prose output to check.", command: nil, exitCode: 0, outputTail: nil, issues: [], nonReworkable: false, durationSec: Date().timeIntervalSince(start))
-        }
-        do {
-            let res = try await SubprocessRunner.run(executable: "/usr/bin/env", arguments: ["python3", script, target, "--json"], timeoutSeconds: min(60, timeoutSec))
-            if res.exitCode == 1 && (res.stderrString.contains("<500") || res.stderrString.contains("汉字过少")) {
-                return VerifyOutcome(profile: "ai_tone", passed: true, summary: "ai_tone skipped (<500 Hanzi).", command: nil, exitCode: 0, outputTail: nil, issues: [], nonReworkable: false, durationSec: Date().timeIntervalSince(start))
-            }
-            guard res.exitCode == 0, let rep = try? JSONDecoder().decode(JSONValue.self, from: res.stdout), let hits = rep["hits"]?.objectValue else {
-                return fail("ai_tone", "ai_tone check returned non-zero (\(res.exitCode)).", nonReworkable: true, start: start)
-            }
-            let aHits = ["翻案腔", "提示语冒号", "起手式", "当…时从句", "前置话题壳", "句首连接词"].reduce(0) { $0 + (hits[$1]?.arrayValue?.count ?? 0) }
-            let bHits = ["顿号并列≥3", "过长前置定语"].reduce(0) { $0 + (hits[$1]?.arrayValue?.count ?? 0) }
-            let ok = aHits <= 3 && bHits <= 5
-            var issues: [String] = []
-            if aHits > 3 { issues.append("A-level hits \(aHits) > 3") }
-            if bHits > 5 { issues.append("B-level hits \(bHits) > 5") }
-            return VerifyOutcome(profile: "ai_tone", passed: ok, summary: ok ? "ai_tone passed (A=\(aHits), B=\(bHits))." : "ai_tone exceeded (A=\(aHits), B=\(bHits)).", command: nil, exitCode: 0, outputTail: nil, issues: issues, nonReworkable: false, durationSec: Date().timeIntervalSince(start))
-        } catch {
-            return fail("ai_tone", "ai_tone error: \(Security.scrubSecrets(error.localizedDescription))", nonReworkable: true, start: start)
-        }
     }
 
     private static func isDir(_ path: String) -> Bool {

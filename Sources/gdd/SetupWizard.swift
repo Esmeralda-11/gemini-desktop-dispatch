@@ -1,8 +1,9 @@
 import Darwin
 import Foundation
 import GDDCore
+import GeminiAX
 
-/// 30-second guided onboarding wizard (`gdd setup`) checking Accessibility trust,
+/// Guided onboarding wizard (`gdd setup`) checking Accessibility trust,
 /// Gemini.app readiness, inode-preserving 4-slot initialization + zero-UI bookmark cross-check,
 /// SQLite WAL ledger readiness, and persistent `RoutingProfile` setup without stealing focus.
 enum SetupWizard {
@@ -101,7 +102,8 @@ enum SetupWizard {
         var slotsInitOk = false
         var slotInitError: String? = nil
         var slotChecks: [SlotCheck] = []
-        let authorizedCanonical = Set(report.authorizedFolders.map { canonicalPath($0.path) })
+        var parentOnlySlots: [String] = []
+        let authorizedNormalized = Set(report.authorizedFolders.map { BookmarkReader.normalizePath($0.path).lowercased() })
 
         do {
             let ledger = try LedgerStore.persistent()
@@ -112,11 +114,14 @@ enum SetupWizard {
             let records = try ws.initSlots(count: WorkspaceEngine.defaultSlotCount)
             slotsInitOk = true
             for rec in records {
-                let canon = canonicalPath(rec.path)
+                let exactAuthorized = BookmarkReader.matchAuthorizedFolder(rec.path, in: report.authorizedFolders) != nil
+                if !exactAuthorized && isCoveredByParentFolder(rec.path, authorizedLower: authorizedNormalized) {
+                    parentOnlySlots.append(rec.slotId)
+                }
                 slotChecks.append(SlotCheck(
                     slotId: rec.slotId,
                     path: rec.path,
-                    authorized: isPathAuthorized(canon, authorizedSet: authorizedCanonical),
+                    authorized: exactAuthorized,
                     inodePreserved: true
                 ))
             }
@@ -229,7 +234,10 @@ enum SetupWizard {
             print("   \(mark(item.authorized)) \(item.slotId): \(item.path) (\(statusLabel))")
         }
         if !missingSlots.isEmpty {
-            print("   Tip: Authorize \(missingSlots.joined(separator: ", ")) once in Gemini.app Task mode for 4-slot isolation.")
+            print("   Tip: Authorize \(missingSlots.joined(separator: ", ")) individually in Gemini.app Task mode (exact folder bookmarks required).")
+            if !parentOnlySlots.isEmpty {
+                print("   Note: A parent folder (e.g. ~ or ~/gemini-slots) is authorized, but Gemini.app requires selecting each slot-1..4 subfolder directly.")
+            }
         }
         print("4. Routing profile:       ✓ \(activeProfile.rawValue) (concurrency=\(activeProfile.defaultConcurrency), desktop=\(activeProfile.defaultDesktopModel))\(profileUpdated ? " [saved]" : "")")
         print("   SQLite WAL ledger:     ✓ \(GDDPaths.defaultLedgerDatabaseURL.path)")
@@ -256,18 +264,11 @@ enum SetupWizard {
 
     private static func mark(_ ok: Bool) -> String { ok ? "✓" : "✗" }
 
-    private static func canonicalPath(_ raw: String) -> String {
-        URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath)
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-            .path
-    }
-
-    private static func isPathAuthorized(_ canonicalTarget: String, authorizedSet: Set<String>) -> Bool {
-        if authorizedSet.contains(canonicalTarget) { return true }
-        for folder in authorizedSet {
-            let prefix = folder.hasSuffix("/") ? folder : folder + "/"
-            if canonicalTarget.hasPrefix(prefix) { return true }
+    private static func isCoveredByParentFolder(_ rawPath: String, authorizedLower: Set<String>) -> Bool {
+        let target = BookmarkReader.normalizePath(rawPath).lowercased()
+        for folder in authorizedLower {
+            let prefix = folder == "/" ? "/" : (folder + "/")
+            if target.hasPrefix(prefix) { return true }
         }
         return false
     }

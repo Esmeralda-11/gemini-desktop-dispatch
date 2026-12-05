@@ -228,6 +228,7 @@ public final class LedgerStore: @unchecked Sendable {
     public let databaseURL: URL
     private let lock = NSLock()
     private var db: OpaquePointer?
+    private var didPruneExpired = false
 
     public init(databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, busyTimeoutMs: Int32 = 5_000) throws {
         self.databaseURL = databaseURL
@@ -272,15 +273,15 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     private func configureAndMigrate(_ handle: OpaquePointer) throws {
-        // Fast-path: already at current schema version -> ZERO DDL statements!
+        // Apply per-connection PRAGMAs on EVERY open (WAL is database-wide, but synchronous & foreign_keys are per-connection).
+        try execUnlocked(handle, sql: "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+        // Fast-path: already at current schema version -> skip all DDL statements.
         let existingVer = queryInt32Unlocked(handle, sql: "PRAGMA user_version;")
         if existingVer >= Self.currentSchemaVersion {
             return
         }
         let sql = """
         PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS runs (
             run_id TEXT PRIMARY KEY,
             conversation_id TEXT NOT NULL,
@@ -411,6 +412,28 @@ public final class LedgerStore: @unchecked Sendable {
             let rc = sqlite3_step(stmt)
             guard rc == SQLITE_DONE else {
                 throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
+            }
+            if !didPruneExpired {
+                didPruneExpired = true
+                pruneExpiredUnlocked(handle, now: safe.updatedAt)
+            }
+        }
+    }
+
+    private func pruneExpiredUnlocked(_ handle: OpaquePointer, now: Double) {
+        let sevenDaysAgo = now - (7 * 86_400)
+        let statements: [(String, Double)] = [
+            ("DELETE FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?;", sevenDaysAgo),
+            ("DELETE FROM turn_intents WHERE expires_at < ?;", now - 3600),
+            ("DELETE FROM tier_cooldowns WHERE expires_at < ?;", now),
+            ("DELETE FROM session_sticky WHERE updated_at < ?;", sevenDaysAgo),
+        ]
+        for (sql, cutoff) in statements {
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_double(stmt, 1, cutoff)
+                _ = sqlite3_step(stmt)
             }
         }
     }

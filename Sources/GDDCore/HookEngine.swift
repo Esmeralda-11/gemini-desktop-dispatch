@@ -118,6 +118,9 @@ public enum HookEngine {
         let now = Date().timeIntervalSince1970
         let convId = input["conversationId"]?.stringValue ?? "default"
         let profile = ProfileStore.load(stateDir: stateDir)
+        let envProactive = ProcessInfo.processInfo.environment["GDD_PROACTIVE_HOOK"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let proactiveEnabled = (envProactive == "1" || envProactive?.lowercased() == "true")
+            || (envProactive != "0" && envProactive?.lowercased() != "false" && profile == .power)
         let cls = classifyUserPrompt(userInput)
 
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
@@ -135,7 +138,7 @@ public enum HookEngine {
 
         // MARK: Stage 2 — Mid-Turn Step-5 Escalation (tail append -> 0 prefix KV cache bust!)
         if invNum == 4 {
-            guard !cls.isFinalize && !cls.isQuickExempt && idleSlots > 0 else {
+            guard proactiveEnabled && !cls.isFinalize && !cls.isQuickExempt && idleSlots > 0 else {
                 return encodeJSON(.object([:]))
             }
             if ledger.hasRecentRun(sessionId: convId, sinceEpoch: now - 600) {
@@ -203,7 +206,7 @@ public enum HookEngine {
                 digestKey = "sticky:\(sticky.lastRunId ?? "none"):\(idleSlots)"
                 hint = "[gdd] 本会话已启用桌面端粘性协同（空闲槽位 \(idleSlots)/4），重活与多轮迭代请继续直调 dispatch 优先派发桌面端，勿私自降档。"
             }
-        } else if cls.isHeavy && idleSlots > 0 {
+        } else if proactiveEnabled && cls.isHeavy && idleSlots > 0 {
             digestKey = "heavy:\(fnv1a64Hex(userInput)):\(idleSlots)"
             hint = "[gdd] 命中重活且桌面端有 \(idleSlots)/4 空闲槽位（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
         }

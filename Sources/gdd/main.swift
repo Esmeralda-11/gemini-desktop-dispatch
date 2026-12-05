@@ -17,8 +17,8 @@ if cliArgs.first == "hook" {
 func makePersistentExecutor(
     driver: any GeminiDriving,
     deadlineOverrideSeconds: TimeInterval? = nil
-) -> ToolExecutor {
-    ToolExecutor(
+) throws -> ToolExecutor {
+    try ToolExecutor(
         driver: driver,
         uiLock: UILock.persistent(),
         deadlineOverrideSeconds: deadlineOverrideSeconds
@@ -33,7 +33,7 @@ func printUsage() {
       gdd [mcp]                                         Run MCP JSON-RPC 2.0 server over stdio (default)
       gdd hook <PreInvocation|Stop|PreToolUse>          Zero-AppKit Antigravity lifecycle hook handler (~7-14ms)
       gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json]
-                                                        30-second onboarding & readiness wizard
+                                                        Interactive onboarding & readiness wizard
       gdd profile [balanced|power|fast] [--json]        Inspect or set persistent routing profile
       gdd dispatch --stdin-json [--no-wait]             Run `dispatch` tool from JSON on stdin
       gdd continue --stdin-json [--no-wait]             Run `continue` tool from JSON on stdin
@@ -73,22 +73,32 @@ func runDoctor(args: [String], driver: any GeminiDriving) async -> Int32 {
     }
 
     if outputJSON {
-        let outcome = await makePersistentExecutor(driver: driver).execute(
-            name: "inspect",
-            arguments: .object([
-                "scope": .string("doctor"),
-                "include_models": .bool(includeModels),
-                "list_folders": .bool(listFolders),
-            ])
-        )
-        print(outcome.payload.prettyPrintedJSONString())
-        return (outcome.payload["ok"]?.boolValue ?? false) ? 0 : 1
+        do {
+            let outcome = try await makePersistentExecutor(driver: driver).execute(
+                name: "inspect",
+                arguments: .object([
+                    "scope": .string("doctor"),
+                    "include_models": .bool(includeModels),
+                    "list_folders": .bool(listFolders),
+                ])
+            )
+            print(outcome.payload.prettyPrintedJSONString())
+            return (outcome.payload["ok"]?.boolValue ?? false) ? 0 : 1
+        } catch {
+            print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+            return 1
+        }
     }
 
     let report: DoctorReport
     if includeModels {
-        report = await UILock.persistent().withLock {
-            await driver.doctor(includeModels: true, includeFolders: listFolders)
+        do {
+            report = try await UILock.persistent().withLock {
+                await driver.doctor(includeModels: true, includeFolders: listFolders)
+            }
+        } catch {
+            StderrLog.write("Doctor lock error: \(error.localizedDescription)")
+            return 1
         }
     } else {
         report = await driver.doctor(includeModels: false, includeFolders: listFolders)
@@ -198,7 +208,7 @@ func runStdinTool(_ toolName: String, subcommand: String, args: [String], driver
         if args.contains("--no-wait") && payload["detach"] == nil && payload["no_wait"] == nil {
             payload["detach"] = .bool(true)
         }
-        let outcome = await makePersistentExecutor(driver: driver).execute(name: toolName, arguments: .object(payload))
+        let outcome = try await makePersistentExecutor(driver: driver).execute(name: toolName, arguments: .object(payload))
         print(outcome.payload.prettyPrintedJSONString())
         return outcome.isError ? 1 : 0
     } catch {
@@ -218,7 +228,14 @@ func runProfile(args: [String], driver: any GeminiDriving) async -> Int32 {
     }
     var toolArgs: [String: JSONValue] = ["scope": .string("profile")]
     if let targetProfile { toolArgs["set_profile"] = .string(targetProfile) }
-    let outcome = await makePersistentExecutor(driver: driver).execute(name: "inspect", arguments: .object(toolArgs))
+    let outcome: ToolCallOutcome
+    do {
+        outcome = try await makePersistentExecutor(driver: driver).execute(name: "inspect", arguments: .object(toolArgs))
+    } catch {
+        if outputJSON { print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString()) }
+        else { StderrLog.write("Ledger error: \(error.localizedDescription)") }
+        return 1
+    }
     if outputJSON {
         print(outcome.payload.prettyPrintedJSONString())
         return outcome.isError ? 1 : 0
@@ -273,7 +290,7 @@ func runInspect(args: [String], driver: any GeminiDriving) async -> Int32 {
                 payload["scope"] = .string("summary")
             }
         }
-        let outcome = await makePersistentExecutor(driver: driver).execute(name: "inspect", arguments: .object(payload))
+        let outcome = try await makePersistentExecutor(driver: driver).execute(name: "inspect", arguments: .object(payload))
         print(outcome.payload.prettyPrintedJSONString())
         return outcome.isError ? 1 : 0
     } catch {
@@ -337,9 +354,14 @@ func runWait(args: [String], driver: any GeminiDriving) async -> Int32 {
     }
     if let waitMode { toolArgs["wait_mode"] = .string(waitMode) }
     if let outputFile { toolArgs["output_file"] = .string(outputFile) }
-    let outcome = await makePersistentExecutor(driver: driver, deadlineOverrideSeconds: deadlineOverride).execute(name: "continue", arguments: .object(toolArgs))
-    print(outcome.payload.prettyPrintedJSONString())
-    return outcome.isError ? 1 : 0
+    do {
+        let outcome = try await makePersistentExecutor(driver: driver, deadlineOverrideSeconds: deadlineOverride).execute(name: "continue", arguments: .object(toolArgs))
+        print(outcome.payload.prettyPrintedJSONString())
+        return outcome.isError ? 1 : 0
+    } catch {
+        print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+        return 1
+    }
 }
 
 func runAsk(args: [String], driver: any GeminiDriving) async -> Int32 {
@@ -367,9 +389,14 @@ func runAsk(args: [String], driver: any GeminiDriving) async -> Int32 {
     let prompt = positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     guard !prompt.isEmpty else { StderrLog.write("Missing prompt text for `gdd ask`."); return 1 }
     toolArgs["prompt"] = .string(prompt)
-    let outcome = await makePersistentExecutor(driver: driver).execute(name: "dispatch", arguments: .object(toolArgs))
-    print(outcome.payload.prettyPrintedJSONString())
-    return outcome.isError ? 1 : 0
+    do {
+        let outcome = try await makePersistentExecutor(driver: driver).execute(name: "dispatch", arguments: .object(toolArgs))
+        print(outcome.payload.prettyPrintedJSONString())
+        return outcome.isError ? 1 : 0
+    } catch {
+        print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+        return 1
+    }
 }
 
 // MARK: - Main Command Router
@@ -380,8 +407,13 @@ let subArgs = Array(cliArgs.dropFirst())
 
 switch command {
 case "mcp":
-    let server = MCPServer(executor: makePersistentExecutor(driver: driver))
-    await server.run()
+    do {
+        let server = MCPServer(executor: try makePersistentExecutor(driver: driver))
+        await server.run()
+    } catch {
+        StderrLog.write("Failed to initialize gdd ledger: \(error.localizedDescription)")
+        exit(1)
+    }
 case "setup":
     exit(await SetupWizard.run(args: subArgs, driver: driver))
 case "profile":
@@ -413,25 +445,56 @@ case "slot":
         if subArgs.count > 1, !subArgs[1].hasPrefix("-") { map["slot"] = .string(subArgs[1]) }
         args = map
     }
-    let out = await makePersistentExecutor(driver: driver).execute(name: "gemini_desktop_slot", arguments: .object(args))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
+    do {
+        let out = try await makePersistentExecutor(driver: driver).execute(name: "gemini_desktop_slot", arguments: .object(args))
+        print(out.payload.prettyPrintedJSONString())
+        exit(out.isError ? 1 : 0)
+    } catch {
+        print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+        exit(1)
+    }
 case "factory":
     let act = subArgs.first ?? "status"
-    let args: [String: JSONValue] = subArgs.contains("--stdin-json")
-        ? ((try? readStdinJSONObject()) ?? [:])
-        : ["action": .string(act)]
-    let out = await makePersistentExecutor(driver: driver).execute(name: "gemini_desktop_factory", arguments: .object(args))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
+    let args: [String: JSONValue]
+    if subArgs.contains("--stdin-json") {
+        do {
+            args = try readStdinJSONObject()
+        } catch {
+            print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+            exit(1)
+        }
+    } else {
+        args = ["action": .string(act)]
+    }
+    do {
+        let out = try await makePersistentExecutor(driver: driver).execute(name: "gemini_desktop_factory", arguments: .object(args))
+        print(out.payload.prettyPrintedJSONString())
+        exit(out.isError ? 1 : 0)
+    } catch {
+        print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+        exit(1)
+    }
 case "api":
     let act = subArgs.first ?? "status"
-    let args: [String: JSONValue] = subArgs.contains("--stdin-json")
-        ? ((try? readStdinJSONObject()) ?? [:])
-        : ["action": .string(act)]
-    let out = await makePersistentExecutor(driver: driver).execute(name: "gemini_api_run", arguments: .object(args))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
+    let args: [String: JSONValue]
+    if subArgs.contains("--stdin-json") {
+        do {
+            args = try readStdinJSONObject()
+        } catch {
+            print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+            exit(1)
+        }
+    } else {
+        args = ["action": .string(act)]
+    }
+    do {
+        let out = try await makePersistentExecutor(driver: driver).execute(name: "gemini_api_run", arguments: .object(args))
+        print(out.payload.prettyPrintedJSONString())
+        exit(out.isError ? 1 : 0)
+    } catch {
+        print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
+        exit(1)
+    }
 case "-h", "--help", "help":
     printUsage()
 default:
