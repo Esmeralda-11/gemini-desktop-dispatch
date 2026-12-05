@@ -294,8 +294,12 @@ public struct ExecutionPipeline: Sendable {
                     anyTerminalOrApproval = true
                     continue
                 }
-                // Stagger AX fallback probes across slots so concurrent runs do not contend on uiLock.
-                let updated = try await pollSingleRunOnce(current, verifyProfile: verifyProfile, checkAXNow: polls == 0 || (polls + idx) % 4 == 0)
+                // Stagger low-frequency AX fallback probes across slots so concurrent runs rely primarily on
+                // disk `STATUS.json` (avoiding repeated window unhides when Gemini.app is hidden via Cmd+H).
+                let shouldProbeAX: Bool = current.strategy.usesSlot
+                    ? (polls > 0 && (polls + idx) % 6 == 0)
+                    : true
+                let updated = try await pollSingleRunOnce(current, verifyProfile: verifyProfile, checkAXNow: shouldProbeAX)
                 states[id] = updated
                 if updated.status.isTerminal || updated.status == .needsApproval {
                     anyTerminalOrApproval = true

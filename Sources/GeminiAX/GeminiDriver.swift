@@ -411,6 +411,11 @@ public struct GeminiDriver: GeminiDriving {
             )
         }
 
+        // Capture user's current active app & Gemini hidden state BEFORE any AX/unhide/popover/menu touch,
+        // and guarantee focus restoration + optional re-hide when submission completes or fails.
+        let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
+        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: true) }
+
         let pid = try await ax.ensureRunningInBackground()
         let appEl = ax.appElement(for: pid)
         let window = try await ax.findMainWindow(appEl: appEl)
@@ -441,6 +446,9 @@ public struct GeminiDriver: GeminiDriving {
         guard ax.isAXTrusted() else {
             throw DriverError.unavailable("Accessibility trust is missing.")
         }
+
+        let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
+        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: true) }
 
         return try await Self.executeReadWithTransientReconnect(
             backoffNanoseconds: Self.transientReadBackoffNanoseconds,
@@ -993,12 +1001,14 @@ public struct GeminiDriver: GeminiDriving {
             return (targetModel, targetModel == "auto" ? nil : (currentParsed.level ?? targetLevel), nil)
         }
 
-        // Ensure any open model/thinking popover is closed cleanly if an error or cancellation unwinds.
+        // Ensure any open model/thinking popover is closed cleanly and prior focus is restored immediately.
+        let popoverFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         var shouldCleanupPopover = true
         defer {
             if shouldCleanupPopover {
                 dismissModelPopoverSync(msBtn: msBtn, in: splitGroup)
             }
+            FocusGuard.restoreIfStolen(popoverFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
         }
 
         // Step 1: Select model if needed
@@ -1254,6 +1264,7 @@ public struct GeminiDriver: GeminiDriving {
         pid: pid_t
     ) async throws {
         let normalizedTarget = BookmarkReader.normalizePath(targetEntry.path)
+        let menuFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
 
         // Dispatch `AXPress` asynchronously so modal `CarbonMenuTrack` NEVER blocks Swift concurrency or `UILock`.
         let pressToken = ax.pressAsync(folderBtn, timeout: 2.0)
@@ -1271,18 +1282,21 @@ public struct GeminiDriver: GeminiDriving {
             } else {
                 _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: folderBtn)
             }
+            // Immediately hand WindowServer focus back to the user's app right after the NSMenu closes,
+            // BEFORE prompt insertion and sidebar polling begin.
+            FocusGuard.restoreIfStolen(menuFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
         }
 
-        // Wait ~50ms first, then poll tightly so normal menu open -> select -> close finishes in <250ms.
+        // Poll tightly so NSMenu open -> select -> close minimizes focus flash (~80-120ms).
         let pollIntervalsNs: [UInt64] = [
-            50_000_000,
+            20_000_000,
+            20_000_000,
+            25_000_000,
+            30_000_000,
             40_000_000,
             50_000_000,
-            60_000_000,
             80_000_000,
             100_000_000,
-            120_000_000,
-            150_000_000,
             150_000_000,
             200_000_000,
         ]
@@ -1321,7 +1335,7 @@ public struct GeminiDriver: GeminiDriving {
         }
 
         // Briefly allow `NSMenu` tracking to complete cleanly so `defer` knows whether fallback Escape is needed.
-        try await Task.sleep(nanoseconds: 35_000_000)
+        try await Task.sleep(nanoseconds: 15_000_000)
         if pressToken.isFinished && ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: folderBtn).isEmpty {
             menuClosedCleanly = true
         }
