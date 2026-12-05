@@ -4,7 +4,7 @@ import Foundation
 /// Newline-delimited JSON-RPC 2.0 MCP server over stdio pipes (RAM-only, logs to stderr).
 public final class MCPServer: @unchecked Sendable {
     public static let serverName = "gemini-desktop-dispatch"
-    public static let serverVersion = "3.0.0"
+    public static let serverVersion = "4.1.0"
 
     private let executor: ToolExecutor
     private let encoder: JSONEncoder

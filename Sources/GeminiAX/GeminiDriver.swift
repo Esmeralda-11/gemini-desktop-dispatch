@@ -18,7 +18,7 @@ import GDDCore
 /// - `waitForTurnSignal(_:maxWait:)` uses `TurnObserver` (`AXObserver`) for `<50ms` completion
 ///   wakeups with graceful sleep fallback when the window is temporarily unavailable.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "3.0.0"
+    public static let driverVersion = "4.1.0"
 
     /// PID-scoped model capability cache TTL (10 minutes).
     internal static let capabilityCacheTTL: TimeInterval = 600.0
@@ -37,6 +37,7 @@ public struct GeminiDriver: GeminiDriving {
             var startedAt: Date
             var promptPrefix: String?
             var lastFolder: String?
+            var submittedPID: pid_t?
         }
 
         private static let maxMetadataEntries = 256
@@ -45,11 +46,11 @@ public struct GeminiDriver: GeminiDriving {
         private var cachedWindowEntry: (pid: pid_t, handle: AXElementHandle)?
         private var cachedCapabilities: CachedCapabilities?
 
-        func recordSubmission(conversationId: String, promptPrefix: String?, folder: String? = nil) {
+        func recordSubmission(conversationId: String, promptPrefix: String?, folder: String? = nil, pid: pid_t? = nil) {
             if metadata[conversationId] == nil {
                 insertionOrder.append(conversationId)
             }
-            metadata[conversationId] = Meta(startedAt: Date(), promptPrefix: promptPrefix, lastFolder: folder)
+            metadata[conversationId] = Meta(startedAt: Date(), promptPrefix: promptPrefix, lastFolder: folder, submittedPID: pid)
             while insertionOrder.count > Self.maxMetadataEntries {
                 let oldest = insertionOrder.removeFirst()
                 metadata.removeValue(forKey: oldest)
@@ -565,7 +566,7 @@ public struct GeminiDriver: GeminiDriving {
         switch error {
         case .unavailable, .transientWindowLost:
             return true
-        case .notImplemented, .submissionFailed, .unauthorizedFolder:
+        case .notImplemented, .submissionFailed, .unauthorizedFolder, .conversationNotFound, .emptyResponse:
             return false
         }
     }
@@ -620,7 +621,7 @@ public struct GeminiDriver: GeminiDriving {
             )
         }
 
-        var turn = GeminiSelectors.extractTurnState(
+        let turn = GeminiSelectors.extractTurnState(
             from: snapshot,
             expectedPromptPrefix: meta?.promptPrefix,
             elapsed: elapsed
@@ -629,8 +630,42 @@ public struct GeminiDriver: GeminiDriving {
         if case .running = turn {
             return .running(elapsed: elapsed)
         }
-        if case .done(let md, let steps) = turn, md.isEmpty, steps.isEmpty {
-            turn = .done(markdown: "(empty response)", steps: steps)
+        // Never fabricate `.done(markdown: "(empty response)")`.
+        // Re-read once after 400ms in case SwiftUI is still committing final text; if still empty, throw `.emptyResponse`.
+        if case .done(let md, let steps) = turn,
+           md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           steps.isEmpty {
+            if let submittedPID = meta?.submittedPID, submittedPID != pid {
+                throw DriverError.emptyResponse("Gemini.app restarted mid-turn (PID \(submittedPID) -> \(pid)); extracted response is empty.")
+            }
+            try await Task.sleep(nanoseconds: 400_000_000)
+            if let retrySnap = try? await ax.snapshotTree(
+                messageRoot,
+                maxDepth: 25,
+                outlineRowLimit: 1,
+                skipMessageListRows: false,
+                maxAttempts: 1
+            ) {
+                let retried = GeminiSelectors.extractTurnState(
+                    from: retrySnap,
+                    expectedPromptPrefix: meta?.promptPrefix,
+                    elapsed: elapsed
+                )
+                if case .done(let md2, let steps2) = retried,
+                   (!md2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !steps2.isEmpty) {
+                    return retried
+                }
+                if case .running = retried {
+                    return retried
+                }
+                if case .needsApproval = retried {
+                    return retried
+                }
+                if case .failed = retried {
+                    return retried
+                }
+            }
+            throw DriverError.emptyResponse("Gemini.app completed turn with empty extracted content (refusing to fabricate success).")
         }
         return turn
     }
@@ -666,7 +701,7 @@ public struct GeminiDriver: GeminiDriving {
         }
 
         var combinedChildren = outerSnap.children ?? []
-        combinedChildren.append(AXNode(role: "AXGroup", children: trailingRows))
+        combinedChildren.append(AXNode(role: "AXGroup", identifier: "gdd.shallowTrailingRows", children: trailingRows))
         return AXNode(
             role: outerSnap.role,
             subrole: outerSnap.subrole,
@@ -748,7 +783,7 @@ public struct GeminiDriver: GeminiDriving {
             }
         }
 
-        await state.recordSubmission(conversationId: convRef.id, promptPrefix: promptPrefix, folder: appliedFolder)
+        await state.recordSubmission(conversationId: convRef.id, promptPrefix: promptPrefix, folder: appliedFolder, pid: pid)
         return SubmitResult(
             conversation: convRef,
             appliedModel: appliedModel,
@@ -789,7 +824,7 @@ public struct GeminiDriver: GeminiDriving {
 
         let promptPrefix = makePromptPrefix(req.prompt)
         try await enterPromptAndSend(req.prompt, in: window, pid: pid)
-        await state.recordSubmission(conversationId: conv.id, promptPrefix: promptPrefix, folder: appliedFolder)
+        await state.recordSubmission(conversationId: conv.id, promptPrefix: promptPrefix, folder: appliedFolder, pid: pid)
 
         return SubmitResult(
             conversation: conv,
@@ -814,17 +849,50 @@ public struct GeminiDriver: GeminiDriving {
         }
 
         let rightPane = ax.findRightPaneElement(in: window) ?? window
-        let targetNeedle = GeminiSelectors.stripShortcutSuffix(buttonName).lowercased()
-
         let msgRoot = findMessageScrollAreaElement(in: rightPane) ?? rightPane
-        let btnEl = ax.findFirstElement(in: msgRoot, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false) { node in
-            guard node.role == "AXButton", node.enabled != false else { return false }
-            let candidate = GeminiSelectors.stripShortcutSuffix(node.title ?? node.description ?? "").lowercased()
-            return !candidate.isEmpty && (candidate == targetNeedle || candidate.contains(targetNeedle))
+
+        // Scope approval clicks strictly to trailing assistant AXRows of the latest turn
+        // and require exact normalized equality (never clicks "Always allow" for "Allow").
+        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
+        var activeRowElements: [AXUIElement] = []
+        if !trailingRows.isEmpty {
+            var lastUserIdx: Int? = nil
+            for (idx, rowEl) in trailingRows.enumerated() {
+                let rowSnap = (try? await ax.snapshotTree(rowEl, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1))
+                    ?? ax.readShallowNode(rowEl)
+                if GeminiSelectors.isUserMessageRow(rowSnap) {
+                    lastUserIdx = idx
+                }
+            }
+            if let lastUserIdx, lastUserIdx + 1 < trailingRows.count {
+                activeRowElements = Array(trailingRows[(lastUserIdx + 1)...])
+            } else if lastUserIdx == nil {
+                activeRowElements = trailingRows
+            }
+        }
+
+        let searchRoots: [AXUIElement]
+        if trailingRows.isEmpty {
+            searchRoots = [msgRoot]
+        } else if activeRowElements.isEmpty {
+            throw DriverError.submissionFailed("No active assistant rows in latest Gemini turn for approval button '\(buttonName)'.")
+        } else {
+            searchRoots = activeRowElements
+        }
+        var btnEl: AXUIElement? = nil
+        for root in searchRoots {
+            if let matched = ax.findFirstElement(in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false, matching: { node in
+                guard node.role == "AXButton", node.enabled != false else { return false }
+                let candidateLabel = node.title ?? node.description ?? ""
+                return GeminiSelectors.matchesExactApprovalButton(candidateLabel: candidateLabel, requestedLabel: buttonName)
+            }) {
+                btnEl = matched
+                break
+            }
         }
 
         guard let btnEl else {
-            throw DriverError.submissionFailed("Approval button '\(buttonName)' not found in active Gemini turn.")
+            throw DriverError.submissionFailed("Exact approval button '\(buttonName)' not found in latest Gemini turn.")
         }
 
         _ = ax.press(btnEl)
@@ -836,7 +904,7 @@ public struct GeminiDriver: GeminiDriving {
         let priorMeta = await state.meta(for: conv.id)
         let appliedFolder: String? = (detectedMode == .task) ? (priorMeta?.lastFolder ?? req.folder) : nil
 
-        await state.recordSubmission(conversationId: conv.id, promptPrefix: nil, folder: appliedFolder)
+        await state.recordSubmission(conversationId: conv.id, promptPrefix: nil, folder: appliedFolder, pid: pid)
 
         return SubmitResult(
             conversation: conv,
@@ -1425,10 +1493,17 @@ public struct GeminiDriver: GeminiDriving {
             return
         }
         let targetIdent = "sidebar.conversation.\(convID)"
-        guard let btn = ax.findFirstElement(in: window, maxDepth: 8, outlineRowLimit: 16, skipMessageListRows: true, matching: {
+        var btn = ax.findFirstElement(in: window, maxDepth: 8, outlineRowLimit: 16, skipMessageListRows: true, matching: {
             $0.role == "AXButton" && $0.identifier == targetIdent
-        }) else {
-            return
+        })
+        if btn == nil {
+            _ = try await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
+            btn = ax.findFirstElement(in: window, maxDepth: 8, outlineRowLimit: 16, skipMessageListRows: true, matching: {
+                $0.role == "AXButton" && $0.identifier == targetIdent
+            })
+        }
+        guard let btn else {
+            throw DriverError.conversationNotFound("Conversation '\(convID)' not found in Gemini.app sidebar.")
         }
         let err = ax.press(btn)
         if err == .success || err == .attributeUnsupported || err == .cannotComplete {

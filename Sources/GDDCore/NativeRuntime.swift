@@ -4,7 +4,7 @@ import Foundation
 @_silgen_name("flock")
 private func gddAdvisoryFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
-/// Common interface for pure-Swift in-process MCP tool modules (SlotManager, FactoryScheduler, ApiPool).
+/// Common interface for pure-Swift in-process MCP tool modules.
 public protocol NativeToolModule: Sendable {
     func execute(args: [String: JSONValue]) async -> ToolCallOutcome
 }
@@ -56,6 +56,14 @@ public enum GDDPaths {
 
     public static var defaultSlotsStateURL: URL {
         stateDirectoryURL.appendingPathComponent("slots.json")
+    }
+
+    public static var defaultLedgerDatabaseURL: URL {
+        stateDirectoryURL.appendingPathComponent("gdd.sqlite3")
+    }
+
+    public static var defaultRunsDirectoryURL: URL {
+        stateDirectoryURL.appendingPathComponent("runs", isDirectory: true)
     }
 
     public static var defaultApiUsageURL: URL {

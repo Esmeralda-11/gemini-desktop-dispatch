@@ -140,8 +140,27 @@ public enum Security {
     }
 
     public static func isValidGitRef(_ ref: String) -> Bool {
+        guard !ref.isEmpty, !ref.hasPrefix("-") else { return false }
         let range = NSRange(ref.startIndex..<ref.endIndex, in: ref)
         return gitRefRegex.firstMatch(in: ref, range: range) != nil
+    }
+
+    /// Strict validator for `diff` selectors: permits working/staged/cached/true or validated non-flag git refs.
+    public static func validateDiffSpec(_ raw: String) throws -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { throw SecurityError.invalidPath("Diff selector cannot be empty.") }
+        try validateNoNul(cleaned, label: "diff")
+        if cleaned.contains("\n") || cleaned.contains("\r") {
+            throw SecurityError.invalidControlCharacter("diff")
+        }
+        let lower = cleaned.lowercased()
+        if ["working", "worktree", "staged", "cached", "true"].contains(lower) {
+            return lower == "worktree" ? "working" : lower
+        }
+        guard !cleaned.hasPrefix("-"), isValidGitRef(cleaned) else {
+            throw SecurityError.invalidPath("Invalid or unsafe git diff selector '\(cleaned)'.")
+        }
+        return cleaned
     }
 
     public static func validateJobId(_ jobId: String) throws -> String {

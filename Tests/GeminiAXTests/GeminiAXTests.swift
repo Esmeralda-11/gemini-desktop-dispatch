@@ -552,7 +552,7 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("GeminiDriver doctor(includeModels:includeFolders:) v3.0.0 and unauthorized folder zero-UI guard")
+    @Test("GeminiDriver doctor(includeModels:includeFolders:) v4.1.0 and unauthorized folder zero-UI guard")
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
@@ -573,16 +573,16 @@ struct GeminiAXTests {
             }
         )
 
-        #expect(GeminiDriver.driverVersion == "3.0.0")
+        #expect(GeminiDriver.driverVersion == "4.1.0")
 
         let reportWithFolders = await driver.doctor(includeModels: true, includeFolders: true)
-        #expect(reportWithFolders.version == "3.0.0")
+        #expect(reportWithFolders.version == "4.1.0")
         #expect(reportWithFolders.focusPreserved == true)
         #expect(reportWithFolders.availableModels == ["auto", "hydrogen", "neon", "carbon"])
         #expect(reportWithFolders.authorizedFolders == mockFolders)
 
         let reportWithoutFolders = await driver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "3.0.0")
+        #expect(reportWithoutFolders.version == "4.1.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
@@ -1253,5 +1253,79 @@ struct GeminiAXTests {
         #expect(extracted.map(\.title) == ["slot-1", "slot-2"])
         #expect(GeminiSelectors.matchFolderMenuItem(extracted[0], normalizedTargetPath: normSlot1) == true)
         #expect(GeminiSelectors.matchFolderMenuItem(extracted[1], normalizedTargetPath: normSlot1) == false)
+    }
+
+    // MARK: - Regression Tests (Exact Approval, Shallow Probe, Banner & Inline Code Widget)
+
+    @Test("matchesExactApprovalButton requires exact normalized equality and never clicks Always allow for Allow")
+    func exactApprovalButtonMatching() {
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "允许，键盘快捷键为 ⌘↩", requestedLabel: "允许") == true)
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Allow, keyboard shortcut ⌘↩", requestedLabel: "Allow") == true)
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "始终允许，键盘快捷键为 ⇧⌘↩", requestedLabel: "始终允许") == true)
+
+        // CRITICAL SAFETY: "允许" / "Allow" MUST NEVER match "始终允许" / "Always allow"!
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "始终允许，键盘快捷键为 ⇧⌘↩", requestedLabel: "允许") == false)
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Always allow, keyboard shortcut ⇧⌘↩", requestedLabel: "Allow") == false)
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Allow once", requestedLabel: "Allow") == false)
+    }
+
+    @Test("quickTurnProbe sees approval cards inside gdd.shallowTrailingRows even when AXScrollArea is empty")
+    func shallowProbeWithEmptyScrollAreaDetectsApproval() {
+        let shallowSnap = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXScrollArea", children: []), // empty because skipMessageListRows: true!
+                AXNode(role: "AXButton", identifier: "stop_button", description: "Stop generating", enabled: true),
+                AXNode(
+                    role: "AXGroup",
+                    identifier: "gdd.shallowTrailingRows",
+                    children: [
+                        AXNode(role: "AXRow", children: [
+                            AXNode(role: "AXHeading", description: "Run tests")
+                        ]),
+                        AXNode(role: "AXRow", children: [
+                            AXNode(role: "AXStaticText", value: "Run `swift test`?"),
+                            AXNode(role: "AXButton", title: "允许，键盘快捷键为 ⌘↩", enabled: true),
+                        ]),
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.quickTurnProbe(in: shallowSnap, expectedPromptPrefix: "Run tests") == .needsFullRead)
+    }
+
+    @Test("extractMarkdownAndSteps strips Task folder backup banner and splices code-widgets inline at U+FFFC")
+    func bannerStripAndInlineCodeWidgetSplicing() {
+        let rows = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXHeading", description: "Show example")
+                ]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "此任务的关联文件夹已备份。当你跟进任务或 24 小时后，备份将自动删除。"),
+                    AXNode(role: "AXStaticText", value: "info"),
+                    AXNode(role: "AXGroup", children: [
+                        AXNode(role: "AXStaticText", value: "第一段说明：\n\u{FFFC}\n第二段结论。"),
+                        AXNode(role: "AXButton", identifier: "code-widget", title: "```swift\nlet x = 1\n```", enabled: true),
+                    ]),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "复制回答", enabled: true),
+                ]),
+            ]
+        )
+        let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Show example", elapsed: 1.0)
+        guard case .done(let markdown, _) = state else {
+            Issue.record("Expected .done, got \(state)")
+            return
+        }
+        #expect(!markdown.contains("关联文件夹已备份"))
+        #expect(!markdown.contains("\u{FFFC}"))
+        let p1Idx = markdown.range(of: "第一段说明")?.lowerBound
+        let codeIdx = markdown.range(of: "let x = 1")?.lowerBound
+        let p2Idx = markdown.range(of: "第二段结论")?.lowerBound
+        #expect(p1Idx != nil && codeIdx != nil && p2Idx != nil)
+        if let p1Idx, let codeIdx, let p2Idx {
+            #expect(p1Idx < codeIdx && codeIdx < p2Idx)
+        }
     }
 }

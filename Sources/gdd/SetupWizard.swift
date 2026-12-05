@@ -4,7 +4,7 @@ import GDDCore
 
 /// 30-second guided onboarding wizard (`gdd setup`) checking Accessibility trust,
 /// Gemini.app readiness, inode-preserving 4-slot initialization + zero-UI bookmark cross-check,
-/// and persistent `RoutingProfile` setup without ever stealing foreground focus unexpectedly.
+/// SQLite WAL ledger readiness, and persistent `RoutingProfile` setup without stealing focus.
 enum SetupWizard {
     static let accessibilityDeepLink =
         "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -18,8 +18,7 @@ enum SetupWizard {
 
     static func run(
         args: [String],
-        driver: any GeminiDriving,
-        slotManager: SlotManager = SlotManager()
+        driver: any GeminiDriving
     ) async -> Int32 {
         var nonInteractive = false
         var openSettings = false
@@ -53,7 +52,7 @@ enum SetupWizard {
                 slotsRootOverride = args[i + 1]
                 i += 2
             case "-h", "--help":
-                printSetupUsage()
+                print("Usage:\n  gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json]")
                 return 0
             default:
                 if arg.hasPrefix("--profile=") {
@@ -98,33 +97,38 @@ enum SetupWizard {
             }
         }
 
-        // Step 3: Initialize ~/gemini-slots/slot-1..4 (preserving inodes!) & cross-check zero-UI bookmarks.
-        var initArgs: [String: JSONValue] = [
-            "action": .string("init"),
-            "count": .int(SlotManager.defaultSlotCount),
-        ]
-        if let slotsRootOverride {
-            initArgs["slots_root"] = .string(slotsRootOverride)
-        }
-        let slotInit = await slotManager.execute(args: initArgs)
-        let slotsInitOk = !slotInit.isError && (slotInit.payload["ok"]?.boolValue ?? false)
-        let authorizedCanonical = Set(report.authorizedFolders.map { canonicalPath($0.path) })
-        let slotViews = slotInit.payload["slots"]?.arrayValue ?? []
-
+        // Step 3: Initialize ~/gemini-slots/slot-1..4 via unified SQLite WAL WorkspaceEngine (preserving inodes!).
+        var slotsInitOk = false
+        var slotInitError: String? = nil
         var slotChecks: [SlotCheck] = []
-        for view in slotViews {
-            guard let sid = view["slot"]?.stringValue ?? view["slot_id"]?.stringValue,
-                  let path = view["path"]?.stringValue else { continue }
-            let canon = canonicalPath(path)
-            let isAuth = isPathAuthorized(canon, authorizedSet: authorizedCanonical)
-            let inodePreserved = view["inode_preserved"]?.boolValue ?? true
-            slotChecks.append(SlotCheck(slotId: sid, path: path, authorized: isAuth, inodePreserved: inodePreserved))
+        let authorizedCanonical = Set(report.authorizedFolders.map { canonicalPath($0.path) })
+
+        do {
+            let ledger = try LedgerStore.persistent()
+            let slotsRootURL: URL = slotsRootOverride.map {
+                URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
+            } ?? GDDPaths.defaultSlotsRootURL
+            let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRootURL)
+            let records = try ws.initSlots(count: WorkspaceEngine.defaultSlotCount)
+            slotsInitOk = true
+            for rec in records {
+                let canon = canonicalPath(rec.path)
+                slotChecks.append(SlotCheck(
+                    slotId: rec.slotId,
+                    path: rec.path,
+                    authorized: isPathAuthorized(canon, authorizedSet: authorizedCanonical),
+                    inodePreserved: true
+                ))
+            }
+        } catch {
+            slotInitError = error.localizedDescription
         }
+
         let authorizedSlots = slotChecks.filter(\.authorized).map(\.slotId)
         let missingSlots = slotChecks.filter { !$0.authorized }.map(\.slotId)
         let allSlotsAuthorized = !slotChecks.isEmpty && missingSlots.isEmpty
 
-        // Step 4: Load or update persistent RoutingProfile (`0600`) & verify zero-focus readiness.
+        // Step 4: Load or update persistent RoutingProfile (`0600`).
         var profileUpdated = false
         var activeProfile = ProfileStore.load()
         if let requestedProfile {
@@ -138,7 +142,7 @@ enum SetupWizard {
         } else if interactive {
             print("Step 4/4 — Routing Profile (current: \(activeProfile.rawValue))")
             print("  • balanced (default): concurrency=2, desktop=carbon (quality/speed balance)")
-            print("  • power:              concurrency=3, desktop=carbon (max depth & parallelism)")
+            print("  • power:              concurrency=4, desktop=carbon (max depth & desktop-first utilization)")
             print("  • fast:               concurrency=2, desktop=hydrogen (lowest latency)")
             print("  Select profile [balanced/power/fast] (Enter to keep '\(activeProfile.rawValue)'): ", terminator: "")
             fflush(stdout)
@@ -184,6 +188,7 @@ enum SetupWizard {
                 "default_concurrency": .int(activeProfile.defaultConcurrency),
                 "default_desktop_model": .string(activeProfile.defaultDesktopModel),
                 "profile_file": .string(ProfileStore.profileFileURL().path),
+                "ledger_db": .string(GDDPaths.defaultLedgerDatabaseURL.path),
                 "slots_initialized": .bool(slotsInitOk),
                 "all_slots_authorized": .bool(allSlotsAuthorized),
                 "authorized_slots": .array(authorizedSlots.map(JSONValue.string)),
@@ -196,14 +201,13 @@ enum SetupWizard {
                 obj["accessibility_fix_en"] = .string("Enable Accessibility in System Settings -> Privacy & Security -> Accessibility.")
                 obj["accessibility_fix_zh"] = .string("请在「系统设置 → 隐私与安全性 → 辅助功能」中开启终端/宿主应用的辅助功能权限。")
             }
-            if !slotsInitOk, let err = slotInit.payload["error"]?.stringValue {
-                obj["slot_init_error"] = .string(err)
+            if let slotInitError {
+                obj["slot_init_error"] = .string(slotInitError)
             }
             print(JSONValue.object(obj).prettyPrintedJSONString())
             return coreReady ? 0 : 1
         }
 
-        // Human-friendly 30-second setup checklist.
         print("Gemini Desktop Dispatch Setup (v\(Tools.version))")
         print("────────────────────────────────────────────────────")
         print("1. Accessibility trust:   \(mark(report.axTrusted)) \(report.axTrusted ? "Trusted" : "Not trusted")")
@@ -225,27 +229,20 @@ enum SetupWizard {
             print("   \(mark(item.authorized)) \(item.slotId): \(item.path) (\(statusLabel))")
         }
         if !missingSlots.isEmpty {
-            print("   Tip: To use 4-slot Task isolation, authorize \(missingSlots.joined(separator: ", ")) once in Gemini.app Task mode (or authorize ~/gemini-slots).")
+            print("   Tip: Authorize \(missingSlots.joined(separator: ", ")) once in Gemini.app Task mode for 4-slot isolation.")
         }
         print("4. Routing profile:       ✓ \(activeProfile.rawValue) (concurrency=\(activeProfile.defaultConcurrency), desktop=\(activeProfile.defaultDesktopModel))\(profileUpdated ? " [saved]" : "")")
+        print("   SQLite WAL ledger:     ✓ \(GDDPaths.defaultLedgerDatabaseURL.path)")
         print("   Zero-focus readiness:  \(mark(report.focusPreserved)) \(report.focusPreserved ? "Focus preserved (zero-steal AX)" : "Check foreground focus settings")")
         print("────────────────────────────────────────────────────")
         if coreReady && allSlotsAuthorized {
             print("Ready! You can start dispatching with `gdd` (MCP) or `gdd dispatch`.")
         } else if coreReady {
-            print("Core ready (Ask/Task work now). Authorize missing slots above for 4-slot Factory isolation.")
+            print("Core ready (Ask/Task work now). Authorize missing slots above for 4-slot isolation.")
         } else {
             print("Action needed: resolve the ✗ item(s) above, then re-run `gdd setup`.")
         }
         return coreReady ? 0 : 1
-    }
-
-    private static func printSetupUsage() {
-        let text = """
-        Usage:
-          gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json]
-        """
-        print(text)
     }
 
     private static func emitParseError(_ message: String, json: Bool) -> Int32 {
@@ -257,9 +254,7 @@ enum SetupWizard {
         return 1
     }
 
-    private static func mark(_ ok: Bool) -> String {
-        ok ? "✓" : "✗"
-    }
+    private static func mark(_ ok: Bool) -> String { ok ? "✓" : "✗" }
 
     private static func canonicalPath(_ raw: String) -> String {
         URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath)
@@ -269,14 +264,10 @@ enum SetupWizard {
     }
 
     private static func isPathAuthorized(_ canonicalTarget: String, authorizedSet: Set<String>) -> Bool {
-        if authorizedSet.contains(canonicalTarget) {
-            return true
-        }
+        if authorizedSet.contains(canonicalTarget) { return true }
         for folder in authorizedSet {
             let prefix = folder.hasSuffix("/") ? folder : folder + "/"
-            if canonicalTarget.hasPrefix(prefix) {
-                return true
-            }
+            if canonicalTarget.hasPrefix(prefix) { return true }
         }
         return false
     }
@@ -284,9 +275,7 @@ enum SetupWizard {
     private static func promptYesNo(_ prompt: String) -> Bool {
         print(prompt, terminator: "")
         fflush(stdout)
-        guard let raw = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-            return false
-        }
+        guard let raw = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
         return raw == "y" || raw == "yes" || raw == "1"
     }
 

@@ -81,6 +81,19 @@ public enum GeminiSelectors {
         "gemini can make mistakes",
         "gemini 是一款 ai 工具",
         "其回答未必正确无误",
+        "此任务的关联文件夹已备份",
+        "当你跟进任务或 24 小时后",
+        "当你继续执行任务或 24 小时后",
+        "the folder linked to this task has been backed up",
+        "this task's linked folder has been backed up",
+    ]
+
+    private static let taskChromeLabels: Set<String> = [
+        "info", "信息",
+    ]
+
+    private static let permanentApprovalLabels: Set<String> = [
+        "always allow", "始终允许", "始终允许此操作", "始终允许此工具",
     ]
 
     internal static let composerPreferredNames: [String] = [
@@ -673,14 +686,22 @@ public enum GeminiSelectors {
     }
 
     private static func collectMessageRows(from root: AXNode) -> [AXNode] {
+        // Shallow turn probes append trailing rows under `gdd.shallowTrailingRows`
+        // outside an empty `AXScrollArea` (`skipMessageListRows: true`). Check this group first.
+        if let shallowGroup = root.children?.first(where: { $0.identifier == "gdd.shallowTrailingRows" }),
+           let shallowRows = shallowGroup.children?.filter({ $0.role == "AXRow" }),
+           !shallowRows.isEmpty {
+            return shallowRows
+        }
         // If `root` is already the container holding `AXRow`s directly (e.g. `response_turn.json`), use its rows.
         if let direct = root.children, direct.contains(where: { $0.role == "AXRow" }) {
             return direct.filter { $0.role == "AXRow" }
         }
-        // If `root` is the right pane, jump to its last `AXScrollArea`.
+        // If `root` is the right pane, jump to its last `AXScrollArea` — fall through if it was skipped/empty.
         let scrollAreas = findScrollAreas(in: root)
         if let msgSA = scrollAreas.last {
-            return msgSA.descendants { $0.role == "AXRow" }
+            let rows = msgSA.descendants { $0.role == "AXRow" }
+            if !rows.isEmpty { return rows }
         }
         return root.descendants { $0.role == "AXRow" }
     }
@@ -710,6 +731,10 @@ public enum GeminiSelectors {
             }
             return false
         } != nil
+    }
+
+    public static func isUserMessageRow(_ row: AXNode) -> Bool {
+        isUserRow(row)
     }
 
     private static func isUserRow(_ row: AXNode) -> Bool {
@@ -840,6 +865,22 @@ public enum GeminiSelectors {
         return nil
     }
 
+    /// Strict exact normalized equality for human-confirmed approval button clicks.
+    /// Rejects substring matching so `"Allow"` / `"允许"` can NEVER click `"Always allow"` / `"始终允许"`.
+    public static func matchesExactApprovalButton(candidateLabel: String, requestedLabel: String) -> Bool {
+        let candidate = stripShortcutSuffix(candidateLabel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let target = stripShortcutSuffix(requestedLabel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !candidate.isEmpty, !target.isEmpty else { return false }
+        if permanentApprovalLabels.contains(candidate) && candidate != target {
+            return false
+        }
+        return candidate == target
+    }
+
     /// Strips `", keyboard shortcut..."` / `"，键盘快捷键为..."` from approval button titles.
     public static func stripShortcutSuffix(_ label: String) -> String {
         var out = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -889,15 +930,36 @@ public enum GeminiSelectors {
         var parts: [String] = []
         var steps: [String] = []
 
+        func cleanExtractedText(_ text: String) -> String {
+            let withoutObjChar = text.replacingOccurrences(of: "\u{FFFC}", with: "")
+            return withoutObjChar.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
         func appendPart(_ text: String) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = cleanExtractedText(text)
             guard !trimmed.isEmpty else { return }
             let low = trimmed.lowercased()
-            if pureUIButtonLabels.contains(low) { return }
+            if pureUIButtonLabels.contains(low) || taskChromeLabels.contains(low) { return }
             if disclaimerSubstrings.contains(where: { low.contains($0) }) { return }
             if parts.last != trimmed {
                 parts.append(trimmed)
             }
+        }
+
+        func collectCodeWidgets(in children: [AXNode]) -> [String] {
+            var widgets: [String] = []
+            for child in children {
+                if child.role == "AXButton" {
+                    let ident = child.identifier ?? ""
+                    if ident == "code-widget" || ident.hasPrefix("copy-button-") {
+                        let best = cleanExtractedText(child.longestText ?? "")
+                        if !best.isEmpty && !pureUIButtonLabels.contains(best.lowercased()) {
+                            widgets.append(best)
+                        }
+                    }
+                }
+            }
+            return widgets
         }
 
         func walk(_ node: AXNode) {
@@ -909,7 +971,7 @@ public enum GeminiSelectors {
                     ?? node.descendants(where: { $0.role == "AXStaticText" || $0.role == "AXHeading" })
                         .compactMap(\.longestText)
                         .joined(separator: " ")
-                let trimmedStep = rawStep.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedStep = cleanExtractedText(rawStep)
                 if !trimmedStep.isEmpty,
                    !ignoredThinkingStepLabels.contains(trimmedStep.lowercased()),
                    !steps.contains(trimmedStep) {
@@ -918,16 +980,57 @@ public enum GeminiSelectors {
                 return
             }
 
+            // When a container holds prose with U+FFFC (`￼`) inline attachment placeholders
+            // alongside sibling `code-widget` buttons, splice them in exact positional order so code
+            // blocks never detach out-of-order to the bottom of the reply.
+            if let children = node.children, !children.isEmpty {
+                let hasPlaceholderText = children.contains {
+                    ($0.role == "AXTextArea" || $0.role == "AXStaticText") && ($0.longestText?.contains("\u{FFFC}") ?? false)
+                }
+                if hasPlaceholderText {
+                    let widgets = collectCodeWidgets(in: children)
+                    let totalPlaceholders = children.reduce(0) { acc, c in
+                        guard c.role == "AXTextArea" || c.role == "AXStaticText", let t = c.longestText else { return acc }
+                        return acc + t.filter { $0 == "\u{FFFC}" }.count
+                    }
+                    if !widgets.isEmpty && widgets.count == totalPlaceholders {
+                        var widgetIdx = 0
+                        for child in children {
+                            if child.role == "AXButton",
+                               let ident = child.identifier,
+                               (ident == "code-widget" || ident.hasPrefix("copy-button-")) {
+                                continue
+                            }
+                            if (child.role == "AXTextArea" || child.role == "AXStaticText"),
+                               let rawText = child.longestText, rawText.contains("\u{FFFC}") {
+                                var assembled = ""
+                                for ch in rawText {
+                                    if ch == "\u{FFFC}", widgetIdx < widgets.count {
+                                        assembled += "\n\n" + widgets[widgetIdx] + "\n\n"
+                                        widgetIdx += 1
+                                    } else {
+                                        assembled.append(ch)
+                                    }
+                                }
+                                appendPart(assembled)
+                            } else {
+                                walk(child)
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+
             if node.role == "AXButton" {
                 let ident = node.identifier ?? ""
-                let best = (node.longestText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let best = cleanExtractedText(node.longestText ?? "")
                 let lowBest = best.lowercased()
                 if best.isEmpty || pureUIButtonLabels.contains(lowBest) { return }
                 if ident == "code-widget" || ident.hasPrefix("copy-button-") {
                     appendPart(best)
                     return
                 }
-                // Suggestion chips or other small UI buttons are ignored unless they carry substantive code/markdown.
                 return
             }
 

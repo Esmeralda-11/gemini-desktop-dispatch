@@ -470,20 +470,17 @@ public struct AXClient: Sendable {
         readRole(element) == "AXWindow"
     }
 
-    /// Snapshots ONLY the last `trailingCount` `AXRow` nodes inside `messageRoot` at a bounded
-    /// shallow `maxDepth` (default 8), avoiding full 25-deep traversal of historical messages.
-    public func snapshotTrailingMessageRows(
+    /// Returns the live `AXUIElement` handles for the last `trailingCount` `AXRow` nodes inside
+    /// `messageRoot` by scanning backwards from the end so older turns are skipped in O(1).
+    public func findTrailingMessageRowElements(
         in messageRoot: AXUIElement,
-        trailingCount: Int = 4,
-        maxDepth: Int = 8
-    ) -> [AXNode] {
-        guard trailingCount > 0, maxDepth > 0 else { return [] }
+        trailingCount: Int = 8
+    ) -> [AXUIElement] {
+        guard trailingCount > 0 else { return [] }
         guard let rowChildren = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3) else {
             return []
         }
 
-        // Scan backwards from the end so trailing `AXColumn` siblings are skipped in O(1)
-        // without walking older conversation history.
         var trailingRowElements: [AXUIElement] = []
         trailingRowElements.reserveCapacity(trailingCount)
         var nonRowSkipped = 0
@@ -504,8 +501,20 @@ public struct AXClient: Sendable {
             }
         }
 
-        guard !trailingRowElements.isEmpty else { return [] }
         trailingRowElements.reverse()
+        return trailingRowElements
+    }
+
+    /// Snapshots ONLY the last `trailingCount` `AXRow` nodes inside `messageRoot` at a bounded
+    /// shallow `maxDepth` (default 8), avoiding full 25-deep traversal of historical messages.
+    public func snapshotTrailingMessageRows(
+        in messageRoot: AXUIElement,
+        trailingCount: Int = 4,
+        maxDepth: Int = 8
+    ) -> [AXNode] {
+        guard trailingCount > 0, maxDepth > 0 else { return [] }
+        let trailingRowElements = findTrailingMessageRowElements(in: messageRoot, trailingCount: trailingCount)
+        guard !trailingRowElements.isEmpty else { return [] }
 
         var nodes: [AXNode] = []
         nodes.reserveCapacity(trailingRowElements.count)

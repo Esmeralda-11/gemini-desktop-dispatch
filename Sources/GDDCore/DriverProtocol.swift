@@ -111,7 +111,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
 
     public init(
         ok: Bool,
-        version: String = "3.0.0",
+        version: String = "4.1.0",
         appInstalled: Bool,
         appRunning: Bool,
         axTrusted: Bool,
@@ -141,10 +141,16 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
     case submissionFailed(String)
     case transientWindowLost(String)
     case unauthorizedFolder(String)
+    case conversationNotFound(String)
+    case emptyResponse(String)
 
     public var isRecoverableTransient: Bool {
-        if case .transientWindowLost = self { return true }
-        return false
+        switch self {
+        case .transientWindowLost:
+            return true
+        default:
+            return false
+        }
     }
 
     public var errorCode: String {
@@ -154,6 +160,8 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
         case .submissionFailed: return "SUBMISSION_FAILED"
         case .transientWindowLost: return "WINDOW_NOT_FOUND"
         case .unauthorizedFolder: return "FOLDER_NOT_AUTHORIZED"
+        case .conversationNotFound: return "CONVERSATION_NOT_FOUND"
+        case .emptyResponse: return "EMPTY_RESPONSE"
         }
     }
 
@@ -163,7 +171,9 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
              .unavailable(let msg),
              .submissionFailed(let msg),
              .transientWindowLost(let msg),
-             .unauthorizedFolder(let msg):
+             .unauthorizedFolder(let msg),
+             .conversationNotFound(let msg),
+             .emptyResponse(let msg):
             return msg
         }
     }

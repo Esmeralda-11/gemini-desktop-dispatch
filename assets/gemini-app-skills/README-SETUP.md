@@ -42,7 +42,7 @@ Gemini Coding Harness
 
 | 技能文件夹 / 压缩包 | 技能标识（`name`） | 核心职责 |
 |---|---|---|
-| `slot-coding-factory/` 与 `slot-coding-factory.zip` | `slot-coding-factory` | 联动编码护栏工具、强制写前必读锁、快照回滚、禁碰主分支与凭据、更新工作包状态文件 `STATUS.json`（状态字段 `state` 与产出清单 `artifacts`）与产物目录 `outputs/` |
+| `slot-coding-factory/` 与 `slot-coding-factory.zip` | `slot-coding-factory` | 联动编码护栏工具、强制写前必读锁、快照回滚、禁碰主分支与凭据、按 `BRIEF.md` 的 `run_nonce` 更新工作包状态文件 `STATUS.json`（`status` / `outputs` / `summary`）与产物目录 `outputs/` |
 
 **导入方式（任选其一）**：
 - **方式 A（推荐，压缩包一键上传）**：打开 `Gemini.app` 顶部 **技能** 面板，上传本目录下的 `slot-coding-factory.zip`。
@@ -68,7 +68,7 @@ Gemini Coding Harness
 | 代码隔离策略参数（`--git-strategy`） | 沙盒内 Git 工具表现（`workspace_explore` / `git_diff_summary`） | 适用场景与宿主侧回收（`harvest`） |
 |---|---|---|
 | 独立克隆模式 **`clone`**（`macOS` `Gemini.app` 默认沙盒推荐） | 工作区内含自包含 `.git/` 目录，配合沙盒 Git 环境变量，沙盒内分支状态、行级差异与变更摘要工具 `git_diff_summary` **100% 正常** | 日常自主编程、需要模型在沙盒内查看提交历史与实时 diff 复核的任务；宿主侧回收自动拉回隔离分支且不触碰主分支 `main` |
-| 轻量工作树模式 **`worktree`**（快速 / 宿主回收模式） | `workspace/.git` 指向槽位外的源仓库，`macOS` 默认沙盒会拒绝沙盒内 `git` 访问外部路径（导致 `git_diff_summary` 返回空差异/`(clean)`，但文件编辑与 `verify_run` 正常） | 追求极速建槽与最小磁盘占用、仅依赖宿主侧执行槽位回收工具 `gdd slot` / `gemini_desktop_slot`（`action: "harvest"`）生成分支与补丁文件 `changes.patch` 的场景 |
+| 轻量工作树模式 **`worktree`**（快速 / 宿主回收模式） | `workspace/.git` 指向槽位外的源仓库，`macOS` 默认沙盒会拒绝沙盒内 `git` 访问外部路径（导致 `git_diff_summary` 返回空差异/`(clean)`，但文件编辑与 `verify_run` 正常） | 追求极速建槽与最小磁盘占用、依赖宿主侧回收（`continue` / `gdd wait` 自动回收）生成隔离分支与补丁文件 `changes.patch` 的场景 |
 
 ---
 
