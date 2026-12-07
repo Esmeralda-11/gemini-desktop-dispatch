@@ -20,6 +20,9 @@ import GDDCore
 public struct GeminiDriver: GeminiDriving {
     public static let driverVersion = "4.1.0"
 
+    /// Maximum number of sidebar `AXOutline` rows scanned for high-concurrency multi-slot tracking.
+    public static let sidebarOutlineRowLimit: Int = 50
+
     /// PID-scoped model capability cache TTL (10 minutes).
     internal static let capabilityCacheTTL: TimeInterval = 600.0
 
@@ -272,7 +275,7 @@ public struct GeminiDriver: GeminiDriving {
         if includeModels {
             if let running, trusted {
                 let pid = running.processIdentifier
-                let isHidden = running.isHidden
+                let isHidden = FocusGuard.isAppHidden(running)
                 let capturedWindow = windowHandle
                 let probeOverride = capabilityProbeOverride
                 let resolved = await resolveModelCapabilities(for: pid) {
@@ -411,34 +414,56 @@ public struct GeminiDriver: GeminiDriving {
             )
         }
 
-        // Capture user's current active app & Gemini hidden state BEFORE any AX/unhide/popover/menu touch,
-        // and guarantee focus restoration + optional re-hide when submission completes or fails.
+        // Capture user's live active app & Gemini hidden state BEFORE any AX/unhide/popover/menu touch,
+        // and guarantee anti-bounce focus restoration + silent auto-hide when submission completes or fails.
         let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: true) }
+        do {
+            let pid = try await ax.ensureRunningInBackground()
+            let appEl = ax.appElement(for: pid)
+            let window = try await ax.findMainWindow(appEl: appEl)
+            await state.setCachedWindow(AXElementHandle(window), pid: pid)
 
-        let pid = try await ax.ensureRunningInBackground()
-        let appEl = ax.appElement(for: pid)
-        let window = try await ax.findMainWindow(appEl: appEl)
-        await state.setCachedWindow(AXElementHandle(window), pid: pid)
+            let result: SubmitResult
+            if let approvalBtnLabel = req.approvalButton {
+                result = try await submitApproval(
+                    approvalBtnLabel,
+                    req: req,
+                    pid: pid,
+                    appEl: appEl,
+                    window: window
+                )
+            } else if let existingConv = req.conversation {
+                result = try await submitFollowUp(
+                    existingConv,
+                    req: req,
+                    pid: pid,
+                    appEl: appEl,
+                    window: window
+                )
+            } else {
+                result = try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window)
+            }
+            await FocusGuard.restoreIfStolenAsync(
+                focusSnap,
+                geminiApp: ax.runningApp(),
+                rehideIfWasHidden: true
+            )
+            return result
+        } catch {
+            await FocusGuard.restoreIfStolenAsync(
+                focusSnap,
+                geminiApp: ax.runningApp(),
+                rehideIfWasHidden: true
+            )
+            throw error
+        }
+    }
 
-        if let approvalBtnLabel = req.approvalButton {
-            return try await submitApproval(
-                approvalBtnLabel,
-                req: req,
-                pid: pid,
-                appEl: appEl,
-                window: window
-            )
-        } else if let existingConv = req.conversation {
-            return try await submitFollowUp(
-                existingConv,
-                req: req,
-                pid: pid,
-                appEl: appEl,
-                window: window
-            )
-        } else {
-            return try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window)
+    public func withBatchFocusScope<T: Sendable>(
+        _ body: @Sendable () async throws -> T
+    ) async throws -> T {
+        try await FocusGuard.withBatchScope(geminiApp: ax.runningApp()) {
+            try await body()
         }
     }
 
@@ -572,6 +597,10 @@ public struct GeminiDriver: GeminiDriving {
 
     private static func isTransientReadFailure(_ error: DriverError) -> Bool {
         switch error {
+        case .transientWindowLost(let msg) where msg.contains("while hidden"):
+            // Do not waste 950ms retrying inside UILock when SwiftUI culled views because Gemini.app is hidden;
+            // caller receives `.transientWindowLost` immediately and keeps watching File Bus `STATUS.json`.
+            return false
         case .unavailable, .transientWindowLost:
             return true
         case .notImplemented, .submissionFailed, .unauthorizedFolder, .conversationNotFound, .emptyResponse:
@@ -585,13 +614,19 @@ public struct GeminiDriver: GeminiDriving {
             throw DriverError.unavailable("Gemini.app is not running.")
         }
 
+        let appIsHidden = FocusGuard.isAppHidden(running)
         let pid = running.processIdentifier
         let appEl = ax.appElement(for: pid)
         let window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 1)
         await state.setCachedWindow(AXElementHandle(window), pid: pid)
 
         if !conv.isTemporary && !conv.id.hasPrefix("pending-") {
-            try await ensureConversationSelected(conv.id, in: window, pid: pid)
+            do {
+                try await ensureConversationSelected(conv.id, in: window, pid: pid)
+            } catch DriverError.conversationNotFound where appIsHidden {
+                // Hidden SwiftUI windows cull virtualized AXOutline sidebar rows; never misclassify as deleted.
+                throw DriverError.transientWindowLost("Gemini.app sidebar unavailable while hidden.")
+            }
         }
 
         let meta = await state.meta(for: conv.id)
@@ -643,6 +678,9 @@ public struct GeminiDriver: GeminiDriving {
         if case .done(let md, let steps) = turn,
            md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            steps.isEmpty {
+            if appIsHidden {
+                throw DriverError.transientWindowLost("Gemini.app message view unavailable while hidden.")
+            }
             if let submittedPID = meta?.submittedPID, submittedPID != pid {
                 throw DriverError.emptyResponse("Gemini.app restarted mid-turn (PID \(submittedPID) -> \(pid)); extracted response is empty.")
             }
@@ -1013,7 +1051,12 @@ public struct GeminiDriver: GeminiDriving {
 
         // Step 1: Select model if needed
         if currentParsed.model != targetModel {
-            guard let popover = try await openModelPopover(msBtn: msBtn, in: splitGroup, pid: pid) else {
+            guard let popover = try await openModelPopover(
+                msBtn: msBtn,
+                in: splitGroup,
+                pid: pid,
+                focusSnap: popoverFocusSnap
+            ) else {
                 throw DriverError.unavailable("Failed to open Gemini model selector popover.")
             }
             let popSnap = try await ax.snapshotTree(popover, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true)
@@ -1070,7 +1113,12 @@ public struct GeminiDriver: GeminiDriving {
             appliedLevel = refreshedParsed.level
 
             if let targetLevel, refreshedParsed.level != targetLevel {
-                guard let popover = try await openModelPopover(msBtn: msBtn, in: splitGroup, pid: pid) else {
+                guard let popover = try await openModelPopover(
+                    msBtn: msBtn,
+                    in: splitGroup,
+                    pid: pid,
+                    focusSnap: popoverFocusSnap
+                ) else {
                     throw DriverError.unavailable("Failed to reopen Gemini model popover for thinking level.")
                 }
                 guard let tlBtnEl = ax.findFirstElement(in: popover, maxDepth: 5, matching: { node in
@@ -1266,8 +1314,23 @@ public struct GeminiDriver: GeminiDriving {
         let normalizedTarget = BookmarkReader.normalizePath(targetEntry.path)
         let menuFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
 
+        // AppKit NSMenu tracking requires the owning application to be unhidden right before opening.
+        var activeFolderBtn = folderBtn
+        if let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
+            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            _ = app.unhide()
+            FocusGuard.restoreIfStolen(menuFocusSnap, geminiApp: app, rehideIfWasHidden: false)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let refreshedPane = ax.findRightPaneElement(in: window) ?? window
+            if let refreshedBtn = ax.findFirstElement(in: refreshedPane, maxDepth: 6, skipMessageListRows: true, matching: {
+                $0.role == "AXButton" && ["folder", "folders", "文件夹"].contains(($0.primaryLabel ?? "").lowercased())
+            }) {
+                activeFolderBtn = refreshedBtn
+            }
+        }
+
         // Dispatch `AXPress` asynchronously so modal `CarbonMenuTrack` NEVER blocks Swift concurrency or `UILock`.
-        let pressToken = ax.pressAsync(folderBtn, timeout: 2.0)
+        let pressToken = ax.pressAsync(activeFolderBtn, timeout: 2.0)
         var menuClosedCleanly = false
 
         defer {
@@ -1275,12 +1338,12 @@ public struct GeminiDriver: GeminiDriving {
                 ax.dismissMenuSafely(
                     appEl: appEl,
                     window: window,
-                    anchor: folderBtn,
+                    anchor: activeFolderBtn,
                     pid: pid,
                     alwaysSendEscapeFallback: true
                 )
             } else {
-                _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: folderBtn)
+                _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: activeFolderBtn)
             }
             // Immediately hand WindowServer focus back to the user's app right after the NSMenu closes,
             // BEFORE prompt insertion and sidebar polling begin.
@@ -1307,7 +1370,7 @@ public struct GeminiDriver: GeminiDriving {
             try await Task.sleep(nanoseconds: delayNs)
 
             // Strictly scoped to open popup `AXMenu` surfaces (NEVER scanning top macOS `AXMenuBar`).
-            let popupMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: folderBtn)
+            let popupMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeFolderBtn)
             let items = ax.findPopupMenuItems(in: popupMenus)
             if let hit = items.first(where: {
                 GeminiSelectors.matchFolderMenuItem($0.node, normalizedTargetPath: normalizedTarget)
@@ -1336,7 +1399,7 @@ public struct GeminiDriver: GeminiDriving {
 
         // Briefly allow `NSMenu` tracking to complete cleanly so `defer` knows whether fallback Escape is needed.
         try await Task.sleep(nanoseconds: 15_000_000)
-        if pressToken.isFinished && ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: folderBtn).isEmpty {
+        if pressToken.isFinished && ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeFolderBtn).isEmpty {
             menuClosedCleanly = true
         }
     }
@@ -1454,18 +1517,32 @@ public struct GeminiDriver: GeminiDriving {
         return hasSidebarOutline(in: window) || findNewChatLiveButton(in: window) != nil
     }
 
-    private func readSidebarConversations(in window: AXUIElement) -> [SidebarConversation] {
-        guard let outline = ax.findFirstElement(in: window, maxDepth: 6, outlineRowLimit: 16, skipMessageListRows: true, matching: {
-            $0.role == kAXOutlineRole
-        }) else {
+    private static let newChatSidebarRowLimit: Int = 12
+
+    private func readSidebarConversations(
+        in window: AXUIElement,
+        rowLimit: Int = newChatSidebarRowLimit
+    ) -> [SidebarConversation] {
+        guard let outline = ax.findFirstElement(
+            in: window,
+            maxDepth: 6,
+            outlineRowLimit: rowLimit,
+            skipMessageListRows: true,
+            matching: { $0.role == kAXOutlineRole }
+        ) else {
             return []
         }
-        guard let outlineSnap = try? buildSyncOutlineSnapshot(outline) else { return [] }
+        guard let outlineSnap = try? buildSyncOutlineSnapshot(outline, rowLimit: rowLimit) else { return [] }
         return GeminiSelectors.extractSidebarConversations(from: outlineSnap)
     }
 
-    private func buildSyncOutlineSnapshot(_ outline: AXUIElement) throws -> AXNode? {
-        let buttons = ax.findAllElements(in: outline, maxDepth: 4, outlineRowLimit: 16, skipMessageListRows: true) { node in
+    private func buildSyncOutlineSnapshot(_ outline: AXUIElement, rowLimit: Int) throws -> AXNode? {
+        let buttons = ax.findAllElements(
+            in: outline,
+            maxDepth: 4,
+            outlineRowLimit: rowLimit,
+            skipMessageListRows: true
+        ) { node in
             node.role == "AXButton" && (node.identifier?.hasPrefix("sidebar.conversation.") ?? false)
         }
         if buttons.isEmpty { return nil }
@@ -1484,7 +1561,7 @@ public struct GeminiDriver: GeminiDriving {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try Task.checkCancellation()
-            let current = readSidebarConversations(in: window)
+            let current = readSidebarConversations(in: window, rowLimit: Self.newChatSidebarRowLimit)
             if let newlyAdded = current.first(where: { !previousIDs.contains($0.id) }) {
                 return newlyAdded
             }
@@ -1494,27 +1571,36 @@ public struct GeminiDriver: GeminiDriving {
             try await Task.sleep(nanoseconds: 200_000_000)
         }
         // Final check: NEVER fall back to an already-existing conversation ID from `previousIDs`.
-        return readSidebarConversations(in: window).first { !previousIDs.contains($0.id) }
+        return readSidebarConversations(in: window, rowLimit: Self.newChatSidebarRowLimit)
+            .first { !previousIDs.contains($0.id) }
     }
 
     private func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t) async throws {
-        var conversations = readSidebarConversations(in: window)
+        var conversations = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
         if conversations.isEmpty {
             _ = try await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
-            conversations = readSidebarConversations(in: window)
+            conversations = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
         }
         if let existing = conversations.first(where: { $0.id == convID }), existing.selected {
             return
         }
         let targetIdent = "sidebar.conversation.\(convID)"
-        var btn = ax.findFirstElement(in: window, maxDepth: 8, outlineRowLimit: 16, skipMessageListRows: true, matching: {
-            $0.role == "AXButton" && $0.identifier == targetIdent
-        })
+        var btn = ax.findFirstElement(
+            in: window,
+            maxDepth: 8,
+            outlineRowLimit: Self.sidebarOutlineRowLimit,
+            skipMessageListRows: true,
+            matching: { $0.role == "AXButton" && $0.identifier == targetIdent }
+        )
         if btn == nil {
             _ = try await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
-            btn = ax.findFirstElement(in: window, maxDepth: 8, outlineRowLimit: 16, skipMessageListRows: true, matching: {
-                $0.role == "AXButton" && $0.identifier == targetIdent
-            })
+            btn = ax.findFirstElement(
+                in: window,
+                maxDepth: 8,
+                outlineRowLimit: Self.sidebarOutlineRowLimit,
+                skipMessageListRows: true,
+                matching: { $0.role == "AXButton" && $0.identifier == targetIdent }
+            )
         }
         guard let btn else {
             throw DriverError.conversationNotFound("Conversation '\(convID)' not found in Gemini.app sidebar.")
@@ -1635,15 +1721,21 @@ public struct GeminiDriver: GeminiDriving {
         msBtn: AXUIElement,
         in splitGroup: AXUIElement,
         pid: pid_t,
-        allowUnhide: Bool = true
+        allowUnhide: Bool = true,
+        focusSnap: FocusSnapshot? = nil
     ) async throws -> AXUIElement? {
         if let existing = findOpenPopover(in: splitGroup) {
             return existing
         }
-        // AppKit skips NSPopover creation while hidden: unhide in background without activating or re-hiding.
-        if allowUnhide, let app = ax.runningApp(), app.isHidden {
+        // AppKit skips NSPopover creation while hidden: transiently unhide only when needed and restore focus immediately.
+        if allowUnhide, let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
+            let appEl = ax.appElement(for: app.processIdentifier)
+            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
             _ = app.unhide()
-            try await Task.sleep(nanoseconds: 150_000_000)
+            if let focusSnap {
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+            }
+            try await Task.sleep(nanoseconds: 120_000_000)
         }
         _ = ax.press(msBtn)
         // Wait once via AXObserver (max 1 thread), then poll briefly with short intervals.

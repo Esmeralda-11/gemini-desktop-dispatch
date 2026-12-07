@@ -74,7 +74,7 @@ fi
 if command -v git >/dev/null 2>&1; then
   echo "  - git:    $(command -v git) ($(git --version 2>&1 | head -n 1))"
 else
-  echo "  - git:    未检测到 git（普通对话可用；代码库四槽位隔离需 xcode-select --install）"
+  echo "  - git:    未检测到 git（普通对话可用；代码库 6 槽位隔离需 xcode-select --install）"
 fi
 
 if [[ ! -d "/Applications/Gemini.app" && ! -d "${HOME}/Applications/Gemini.app" ]]; then
@@ -179,6 +179,34 @@ echo "  - 纯原生单二进制: ${TARGET_DIR}/bin/gdd"
 echo "  - 生命周期钩子:   ${TARGET_DIR}/hooks.json"
 echo "  - 沙盒技能与指南: ${TARGET_DIR}/assets/gemini-app-skills/"
 
+# 4b. Auto-sync Codex skill symlink if ~/.codex exists (never deletes non-symlink user directories)
+CODEX_HOME="${HOME}/.codex"
+CODEX_SKILL_SRC="${TARGET_DIR}/skills/gemini-desktop-dispatch"
+CODEX_SKILL_LINK="${CODEX_HOME}/skills/gemini-desktop-dispatch"
+CODEX_SYNC_SUMMARY="未检测到 ${CODEX_HOME}（仅部署 Antigravity 端）"
+
+if [[ -d "${CODEX_HOME}" ]]; then
+  mkdir -p "${CODEX_HOME}/skills"
+  if [[ -L "${CODEX_SKILL_LINK}" ]]; then
+    rm -f "${CODEX_SKILL_LINK}"
+    ln -s "${CODEX_SKILL_SRC}" "${CODEX_SKILL_LINK}"
+    CODEX_SYNC_SUMMARY="已刷新软链 ${CODEX_SKILL_LINK} -> ${CODEX_SKILL_SRC}"
+    echo "✓ Codex 技能软链已刷新: ${CODEX_SKILL_LINK} -> ${CODEX_SKILL_SRC}"
+  elif [[ ! -e "${CODEX_SKILL_LINK}" ]]; then
+    ln -s "${CODEX_SKILL_SRC}" "${CODEX_SKILL_LINK}"
+    CODEX_SYNC_SUMMARY="已创建软链 ${CODEX_SKILL_LINK} -> ${CODEX_SKILL_SRC}"
+    echo "✓ Codex 技能软链已创建: ${CODEX_SKILL_LINK} -> ${CODEX_SKILL_SRC}"
+  else
+    CODEX_SYNC_SUMMARY="已跳过（${CODEX_SKILL_LINK} 为用户自建非软链目录/文件，绝不覆盖）"
+    echo "⚠️  检测到 ${CODEX_SKILL_LINK} 已存在且非软链，为保护用户自建目录已跳过覆盖。"
+  fi
+fi
+
+echo ""
+echo "双端同步摘要 (Antigravity + Codex)："
+echo "  - Antigravity 插件端: ${TARGET_DIR} (已同步二进制 + hooks.json + SKILL.md)"
+echo "  - Codex 技能端:       ${CODEX_SYNC_SUMMARY}"
+
 # 5. Run self-test + non-interactive setup wizard
 echo ""
 echo "正在执行原生自检与环境初始化 (gdd doctor --self-test & gdd setup --non-interactive)..."
@@ -192,7 +220,7 @@ else
   echo "⚠️  gdd setup --non-interactive 提示未完全就绪，回退执行 gdd doctor --list-folders 诊断..."
   if "${TARGET_DIR}/bin/gdd" doctor --list-folders; then
     echo ""
-    echo "✓ 桌面端基础连通正常（部分可选槽位可能尚未授权）。"
+    echo "✓ 桌面端基础连通正常（已授权槽位可立即可用；补授权 slot-5 / slot-6 即可解锁 6 槽并发）。"
   else
     echo ""
     echo "⚠️  插件已安装完成，但桌面端连通自检提示异常。"
@@ -205,6 +233,6 @@ fi
 echo ""
 echo "下一步建议："
 echo "  - 重启 Antigravity（Cmd+Q 后重新打开）以加载新版二进制与 hooks.json 生命周期钩子"
-echo "  - 交互向导（辅助功能 / 4 槽位核对 / 选档）：       \"${TARGET_DIR}/bin/gdd\" setup"
+echo "  - 交互向导（辅助功能 / 6 槽位核对 / 选档）：       \"${TARGET_DIR}/bin/gdd\" setup"
 echo "  - 随时切换零代码路由档位（power / balanced / fast）：\"${TARGET_DIR}/bin/gdd\" profile power"
 echo "  - SQLite WAL 总览状态检查（~10 ms）：              \"${TARGET_DIR}/bin/gdd\" inspect summary"

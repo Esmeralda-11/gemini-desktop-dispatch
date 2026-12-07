@@ -8,7 +8,7 @@ public enum RoutingProfile: String, Codable, Sendable, CaseIterable, Equatable {
         RoutingProfile(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
-    public var defaultConcurrency: Int { self == .power ? 4 : 2 }
+    public var defaultConcurrency: Int { self == .power ? 6 : 2 }
     public var defaultDesktopModel: String { self == .fast ? "hydrogen" : "carbon" }
 }
 
@@ -134,7 +134,7 @@ public enum CommandParseError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .emptyPrompt: return "Prompt cannot be empty."
         case .invalidOverride(let d): return "Invalid @g[...]/@g2[...] override: \(d)"
-        case .tooManyCompareTasks(let n): return "Compare supports at most 4 items (got \(n))."
+        case .tooManyCompareTasks(let n): return "Compare supports at most 12 items (got \(n))."
         case .invalidInput(let d): return d
         }
     }
@@ -285,7 +285,7 @@ public enum CommandParser {
         }
         let tail = String(body[cur...]).trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty { out.append(tail) }
-        if out.count > 4 { throw CommandParseError.tooManyCompareTasks(out.count) }
+        if out.count > 12 { throw CommandParseError.tooManyCompareTasks(out.count) }
         return out.isEmpty ? [body] : out
     }
 }
@@ -472,7 +472,7 @@ public enum RouteCompiler {
         var escalated = false
         var escalationReason: String? = nil
 
-        let effectiveIdleSlots = idleSlotCount ?? (hasIdleSlot ? 4 : 0)
+        let effectiveIdleSlots = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
         let anyIdleSlot = effectiveIdleSlots > 0
 
         let mediaCommands: Set<String> = ["image", "analyze", "deep_research", "agent"]
@@ -512,7 +512,7 @@ public enum RouteCompiler {
 
         let mode: GeminiMode = (strategy.usesSlot || explicitFolder != nil || explicitMode == .task) ? .task : .ask
 
-        // Build raw track seeds (v4.1: supports 1..4 fan-out in BOTH Ask and isolated Slot Task modes!).
+        // Build raw track seeds (supports 1..12 fan-out across isolated 6-slot Task & Ask modes!).
         let seeds = buildSeeds(
             prompt: trimmedPrompt,
             explicitTasks: hasTasks ? cleanedTasks : nil,

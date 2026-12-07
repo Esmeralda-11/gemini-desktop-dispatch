@@ -35,14 +35,34 @@ public enum HookEngine {
             inputObj = [:]
         }
 
-        let resolvedEvent = (inputObj["hookEventName"]?.stringValue ?? eventName)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+        let rawArgEvent = eventName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCodexSchema = rawArgEvent.hasPrefix("codex")
+            || inputObj["hook_event_name"] != nil
+            || inputObj["stop_hook_active"] != nil
+            || (inputObj["session_id"] != nil && inputObj["conversationId"] == nil)
+
+        let resolvedEvent: String
+        if rawArgEvent.hasPrefix("codex") {
+            resolvedEvent = rawArgEvent
+        } else {
+            resolvedEvent = (inputObj["hookEventName"]?.stringValue ?? inputObj["hook_event_name"]?.stringValue ?? eventName)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        }
 
         // Execute zero-DB fast-exit checks before opening SQLite.
         switch resolvedEvent {
         case "pretooluse", "pre_tool_use":
             return encodeJSON(.object(["decision": .string("ask")]))
+
+        case "codex-prompt", "codex_prompt", "userpromptsubmit", "user_prompt_submit":
+            let sessionId = (inputObj["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sessionId.isEmpty else { return encodeJSON(.object([:])) }
+            let promptText = (inputObj["prompt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
+                return encodeJSON(.object([:]))
+            }
+            return handleCodexUserPrompt(sessionId: sessionId, prompt: promptText, ledger: ledger)
 
         case "preinvocation", "pre_invocation":
             let invNum = inputObj["invocationNum"]?.intValue ?? 0
@@ -54,7 +74,29 @@ public enum HookEngine {
             }
             return handlePreInvocation(inputObj, invNum: invNum, userInput: userInput, ledger: ledger, stateDir: stateDir, slotsRoot: slotsRoot)
 
+        case "codex-stop", "codex_stop":
+            if inputObj["stop_hook_active"]?.boolValue == true {
+                return encodeJSON(.object([:]))
+            }
+            let sessionId = (inputObj["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sessionId.isEmpty else { return encodeJSON(.object([:])) }
+            guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
+                return encodeJSON(.object([:]))
+            }
+            return handleCodexStop(sessionId: sessionId, ledger: ledger, slotsRoot: slotsRoot)
+
         case "stop":
+            if isCodexSchema {
+                if inputObj["stop_hook_active"]?.boolValue == true {
+                    return encodeJSON(.object([:]))
+                }
+                let sessionId = (inputObj["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sessionId.isEmpty else { return encodeJSON(.object([:])) }
+                guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
+                    return encodeJSON(.object([:]))
+                }
+                return handleCodexStop(sessionId: sessionId, ledger: ledger, slotsRoot: slotsRoot)
+            }
             if inputObj["continuationActive"]?.boolValue == true {
                 return encodeJSON(.object(["decision": .string("stop")]))
             }
@@ -124,7 +166,11 @@ public enum HookEngine {
         let cls = classifyUserPrompt(userInput)
 
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
-        let idleSlots = ws.idleSlotCount()
+        let slots = ws.slotStatus()
+        let totalSlots = max(1, slots.count)
+        let idleSlots = slots.filter { $0.status == "idle" || $0.isExpired(at: now) }.count
+        let queuedCount = ledger.queuedRunCount()
+        let queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
 
         var sticky = ledger.getStickySession(convId) ?? SessionStickyRecord(
             conversationId: convId, stickyActive: false, lastRunId: nil, lastSlotId: nil,
@@ -150,7 +196,7 @@ public enum HookEngine {
             sticky.midTurnKey = turnKey
             sticky.updatedAt = now
             try? ledger.upsertStickySession(sticky)
-            let midHint = "[gdd] 本轮已连续执行 5 步且桌面端 \(idleSlots)/4 槽位空闲（\(profile.rawValue) 档）。若后续仍需写长报告/原型/多文件改造或深度盲审，请立即免建子代理直调 dispatch 整包转交桌面端。"
+            let midHint = "[gdd] 本轮已连续执行 5 步且桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)（\(profile.rawValue) 档）。若后续仍需写长报告/原型/多文件改造或深度盲审，请立即免建子代理直调 dispatch 整包转交桌面端。"
             return injectSystemMessage(midHint)
         }
 
@@ -182,14 +228,14 @@ public enum HookEngine {
             sticky.phase = cls.hasGrillMe ? "explore" : "build"
             sticky.updatedAt = now
             if cls.hasSwarm {
-                digestKey = "atg-swarm:\(fnv1a64Hex(userInput)):\(idleSlots)"
-                hint = "[gdd] 检测到 @g + /swarm（桌面端 \(idleSlots)/4 槽位空闲，\(profile.rawValue) 档）。请将独立重活分片优先直调 dispatch 映射到桌面端本地槽位，勿全开云端蜂群空烧；严禁私传 Hydrogen/low。"
+                digestKey = "atg-swarm:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
+                hint = "[gdd] 检测到 @g + /swarm（桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)，\(profile.rawValue) 档）。请将独立重活分片优先直调 dispatch 映射到桌面端本地槽位（满槽自动排队），勿全开云端蜂群空烧；严禁私传 Hydrogen/low。"
             } else if cls.hasGrillMe {
-                digestKey = "atg-grill:\(fnv1a64Hex(userInput)):\(idleSlots)"
-                hint = "[gdd] 检测到 @g + /grill-me（桌面端 \(idleSlots)/4 槽位空闲，\(profile.rawValue) 档）。先收敛关键拍板问题，定稿后直调 dispatch 整包入槽交付，严禁私传 Hydrogen/low。"
+                digestKey = "atg-grill:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
+                hint = "[gdd] 检测到 @g + /grill-me（桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)，\(profile.rawValue) 档）。先收敛关键拍板问题，定稿后直调 dispatch 整包入槽交付，严禁私传 Hydrogen/low。"
             } else {
-                digestKey = "atg:\(fnv1a64Hex(userInput)):\(idleSlots)"
-                hint = "[gdd] 桌面端 \(idleSlots)/4 槽位空闲（\(profile.rawValue) 档，免建子代理直调 dispatch）。限 2 步定界后整包入槽/并发派单，严禁私传 Hydrogen/low 降档。"
+                digestKey = "atg:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
+                hint = "[gdd] 桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)（\(profile.rawValue) 档，免建子代理直调 dispatch）。限 2 步定界后整包入槽/并发派单（满槽自动入队），严禁私传 Hydrogen/low 降档。"
             }
         } else if sticky.stickyActive {
             if cls.isFinalize && !cls.isHeavy {
@@ -200,15 +246,15 @@ public enum HookEngine {
             } else if cls.isHeavy {
                 sticky.phase = "build"
                 sticky.updatedAt = now
-                digestKey = "sticky-heavy:\(fnv1a64Hex(userInput)):\(idleSlots)"
-                hint = "[gdd] 本会话已启用桌面端协同且命中重活（空闲槽位 \(idleSlots)/4，\(profile.rawValue) 档）。请限 2 步定界后直调 dispatch 整包派发桌面端，勿私自降档。"
+                digestKey = "sticky-heavy:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
+                hint = "[gdd] 本会话已启用桌面端协同且命中重活（空闲槽位 \(idleSlots)/\(totalSlots)\(queueNote)，\(profile.rawValue) 档）。请限 2 步定界后直调 dispatch 整包派发桌面端，勿私自降档。"
             } else if sticky.phase != "finalize" && !cls.isQuickExempt {
-                digestKey = "sticky:\(sticky.lastRunId ?? "none"):\(idleSlots)"
-                hint = "[gdd] 本会话已启用桌面端粘性协同（空闲槽位 \(idleSlots)/4），重活与多轮迭代请继续直调 dispatch 优先派发桌面端，勿私自降档。"
+                digestKey = "sticky:\(sticky.lastRunId ?? "none"):\(idleSlots):\(totalSlots):\(queuedCount)"
+                hint = "[gdd] 本会话已启用桌面端粘性协同（空闲槽位 \(idleSlots)/\(totalSlots)\(queueNote)），重活与多轮迭代请继续直调 dispatch 优先派发桌面端，勿私自降档。"
             }
         } else if proactiveEnabled && cls.isHeavy && idleSlots > 0 {
-            digestKey = "heavy:\(fnv1a64Hex(userInput)):\(idleSlots)"
-            hint = "[gdd] 命中重活且桌面端有 \(idleSlots)/4 空闲槽位（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
+            digestKey = "heavy:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
+            hint = "[gdd] 命中重活且桌面端有 \(idleSlots)/\(totalSlots) 空闲槽位\(queueNote)（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
         }
 
         if let hint, digestKey != sticky.lastDigest {
@@ -220,6 +266,156 @@ public enum HookEngine {
 
         if cls.hasAtG { try? ledger.upsertStickySession(sticky) }
         return encodeJSON(.object([:]))
+    }
+
+    private static func handleCodexUserPrompt(
+        sessionId: String,
+        prompt: String,
+        ledger: LedgerStore
+    ) -> Data {
+        let now = Date().timeIntervalSince1970
+        let bracket = CommandParser.extractHumanBracketOverride(from: prompt)
+        try? ledger.upsertTurnIntent(TurnIntentRecord(
+            conversationId: sessionId,
+            allowDowngrade: bracket.allowDowngrade,
+            explicitModel: bracket.model,
+            explicitLevel: bracket.level,
+            updatedAt: now,
+            expiresAt: now + 1800
+        ))
+        return encodeJSON(.object([:]))
+    }
+
+    /// Precision Codex Stop hook:
+    /// 1. Intercepts `needs_approval` and unharvested `done` slot runs (including live `STATUS.json` peek).
+    /// 2. Intercepts partial-batch abandonment: when THIS exact Codex `session_id` has >=1 completed sibling
+    ///    AND >=1 still-running/queued sibling (same `batch_id` within 45m, or dual-dispatch within 30m),
+    ///    blocks early stop and directs Codex to finish waiting via a single long MCP `continue(wait)` call.
+    /// 3. Never blocks when 0 tasks in the session have finished yet (allows intentional background detach chat)
+    ///    and respects `stop_hook_active` + digest deduplication so it can never loop.
+    private static func handleCodexStop(
+        sessionId: String,
+        ledger: LedgerStore,
+        slotsRoot: URL?
+    ) -> Data {
+        let now = Date().timeIntervalSince1970
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
+
+        // 1. Check strictly session-scoped runs (`session_id = ?`, zero cross-client leakage).
+        let recent = ledger.recentSessionRuns(sessionId: sessionId, sinceEpoch: now - 2700, limit: 24)
+        guard !recent.isEmpty else {
+            return encodeJSON(.object([:]))
+        }
+
+        // Peek live STATUS.json (<0.2ms) for running slot tasks belonging to this Codex session.
+        var virtualCompletedIds: Set<String> = []
+        var attentionRecord: RunRecord? = recent.first {
+            !$0.notifiedStop && ($0.status == .needsApproval || ($0.status == .done && $0.strategy.usesSlot && !$0.harvested))
+        }
+
+        if attentionRecord == nil {
+            for r in recent where r.status == .running && r.strategy.usesSlot {
+                guard let folder = r.folder,
+                      let beacon = ws.readValidBeacon(slotPath: folder, expectedNonce: r.runNonce),
+                      let st = beacon.status?.lowercased(),
+                      st == "done" || st == "needs_approval" || st == "blocked" else {
+                    continue
+                }
+                if st == "done" {
+                    virtualCompletedIds.insert(r.runId)
+                }
+                var virtualRec = r
+                virtualRec.status = (st == "done") ? .done : .needsApproval
+                if st != "done" {
+                    virtualRec.approvalButtons = beacon.blockingIssues ?? []
+                }
+                attentionRecord = virtualRec
+                break
+            }
+        }
+
+        var sticky = ledger.getStickySession(sessionId) ?? SessionStickyRecord(
+            conversationId: sessionId, stickyActive: true, lastRunId: recent.first?.runId, lastSlotId: recent.first?.slotId,
+            lastDigest: nil, lastStopDigest: nil, phase: "build", midTurnKey: nil, updatedAt: now
+        )
+
+        if let first = attentionRecord {
+            let digest = "codex:\(first.runId):\(first.status.rawValue):\(first.harvested)"
+            if sticky.lastStopDigest == digest {
+                return encodeJSON(.object([:]))
+            }
+            sticky.lastStopDigest = digest
+            sticky.updatedAt = now
+            try? ledger.upsertStickySession(sticky)
+            _ = try? ledger.mutateRun(first.runId) { $0.notifiedStop = true }
+
+            let reason: String
+            if first.status == .needsApproval {
+                reason = "桌面端任务 \(first.runId) 触发了人工审批（按钮：\(first.approvalButtons.joined(separator: "/"))），请先将审批内容与选项转交用户确认后再结束。"
+            } else {
+                reason = "桌面端槽位任务 \(first.runId) 已完成但尚未验收回收，请调用 continue(action: \"harvest\", job_id: \"\(first.runId)\") 读取产物并核对后再回复用户。"
+            }
+            return encodeJSON(.object([
+                "decision": .string("block"),
+                "reason": .string(reason),
+            ]))
+        }
+
+        // 2. Precision partial-batch sibling check:
+        //    Block ONLY when >=1 sibling already finished AND >=1 sibling is still running/queued.
+        var pendingIds: [String] = []
+        var completedCount = 0
+
+        // Check grouped batches first (within 45m window).
+        let byBatch = Dictionary(grouping: recent.filter { $0.batchId != nil }, by: { $0.batchId! })
+        for (_, group) in byBatch {
+            let active = group.filter { ($0.status == .running || $0.status == .queued) && !virtualCompletedIds.contains($0.runId) }
+            let finished = group.filter { $0.status == .done || $0.status == .failed || virtualCompletedIds.contains($0.runId) }
+            if !active.isEmpty && !finished.isEmpty {
+                completedCount += finished.count
+                for a in active where !pendingIds.contains(a.runId) {
+                    pendingIds.append(a.runId)
+                }
+            }
+        }
+
+        // Also cover separate parallel `dispatch` calls launched together within <=60s of each other
+        // (avoids falsely blocking an unrelated quick Ask sent minutes after a detached build).
+        if pendingIds.isEmpty {
+            let windowRuns = recent.filter { $0.createdAt >= (now - 1800) || $0.updatedAt >= (now - 1800) }
+            let active = windowRuns.filter { ($0.status == .running || $0.status == .queued) && !virtualCompletedIds.contains($0.runId) }
+            let doneRuns = windowRuns.filter { $0.status == .done || virtualCompletedIds.contains($0.runId) }
+            let pairedActive = active.filter { act in
+                doneRuns.contains { done in abs(act.createdAt - done.createdAt) <= 60.0 }
+            }
+            if !pairedActive.isEmpty {
+                let pairedDone = doneRuns.filter { done in
+                    pairedActive.contains { act in abs(act.createdAt - done.createdAt) <= 60.0 }
+                }
+                completedCount = pairedDone.count
+                pendingIds = pairedActive.map(\.runId)
+            }
+        }
+
+        guard !pendingIds.isEmpty else {
+            return encodeJSON(.object([:]))
+        }
+
+        let sortedPending = pendingIds.sorted()
+        let digest = "codex-partial:\(completedCount):\(sortedPending.joined(separator: ","))"
+        if sticky.lastStopDigest == digest {
+            return encodeJSON(.object([:]))
+        }
+        sticky.lastStopDigest = digest
+        sticky.updatedAt = now
+        try? ledger.upsertStickySession(sticky)
+
+        let quoted = sortedPending.map { "\"\($0)\"" }.joined(separator: ", ")
+        let reason = "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，但仍有 \(sortedPending.count) 路正在运行/排队（\(sortedPending.joined(separator: ", "))）。请先调用单条 MCP 工具 `continue(action: \"wait\", job_ids: [\(quoted)], wait_mode: \"all\", wait_seconds: 1500)` 零轮询一口气等齐全部并发路（直到 `all_terminal: true`），汇总比对全部结果后再回复用户，勿提前结束会话。"
+        return encodeJSON(.object([
+            "decision": .string("block"),
+            "reason": .string(reason),
+        ]))
     }
 
     private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, slotsRoot: URL?) -> Data {

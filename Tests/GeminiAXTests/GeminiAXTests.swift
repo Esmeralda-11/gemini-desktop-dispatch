@@ -1,4 +1,5 @@
 import ApplicationServices
+import CoreGraphics
 import Foundation
 import GDDCore
 @testable import GeminiAX
@@ -1329,38 +1330,52 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("FocusGuard restores frontmost app when Gemini steals focus, re-hides when previously hidden, and never hijacks a third app")
+    @Test("FocusGuard defaults auto-hide ON, honors explicit disable, spectator guard, third-app silent hide, and layer-0 window filtering")
     func focusGuardRestorationDecisions() {
         let prevSnap = FocusSnapshot(
             previousAppPID: 1234,
             previousBundleIdentifier: "com.google.antigravity",
             previousWindow: nil,
-            geminiWasHidden: true
+            geminiWasHidden: false
         )
 
-        // 1. Gemini stole focus -> restore frontmost + raise window + re-hide Gemini at end of submit.
-        let stole = FocusGuard.restorationPlan(
+        // 1. Default auto-hide ON: Gemini stole focus even when previously visible -> hide + restore + raise.
+        let stoleAutoHide = FocusGuard.restorationPlan(
             snapshot: prevSnap,
             currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            currentFrontmostPID: 9999,
+            rehideIfWasHidden: true,
+            autoHideEnabled: true
+        )
+        #expect(stoleAutoHide.shouldRestoreFrontmost == true)
+        #expect(stoleAutoHide.shouldRaisePreviousWindow == true)
+        #expect(stoleAutoHide.shouldHideGemini == true)
+
+        // 2. Explicit auto-hide disabled (0/false/no) when Gemini was NOT previously hidden -> restore focus without hiding.
+        let stoleNoHide = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            currentFrontmostPID: 9999,
             rehideIfWasHidden: true,
             autoHideEnabled: false
         )
-        #expect(stole.shouldRestoreFrontmost == true)
-        #expect(stole.shouldRaisePreviousWindow == true)
-        #expect(stole.shouldHideGemini == true)
+        #expect(stoleNoHide.shouldRestoreFrontmost == true)
+        #expect(stoleNoHide.shouldRaisePreviousWindow == true)
+        #expect(stoleNoHide.shouldHideGemini == false)
 
-        // 2. User manually switched to a third app (e.g. Brave Browser) -> NEVER yank them back to Antigravity!
+        // 3. Third-app silent hide: user switched to Brave Browser mid-dispatch -> silently hide Gemini, NEVER pull back!
         let switchedThird = FocusGuard.restorationPlan(
             snapshot: prevSnap,
             currentFrontmostBundleID: "com.brave.Browser",
+            currentFrontmostPID: 5678,
             rehideIfWasHidden: true,
-            autoHideEnabled: false
+            autoHideEnabled: true
         )
         #expect(switchedThird.shouldRestoreFrontmost == false)
         #expect(switchedThird.shouldRaisePreviousWindow == false)
         #expect(switchedThird.shouldHideGemini == true)
 
-        // 3. User was already inside Gemini.app before dispatch -> do nothing.
+        // 4. Spectator guard: user was already operating Gemini.app prior to dispatch (previousAppPID == nil) -> touch nothing!
         let alreadyInGemini = FocusSnapshot(
             previousAppPID: nil,
             previousBundleIdentifier: nil,
@@ -1370,6 +1385,7 @@ struct GeminiAXTests {
         let noop = FocusGuard.restorationPlan(
             snapshot: alreadyInGemini,
             currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            currentFrontmostPID: 9999,
             rehideIfWasHidden: true,
             autoHideEnabled: true
         )
@@ -1377,10 +1393,443 @@ struct GeminiAXTests {
         #expect(noop.shouldRaisePreviousWindow == false)
         #expect(noop.shouldHideGemini == false)
 
-        // 4. Environment flag parsing for opt-in auto-hide.
-        #expect(FocusGuard.isAutoHideEnabled(environment: [:]) == false)
+        // 5. Environment flag parsing: default true; only explicit 0 / false / no disables.
+        #expect(FocusGuard.isAutoHideEnabled(environment: [:]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": ""]) == true)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "1"]) == true)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "true"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "yes"]) == true)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "0"]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "false"]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "NO"]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "0"]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "FALSE"]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "no"]) == false)
+
+        // 6. CGWindowList layer-0 filter skips non-zero layers, transparent overlays, and tiny <= 10x10 windows.
+        let mockWindowStack: [[String: Any]] = [
+            [
+                kCGWindowLayer as String: 101, // popup menu layer (ignored for layer-0 scan)
+                kCGWindowAlpha as String: 1.0,
+                kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 300, "Height": 400],
+                kCGWindowOwnerPID as String: 9001,
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowAlpha as String: 0.0, // transparent overlay (ignored)
+                kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 1200, "Height": 800],
+                kCGWindowOwnerPID as String: 9002,
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowAlpha as String: 1.0,
+                kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 8, "Height": 8], // tiny helper window (ignored)
+                kCGWindowOwnerPID as String: 9003,
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowAlpha as String: 1.0,
+                kCGWindowBounds as String: ["X": 40, "Y": 40, "Width": 1440, "Height": 900],
+                kCGWindowOwnerPID as String: 4242,
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowAlpha as String: 0.95,
+                kCGWindowBounds as String: ["X": 80, "Y": 80, "Width": 1024, "Height": 768],
+                kCGWindowOwnerPID as String: 9999,
+            ],
+        ]
+        #expect(FocusGuard.extractLayerZeroWindowPIDs(from: mockWindowStack) == [4242, 9999])
+
+        // 7. Read-only live query smoke check (CGWindowListCopyWindowInfo -> AX -> NSWorkspace fallback).
+        if let liveFront = FocusGuard.liveFrontmostApp() {
+            #expect(liveFront.processIdentifier > 0)
+        }
+    }
+
+    @Test("FocusGuard reentrant batch scope reuses initial previousAppPID across multi-slot ignition and catches delayed bounces")
+    func focusGuardBatchScopeAndAntiBounceRuntime() async {
+        struct SimState {
+            var frontmost: FocusGuard.AppIdentity?
+            var geminiHidden: Bool
+            var hideCount: Int = 0
+            var restoredFrontmostPIDs: [pid_t] = []
+            var raisedPIDs: [pid_t] = []
+            var simulateBounceOnFirstHide: Bool = false
+            var bouncedOnce: Bool = false
+        }
+
+        let antigravity = FocusGuard.AppIdentity(pid: 4242, bundleIdentifier: "com.google.antigravity")
+        let gemini = FocusGuard.AppIdentity(pid: 9999, bundleIdentifier: AXClient.geminiBundleIdentifier)
+        let safari = FocusGuard.AppIdentity(pid: 7777, bundleIdentifier: "com.apple.Safari")
+
+        let sim = OSAllocatedUnfairLock<SimState>(
+            initialState: SimState(frontmost: antigravity, geminiHidden: false)
+        )
+
+        let hooks = FocusGuard.RuntimeHooks(
+            frontmostApp: { sim.withLock { $0.frontmost } },
+            captureFocusedWindow: { _ in nil },
+            isGeminiHidden: { _ in sim.withLock { $0.geminiHidden } },
+            hideGemini: { _ in
+                sim.withLock { s in
+                    s.hideCount += 1
+                    s.geminiHidden = true
+                    if s.simulateBounceOnFirstHide && !s.bouncedOnce {
+                        s.bouncedOnce = true
+                        // Simulate AppKit NSMenu close animation bouncing Gemini back onto screen ~20ms later.
+                        s.geminiHidden = false
+                        s.frontmost = gemini
+                    }
+                }
+            },
+            restorePreviousApp: { pid, _, shouldRestoreFront, shouldRaise in
+                sim.withLock { s in
+                    if shouldRestoreFront {
+                        s.restoredFrontmostPIDs.append(pid)
+                        // Only set frontmost back to pid if the first-hide bounce didn't just steal it,
+                        // or on the second anti-bounce pass.
+                        if !(s.simulateBounceOnFirstHide && s.hideCount == 1) {
+                            s.frontmost = FocusGuard.AppIdentity(pid: pid, bundleIdentifier: "com.google.antigravity")
+                        }
+                    }
+                    if shouldRaise {
+                        s.raisedPIDs.append(pid)
+                    }
+                }
+            }
+        )
+
+        // 1. Batch focus reuse across consecutive submit() calls + reentrant nested begin/endBatchScope.
+        await FocusGuard.$testHooks.withValue(hooks) {
+            #expect(FocusGuard.isBatchScopeActive == false)
+
+            await FocusGuard.withBatchScope(geminiApp: nil, verifyDelayNanoseconds: 10_000_000) {
+                #expect(FocusGuard.isBatchScopeActive == true)
+
+                // Slot 1 captures initial user app (4242) and transiently pulls Gemini (9999) to front.
+                let slot1Snap = FocusGuard.capture(geminiApp: nil)
+                #expect(slot1Snap.previousAppPID == 4242)
+                sim.withLock { $0.frontmost = gemini }
+
+                // Inner restoreIfStolenAsync mid-batch restores focus without hiding Gemini prematurely.
+                await FocusGuard.restoreIfStolenAsync(
+                    slot1Snap,
+                    geminiApp: nil,
+                    rehideIfWasHidden: true,
+                    verifyDelayNanoseconds: 5_000_000
+                )
+                #expect(sim.withLock { $0.hideCount } == 0)
+
+                // Even if Gemini flashes to front right before Slot 2 starts, Slot 2 MUST reuse PID 4242!
+                sim.withLock { $0.frontmost = gemini }
+                let slot2Snap = FocusGuard.capture(geminiApp: nil)
+                #expect(slot2Snap.previousAppPID == 4242)
+                #expect(slot2Snap.previousBundleIdentifier == "com.google.antigravity")
+
+                // Reentrant nested batch scope also reuses PID 4242 and does not end outer scope early.
+                let nestedToken = FocusGuard.beginBatchScope(geminiApp: nil)
+                #expect(nestedToken.snapshot.previousAppPID == 4242)
+                FocusGuard.endBatchScope(token: nestedToken, geminiApp: nil, verifyDelayNanoseconds: 0)
+                #expect(FocusGuard.isBatchScopeActive == true)
+                #expect(sim.withLock { $0.hideCount } == 0)
+            }
+
+            #expect(FocusGuard.isBatchScopeActive == false)
+            let afterBatch = sim.withLock { $0 }
+            #expect(afterBatch.geminiHidden == true)
+            #expect(afterBatch.hideCount == 1)
+            #expect(afterBatch.frontmost == antigravity)
+            #expect(afterBatch.restoredFrontmostPIDs.contains(4242))
+        }
+
+        // 2. Spectator protection: user was watching Gemini.app prior to dispatch -> zero hides, zero focus changes.
+        sim.withLock {
+            $0 = SimState(frontmost: gemini, geminiHidden: false)
+        }
+        await FocusGuard.$testHooks.withValue(hooks) {
+            let spectatorSnap = FocusGuard.capture(geminiApp: nil)
+            #expect(spectatorSnap.previousAppPID == nil)
+            await FocusGuard.restoreIfStolenAsync(
+                spectatorSnap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 5_000_000
+            )
+            let state = sim.withLock { $0 }
+            #expect(state.hideCount == 0)
+            #expect(state.geminiHidden == false)
+            #expect(state.restoredFrontmostPIDs.isEmpty)
+            #expect(state.frontmost == gemini)
+        }
+
+        // 3. Third-app protection: user switched to Safari mid-dispatch -> silently hides Gemini, stays in Safari!
+        sim.withLock {
+            $0 = SimState(frontmost: antigravity, geminiHidden: false)
+        }
+        await FocusGuard.$testHooks.withValue(hooks) {
+            let snap = FocusGuard.capture(geminiApp: nil)
+            #expect(snap.previousAppPID == 4242)
+            sim.withLock { $0.frontmost = safari }
+
+            await FocusGuard.restoreIfStolenAsync(
+                snap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 5_000_000
+            )
+            let state = sim.withLock { $0 }
+            #expect(state.geminiHidden == true)
+            #expect(state.hideCount == 1)
+            #expect(state.restoredFrontmostPIDs.isEmpty)
+            #expect(state.raisedPIDs.isEmpty)
+            #expect(state.frontmost == safari)
+        }
+
+        // 4. Delayed menu/popover close animation bounce (~80ms re-check) is caught and re-hidden + restored.
+        sim.withLock {
+            $0 = SimState(frontmost: antigravity, geminiHidden: false, simulateBounceOnFirstHide: true)
+        }
+        await FocusGuard.$testHooks.withValue(hooks) {
+            let snap = FocusGuard.capture(geminiApp: nil)
+            sim.withLock { $0.frontmost = gemini }
+            await FocusGuard.restoreIfStolenAsync(
+                snap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 10_000_000
+            )
+            let state = sim.withLock { $0 }
+            #expect(state.bouncedOnce == true)
+            #expect(state.hideCount == 2)
+            #expect(state.geminiHidden == true)
+            #expect(state.frontmost == antigravity)
+            #expect(state.restoredFrontmostPIDs == [4242, 4242])
+        }
+    }
+
+    @Test("chat.failedTurnErrorView ignores pure warning/error icon labels and extracts real Chinese/English failure text + retry button")
+    func failedTurnWarningIconFilteredAndRealReasonExtracted() throws {
+        // 1. Real Gemini.app shape: chat.failedTurnErrorView description is "warning", child AXStaticText holds Chinese error.
+        let zhChildErrorRows = [
+            AXNode(role: "AXRow", children: [
+                AXNode(role: "AXHeading", description: "执行重构任务"),
+            ]),
+            AXNode(role: "AXRow", children: [
+                AXNode(role: "AXCell", children: [
+                    AXNode(
+                        role: "AXGroup",
+                        identifier: "chat.failedTurnErrorView",
+                        description: "warning",
+                        children: [
+                            AXNode(role: "AXImage", description: "警告"),
+                            AXNode(role: "AXStaticText", value: "出了点问题，系统暂时无法响应该请求。"),
+                            AXNode(role: "AXButton", title: "重试", enabled: true),
+                        ]
+                    ),
+                ]),
+            ]),
+        ]
+        let zhTree = AXNode(role: "AXGroup", children: zhChildErrorRows)
+        #expect(
+            GeminiSelectors.extractTurnState(from: zhTree, expectedPromptPrefix: "执行重构任务", elapsed: 2.0)
+                == .failed(reason: "出了点问题，系统暂时无法响应该请求。")
+        )
+        #expect(GeminiSelectors.hasRetryButton(in: [zhChildErrorRows[1]]) == true)
+
+        // 2. English child AXTextArea inside chat.failedTurnErrorView with description == "error" and "Try again" button.
+        let enChildErrorRows = [
+            AXNode(role: "AXRow", children: [
+                AXNode(role: "AXHeading", description: "Analyze architecture"),
+            ]),
+            AXNode(role: "AXRow", children: [
+                AXNode(
+                    role: "AXGroup",
+                    identifier: "chat.failedTurnErrorView",
+                    description: "error",
+                    children: [
+                        AXNode(role: "AXImage", description: "warning"),
+                        AXNode(role: "AXTextArea", value: "You've reached your usage limit for Carbon. Try again at 2:15 PM."),
+                        AXNode(role: "AXButton", description: "Try again", enabled: true),
+                    ]
+                ),
+            ]),
+        ]
+        let enTree = AXNode(role: "AXGroup", children: enChildErrorRows)
+        #expect(
+            GeminiSelectors.extractTurnState(from: enTree, expectedPromptPrefix: "Analyze architecture", elapsed: 1.0)
+                == .failed(reason: "You've reached your usage limit for Carbon. Try again at 2:15 PM.")
+        )
+        #expect(GeminiSelectors.hasRetryButton(in: [enChildErrorRows[1]]) == true)
+
+        // 3. Fallback to same AXRow sibling text when chat.failedTurnErrorView subtree only carries icon word "warning".
+        let iconOnlyErrNode = AXNode(
+            role: "AXGroup",
+            identifier: "chat.failedTurnErrorView",
+            description: "warning",
+            children: [
+                AXNode(role: "AXImage", description: "错误"),
+            ]
+        )
+        let rowWithSiblingError = AXNode(
+            role: "AXRow",
+            children: [
+                AXNode(role: "AXCell", children: [
+                    iconOnlyErrNode,
+                    AXNode(role: "AXStaticText", value: "Network connection lost while streaming."),
+                    AXNode(role: "AXStaticText", value: "Network connection lost while streaming."), // duplicate filtered
+                    AXNode(role: "AXStaticText", value: "错误代码：ERR_NETWORK_CHANGED"),
+                    AXNode(role: "AXButton", title: "Retry, keyboard shortcut ⌘R", enabled: true),
+                ]),
+            ]
+        )
+        let rowFallbackReason = GeminiSelectors.extractFailedTurnReason(from: iconOnlyErrNode, inRow: rowWithSiblingError)
+        #expect(rowFallbackReason == "Network connection lost while streaming.\n错误代码：ERR_NETWORK_CHANGED")
+        #expect(GeminiSelectors.hasRetryButton(in: [rowWithSiblingError]) == true)
+
+        let siblingFallbackTree = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Ping")]),
+                rowWithSiblingError,
+            ]
+        )
+        #expect(
+            GeminiSelectors.extractTurnState(from: siblingFallbackTree, expectedPromptPrefix: "Ping", elapsed: 0.5)
+                == .failed(reason: "Network connection lost while streaming.\n错误代码：ERR_NETWORK_CHANGED")
+        )
+
+        // 4. Icon-only error view with zero substantive text anywhere falls back cleanly (never "warning" / "警告").
+        let emptyIconErr = AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "警告")
+        #expect(GeminiSelectors.extractFailedTurnReason(from: emptyIconErr, inRow: nil) == "Gemini reported a failed turn.")
+
+        // 5. Normal completed turn (with Regenerate button in action bar) must NOT report hasRetryButton == true.
+        let completedFixture = try loadFixture("response_turn")
+        let completedRows = completedFixture.children?.filter { $0.role == "AXRow" } ?? []
+        #expect(GeminiSelectors.hasRetryButton(in: completedRows) == false)
+    }
+
+    @Test("Sidebar supports 30+ conversations (up to 50 outlineRowLimit) for 6-slot high concurrency extraction and lookup")
+    func sidebarHighConcurrencyThirtyPlusConversationsExtractionAndLookup() throws {
+        #expect(GeminiDriver.sidebarOutlineRowLimit == 50)
+        #expect(
+            AXClient.cappedChildCount(
+                forRole: kAXOutlineRole,
+                totalChildren: 38,
+                outlineRowLimit: GeminiDriver.sidebarOutlineRowLimit
+            ) == 38
+        )
+        #expect(
+            AXClient.cappedChildCount(
+                forRole: kAXOutlineRole,
+                totalChildren: 64,
+                outlineRowLimit: GeminiDriver.sidebarOutlineRowLimit
+            ) == 50
+        )
+
+        let totalRows = 38
+        let rows: [AXNode] = (1...totalRows).map { idx in
+            let id = String(format: "conv-slot-%03d", idx)
+            let statusSuffix: String
+            if idx == 22 {
+                statusSuffix = "，需要注意"
+            } else if idx == 35 {
+                statusSuffix = ", Ready"
+            } else if idx % 2 == 0 {
+                statusSuffix = "，准备就绪"
+            } else {
+                statusSuffix = ""
+            }
+            let isSelected = (idx == 35)
+            return AXNode(
+                role: "AXRow",
+                selected: isSelected,
+                children: [
+                    AXNode(role: "AXCell", children: [
+                        AXNode(
+                            role: "AXButton",
+                            identifier: "sidebar.conversation.\(id)",
+                            description: "Slot Task #\(idx)\(statusSuffix)",
+                            enabled: true,
+                            selected: isSelected
+                        ),
+                    ]),
+                ]
+            )
+        }
+
+        let window = AXNode(
+            role: "AXWindow",
+            children: [
+                AXNode(
+                    role: "AXSplitGroup",
+                    children: [
+                        AXNode(
+                            role: "AXScrollArea",
+                            children: [
+                                AXNode(role: "AXOutline", children: rows),
+                            ]
+                        ),
+                        AXNode(role: "AXSplitter"),
+                        AXNode(role: "AXGroup"),
+                    ]
+                ),
+            ]
+        )
+
+        let outline = try #require(GeminiSelectors.findSidebarOutline(in: window))
+        let extracted = GeminiSelectors.extractSidebarConversations(from: outline)
+        #expect(extracted.count == 38)
+        #expect(extracted.first?.id == "conv-slot-001")
+        #expect(extracted.last?.id == "conv-slot-038")
+
+        // Locate conversation #35 (well beyond old 16-row truncation limit) and #22 (needs attention).
+        let conv35 = try #require(GeminiSelectors.findSidebarConversation(id: "conv-slot-035", in: window))
+        #expect(conv35.selected == true)
+        #expect(conv35.ready == true)
+        #expect(conv35.needsAttention == false)
+
+        let conv22 = try #require(GeminiSelectors.findSidebarConversation(id: "conv-slot-022", in: window))
+        #expect(conv22.selected == false)
+        #expect(conv22.needsAttention == true)
+
+        let btn35 = try #require(GeminiSelectors.findSidebarConversationButton(id: "conv-slot-035", in: window))
+        #expect(btn35.identifier == "sidebar.conversation.conv-slot-035")
+        #expect(GeminiSelectors.findSidebarConversation(id: "conv-slot-999", in: window) == nil)
+    }
+
+    @Test("BookmarkReader masks non-slot personal authorized folders in error messages and hidden-mode read skips 950ms retry sleep")
+    func privacyMaskingAndHiddenFastTransientReturn() async throws {
+        let authList = [
+            AuthorizedFolderEntry(path: "/tmp/gemini-slots/slot-1", name: "slot-1"),
+            AuthorizedFolderEntry(path: "/tmp/personal-tax-docs-2026", name: "personal-tax-docs-2026"),
+            AuthorizedFolderEntry(path: "/tmp/private-client-vault", name: "private-client-vault"),
+        ]
+        do {
+            _ = try BookmarkReader.validateAuthorizedFolder("/tmp/unregistered-proj", authorizedFolders: authList)
+            Issue.record("Expected unauthorizedFolder")
+        } catch let err as DriverError {
+            let msg = err.localizedDescription
+            #expect(msg.contains("slot-1"))
+            #expect(!msg.contains("personal-tax-docs-2026"))
+            #expect(!msg.contains("private-client-vault"))
+            #expect(msg.contains("2 other authorized folder(s) omitted for privacy"))
+        }
+
+        // Hidden-mode `.transientWindowLost("... while hidden")` returns immediately without sleeping 3x retries.
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        do {
+            _ = try await GeminiDriver.executeReadWithTransientReconnect(
+                backoffNanoseconds: [500_000_000, 500_000_000],
+                operation: {
+                    attempts.withLock { $0 += 1 }
+                    throw DriverError.transientWindowLost("Gemini.app sidebar unavailable while hidden.")
+                }
+            )
+            Issue.record("Expected transientWindowLost")
+        } catch let err as DriverError {
+            #expect(err.isRecoverableTransient == true)
+            #expect(attempts.withLock { $0 } == 1)
+        }
     }
 }

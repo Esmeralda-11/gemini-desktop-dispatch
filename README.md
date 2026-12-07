@@ -1,16 +1,18 @@
 # Gemini Desktop Dispatch (`gdd`)
 
-`gdd` 是一个面向 macOS 的纯原生 Swift 6 单二进制工具与 MCP 插件（`./bin/gdd`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端 `Gemini.app` 并发执行。
+`gdd` 是一个面向 macOS 的纯原生 Swift 6 单二进制工具与 MCP 插件（`./bin/gdd`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端 `Gemini.app` 并发与自动排队执行。
 
-零 Python、零 Node、零外部运行时依赖。通过 3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、跨客户端共享的 SQLite WAL 账本、原生生命周期钩子（`hooks.json`）、窗口焦点守卫（`FocusGuard`）与 4 个隔离工作槽位（`~/gemini-slots/slot-1..4`），尽量无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
+零 Python、零 Node、零外部运行时依赖。通过 3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、跨客户端共享的 SQLite WAL 账本与 FIFO 自动排队队列、原生生命周期钩子（`hooks.json`）、默认静默隐藏与批量焦点守卫（`FocusGuard` / `withBatchFocusScope`）、6 个隔离工作槽位（`~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + APFS 半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
 
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
    │  MCP (dispatch / continue / inspect)  +  hooks.json (~7–14 ms)
    ▼
-./bin/gdd  (macOS Swift 6 单二进制 · SQLite3 WAL 跨端共享账本)
-   ├─ 轻量问答 / 追问 ──▶ Gemini.app Ask 模式（模型 + 思考深度，AXObserver 事件唤醒）
-   ├─ 隔离编码 / 工作包 ─▶ ~/gemini-slots/slot-1..4（git clone / pack File Bus + DispatchSource 事件唤醒）
+./bin/gdd  (macOS Swift 6 单二进制 · SQLite3 WAL 跨端共享账本 + FIFO 自动排队队列)
+   ├─ 轻量问答 / 追问 ──▶ Gemini.app Ask 模式（模型 + 思考深度，AXObserver 事件唤醒，1h 僵尸单自动巡检回收）
+   ├─ 隔离编码 / 工作包 ─▶ ~/gemini-slots/slot-1..6（动态过滤已授权槽位，git clone / pack File Bus + DispatchSource 唤醒）
+   │                      ├─ 满槽自动入队（单批最多 12 路任务，释槽按 FIFO 自动补位点火）
+   │                      ├─ 2 次分层自动续跑（原对话续跑 / 新窗接力）+ APFS partial 快照保底 + continue(resume)
    │                      └─ 可选宿主机闭集校验（VerifyGate）与异步独立 Neon 盲审
    └─ 多媒体 / 显式 API ─▶ 官方 gemini-api（仅按需路由，纯文本始终优先桌面端）
 ```
@@ -19,12 +21,15 @@ Antigravity / Codex / Claude Desktop / Cursor
 
 ## 设计要点
 
-- **零仪式直连与零令牌等待**：主控直接调用 `dispatch`；长任务传 `detach: true` 后，由后台命令 `gdd wait --job-ids ...` 监听内核文件事件等回并自动落盘，等待期间不消耗主控上下文令牌。
-- **两段式精准触发与退场**：`PreInvocation` 钩子仅在首步与第 5 步介入，日常中间步骤零数据库快返；默认 `balanced` / `fast` 档位保持克制，仅响应显式 `@g` / `@g2`、待人工审批与未回收产物提醒；切至 `power` 档（或设 `GDD_PROACTIVE_HOOK=1`）后自动开启非 `@g` 复合重活提示与第 5 步升级，确认收口时静默退场。
-- **跨客户端共享账本**：所有运行记录、槽位租约与审批状态统一落盘在 `0600` 权限的 `SQLite3 WAL` 数据库（`gdd.sqlite3`），Antigravity、Codex、Claude Desktop 共用同一槽位池与 `ui.lock` 串行锁，重启不丢单。
-- **多槽位并发与 File Bus 上下文**：超过 `16 KB` 的仓库或文件分析自动升级到隔离槽位，原样写入 `inputs/` 与脱敏差异补丁 `inputs/DIFF.patch`，避免剪贴板/上下文截断；`review` 与 `brainstorm` 在空闲槽位充足时自动 2–3 路并行。
-- **闭集校验与可选独立盲审**：`verify` 仅接受闭集枚举（`auto` / `build` / `test` / `html_check`），拒绝任意外部命令注入；开启 `review_gate: true` 时先用 APFS 写时复制快照 `cp -cR` 释放原槽位，再异步派发一条独立 `Neon` 盲审任务并返回 `review_run_id`（可由 `gdd wait` 或 `continue` 回收裁决），避免槽位互锁。
-- **实测开销（Apple Silicon 本机 CLI 中位数）**：中间步骤快返钩子 `~7 ms`（不打开数据库），首步重活识别钩子 `~13–14 ms`，空闲结束钩子 `~9.5 ms`，`gdd inspect summary` 命令行 `~10 ms`（常驻 MCP 进程内查询约 `1–3 ms`）。
+- **6 物理槽位 + 动态授权过滤 + SQLite WAL 满槽自动排队**：物理槽位默认升级至 `slot-1..6`（`power` 档默认并发 `6`，单次 `tasks` / `@g compare` 上限 `12`）。引擎自动按 `Gemini.app` 书签过滤已授权槽位——若尚未补授权 `slot-5`/`slot-6`，平稳调度 `slot-1..4` 绝不报错，补授权后立即解锁 6 槽并发。所需槽位超过空闲槽位时，前 K 个立即入槽执行，超出任务以 `status: "queued"` 原子写入 SQLite WAL，任一槽位释放时按 FIFO 自动弹出顶上。
+- **默认静默后台隐藏与零令牌等待**：整批点火在 `withBatchFocusScope` 批量焦点作用域内串行完成后默认静默隐藏，尽量不打断当前前台输入；长任务传 `detach: true` 后，由后台命令 `gdd wait --job-ids ...` 监听内核文件事件并自动推进排队队列、原子落盘 `output_file`，等待期消耗 `0` 主控令牌。
+- **中途停止预防 + 2 次分层自动续跑 + APFS 半成品快照保底**：
+  - **预防**：`BRIEF.md` 内置 20 分钟阶段落盘契约；`inspect summary` 与 `continue(tick)` 自动巡检并归档超过 1 小时失联的非槽位 `Ask` 僵尸单。
+  - **分层自动续跑（最多 2 次）**：槽位遇非限流中断（`TurnState.failed` / `conversationNotFound` / `emptyResponse`）时保留原槽位文件不清空，先通过 APFS `/bin/cp -cR` 留存 `partial-attempt-<n>` 快照并轮换 `run_nonce`，优先在原对话断点续跑，若原对话丢失则新开挂接同一槽位目录的 Task 对话接力；遇限流/额度告警则写入 `tierCooldowns` 冷却并保存快照后立即释槽，不死磕重试；遇 `needs_approval` 严守人工审批硬停红线，绝不自动点击、绝不释槽。
+  - **一键人工恢复**：2 次自动续跑仍未完成时，保存最终 `partial-final` 快照并在输出 JSON 暴露 `partial_snapshot_path`，随时可调用 `continue({ action: "resume", job_id })` 恢复进新空闲槽位（满槽自动入队）继续完成。
+- **Antigravity + Codex 双端自动同步**：所有运行记录、排队队列、槽位租约与审批状态统一落盘在 `0600` 权限的 `SQLite3 WAL` 数据库（`gdd.sqlite3`）；`./install.sh` 部署完成后自动检测 `~/.codex` 并创建或刷新 `~/.codex/skills/gemini-desktop-dispatch` 技能软链（若为用户自建非软链目录则安全跳过）。
+- **两段式精准触发与退场**：`PreInvocation` 钩子仅在首步与第 5 步介入，动态提示空闲/总槽位数与排队数量，日常中间步骤零数据库快返；确认收口时静默退场。
+- **闭集校验与可选独立盲审**：`verify` 仅接受闭集枚举（`auto` / `build` / `test` / `html_check`），拒绝任意外部命令注入；开启 `review_gate: true` 时先用 APFS 快照释放原槽位（立即触发队列补位），再异步派发独立 `Neon` 盲审任务并返回 `review_run_id`。
 
 ---
 
@@ -35,7 +40,7 @@ Antigravity / Codex / Claude Desktop / Cursor
 1. **macOS 14+**（Apple Silicon `arm64` 或 Intel `x86_64`）。
 2. **Swift 6 工具链**（未安装时运行 `xcode-select --install`；预编译发布包可免编译直装）。
 3. 已安装并登录官方桌面端 **`Gemini.app`**（`https://gemini.google/desktop`）。
-4. 在 **系统设置 → 隐私与安全性 → 辅助功能** 中授权你的终端与宿主客户端（如 Antigravity / Cursor / Claude Desktop）。
+4. 在 **系统设置 → 隐私与安全性 → 辅助功能** 中授权你的终端与宿主客户端（如 Antigravity / Codex / Cursor / Claude Desktop）。
 
 ### 安装与初始化
 
@@ -44,7 +49,7 @@ git clone https://github.com/Esmeralda-11/gemini-desktop-dispatch.git
 cd gemini-desktop-dispatch
 
 ./install.sh --check   # 仅检查环境与工具链，不写入
-./install.sh           # Release 编译并带备份回滚切换部署至 ~/.gemini/config/plugins/gemini-desktop-dispatch
+./install.sh           # Release 编译部署至 ~/.gemini/config/plugins/gemini-desktop-dispatch，并自动同步 ~/.codex/skills 软链
 ```
 
 也可以在访达（Finder）中双击 **`install-mac.command`** 完成安装；打包通用二进制归档（`arm64 + x86_64` + `.sha256`）请运行 `./build-universal.sh`。
@@ -52,13 +57,13 @@ cd gemini-desktop-dispatch
 ```bash
 GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
-"$GDD" setup            # 交互向导：辅助功能检查、初始化 slot-1..4 与已授权目录核对
+"$GDD" setup            # 交互向导：辅助功能检查、初始化 slot-1..6 并区分已授权与待补授权槽位
 "$GDD" profile          # 查看当前路由档位（默认 balanced）
-"$GDD" profile power    # 切换至 power / balanced / fast
-"$GDD" inspect summary  # 查看配置档、四槽位、运行中任务与待审批状态
+"$GDD" profile power    # 切换至 power（6 并发）/ balanced / fast
+"$GDD" inspect summary  # 查看配置档、6 槽位、排队队列（queued_tasks）、运行中与待审批状态
 ```
 
-> 若要在 `Gemini.app` 内使用本地编码护栏与槽位交付技能，请参阅 [assets/gemini-app-skills/README-SETUP.md](./assets/gemini-app-skills/README-SETUP.md)。
+> 若要在 `Gemini.app` 内使用本地编码护栏与槽位交付技能，请参阅 [assets/gemini-app-skills/README-SETUP.md](./assets/gemini-app-skills/README-SETUP.md)。已授权 `slot-1..4` 的老用户升级后可立即可用，在 `Gemini.app` Task 模式补授权 `slot-5` 与 `slot-6` 即可解锁完整 6 槽并发。
 
 ---
 
@@ -66,9 +71,11 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
 | 工具 | 常用参数 | 用途 |
 |---|---|---|
-| **`dispatch`** | `prompt` \| `tasks` (`1..4`), `intent`, `parallel`, `mode`, `model`, `level`, `folder`, `source_repo`, `slot_mode`, `engine`, `verify`, `review_gate`, `detach`, `files`, `repo`, `diff`, `output_file`, `wait_seconds` | 统一桌面优先派单：防擅自降档、多视角并行、`>16 KB` 自动入槽、闭集校验与可选独立盲审 |
-| **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `approve_button`, `output_file`, `wait_seconds` | 单路或批量事件驱动续等、原对话追问、精确匹配按钮的人工审批、回收产物或取消 |
-| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`factory`\|`api`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action`, `slot` | 查询 SQLite 账本总览、零界面读取已授权目录、管理槽位与切换档位 |
+| **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder`（日常留空）, `engine`, `verify`, `review_gate`, `detach`, `output_file`, `wait_seconds` | 统一桌面优先派单：6 槽并发 + 满槽自动入队、防擅自降档、`>16 KB` 自动入槽、2 次自动续跑、闭集校验与可选独立盲审 |
+| **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `approve_button`, `output_file`, `wait_seconds` | 单路或批量事件驱动续等（自动推进 FIFO 队列）、断点半成品恢复 `resume`、原对话追问、精确匹配按钮的人工审批、回收或取消 |
+| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`factory`\|`api`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action`, `slot` (`slot-1..slot-6`) | 查询 SQLite 账本与排队队列（自动回收僵尸 Ask 单）、零界面读取已授权目录、管理 6 槽位与切换档位 |
+
+> **参数使用提示**：日常对本地仓库或文件派单时请**留空 `folder`**，改传 `slot_mode: "git" | "pack"` 搭配 `source_repo` / `repo` / `files` 走已授权的隔离槽位池，避免因未在 `Gemini.app` 逐个授权业务原目录而报错。
 
 ---
 
@@ -79,7 +86,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 | 配置档 | 默认并发 | `quick` | `deep` | `brainstorm` | `review` | `build`（Task 模式，不传 `level`） |
 |---|---|---|---|---|---|---|
 | **`balanced`** | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3 路 `Neon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
-| **`power`** | `4` | `Carbon` · `medium` | `Neon` · `high` | 3 路 `Carbon` + `Neon` + `Carbon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
+| **`power`** | `6` | `Carbon` · `medium` | `Neon` · `high` | 3 路 `Carbon` + `Neon` + `Carbon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
 | **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2 路 `Hydrogen` · `medium` | 1 路 `Carbon` · `medium` | `Hydrogen`（自动入槽） |
 
 - **模型名称说明**：`Hydrogen`（轻量日常）、`Neon`（深度分析）、`Carbon`（代码与复杂任务）对应桌面端 `Gemini.app` 模型选择器中的各档模型，也支持传 `fast` / `deep` / `code` 别名。
@@ -95,6 +102,37 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 ### Antigravity
 
 `./install.sh` 已自动部署完整插件目录（含 `plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md` 与按需 `SKILL.md`），重启 Antigravity 即可生效。
+
+### Codex CLI / App（`~/.codex/config.toml` + `~/.codex/hooks.json` + 自动同步 `SKILL.md`）
+
+若本机存在 `~/.codex` 目录，`./install.sh` 会自动创建或刷新 `~/.codex/skills/gemini-desktop-dispatch` 软链指向插件技能目录；在 `~/.codex/config.toml` 中配置 MCP 服务并单独放宽 `gdd` 的 `tool_timeout_sec`（不影响其他 MCP），即可支持单条 MCP 调用零轮询等齐多路并发任务：
+
+```toml
+[mcp_servers.gdd]
+command = "/Users/<you>/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
+args = ["mcp"]
+startup_timeout_sec = 30
+tool_timeout_sec = 1800
+```
+
+可选：在 `~/.codex/hooks.json` 中接入原生 `UserPromptSubmit` 与 `Stop` 钩子（`gdd hook codex-prompt` / `gdd hook codex-stop`，约 `7 ms`），精准绑定会话并防止多路并发只回一路就提前结束会话：
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [{ "type": "command", "command": "/Users/<you>/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd hook codex-prompt" }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "/Users/<you>/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd hook codex-stop" }]
+      }
+    ]
+  }
+}
+```
 
 ### Claude Desktop（`~/Library/Application Support/Claude/claude_desktop_config.json`）
 
@@ -125,14 +163,6 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 }
 ```
 
-### Codex CLI / App（`~/.codex/config.toml`）
-
-```toml
-[mcp_servers.gdd]
-command = "/Users/<you>/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
-args = ["mcp"]
-```
-
 ---
 
 ## 安全与沙盒边界
@@ -141,8 +171,8 @@ args = ["mcp"]
 - **路径、软链与 Seatbelt 校验**：基于 `lstat` 拒绝符号链接越界、并发目录重叠、系统目录、`LaunchAgents`、Shell 启动文件，以及 `Gemini.app` 沙盒默认放行的 7 个工具链目录（`~/.local`、`~/.npm`、`~/.nvm`、`~/.cache`、`~/.cargo`、`~/.bun`、`~/.deno`）。
 - **凭据隔离与脱敏**：拦截 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥与真实 `.env*` 文件（仅放行 `.env.example` / `.env.sample` / `.env.template`）；出站补丁与本地 `0600` 状态日志自动脱敏密钥为 `[REDACTED]`。
 - **宿主机校验边界说明**：闭集验证拒绝自定义命令与可执行路径，执行前会剥离宿主机密钥环境变量并检查构建/依赖清单是否被篡改；注意 `build` / `test` 仍在宿主机用户态运行（非系统沙盒），若处理完全不可信的第三方仓库，建议先人工审阅补丁后再执行宿主机测试。
-- **主分支只读隔离**：代码槽位通过独立 `git clone` 在 `~/gemini-slots/slot-1..4` 的 `gemini/slot-<n>-<slug>` 分支工作，不直接改动源仓库当前工作区或主分支。
-- **前台焦点守卫（`FocusGuard`）**：纯文本输入与普通按钮通过无障碍直写后台执行；当槽位挂载文件夹菜单（`NSMenu`）或模型浮窗（`NSPopover`）触发 macOS 瞬时激活 `Gemini.app` 时，菜单关闭后立即归还你原先的前台应用与窗口层级（且绝不把你从刚切到的第三应用拉回）；若派单前已用 `⌘H` 隐藏 `Gemini.app`（或设置 `GDD_BACKGROUND_HIDE=1`），点火后自动重新隐藏。
+- **主分支只读隔离**：代码槽位通过独立 `git clone` 在 `~/gemini-slots/slot-1..6` 的 `gemini/slot-<n>-<slug>` 分支工作，不直接改动源仓库当前工作区或主分支。
+- **批量焦点守卫与默认静默隐藏（`FocusGuard` / `withBatchFocusScope`）**：多路派单共用单次焦点守卫作用域，菜单交互关闭后立即归还原先的前台应用与窗口层级，并在后台静默隐藏运行。
 
 ---
 

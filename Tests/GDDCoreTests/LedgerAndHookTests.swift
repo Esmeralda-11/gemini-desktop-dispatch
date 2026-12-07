@@ -74,6 +74,35 @@ struct LedgerAndHookTests {
         #expect(intent?.explicitLevel == "low")
         #expect(ledger2.isTierCoolingDown("neon") == true)
         #expect(ledger2.isTierCoolingDown("carbon") == false)
+
+        // Backward-compatible decoding of legacy pre-v4.1 RunRecord JSON (missing queue & auto-resume fields).
+        let legacyRunJSON = #"""
+        {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"harvested":true,"notifiedStop":false,"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
+        """#
+        let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: Data(legacyRunJSON.utf8))
+        #expect(decodedLegacy.runId == "legacy-job-1")
+        #expect(decodedLegacy.queuedSpecJSON == nil)
+        #expect(decodedLegacy.autoResumeCount == 0)
+        #expect(decodedLegacy.maxAutoResume == 2)
+        #expect(decodedLegacy.partialSnapshotPath == nil)
+        #expect(decodedLegacy.lastProgressAt == nil)
+
+        // FIFO queued runs ordering & queuedRuns summary counter.
+        for idx in 1...3 {
+            try ledger2.upsertRun(RunRecord(
+                runId: "q-\(idx)",
+                mode: .task,
+                strategy: .slotPack,
+                model: "carbon",
+                status: .queued,
+                createdAt: now + Double(idx),
+                updatedAt: now + Double(idx),
+                queuedSpecJSON: "{\"prompt\":\"p\(idx)\"}"
+            ))
+        }
+        let fifo = ledger2.listQueuedRuns(limit: 10)
+        #expect(fifo.map(\.runId) == ["q-1", "q-2", "q-3"])
+        #expect(ledger2.summary().queuedRuns == 3)
     }
 
     @Test("HookEngine PreInvocation captures human bracket intent, protects KV cache on invocationNum > 0, and deduplicates")
@@ -216,6 +245,22 @@ struct LedgerAndHookTests {
         let stopA = Data(#"{"hookEventName":"Stop","conversationId":"sess-A","continuationActive":false,"terminationReason":"NO_TOOL_CALL"}"#.utf8)
         let resStopA = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopA, stateDir: dir))
         #expect(resStopA["decision"]?.stringValue == "continue")
+
+        // 9. Dynamic 6-slot indicator (idle/total) and queued count hint in PreInvocation hook.
+        try ledger.upsertRun(RunRecord(
+            runId: "job-q-hint-1",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .queued,
+            createdAt: now + 5,
+            updatedAt: now + 5
+        ))
+        let dynReq = Data(#"{"hookEventName":"PreInvocation","conversationId":"c-dyn6","invocationNum":0,"lastUserInput":"@g 并行审计全部模块"}"#.utf8)
+        let dynOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "PreInvocation", stdinData: dynReq, stateDir: dir, slotsRoot: slots))
+        let dynMsg = dynOut["injectSteps"]?.arrayValue?.first?["systemMessage"]?["systemMessage"]?.stringValue ?? ""
+        #expect(dynMsg.contains("6/6"))
+        #expect(dynMsg.contains("排队 1"))
     }
 
     @Test("HookEngine Stop is strictly edge-triggered (max 1 intercept), never loops on running jobs or continuationActive")
@@ -283,6 +328,103 @@ struct LedgerAndHookTests {
         #expect(preTool["decision"]?.stringValue == "ask")
     }
 
+    @Test("Codex UserPromptSubmit + Stop hooks bind session_id, block partial-batch abandonment, allow zero-done detach, isolate sessions, and guard stop_hook_active")
+    func codexPromptAndPartialBatchStopHook() async throws {
+        let dir = try makeTempDir("gdd-codex-hook")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+
+        // 1. UserPromptSubmit binds exact Codex session_id & bracket intent in turn_intents.
+        let promptPayload = Data(#"{"hook_event_name":"UserPromptSubmit","session_id":"codex-sess-1","prompt":"@g[carbon high] 双路审查"}"#.utf8)
+        let promptOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-prompt", stdinData: promptPayload, stateDir: dir))
+        #expect(promptOut == .object([:]))
+        let intent = try #require(ledger.latestActiveTurnIntent(conversationId: "codex-sess-1"))
+        #expect(intent.explicitModel == "carbon")
+        #expect(intent.explicitLevel == "high")
+        #expect(ledger.latestActiveHumanConversationId(withinSeconds: 1800) == "codex-sess-1")
+
+        let now = Date().timeIntervalSince1970
+        let stopPayload = Data(#"{"hook_event_name":"Stop","session_id":"codex-sess-1","stop_hook_active":false}"#.utf8)
+
+        // 2. When 0 runs in the session are done (intentional background detach chat), Stop MUST allow!
+        try ledger.upsertRun(RunRecord(
+            runId: "job-codex-r1",
+            sessionId: "codex-sess-1",
+            batchId: "batch-codex-1",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .running,
+            slotId: "slot-1",
+            createdAt: now,
+            updatedAt: now
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-codex-r2",
+            sessionId: "codex-sess-1",
+            batchId: "batch-codex-1",
+            mode: .task,
+            strategy: .slotPack,
+            model: "neon",
+            status: .running,
+            slotId: "slot-2",
+            createdAt: now,
+            updatedAt: now
+        ))
+        let allowWhileBothRunning = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
+        #expect(allowWhileBothRunning["decision"] == nil)
+
+        // 3. Once track 1 completes & is harvested while sibling track 2 is STILL running, Codex Stop MUST return decision="block" with job-codex-r2!
+        _ = try ledger.mutateRun("job-codex-r1") {
+            $0.status = .done
+            $0.harvested = true
+        }
+        let blockPartial = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
+        #expect(blockPartial["decision"]?.stringValue == "block")
+        let reason = blockPartial["reason"]?.stringValue ?? ""
+        #expect(reason.contains("job-codex-r2"))
+        #expect(reason.contains("wait_seconds: 1500"))
+
+        // 4. Another Codex session MUST NOT be blocked by codex-sess-1's runs (strict session isolation!).
+        let otherStop = Data(#"{"hook_event_name":"Stop","session_id":"codex-sess-other","stop_hook_active":false}"#.utf8)
+        let otherRes = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: otherStop, stateDir: dir))
+        #expect(otherRes["decision"] == nil)
+
+        // 5. Digest dedup + stop_hook_active=true both guarantee zero infinite loops.
+        let dedupRes = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
+        #expect(dedupRes["decision"] == nil)
+        let activeStop = Data(#"{"hook_event_name":"Stop","session_id":"codex-sess-1","stop_hook_active":true}"#.utf8)
+        let activeRes = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: activeStop, stateDir: dir))
+        #expect(activeRes["decision"] == nil)
+
+        // 6. Unrelated quick Ask sent >60s after a detached build MUST NOT falsely block Codex Stop!
+        let sepStop = Data(#"{"hook_event_name":"Stop","session_id":"codex-sess-sep","stop_hook_active":false}"#.utf8)
+        try ledger.upsertRun(RunRecord(
+            runId: "job-sep-build",
+            sessionId: "codex-sess-sep",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .running,
+            slotId: "slot-3",
+            createdAt: now - 300,
+            updatedAt: now - 10
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-sep-ask",
+            sessionId: "codex-sess-sep",
+            mode: .ask,
+            strategy: .ephemeralAsk,
+            model: "carbon",
+            status: .done,
+            harvested: true,
+            createdAt: now - 10,
+            updatedAt: now - 5
+        ))
+        let sepRes = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: sepStop, stateDir: dir))
+        #expect(sepRes["decision"] == nil)
+    }
+
     @Test("UILock serializes concurrent async callers without overlapping critical sections")
     func uiLockMutualExclusion() async throws {
         let dir = try makeTempDir("gdd-uilock")
@@ -310,11 +452,50 @@ struct LedgerAndHookTests {
         }
         #expect(await counter.maxObserved == 1)
 
-        // Verify bounded timeout prevents infinite hang when lock is held.
+        // Verify bounded timeout prevents infinite hang when lock is held, and lock file is 0600.
+        let lockPath = dir.appendingPathComponent("ui.lock").path
+        let lockPerms = (try? FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? NSNumber)?.intValue
+        #expect((lockPerms ?? 0) & 0o777 == 0o600)
+
         try await lock.acquire()
         defer { Task { await lock.release() } }
         await #expect(throws: UILockError.self) {
             try await lock.acquire(timeoutSeconds: 0.08)
         }
+    }
+
+    @Test("LedgerStore scrubs markdown/queuedSpecJSON secrets and prunes >7d orphaned runs/ artifact directories")
+    func ledgerPrivacyScrubbingAndRunsDirectoryGC() throws {
+        let dir = try makeTempDir("gdd-ledger-privacy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let runsDir = dir.appendingPathComponent("runs", isDirectory: true)
+        let staleRunDir = runsDir.appendingPathComponent("job-old-orphan", isDirectory: true)
+        let liveRunDir = runsDir.appendingPathComponent("job-live-keep", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleRunDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: liveRunDir, withIntermediateDirectories: true)
+        let tenDaysAgo = Date(timeIntervalSinceNow: -10 * 86_400)
+        try FileManager.default.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: staleRunDir.path)
+        try FileManager.default.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: liveRunDir.path)
+
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+        let secretSpec = QueuedTaskSpec(prompt: "Use token sk-proj-1234567890abcdef1234567890 to deploy")
+        let specJSON = String(decoding: try JSONEncoder().encode(secretSpec), as: UTF8.self)
+        try ledger.upsertRun(RunRecord(
+            runId: "job-live-keep",
+            status: .running,
+            markdown: "Output leaked AIzaSySuperSecretKey1234567890abcdef",
+            queuedSpecJSON: specJSON
+        ))
+
+        let saved = try #require(ledger.getRun("job-live-keep"))
+        #expect(saved.markdown?.contains("AIzaSySuperSecretKey") == false)
+        #expect(saved.markdown?.contains("[REDACTED]") == true)
+        #expect(saved.queuedSpecJSON?.contains("sk-proj-1234567890") == false)
+        #expect(saved.queuedSpecJSON?.contains("[REDACTED]") == true)
+
+        // First upsertRun triggers lazy pruneExpiredUnlocked -> stale orphan dir removed, live run dir preserved!
+        #expect(!FileManager.default.fileExists(atPath: staleRunDir.path))
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path))
     }
 }

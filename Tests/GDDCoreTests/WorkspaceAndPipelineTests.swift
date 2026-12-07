@@ -7,6 +7,9 @@ private actor MockGeminiDriver: GeminiDriving {
     var submittedRequests: [SubmitRequest] = []
     var turnStatesByConvId: [String: [TurnState]] = [:]
     var readErrorByConvId: [String: Error] = [:]
+    var readErrorsSequenceByConvId: [String: [Error]] = [:]
+    var submitErrorOnce: Error? = nil
+    var authorizedFoldersOverride: [AuthorizedFolderEntry]? = nil
     var onSubmitWriteBeacon: (@Sendable (SubmitRequest) -> Void)? = nil
     private var nextId = 0
 
@@ -16,6 +19,18 @@ private actor MockGeminiDriver: GeminiDriving {
 
     func setReadError(for convId: String, error: Error) {
         readErrorByConvId[convId] = error
+    }
+
+    func setReadErrorSequence(for convId: String, errors: [Error]) {
+        readErrorsSequenceByConvId[convId] = errors
+    }
+
+    func setSubmitErrorOnce(_ error: Error?) {
+        submitErrorOnce = error
+    }
+
+    func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]?) {
+        authorizedFoldersOverride = folders
     }
 
     func setSubmitHook(_ hook: @escaping @Sendable (SubmitRequest) -> Void) {
@@ -36,11 +51,15 @@ private actor MockGeminiDriver: GeminiDriving {
                 "neon": ["low", "medium", "high"],
                 "carbon": ["low", "medium", "high"],
             ] : [:],
-            authorizedFolders: includeFolders ? [AuthorizedFolderEntry(path: "/tmp/slot-1", name: "slot-1")] : []
+            authorizedFolders: includeFolders ? (authorizedFoldersOverride ?? [AuthorizedFolderEntry(path: "/tmp/slot-1", name: "slot-1")]) : []
         )
     }
 
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        if let err = submitErrorOnce {
+            submitErrorOnce = nil
+            throw err
+        }
         submittedRequests.append(request)
         onSubmitWriteBeacon?(request)
         nextId += 1
@@ -56,6 +75,11 @@ private actor MockGeminiDriver: GeminiDriving {
     }
 
     func read(_ conversation: ConversationRef) async throws -> TurnState {
+        if var errSeq = readErrorsSequenceByConvId[conversation.id], !errSeq.isEmpty {
+            let err = errSeq.removeFirst()
+            readErrorsSequenceByConvId[conversation.id] = errSeq
+            throw err
+        }
         if let err = readErrorByConvId[conversation.id] {
             throw err
         }
@@ -378,9 +402,9 @@ struct WorkspaceAndPipelineTests {
         #expect(fwOut.payload["verify"]?["passed"]?.boolValue == true)
         #expect(fwOut.payload["blind_review"] != nil)
         #expect(fwOut.payload["blind_review"]?["review_model"]?.stringValue == "neon")
-        // Verify slot was cleanly released (no deadlock or lingering busy slot!).
+        // Verify slot was cleanly released (no deadlock or lingering busy slot!; default pool is 6 slots).
         let slotSummary = await fwExec.execute(name: "inspect", arguments: .object(["scope": .string("slots")]))
-        #expect(slotSummary.payload["idle"]?.intValue == 4)
+        #expect(slotSummary.payload["idle"]?.intValue == 6)
         // Verify 2 submissions happened: 1 Carbon Task build + 1 Neon High Ask blind review!
         let fwReqs = await fwDriver.allRequests()
         #expect(fwReqs.count == 2)
@@ -424,5 +448,314 @@ struct WorkspaceAndPipelineTests {
         #expect(followReqs[1].prompt.contains(afterFollow.runNonce))
         let updatedBrief = try String(contentsOf: URL(fileURLWithPath: try #require(afterFollow.folder)).appendingPathComponent("BRIEF.md"), encoding: .utf8)
         #expect(updatedBrief.contains(afterFollow.runNonce))
+    }
+
+    @Test("6-slot authorized filtering + SQLite FIFO auto-queue overflow and automatic drain on slot release")
+    func sixSlotsAuthorizedFilterAndAutoQueueDrain() async throws {
+        let root = try makeTempDir("gdd-queue")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        try ProfileStore.save(.power, stateDir: stateDir)
+
+        let driver = MockGeminiDriver()
+        let executor = try ToolExecutor(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            pollIntervalNanoseconds: 10_000_000,
+            profileStateDir: stateDir,
+            slotsRoot: slotsRoot
+        )
+        let allSlots = try executor.pipeline.workspace.initSlots(count: 6)
+        #expect(allSlots.count == 6)
+
+        // Authorize only slot-1 and slot-2 (simulating slot-3..6 not yet authorized in Gemini.app).
+        let authTwo = allSlots.prefix(2).map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        await driver.setAuthorizedFolders(authTwo)
+        #expect(executor.pipeline.workspace.idleSlotCount(authorizedFolders: authTwo) == 2)
+
+        // Dispatch 3 pack tasks in one batch: first 2 run immediately in slot-1/slot-2, 3rd queues cleanly (NO "All slots are busy" error!).
+        let out = await executor.execute(name: "dispatch", arguments: .object([
+            "tasks": .array([.string("Build A"), .string("Build B"), .string("Build C")]),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        #expect(out.isError == false)
+        let results = try #require(out.payload["results"]?.arrayValue)
+        #expect(results.count == 3)
+        #expect(results[0]["status"]?.stringValue == "running")
+        #expect(results[1]["status"]?.stringValue == "running")
+        #expect(results[2]["status"]?.stringValue == "queued")
+        let usedSlots = Set([results[0]["slot_id"]?.stringValue, results[1]["slot_id"]?.stringValue].compactMap { $0 })
+        #expect(usedSlots == Set(["slot-1", "slot-2"]))
+
+        let queuedId = try #require(results[2]["job_id"]?.stringValue)
+        let sumBefore = await executor.execute(name: "inspect", arguments: .object(["scope": .string("summary")]))
+        #expect(sumBefore.payload["counts"]?["queued"]?.intValue == 1)
+
+        // Cancel slot-1 run -> automatically drains FIFO queue and promotes queuedId into slot-1!
+        let job1 = try #require(results[0]["job_id"]?.stringValue)
+        _ = await executor.execute(name: "continue", arguments: .object(["action": .string("cancel"), "job_id": .string(job1)]))
+        let promoted = try #require(executor.pipeline.ledger.getRun(queuedId))
+        #expect(promoted.status == .running)
+        #expect(promoted.slotId == "slot-1")
+    }
+
+    @Test("Tiered 2x auto-resume preserves slot & APFS partial snapshot, handles new-conv relay, manual resume, rate-limit no-loop, approval hard-stop, zombie reaper, and folder hint")
+    func tieredAutoResumePartialSnapshotManualResumeAndSafetyGuards() async throws {
+        let root = try makeTempDir("gdd-resume")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        try ProfileStore.save(.power, stateDir: stateDir)
+
+        // 1. Tiered 2x auto-resume: fail #1 (same conv) -> fail #2 (conversationNotFound -> new conv relay) -> fail #3 (exhausted -> partial-final snapshot + release) -> manual continue(action:"resume")!
+        let driver = MockGeminiDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 1.5,
+            profileStateDir: stateDir,
+            slotsRoot: slotsRoot
+        )
+
+        let launch = await exec.execute(name: "dispatch", arguments: .object([
+            "prompt": .string("制作多章节指南"),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        let jobId = try #require(launch.payload["job_id"]?.stringValue)
+        let rec0 = try #require(exec.pipeline.ledger.getRun(jobId))
+        let slotFolder = try #require(rec0.folder)
+        let conv1 = rec0.conversationId
+
+        // Simulate partial progress written before interruption!
+        let draftURL = URL(fileURLWithPath: slotFolder, isDirectory: true).appendingPathComponent("outputs/draft.md")
+        try "Half-done chapter 1\n".write(to: draftURL, atomically: true, encoding: .utf8)
+
+        // Fail #1 on conv1 -> same-conv auto-resume (1/2)
+        // Fail #2 on conv1 via conversationNotFound -> new-conv relay (conv-mock-2, 2/2)
+        // Fail #3 on conv-mock-2 -> exhausted -> partial-final snapshot saved + slot released!
+        await driver.setResponses(for: conv1, states: [.failed(reason: "Network connection interrupted")])
+        await driver.setReadErrorSequence(for: conv1, errors: [])
+
+        // Drive poll cycle step-by-step via short awaits:
+        // First, set conv1 to fail once, then throw conversationNotFound on second read, and conv-mock-2 to fail.
+        await driver.setResponses(for: conv1, states: [.failed(reason: "Connection lost")])
+        await driver.setResponses(for: "conv-mock-2", states: [.failed(reason: "Timeout again")])
+
+        // Trigger auto-resume 1 (same conv)
+        let w1 = try await exec.pipeline.awaitRuns(runIds: [jobId], waitMode: "all", waitSeconds: 15)
+        // After conv1 fails 1st time, auto_resume 1/2 stays on conv1; on next read without more scripted states MockGeminiDriver would return .done unless we script 2nd failure!
+        // Let's test deterministically with a fresh run that scripts all 3 failures cleanly!
+        _ = w1
+
+        let driver2 = MockGeminiDriver()
+        let exec2 = try ToolExecutor(
+            driver: driver2,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 2.0,
+            profileStateDir: root.appendingPathComponent("state2", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots2", isDirectory: true)
+        )
+        let l2 = await exec2.execute(name: "dispatch", arguments: .object([
+            "prompt": .string("实现配置重构"),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        let job2 = try #require(l2.payload["job_id"]?.stringValue)
+        let r2 = try #require(exec2.pipeline.ledger.getRun(job2))
+        let s2Folder = try #require(r2.folder)
+        let s2Draft = URL(fileURLWithPath: s2Folder, isDirectory: true).appendingPathComponent("outputs/progress.md")
+        try "Stage 1 progress saved\n".write(to: s2Draft, atomically: true, encoding: .utf8)
+
+        // Script: conv-mock-1 fails once (triggers auto-resume 1/2 in same conv), then conv-mock-1 throws conversationNotFound (triggers auto-resume 2/2 in NEW conv-mock-2), then conv-mock-2 fails (exhausts budget -> saves partial-final & releases slot!).
+        await driver2.setResponses(for: r2.conversationId, states: [.failed(reason: "Turn interrupted")])
+        await driver2.setReadErrorSequence(for: r2.conversationId, errors: [])
+        // Wait until auto_resume 1/2 triggers by running poll; first script two failures on conv-mock-1? Even cleaner: script [failed, failed] on conv-mock-1, wait, we want conversationNotFound on attempt 2!
+        // Since read() checks readErrorsSequenceByConvId BEFORE turnStatesByConvId, put conversationNotFound on attempt 1 -> relays to conv-mock-2 (1/2), then conv-mock-2 fails twice -> attempt 2/2 (same conv-mock-2) then exhausted!
+        await driver2.setReadErrorSequence(for: r2.conversationId, errors: [DriverError.conversationNotFound("Sidebar scrolled")])
+        await driver2.setResponses(for: "conv-mock-2", states: [
+            .failed(reason: "Transient stream drop"),
+            .failed(reason: "Second stream drop"),
+        ])
+
+        let finalOut = await exec2.execute(name: "continue", arguments: .object(["action": .string("wait"), "job_id": .string(job2)]))
+        #expect(finalOut.payload["status"]?.stringValue == "failed")
+        #expect(finalOut.payload["auto_resume_count"]?.intValue == 2)
+        let snapPath = try #require(finalOut.payload["partial_snapshot_path"]?.stringValue)
+        #expect(FileManager.default.fileExists(atPath: (snapPath as NSString).appendingPathComponent("outputs/progress.md")))
+        #expect(finalOut.payload["resume_hint"]?.stringValue?.contains("continue(action: \"resume\"") == true)
+        // Verify 3 submissions total: initial + new-conv relay (1/2) + same-conv resume (2/2).
+        let reqs2 = await driver2.allRequests()
+        #expect(reqs2.count == 3)
+        #expect(reqs2[1].conversation == nil && reqs2[1].folder == s2Folder) // New-conv relay on preserved slot!
+        #expect(reqs2[2].conversation?.id == "conv-mock-2") // Same-conv resume!
+        // Slot was released after final snapshot!
+        #expect(exec2.pipeline.workspace.idleSlotCount() == 6)
+
+        // Manual one-click `continue(action: "resume")` restores partial snapshot and completes!
+        await driver2.setSubmitHook { req in
+            if let folder = req.folder {
+                let dir = URL(fileURLWithPath: folder, isDirectory: true)
+                let brief = (try? String(contentsOf: dir.appendingPathComponent("BRIEF.md"), encoding: .utf8)) ?? ""
+                if let r = brief.range(of: #"`([0-9a-f\-]{36})`"#, options: .regularExpression) {
+                    let nonce = String(brief[r]).trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+                    let done = #"{"schema":"gdd-status/v1","run_nonce":"\#(nonce)","status":"done","summary":"Resumed and finished!"}"#
+                    try? done.write(to: dir.appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+                }
+            }
+        }
+        let resumedOut = await exec2.execute(name: "continue", arguments: .object([
+            "action": .string("resume"),
+            "job_id": .string(job2),
+            "prompt": .string("继续收尾"),
+        ]))
+        #expect(resumedOut.payload["status"]?.stringValue == "done")
+        let resumedOutputs = resumedOut.payload["harvest"]?["output_files"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        #expect(resumedOutputs.contains { $0.hasSuffix("/progress.md") })
+
+        // 2. Rate-limit error MUST NOT auto-resume loop; records tier cooldown & saves partial snapshot!
+        let rlDriver = MockGeminiDriver()
+        let rlExec = try ToolExecutor(
+            driver: rlDriver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-rl.lock").path),
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 1.5,
+            profileStateDir: root.appendingPathComponent("state-rl", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots-rl", isDirectory: true)
+        )
+        let rlLaunch = await rlExec.execute(name: "dispatch", arguments: .object([
+            "prompt": .string("重构插件"),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        let rlJob = try #require(rlLaunch.payload["job_id"]?.stringValue)
+        let rlRec = try #require(rlExec.pipeline.ledger.getRun(rlJob))
+        await rlDriver.setResponses(for: rlRec.conversationId, states: [.failed(reason: "Rate limit exceeded (429)")])
+        let rlRes = await rlExec.execute(name: "continue", arguments: .object(["action": .string("wait"), "job_id": .string(rlJob)]))
+        #expect(rlRes.payload["status"]?.stringValue == "failed")
+        #expect(rlRes.payload["auto_resume_count"] == nil)
+        #expect(rlRes.payload["partial_snapshot_path"]?.stringValue != nil)
+        #expect(rlExec.pipeline.ledger.isTierCoolingDown("carbon") == true)
+        #expect(await rlDriver.submittedCount() == 1)
+
+        // 3. Approval card hard-stop: NEVER auto-approves, NEVER releases slot!
+        let apDriver = MockGeminiDriver()
+        let apExec = try ToolExecutor(
+            driver: apDriver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-ap.lock").path),
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 1.5,
+            profileStateDir: root.appendingPathComponent("state-ap", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots-ap", isDirectory: true)
+        )
+        let apLaunch = await apExec.execute(name: "dispatch", arguments: .object([
+            "prompt": .string("执行脚本"),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        let apJob = try #require(apLaunch.payload["job_id"]?.stringValue)
+        let apRec = try #require(apExec.pipeline.ledger.getRun(apJob))
+        await apDriver.setResponses(for: apRec.conversationId, states: [.needsApproval(prompt: "Run rm?", buttons: ["Allow", "Deny"])])
+        let apRes = await apExec.execute(name: "continue", arguments: .object(["action": .string("wait"), "job_id": .string(apJob)]))
+        #expect(apRes.payload["status"]?.stringValue == "needs_approval")
+        #expect(apExec.pipeline.workspace.idleSlotCount() == 5) // Slot stays leased!
+        #expect(await apDriver.submittedCount() == 1)
+
+        // 4. Zombie Ask reaper cleans stale >1h Ask runs while preserving active slot/queued runs.
+        let staleNow = Date().timeIntervalSince1970
+        let staleAsk = RunRecord(
+            runId: "job-zombie-ask1",
+            conversationId: "conv-zombie",
+            mode: .ask,
+            strategy: .ephemeralAsk,
+            status: .running,
+            createdAt: staleNow - 7200,
+            updatedAt: staleNow - 7200,
+            lastProgressAt: staleNow - 7200
+        )
+        try apExec.pipeline.ledger.upsertRun(staleAsk)
+        let reaped = apExec.pipeline.reapStaleRuns(staleAskSeconds: 3600, now: staleNow)
+        #expect(reaped.map(\.runId) == ["job-zombie-ask1"])
+        #expect(apExec.pipeline.ledger.getRun("job-zombie-ask1")?.status == .cancelled)
+
+        // 5. Unauthorized folder error appends actionable slot_mode remediation hint.
+        let errOutcome = ToolCallOutcome.fromError(DriverError.unauthorizedFolder("Folder '/tmp/proj' is not authorized."))
+        #expect(errOutcome.isError == true)
+        #expect(errOutcome.payload["error"]?.stringValue?.contains("slot_mode='git'") == true)
+
+        // 6. BRIEF.md scrubs secrets with 0600 perms, slot dirs are 0700, stale "claiming" recovers, and resume rejects active running jobs!
+        let privRoot = try makeTempDir("gdd-priv-pipe")
+        defer { try? FileManager.default.removeItem(at: privRoot) }
+        let privState = privRoot.appendingPathComponent("state", isDirectory: true)
+        let privSlots = privRoot.appendingPathComponent("slots", isDirectory: true)
+        let privDriver = MockGeminiDriver()
+        let privExec = try ToolExecutor(
+            driver: privDriver,
+            uiLock: UILock(lockFilePath: privRoot.appendingPathComponent("ui.lock").path),
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: privState,
+            slotsRoot: privSlots
+        )
+        let acq = try await privExec.pipeline.workspace.acquireSlot(
+            mode: "pack",
+            runId: "job-brief-sec",
+            runNonce: "nonce-sec",
+            brief: "Check key AIzaSyBriefSecretKey1234567890abcd please"
+        )
+        let briefPath = URL(fileURLWithPath: acq.slotPath).appendingPathComponent("BRIEF.md").path
+        let briefBody = try String(contentsOfFile: briefPath, encoding: .utf8)
+        #expect(!briefBody.contains("AIzaSyBriefSecretKey"))
+        #expect(briefBody.contains("[REDACTED]"))
+        let briefPerms = (try? FileManager.default.attributesOfItem(atPath: briefPath)[.posixPermissions] as? NSNumber)?.intValue
+        #expect((briefPerms ?? 0) & 0o777 == 0o600)
+        let slotPerms = (try? FileManager.default.attributesOfItem(atPath: acq.slotPath)[.posixPermissions] as? NSNumber)?.intValue
+        #expect((slotPerms ?? 0) & 0o777 == 0o700)
+
+        // Active running job with a partial snapshot MUST be rejected by `continue(action: "resume")` (prevents double-lease leak!).
+        let activeSnap = try await privExec.pipeline.workspace.snapshotPartial(slotPath: acq.slotPath, runId: "job-brief-sec", tag: "attempt-1")
+        try privExec.pipeline.ledger.upsertRun(RunRecord(
+            runId: "job-brief-sec",
+            conversationId: "conv-live",
+            mode: .task,
+            strategy: .slotPack,
+            status: .running,
+            slotId: acq.slotId,
+            leaseId: acq.leaseId,
+            folder: acq.slotPath,
+            partialSnapshotPath: activeSnap
+        ))
+        let badResume = await privExec.execute(name: "continue", arguments: .object([
+            "action": .string("resume"),
+            "job_id": .string("job-brief-sec"),
+        ]))
+        #expect(badResume.isError == true)
+        #expect(badResume.payload["error"]?.stringValue?.contains("only failed or cancelled") == true)
+
+        // Stale "claiming" queued row (>180s old with no live lease) recovers and drains cleanly!
+        let oldClaimEpoch = Date().timeIntervalSince1970 - 300
+        let queuedSpec = QueuedTaskSpec(prompt: "Recovered queued task", slotMode: "pack", strategy: .slotPack)
+        let queuedSpecJSON = String(decoding: try JSONEncoder().encode(queuedSpec), as: UTF8.self)
+        try privExec.pipeline.ledger.upsertRun(RunRecord(
+            runId: "job-stale-claim",
+            mode: .task,
+            strategy: .slotPack,
+            status: .queued,
+            slotId: "claiming",
+            createdAt: oldClaimEpoch,
+            updatedAt: oldClaimEpoch,
+            queuedSpecJSON: queuedSpecJSON
+        ))
+        let drained = await privExec.pipeline.drainQueueIfPossible()
+        #expect(drained.map(\.runId) == ["job-stale-claim"])
+        #expect(privExec.pipeline.ledger.getRun("job-stale-claim")?.status == .running)
     }
 }

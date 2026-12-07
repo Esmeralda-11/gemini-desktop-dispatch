@@ -29,6 +29,7 @@ public actor UILock {
     private struct Waiter {
         let id: UUID
         let continuation: CheckedContinuation<Void, Error>
+        var timeoutTask: Task<Void, Never>?
     }
 
     private var isLocked = false
@@ -89,12 +90,13 @@ public actor UILock {
                         continuation.resume(throwing: UILockError.cancelled)
                         return
                     }
-                    waiters.append(Waiter(id: waiterId, continuation: continuation))
                     let rem = max(0.01, deadline.timeIntervalSinceNow)
-                    Task { [weak self] in
+                    let timer = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: UInt64(rem * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
                         await self?.timeoutWaiter(id: waiterId, timeoutSeconds: limit)
                     }
+                    waiters.append(Waiter(id: waiterId, continuation: continuation, timeoutTask: timer))
                 }
             } onCancel: {
                 Task { await self.cancelWaiter(id: waiterId) }
@@ -135,6 +137,7 @@ public actor UILock {
     private func releaseInProcessOnly() {
         if !waiters.isEmpty {
             let next = waiters.removeFirst()
+            next.timeoutTask?.cancel()
             // Keep `isLocked == true` across handoff so newly arriving callers cannot barge ahead.
             next.continuation.resume()
         } else {
@@ -145,6 +148,7 @@ public actor UILock {
     private func cancelWaiter(id: UUID) {
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
             let w = waiters.remove(at: idx)
+            w.timeoutTask?.cancel()
             w.continuation.resume(throwing: UILockError.cancelled)
         }
     }
@@ -152,6 +156,7 @@ public actor UILock {
     private func timeoutWaiter(id: UUID, timeoutSeconds: TimeInterval) {
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
             let w = waiters.remove(at: idx)
+            w.timeoutTask?.cancel()
             w.continuation.resume(throwing: UILockError.timedOut(path: lockFilePath ?? "(in-process)", timeoutSeconds: timeoutSeconds))
         }
     }
@@ -170,6 +175,7 @@ public actor UILock {
             if fd < 0 {
                 throw UILockError.lockFileFailed(path: path, errnoCode: errno)
             }
+            _ = Darwin.fchmod(fd, 0o600)
 
             if posixFlock(fd, LOCK_EX | LOCK_NB) == 0 {
                 heldLockFD = fd

@@ -31,33 +31,37 @@ public struct ToolCallOutcome: Sendable, Equatable {
 
     public static func fromError(_ err: Error) -> ToolCallOutcome {
         if let d = err as? DriverError {
-            return .error(d.localizedDescription, errorCode: d.errorCode, recoverable: d.isRecoverableTransient)
+            var message = d.localizedDescription
+            if case .unauthorizedFolder = d, !message.contains("slot_mode") {
+                message += "\nRemediation: Omit 'folder' and pass slot_mode='git' with source_repo='<repo>' (or slot_mode='pack' with files/repo) to run inside pre-authorized isolated slots."
+            }
+            return .error(message, errorCode: d.errorCode, recoverable: d.isRecoverableTransient)
         }
         return .error(err.localizedDescription)
     }
 }
 
 /// Compact 3-tool MCP surface (`dispatch`, `continue`, `inspect`, schema < 7.5 KB)
-/// with batch `job_ids`, optional independent blind review (`review_gate`), closed-set `verify`, and anti-downgrade guards.
+/// with 6-slot pool + FIFO auto-queueing (`tasks` 1..12), 2x auto-resume + partial snapshot `resume`, and anti-downgrade guards.
 public enum Tools {
     public static let version = "4.1.0"
 
     public static let definitions: [MCPToolDefinition] = [
         MCPToolDefinition(
             name: "dispatch",
-            description: "Unified desktop-first dispatch: routes prompts or 1-4 parallel tasks across macOS Gemini.app (Ask/Task with anti-downgrade guard, File Bus 4-slot isolated git/pack builds, zero-truncation >16KB repo escalation, and optional Carbon->VerifyGate->Neon blind review) or official Gemini API for multimedia.",
+            description: "Unified desktop-first dispatch: routes prompts or 1-12 parallel tasks across macOS Gemini.app (Ask/Task with anti-downgrade guard, File Bus 6-slot isolated git/pack builds with SQLite FIFO auto-queueing, >16KB zero-truncation escalation, 2x auto-resume, and optional Carbon->VerifyGate->Neon blind review) or official Gemini API for multimedia.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "prompt": .object(["type": .string("string"), "description": .string("Prompt text or @g/@g2 command.")]),
-                    "tasks": .object(["type": .string("array"), "minItems": .int(1), "maxItems": .int(4), "description": .string("1-4 parallel prompt strings or task objects (supports 4-slot fan-out).")]),
+                    "tasks": .object(["type": .string("array"), "minItems": .int(1), "maxItems": .int(12), "description": .string("1-12 parallel prompts or {prompt} objects (6-slot fan-out; overflow auto-queued in SQLite WAL).")]),
                     "intent": .object(["type": .string("string"), "enum": .array(["auto", "quick", "deep", "brainstorm", "review", "build"].map(JSONValue.string)), "description": .string("Semantic intent (default auto).")]),
                     "parallel": .object(["type": .string("boolean"), "description": .string("Force or disable multi-perspective parallel tracks.")]),
                     "mode": .object(["type": .string("string"), "enum": .array(["ask", "task"].map(JSONValue.string)), "description": .string("Gemini.app mode: ask or task.")]),
-                    "model": .object(["type": .string("string"), "description": .string("Model override (leave empty to honor power profile).")]),
+                    "model": .object(["type": .string("string"), "description": .string("Model override (leave empty to honor active profile).")]),
                     "level": .object(["type": .string("string"), "description": .string("Ask thinking level: low | medium | high (always skipped in Task mode).")]),
-                    "folder": .object(["type": .string("string"), "description": .string("Authorized local folder to mount directly in Task mode.")]),
-                    "source_repo": .object(["type": .string("string"), "description": .string("Local git repo for isolated 4-slot clone branch.")]),
+                    "folder": .object(["type": .string("string"), "description": .string("Leave empty for daily work! Pass slot_mode ('git'|'pack') + source_repo/repo/files to use isolated slots; never pass unauthorized project dirs here.")]),
+                    "source_repo": .object(["type": .string("string"), "description": .string("Local git repo for isolated 6-slot clone branch.")]),
                     "slot_mode": .object(["type": .string("string"), "enum": .array(["git", "pack", "none"].map(JSONValue.string)), "description": .string("Isolated slot mode: git | pack | none.")]),
                     "engine": .object(["type": .string("string"), "enum": .array(["auto", "desktop", "api"].map(JSONValue.string)), "description": .string("Engine (default auto = desktop_first).")]),
                     "verify": .object(["type": .string("string"), "enum": .array(["none", "auto", "build", "test", "html_check"].map(JSONValue.string)), "description": .string("Closed-set host verification profile (replaces freeform commands).")]),
@@ -68,35 +72,35 @@ public enum Tools {
                     "diff": .object(["description": .string("Git diff: true/'working', 'staged', or ref/range.")]),
                     "output_file": .object(["type": .string("string"), "description": .string("Explicit output path to write final result atomically (persisted across wait calls).")]),
                     "session_id": .object(["type": .string("string"), "description": .string("Optional host conversation ID (auto-bound if omitted).")]),
-                    "wait_seconds": .object(["type": .string("integer"), "minimum": .int(15), "maximum": .int(120), "description": .string("Bounded event-driven wait timeout (15..120s, default 100).")]),
+                    "wait_seconds": .object(["type": .string("integer"), "minimum": .int(15), "maximum": .int(1500), "description": .string("Event-driven wait timeout (15..1500s, default 100).")]),
                 ]),
             ])
         ),
         MCPToolDefinition(
             name: "continue",
-            description: "Continue active desktop runs: single or batch event-driven wait (job_id / job_ids with wait_mode all|any), send follow-up reply, click exact human-approved button (never auto-approves), harvest slot outputs, or cancel.",
+            description: "Continue active/queued/interrupted runs: single or batch wait (job_id / job_ids, wait_mode all|any, auto-drains FIFO queue), follow-up reply, exact human-approved button click, resume from partial snapshot, harvest, or cancel.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "action": .object(["type": .string("string"), "enum": .array(["wait", "reply", "approve", "tick", "harvest", "cancel"].map(JSONValue.string)), "description": .string("Inferred automatically if omitted.")]),
+                    "action": .object(["type": .string("string"), "enum": .array(["wait", "reply", "approve", "tick", "harvest", "cancel", "resume"].map(JSONValue.string)), "description": .string("Inferred automatically if omitted ('resume' restores partial_snapshot_path into an idle slot).")]),
                     "job_id": .object(["type": .string("string"), "description": .string("Single job/run ID.")]),
                     "job_ids": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Batch job/run IDs for parallel event-driven wait.")]),
                     "wait_mode": .object(["type": .string("string"), "enum": .array(["all", "any"].map(JSONValue.string)), "description": .string("Batch wait wakeup mode: all (default) or any.")]),
                     "conversation_id": .object(["type": .string("string"), "description": .string("Conversation ID to continue.")]),
                     "task_id": .object(["type": .string("string"), "description": .string("Alias for job_id.")]),
-                    "prompt": .object(["type": .string("string"), "description": .string("Follow-up prompt text.")]),
+                    "prompt": .object(["type": .string("string"), "description": .string("Follow-up or resume instruction text.")]),
                     "approve_button": .object(["type": .string("string"), "description": .string("Exact approval button label confirmed by human.")]),
                     "files": .object(["type": .string("array"), "description": .string("Context files for follow-up.")]),
                     "repo": .object(["type": .string("string"), "description": .string("Local repo path for follow-up.")]),
                     "diff": .object(["description": .string("Git diff selector for follow-up.")]),
                     "output_file": .object(["type": .string("string"), "description": .string("Explicit output file path.")]),
-                    "wait_seconds": .object(["type": .string("integer"), "minimum": .int(15), "maximum": .int(120), "description": .string("Bounded wait timeout (15..120s, default 100).")]),
+                    "wait_seconds": .object(["type": .string("integer"), "minimum": .int(15), "maximum": .int(1500), "description": .string("Wait timeout (15..1500s, default 100; pass 1500 for single-call multi-slot wait).")]),
                 ]),
             ])
         ),
         MCPToolDefinition(
             name: "inspect",
-            description: "Fast SQLite WAL summary (survives restarts, hoists needs_approval), Gemini.app doctor diagnostics, 4-slot pool actions, API status, and routing profile configuration (balanced | power | fast).",
+            description: "Fast SQLite WAL summary (survives restarts, hoists needs_approval & queued_tasks, reaps stale Ask runs), Gemini.app doctor diagnostics, 6-slot pool actions, API status, and routing profile configuration (balanced | power | fast).",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -105,7 +109,7 @@ public enum Tools {
                     "list_folders": .object(["type": .string("boolean"), "description": .string("Read authorized folders zero-UI from Gemini.app bookmarks.")]),
                     "set_profile": .object(["type": .string("string"), "enum": .array(["balanced", "power", "fast"].map(JSONValue.string)), "description": .string("Atomically update persistent routing profile.")]),
                     "slot_action": .object(["type": .string("string"), "enum": .array(["init", "status", "release"].map(JSONValue.string)), "description": .string("Slot pool action when scope='slots'.")]),
-                    "slot": .object(["type": .string("string"), "description": .string("Slot ID (slot-1..slot-4) or lease_id.")]),
+                    "slot": .object(["type": .string("string"), "description": .string("Slot ID (slot-1..slot-6) or lease_id.")]),
                 ]),
             ])
         ),
@@ -126,6 +130,7 @@ public struct ToolExecutor: Sendable {
         apiClient: ApiMediaClient = ApiMediaClient(),
         pollIntervalNanoseconds: UInt64 = 400_000_000,
         deadlineOverrideSeconds: TimeInterval? = nil,
+        progressHeartbeatSeconds: TimeInterval? = nil,
         profileStateDir: URL? = nil,
         slotsRoot: URL? = nil
     ) throws {
@@ -147,7 +152,8 @@ public struct ToolExecutor: Sendable {
             workspace: resolvedWS,
             apiClient: apiClient,
             pollIntervalNanoseconds: pollIntervalNanoseconds,
-            deadlineOverrideSeconds: deadlineOverrideSeconds
+            deadlineOverrideSeconds: deadlineOverrideSeconds,
+            progressHeartbeatSeconds: progressHeartbeatSeconds
         )
         self.profileStateDir = profileStateDir
     }
@@ -186,7 +192,7 @@ public struct ToolExecutor: Sendable {
         case "gemini_desktop_factory":
             let act = (args["action"]?.stringValue ?? "status").lowercased()
             if act == "enqueue" { return await handleDispatch(args: args) }
-            if act == "tick" || act == "cancel" {
+            if act == "tick" || act == "cancel" || act == "resume" {
                 var c = args; c["action"] = .string(act)
                 return await handleContinue(args: c, legacyTool: name)
             }
@@ -241,7 +247,7 @@ public struct ToolExecutor: Sendable {
             let verifyProfile = try VerifyProfile.parse(args["verify"] ?? args["qc"])
             let reviewGate = args["review_gate"]?.boolValue ?? false
             let detach = args["detach"]?.boolValue ?? (args["no_wait"]?.boolValue ?? false)
-            let waitSec = min(120, max(15, args["wait_seconds"]?.intValue ?? 100))
+            let waitSec = min(1500, max(15, args["wait_seconds"]?.intValue ?? 100))
             let outputFile = try trim(args["output_file"]).map { try Security.validateOutputPath($0) }
             let files = try parseFiles(args["files"] ?? args["context_files"])
             let diff = try parseDiff(args["diff"] ?? args["git_diff"])
@@ -258,7 +264,7 @@ public struct ToolExecutor: Sendable {
             var stringTasks: [String]? = nil
 
             if let rawTasks, !rawTasks.isEmpty {
-                guard rawTasks.count <= 4 else { return .error("Maximum 4 parallel tasks allowed.") }
+                guard rawTasks.count <= 12 else { return .error("Maximum 12 parallel tasks allowed.") }
                 stringTasks = try rawTasks.map { item in
                     if let s = trim(item) { return s }
                     if let o = item.objectValue, let p = trim(o["prompt"]) { return p }
@@ -279,12 +285,13 @@ public struct ToolExecutor: Sendable {
                 if effDiff == nil { effDiff = parsed.diffSpec }
                 if let cmp = parsed.compareTasks { stringTasks = cmp }
             } else {
-                return .error("Tool 'dispatch' requires a non-empty 'prompt' or 'tasks' array (1-4 items).")
+                return .error("Tool 'dispatch' requires a non-empty 'prompt' or 'tasks' array (1-12 items).")
             }
 
             // Estimate context size for zero-truncation auto-slot escalation (>16KB)
             let est = WorkspaceEngine.estimateContext(files: files, repoDir: repoDir ?? sourceRepo)
-            let idleSlots = pipeline.workspace.idleSlotCount()
+            let authFolders = await pipeline.currentAuthorizedFolders()
+            let idleSlots = pipeline.workspace.idleSlotCount(authorizedFolders: authFolders)
             let humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: sessionId)
 
             // Exclude tier-cooled models so rate-limited tiers fall back automatically.
@@ -346,7 +353,8 @@ public struct ToolExecutor: Sendable {
                 reviewGate: reviewGate,
                 outputFile: outputFile,
                 sessionId: sessionId,
-                detach: detach
+                detach: detach,
+                authorizedFolders: authFolders
             )
 
             let routingObj = routingJSON(plan: plan, warnings: warnings)
@@ -365,7 +373,7 @@ public struct ToolExecutor: Sendable {
         }
     }
 
-    // MARK: - Tool 2: continue (Batch job_ids + all/any)
+    // MARK: - Tool 2: continue (Batch job_ids + all/any + resume)
 
     private func handleContinue(args: [String: JSONValue], legacyTool: String) async -> ToolCallOutcome {
         do {
@@ -375,8 +383,9 @@ public struct ToolExecutor: Sendable {
             let prompt = trim(args["prompt"])
             let approveButton = trim(args["approve_button"])
             let waitMode = (trim(args["wait_mode"]) ?? "all").lowercased()
-            let waitSec = min(120, max(15, args["wait_seconds"]?.intValue ?? 100))
+            let waitSec = min(1500, max(15, args["wait_seconds"]?.intValue ?? 100))
             let outputFile = try trim(args["output_file"]).map { try Security.validateOutputPath($0) }
+            let noWait = (args["no_wait"]?.boolValue ?? false) || (args["detach"]?.boolValue ?? false)
 
             let action: String
             if let explicit = trim(args["action"])?.lowercased() {
@@ -395,13 +404,17 @@ public struct ToolExecutor: Sendable {
 
             switch action {
             case "wait", "tick", "harvest":
+                if action == "tick" {
+                    _ = pipeline.reapStaleRuns()
+                    _ = await pipeline.drainQueueIfPossible()
+                }
                 var targetIds: [String] = jobIds
                 if targetIds.isEmpty, let jobId { targetIds = [jobId] }
                 if targetIds.isEmpty, let convId, let found = pipeline.ledger.findRun(byConversationId: convId) {
                     targetIds = [found.runId]
                 }
                 if targetIds.isEmpty {
-                    targetIds = pipeline.ledger.listRuns(limit: 10, activeOnly: true).map(\.runId)
+                    targetIds = pipeline.ledger.listRuns(limit: 12, activeOnly: true).map(\.runId)
                 }
                 guard !targetIds.isEmpty else {
                     return ToolCallOutcome(payload: .object([
@@ -419,7 +432,7 @@ public struct ToolExecutor: Sendable {
                 let rec = try await pipeline.followup(
                     runId: jobId, conversationId: convId, prompt: prompt, approveButton: nil,
                     files: files, repoDir: repoDir, diff: try parseDiff(args["diff"]),
-                    outputFile: outputFile, waitSeconds: waitSec, noWait: args["no_wait"]?.boolValue ?? false
+                    outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
                 return formatRunsOutcome([rec], routing: nil, outputFile: outputFile)
 
@@ -429,13 +442,26 @@ public struct ToolExecutor: Sendable {
                 }
                 let rec = try await pipeline.followup(
                     runId: jobId, conversationId: convId, prompt: nil, approveButton: approveButton,
-                    outputFile: outputFile, waitSeconds: waitSec, noWait: args["no_wait"]?.boolValue ?? false
+                    outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
                 return formatRunsOutcome([rec], routing: nil, outputFile: outputFile)
 
+            case "resume":
+                guard let id = jobId ?? jobIds.first else {
+                    return .error("Action 'resume' requires 'job_id' (or 'task_id') with a saved partial_snapshot_path.")
+                }
+                let resumed = try await pipeline.resumeRun(
+                    runId: id,
+                    prompt: prompt,
+                    outputFile: outputFile,
+                    waitSeconds: waitSec,
+                    noWait: noWait
+                )
+                return formatRunsOutcome([resumed], routing: nil, outputFile: outputFile)
+
             case "cancel":
                 guard let id = jobId ?? jobIds.first else { return .error("Action 'cancel' requires 'job_id' or 'task_id'.") }
-                let cancelled = try pipeline.cancelRun(id)
+                let cancelled = try await pipeline.cancelRunAndDrain(id)
                 return formatRunsOutcome([cancelled], routing: nil, outputFile: nil)
 
             default:
@@ -458,8 +484,10 @@ public struct ToolExecutor: Sendable {
 
         switch scope {
         case "summary", "factory":
+            _ = pipeline.reapStaleRuns()
             let profile = ProfileStore.load(stateDir: profileStateDir)
             let sum = pipeline.ledger.summary(limit: 20)
+            let queuedTasks = pipeline.ledger.listQueuedRuns(limit: 20).map(runToJSON)
             let slots = pipeline.workspace.slotStatus()
             let now = Date().timeIntervalSince1970
             let idle = slots.filter { $0.effectiveState(at: now) == "idle" }.count
@@ -478,8 +506,10 @@ public struct ToolExecutor: Sendable {
                     "quota_policy": .string("desktop_first"),
                 ]),
                 "needs_approval_tasks": .array(approvals),
+                "queued_tasks": .array(queuedTasks),
                 "counts": .object([
                     "total": .int(sum.totalRuns),
+                    "queued": .int(sum.queuedRuns),
                     "running": .int(sum.runningRuns),
                     "needs_approval": .int(sum.needsApprovalRuns),
                     "unharvested_done": .int(sum.unharvestedDoneRuns),
@@ -498,6 +528,7 @@ public struct ToolExecutor: Sendable {
             ]))
 
         case "doctor":
+            _ = pipeline.reapStaleRuns()
             let incModels = args["include_models"]?.boolValue ?? false
             let listFolders = args["list_folders"]?.boolValue ?? false
             let doc: DoctorReport
@@ -524,6 +555,7 @@ public struct ToolExecutor: Sendable {
                 "available_levels_by_model": .object(doc.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
                 "authorized_folders": .array(doc.authorizedFolders.map { .object(["name": .string($0.name), "path": .string($0.path)]) }),
                 "notes": .array(doc.notes.map(JSONValue.string)),
+                "queued_runs": .int(sum.queuedRuns),
                 "running_runs": .int(sum.runningRuns),
                 "needs_approval_runs": .int(sum.needsApprovalRuns),
             ]), isError: !doc.ok)
@@ -532,12 +564,13 @@ public struct ToolExecutor: Sendable {
             let act = (trim(args["slot_action"]) ?? "status").lowercased()
             do {
                 if act == "init" {
-                    let slots = try pipeline.workspace.initSlots(count: args["count"]?.intValue ?? 4)
+                    let slots = try pipeline.workspace.initSlots(count: args["count"]?.intValue ?? WorkspaceEngine.defaultSlotCount)
                     return ToolCallOutcome(payload: .object(["ok": .bool(true), "version": .string(Tools.version), "action": .string("init"), "slots": .array(slots.map(slotToJSON))]))
                 }
                 if act == "release" {
                     guard let s = trim(args["slot"]) else { return .error("slot_action='release' requires 'slot'.") }
                     let released = try pipeline.workspace.releaseSlot(s, force: args["force"]?.boolValue ?? true)
+                    _ = await pipeline.drainQueueIfPossible()
                     return ToolCallOutcome(payload: .object(["ok": .bool(true), "version": .string(Tools.version), "action": .string("release"), "slot": slotToJSON(released)]))
                 }
                 let slots = pipeline.workspace.slotStatus()
@@ -613,18 +646,21 @@ public struct ToolExecutor: Sendable {
         }
         let items = runs.map(runToJSON)
         let approvals = runs.filter { $0.status == .needsApproval }.map(runToJSON)
+        let pendingIds = runs.filter { $0.status == .running || $0.status == .queued }.map(\.runId)
         let anyFailed = runs.contains { $0.status == .failed }
         let allTerminal = runs.allSatisfy { $0.status.isTerminal }
-        // Emit canonical `results` once (avoids duplicating full markdown payloads).
         var obj: [String: JSONValue] = [
             "ok": .bool(!anyFailed), "version": .string(Tools.version), "parallel": .bool(true),
             "all_terminal": .bool(allTerminal),
+            "job_ids": .array(runs.map { .string($0.runId) }),
             "results": .array(items),
         ]
+        if !pendingIds.isEmpty {
+            obj["pending_job_ids"] = .array(pendingIds.map(JSONValue.string))
+        }
         if let routing { obj["routing"] = routing }
         if !approvals.isEmpty { obj["approval_required"] = .array(approvals) }
         if let combinedPath { obj["output_file"] = .string(combinedPath); obj["saved_to"] = .string(combinedPath) }
-        // Surface `isError: true` when a completed batch contains failed tracks.
         return ToolCallOutcome(payload: .object(obj), isError: anyFailed && allTerminal)
     }
 
@@ -666,7 +702,7 @@ public struct ToolExecutor: Sendable {
         if let l = r.level { obj["level"] = .string(l) }
         if let t = r.title { obj["title"] = .string(t) }
         if let role = r.roleLabel { obj["role"] = .string(role) }
-        if let s = r.slotId { obj["slot_id"] = .string(s) }
+        if let s = r.slotId, s != "claiming" { obj["slot_id"] = .string(s) }
         if let br = r.branch { obj["branch"] = .string(br) }
         if let f = r.folder { obj["folder"] = .string(f) }
         if let md = r.markdown { obj["markdown"] = .string(md) }
@@ -675,6 +711,13 @@ public struct ToolExecutor: Sendable {
         if !r.approvalButtons.isEmpty { obj["approval_buttons"] = .array(r.approvalButtons.map(JSONValue.string)) }
         if let err = r.errorReason { obj["error"] = .string(err) }
         if let note = r.note { obj["note"] = .string(note) }
+        if r.autoResumeCount > 0 { obj["auto_resume_count"] = .int(r.autoResumeCount) }
+        if let psp = r.partialSnapshotPath {
+            obj["partial_snapshot_path"] = .string(psp)
+            if r.status == .failed {
+                obj["resume_hint"] = .string("Call continue(action: \"resume\", job_id: \"\(r.runId)\") to restore partial snapshot into an idle slot and continue.")
+            }
+        }
         if let v = r.verifyJSON, let d = v.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["verify"] = j }
         if let h = r.harvestJSON, let d = h.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["harvest"] = j }
         if let rv = r.reviewJSON, let d = rv.data(using: .utf8), let j = try? JSONDecoder().decode(JSONValue.self, from: d) { obj["blind_review"] = j }

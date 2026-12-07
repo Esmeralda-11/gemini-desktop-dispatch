@@ -16,12 +16,14 @@ if cliArgs.first == "hook" {
 
 func makePersistentExecutor(
     driver: any GeminiDriving,
-    deadlineOverrideSeconds: TimeInterval? = nil
+    deadlineOverrideSeconds: TimeInterval? = nil,
+    progressHeartbeatSeconds: TimeInterval? = nil
 ) throws -> ToolExecutor {
     try ToolExecutor(
         driver: driver,
         uiLock: UILock.persistent(),
-        deadlineOverrideSeconds: deadlineOverrideSeconds
+        deadlineOverrideSeconds: deadlineOverrideSeconds,
+        progressHeartbeatSeconds: progressHeartbeatSeconds
     )
 }
 
@@ -31,21 +33,22 @@ func printUsage() {
 
     Usage:
       gdd [mcp]                                         Run MCP JSON-RPC 2.0 server over stdio (default)
-      gdd hook <PreInvocation|Stop|PreToolUse>          Zero-AppKit Antigravity lifecycle hook handler (~7-14ms)
+      gdd hook <PreInvocation|Stop|PreToolUse|codex-prompt|codex-stop>
+                                                        Zero-AppKit Antigravity & Codex lifecycle hook handler (~7-14ms)
       gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json]
-                                                        Interactive onboarding & readiness wizard
+                                                        Interactive onboarding & 6-slot readiness wizard
       gdd profile [balanced|power|fast] [--json]        Inspect or set persistent routing profile
       gdd dispatch --stdin-json [--no-wait]             Run `dispatch` tool from JSON on stdin
       gdd continue --stdin-json [--no-wait]             Run `continue` tool from JSON on stdin
       gdd inspect [summary|doctor|slots|factory|api|profile] [--models] [--list-folders] [--json]
                                                         Run `inspect` diagnostics & status
       gdd doctor [--models] [--list-folders] [--self-test] [--json]
-                                                        Check Gemini.app, Accessibility, SQLite WAL, hooks & slots
+                                                        Check Gemini.app, Accessibility, SQLite WAL, hooks & 6 slots
       gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
                                                         Parse and run an @g / @g2 command or prompt
-      gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..900>] [--output-file <path>]
-                                                        Zero-token background wait for 1..4 runs (auto-writes output_file)
-      gdd slot (--stdin-json | status | init)           Manage ~/gemini-slots/slot-1..4 natively
+      gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>]
+                                                        Zero-token background wait for 1..12 runs (auto-drains queue, 60s stderr heartbeat & writes output_file)
+      gdd slot (--stdin-json | status | init)           Manage ~/gemini-slots/slot-1..6 natively
       gdd api (--stdin-json | status)                   Check official Gemini API multimedia status
     """)
 }
@@ -162,17 +165,27 @@ func runSelfTest(driver: any GeminiDriving, listFolders: Bool, outputJSON: Bool)
     checks["hook_roundtrip_ms"] = .double(hookLatencyMs)
     if !sqliteOK || !hookOK { allPass = false }
 
-    // 2. Live Gemini.app & authorized slots check.
+    // 2. Live Gemini.app & authorized 6-slot check.
     let report = await driver.doctor(includeModels: false, includeFolders: listFolders)
     let slotsRoot = GDDPaths.defaultSlotsRootURL
-    let existingSlots = (1...4).filter {
-        FileManager.default.fileExists(atPath: slotsRoot.appendingPathComponent("slot-\($0)").path)
+    let totalSlots = WorkspaceEngine.defaultSlotCount
+    let slotIds = (1...totalSlots).map { "slot-\($0)" }
+    let existingSlots = slotIds.filter {
+        FileManager.default.fileExists(atPath: slotsRoot.appendingPathComponent($0).path)
     }
+    let authorizedSlots = slotIds.filter { sid in
+        let slotPath = slotsRoot.appendingPathComponent(sid).path
+        return BookmarkReader.matchAuthorizedFolder(slotPath, in: report.authorizedFolders) != nil
+    }
+    let pendingSlots = slotIds.filter { !authorizedSlots.contains($0) }
     let profile = ProfileStore.load()
     checks["app_installed"] = .bool(report.appInstalled)
     checks["app_running"] = .bool(report.appRunning)
     checks["ax_trusted"] = .bool(report.axTrusted)
+    checks["slots_total"] = .int(totalSlots)
     checks["slots_present"] = .int(existingSlots.count)
+    checks["authorized_slots"] = .array(authorizedSlots.map(JSONValue.string))
+    checks["pending_slots"] = .array(pendingSlots.map(JSONValue.string))
     checks["authorized_folders"] = .int(report.authorizedFolders.count)
     checks["profile"] = .string(profile.rawValue)
     checks["mcp_tools_count"] = .int(Tools.definitions.count)
@@ -190,7 +203,11 @@ func runSelfTest(driver: any GeminiDriving, listFolders: Bool, outputJSON: Bool)
         print("  sqlite_wal:        \(sqliteOK ? "✓" : "✗")")
         print("  hook_engine:       \(hookOK ? "✓" : "✗") (\(Int(hookLatencyMs))ms round-trip)")
         print("  gemini_app_ready:  \(report.ok ? "✓" : "✗") (installed=\(report.appInstalled), running=\(report.appRunning), ax=\(report.axTrusted))")
-        print("  slots_present:     \(existingSlots.count)/4 (\(slotsRoot.path))")
+        print("  slots_present:     \(existingSlots.count)/\(totalSlots) (\(slotsRoot.path))")
+        print("  slots_authorized:  \(authorizedSlots.count)/\(totalSlots) ready (\(authorizedSlots.isEmpty ? "none" : authorizedSlots.joined(separator: ", ")))")
+        if !pendingSlots.isEmpty {
+            print("  slots_pending:     \(pendingSlots.joined(separator: ", ")) (authorized slots work now; authorize pending slots in Gemini.app to unlock full \(totalSlots)-slot concurrency)")
+        }
         print("  authorized_dirs:   \(report.authorizedFolders.count)")
         print("  routing_profile:   \(profile.rawValue) (concurrency=\(profile.defaultConcurrency), model=\(profile.defaultDesktopModel))")
         print("  mcp_tools_count:   \(Tools.definitions.count) (dispatch, continue, inspect)")
@@ -341,11 +358,11 @@ func runWait(args: [String], driver: any GeminiDriving) async -> Int32 {
     }
     let cleanIds = jobIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     guard !cleanIds.isEmpty else {
-        print(ToolCallOutcome.error("Usage: gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..900>] [--output-file <path>]").payload.prettyPrintedJSONString())
+        print(ToolCallOutcome.error("Usage: gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>]").payload.prettyPrintedJSONString())
         return 1
     }
-    // CLI background wait safely allows 1..900s (immune to MCP 120s timeout; wakes instantly on File Bus / AXObserver / needs_approval!).
-    let deadlineOverride: TimeInterval? = waitSeconds.map { TimeInterval(min(900, max(1, $0))) } ?? 480.0
+    // CLI background wait safely allows 1..1800s (default 1200s) with 60s stderr progress heartbeat (stdout stays pure JSON).
+    let deadlineOverride: TimeInterval? = waitSeconds.map { TimeInterval(min(1800, max(1, $0))) } ?? 1200.0
     var toolArgs: [String: JSONValue] = ["action": .string("wait")]
     if cleanIds.count == 1 {
         toolArgs["job_id"] = .string(cleanIds[0])
@@ -355,7 +372,11 @@ func runWait(args: [String], driver: any GeminiDriving) async -> Int32 {
     if let waitMode { toolArgs["wait_mode"] = .string(waitMode) }
     if let outputFile { toolArgs["output_file"] = .string(outputFile) }
     do {
-        let outcome = try await makePersistentExecutor(driver: driver, deadlineOverrideSeconds: deadlineOverride).execute(name: "continue", arguments: .object(toolArgs))
+        let outcome = try await makePersistentExecutor(
+            driver: driver,
+            deadlineOverrideSeconds: deadlineOverride,
+            progressHeartbeatSeconds: 60.0
+        ).execute(name: "continue", arguments: .object(toolArgs))
         print(outcome.payload.prettyPrintedJSONString())
         return outcome.isError ? 1 : 0
     } catch {

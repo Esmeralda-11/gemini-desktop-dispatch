@@ -7,10 +7,11 @@ public struct BatchWaitResult: Sendable, Equatable {
     public var approvalRuns: [RunRecord]
 }
 
-/// Unified execution pipeline for Ask, Task, and isolated 4-slot runs:
-/// - Serial UILock ignition -> parallel background execution across 1..4 slots
+/// Unified execution pipeline for Ask, Task, and isolated 6-slot runs:
+/// - Batch focus guard (`driver.withBatchFocusScope`) + serial `UILock` ignition -> parallel execution across 1..6 authorized slots
+/// - SQLite WAL persistent FIFO auto-queueing when slots are full (zero `"All slots are busy"` drops)
 /// - Kernel `DispatchSource` File Bus watcher for slot tasks (zero AX polling) + `AXObserver` for Ask
-/// - Batch event-driven waiting (`all` or `any` across multiple `job_ids`)
+/// - Tiered 2x auto-resume + APFS `partial-<tag>` CoW snapshots + 1h stale Ask reaper + manual `resume` recovery
 /// - Stage-leased build & review pipeline (`Carbon` build -> APFS snapshot & slot release -> Host VerifyGate -> Independent `Neon High` blind review)
 public struct ExecutionPipeline: Sendable {
     public let driver: any GeminiDriving
@@ -20,6 +21,7 @@ public struct ExecutionPipeline: Sendable {
     public let apiClient: ApiMediaClient
     public let pollIntervalNanoseconds: UInt64
     public let deadlineOverrideSeconds: TimeInterval?
+    public let progressHeartbeatSeconds: TimeInterval?
 
     public init(
         driver: any GeminiDriving,
@@ -28,7 +30,8 @@ public struct ExecutionPipeline: Sendable {
         workspace: WorkspaceEngine? = nil,
         apiClient: ApiMediaClient = ApiMediaClient(),
         pollIntervalNanoseconds: UInt64 = 400_000_000,
-        deadlineOverrideSeconds: TimeInterval? = nil
+        deadlineOverrideSeconds: TimeInterval? = nil,
+        progressHeartbeatSeconds: TimeInterval? = nil
     ) {
         self.driver = driver
         self.uiLock = uiLock
@@ -37,9 +40,56 @@ public struct ExecutionPipeline: Sendable {
         self.apiClient = apiClient
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
         self.deadlineOverrideSeconds = deadlineOverrideSeconds
+        self.progressHeartbeatSeconds = progressHeartbeatSeconds
     }
 
-    // MARK: - Launch Tracks (Serial Ignition, Parallel Execution)
+    public func currentAuthorizedFolders() async -> [AuthorizedFolderEntry] {
+        let doc = await driver.doctor(includeModels: false, includeFolders: true)
+        return doc.authorizedFolders
+    }
+
+    public static func isQuotaOrRateLimitError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("quota")
+            || lower.contains("429")
+            || message.contains("限流")
+            || message.contains("额度")
+    }
+
+    // MARK: - Stale Unmonitored Ask Run Reaper
+
+    /// Reaps orphaned non-slot Ask runs stuck in `.running` for >= `staleAskSeconds` (default 1 hour).
+    /// Never touches slot runs, `.queued` tasks, or `.needsApproval` runs.
+    @discardableResult
+    public func reapStaleRuns(
+        staleAskSeconds: TimeInterval = 3600,
+        now: Double = Date().timeIntervalSince1970
+    ) -> [RunRecord] {
+        let cutoff = now - max(1, staleAskSeconds)
+        let candidates = ledger.listStaleRunningAskRuns(olderThanCutoff: cutoff, limit: 100)
+        var reaped: [RunRecord] = []
+        for candidate in candidates {
+            guard candidate.status == .running,
+                  !candidate.strategy.usesSlot,
+                  candidate.mode == .ask else {
+                continue
+            }
+            let lastTouch = max(candidate.updatedAt, candidate.lastProgressAt ?? candidate.createdAt)
+            guard lastTouch <= cutoff else { continue }
+            if let updated = try? ledger.mutateRun(candidate.runId, { rec in
+                guard rec.status == .running, !rec.strategy.usesSlot else { return }
+                rec.status = .cancelled
+                rec.errorReason = "Reaped stale unmonitored Ask run."
+            }), updated.status == .cancelled {
+                reaped.append(updated)
+            }
+        }
+        return reaped
+    }
+
+    // MARK: - Launch Tracks (Batch Focus Scope, Auto-Queue Overflow, Parallel Execution)
 
     public func launchPlan(
         tracks: [CompiledTrack],
@@ -50,7 +100,8 @@ public struct ExecutionPipeline: Sendable {
         reviewGate: Bool = false,
         outputFile: String? = nil,
         sessionId: String? = nil,
-        detach: Bool = false
+        detach: Bool = false,
+        authorizedFolders: [AuthorizedFolderEntry]? = nil
     ) async throws -> (runs: [RunRecord], warnings: [String]) {
         // Security overlap guard across concurrent explicit folders
         if tracks.count > 1 {
@@ -65,203 +116,462 @@ public struct ExecutionPipeline: Sendable {
             }
         }
 
-        // Pre-acquire ALL required slots BEFORE igniting any Gemini.app conversation so a
-        // mid-batch slot acquisition failure never leaves an orphaned chat writing into a released slot.
-        let neededSlots = tracks.filter { $0.strategy.usesSlot }.count
-        if neededSlots > 0 {
-            let idleNow = workspace.idleSlotCount()
-            if neededSlots > idleNow {
-                throw SecurityError.invalidPath("Requested \(neededSlots) parallel slot(s), but only \(idleNow) slot(s) are idle.")
-            }
+        // Pre-validate input paths & diff specs upfront so invalid/sensitive paths fail immediately even when queued.
+        for f in files {
+            _ = try Security.validateInputFile(f.path)
         }
-
-        var launched: [RunRecord] = []
-        var warnings: [String] = []
-        let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
-        let batchOut: String? = tracks.count > 1 ? outputFile : nil
-
-        struct PreparedSlot {
-            let runId: String
-            let nonce: String
-            let slotMode: String
-            let acq: AcquiredWorkspace
+        if let repoDir, !repoDir.isEmpty {
+            _ = try Security.validateMountFolderPath(repoDir)
         }
-        var preparedSlots: [Int: PreparedSlot] = [:]
-
-        func rollbackBatch() {
-            for (_, prep) in preparedSlots {
-                _ = try? workspace.releaseSlot(prep.acq.leaseId, force: true)
-            }
-            for prev in launched {
-                if let lease = prev.leaseId ?? prev.slotId {
-                    _ = try? workspace.releaseSlot(lease, force: true)
-                }
-                _ = try? ledger.mutateRun(prev.runId) {
-                    $0.status = .cancelled
-                    $0.errorReason = "Rolled back after sibling track launch failed."
+        if let diff, !diff.isEmpty {
+            _ = try Security.validateDiffSpec(diff)
+        }
+        for track in tracks {
+            if let sr = track.sourceRepo, !sr.isEmpty {
+                let validSR = try Security.validateMountFolderPath(sr)
+                if track.strategy == .slotGit && !FileManager.default.fileExists(atPath: (validSR as NSString).appendingPathComponent(".git")) {
+                    throw SecurityError.invalidPath("Not a git repo: \(validSR)")
                 }
             }
+            if let ef = track.folder, !ef.isEmpty {
+                _ = try Security.validateMountFolderPath(ef)
+            }
         }
 
-        do {
-            for (idx, track) in tracks.enumerated() where track.strategy.usesSlot {
-                let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
-                let nonce = UUID().uuidString.lowercased()
-                let effectiveDiff = diff ?? (track.attachDiff && (track.sourceRepo ?? repoDir) != nil ? "working" : nil)
-                let slotMode: String = (track.strategy == .slotGit) ? "git" : (track.strategy == .slotReadOnly ? "readonly" : "pack")
-                let acq = try await workspace.acquireSlot(
-                    mode: slotMode,
-                    runId: runId,
-                    runNonce: nonce,
-                    brief: track.prompt,
-                    sourceRepo: track.sourceRepo ?? repoDir,
-                    inputFiles: files,
-                    diff: effectiveDiff
-                )
-                warnings.append(contentsOf: acq.warnings)
-                preparedSlots[idx] = PreparedSlot(runId: runId, nonce: nonce, slotMode: slotMode, acq: acq)
+        let authFolders: [AuthorizedFolderEntry]
+        if let provided = authorizedFolders {
+            authFolders = provided
+        } else {
+            authFolders = await currentAuthorizedFolders()
+        }
+
+        return try await driver.withBatchFocusScope {
+            // Drain older FIFO queued runs first if idle authorized slots exist.
+            _ = await drainQueueCore(authorizedFolders: authFolders)
+
+            var launched: [RunRecord] = []
+            var warnings: [String] = []
+            var queuedCountInBatch = 0
+            let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
+            let batchOut: String? = tracks.count > 1 ? outputFile : nil
+            let baseNow = Date().timeIntervalSince1970
+
+            func rollbackBatch() {
+                for prev in launched {
+                    if prev.status == .running, let lease = prev.leaseId ?? prev.slotId {
+                        _ = try? workspace.releaseSlot(lease, force: true)
+                    }
+                    _ = try? ledger.mutateRun(prev.runId) {
+                        $0.status = .cancelled
+                        $0.errorReason = "Rolled back after sibling track launch failed."
+                    }
+                }
             }
 
-            for (idx, track) in tracks.enumerated() {
-                let singleOut = (tracks.count == 1) ? outputFile : nil
-                let effectiveDiff = diff ?? (track.attachDiff && (track.sourceRepo ?? repoDir) != nil ? "working" : nil)
+            do {
+                for (idx, track) in tracks.enumerated() {
+                    let singleOut = (tracks.count == 1) ? outputFile : nil
+                    let effectiveDiff = diff ?? (track.attachDiff && (track.sourceRepo ?? repoDir) != nil ? "working" : nil)
+                    let verifyRequestedJSON: String? = verifyProfile != .none
+                        ? JSONValue.object(["requested": .string(verifyProfile.rawValue)]).prettyPrintedJSONString()
+                        : nil
+                    let orderedCreatedAt = baseNow + Double(idx) * 0.0001
 
-                if track.strategy.usesSlot, let prep = preparedSlots.removeValue(forKey: idx) {
-                    let acq = prep.acq
-                    let runId = prep.runId
-                    let nonce = prep.nonce
-                    let slotMode = prep.slotMode
+                    if track.strategy.usesSlot {
+                        let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
+                        let nonce = UUID().uuidString.lowercased()
+                        let slotMode: String = (track.strategy == .slotGit) ? "git" : (track.strategy == .slotReadOnly ? "readonly" : "pack")
 
-                    let ignitionPrompt = """
-                    请读取当前关联文件夹根目录的 `BRIEF.md`，严格按其中要求在隔离目录内完成任务（运行校验令牌 `run_nonce`: `\(nonce)`）。
-                    所有交付产物请写入 `outputs/`（代码改动直接提交/写入 `workspace/`），最后一步务必原子写入包含相同 `run_nonce` 的 `STATUS.json`。
-                    """
-                    let req = SubmitRequest(
-                        prompt: ignitionPrompt,
-                        mode: .task,
-                        model: track.model,
-                        level: nil,
-                        keepHistory: true,
-                        folder: acq.slotPath
-                    )
-                    do {
+                        var acquired: AcquiredWorkspace? = nil
+                        if workspace.idleSlotCount(authorizedFolders: authFolders) > 0 {
+                            do {
+                                let acq = try await workspace.acquireSlot(
+                                    mode: slotMode,
+                                    runId: runId,
+                                    runNonce: nonce,
+                                    brief: track.prompt,
+                                    sourceRepo: track.sourceRepo ?? repoDir,
+                                    inputFiles: files,
+                                    diff: effectiveDiff,
+                                    authorizedFolders: authFolders
+                                )
+                                warnings.append(contentsOf: acq.warnings)
+                                acquired = acq
+                            } catch where WorkspaceEngine.isAllSlotsBusyError(error) {
+                                acquired = nil
+                            }
+                        }
+
+                        if let acq = acquired {
+                            let ignitionPrompt = Self.buildSlotIgnitionPrompt(nonce: nonce)
+                            let req = SubmitRequest(
+                                prompt: ignitionPrompt,
+                                mode: .task,
+                                model: track.model,
+                                level: nil,
+                                keepHistory: true,
+                                folder: acq.slotPath
+                            )
+                            do {
+                                let sub = try await uiLock.withLock { try await driver.submit(req) }
+                                workspace.bindConversation(slotId: acq.slotId, convId: sub.conversation.id)
+
+                                let note = [track.note, sub.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "; ")
+                                let rec = RunRecord(
+                                    runId: runId,
+                                    conversationId: sub.conversation.id,
+                                    sessionId: sessionId,
+                                    batchId: batchId,
+                                    batchOutputFile: batchOut,
+                                    title: track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))",
+                                    roleLabel: track.roleLabel,
+                                    mode: .task,
+                                    strategy: track.strategy,
+                                    model: sub.appliedModel,
+                                    level: nil,
+                                    status: .running,
+                                    stage: reviewGate ? "build" : "primary",
+                                    reworkCount: 0,
+                                    maxRework: 1,
+                                    reviewGate: reviewGate,
+                                    detach: detach,
+                                    keepHistory: true,
+                                    isTemporary: false,
+                                    slotId: acq.slotId,
+                                    leaseId: acq.leaseId,
+                                    branch: acq.branch,
+                                    baseCommit: acq.baseCommit,
+                                    folder: acq.slotPath,
+                                    sourceRepo: acq.sourceRepo,
+                                    workDir: acq.workDir,
+                                    outputFile: singleOut,
+                                    runNonce: nonce,
+                                    note: note.isEmpty ? nil : note,
+                                    requestedVerifyProfile: verifyProfile != .none ? verifyProfile.rawValue : nil,
+                                    verifyJSON: verifyRequestedJSON,
+                                    createdAt: orderedCreatedAt,
+                                    updatedAt: orderedCreatedAt,
+                                    lastProgressAt: orderedCreatedAt
+                                )
+                                try ledger.upsertRun(rec)
+                                launched.append(rec)
+                            } catch {
+                                _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+                                throw error
+                            }
+                        } else {
+                            // Persist overflow task into SQLite WAL FIFO queue instead of failing with "All slots are busy"!
+                            let spec = QueuedTaskSpec(
+                                prompt: Security.scrubSecrets(track.prompt),
+                                files: files,
+                                repoDir: repoDir,
+                                sourceRepo: track.sourceRepo ?? repoDir,
+                                diff: effectiveDiff,
+                                slotMode: slotMode,
+                                verifyProfile: verifyProfile.rawValue,
+                                reviewGate: reviewGate,
+                                roleLabel: track.roleLabel,
+                                attachDiff: track.attachDiff,
+                                model: track.model,
+                                mode: .task,
+                                strategy: track.strategy,
+                                outputFile: singleOut,
+                                note: track.note.map(Security.scrubSecrets),
+                                restoreSnapshotPath: nil
+                            )
+                            let specJSON = String(decoding: try JSONEncoder().encode(spec), as: UTF8.self)
+                            let note = [track.note, "queued_waiting_for_slot"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "; ")
+                            let queuedRec = RunRecord(
+                                runId: runId,
+                                conversationId: "",
+                                sessionId: sessionId,
+                                batchId: batchId,
+                                batchOutputFile: batchOut,
+                                title: track.roleLabel ?? "Queued Slot (\(slotMode))",
+                                roleLabel: track.roleLabel,
+                                mode: .task,
+                                strategy: track.strategy,
+                                model: track.model,
+                                level: nil,
+                                status: .queued,
+                                stage: reviewGate ? "build" : "primary",
+                                reworkCount: 0,
+                                maxRework: 1,
+                                reviewGate: reviewGate,
+                                detach: detach,
+                                keepHistory: true,
+                                isTemporary: false,
+                                sourceRepo: track.sourceRepo ?? repoDir,
+                                outputFile: singleOut,
+                                runNonce: nonce,
+                                note: note.isEmpty ? nil : note,
+                                requestedVerifyProfile: verifyProfile != .none ? verifyProfile.rawValue : nil,
+                                verifyJSON: verifyRequestedJSON,
+                                createdAt: orderedCreatedAt,
+                                updatedAt: orderedCreatedAt,
+                                queuedSpecJSON: specJSON,
+                                lastProgressAt: orderedCreatedAt
+                            )
+                            try ledger.upsertRun(queuedRec)
+                            launched.append(queuedRec)
+                            queuedCountInBatch += 1
+                        }
+                    } else {
+                        let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
+                        let nonce = UUID().uuidString.lowercased()
+                        let packed = try await WorkspaceEngine.packSmallContext(
+                            basePrompt: track.prompt,
+                            files: files,
+                            repoDir: repoDir,
+                            diff: effectiveDiff
+                        )
+                        if let w = packed.warning { warnings.append(w) }
+
+                        let req = SubmitRequest(
+                            prompt: packed.prompt,
+                            mode: track.mode,
+                            model: track.model,
+                            level: track.mode == .task ? nil : track.level,
+                            keepHistory: track.keepHistory,
+                            folder: track.folder
+                        )
                         let sub = try await uiLock.withLock { try await driver.submit(req) }
-                        workspace.bindConversation(slotId: acq.slotId, convId: sub.conversation.id)
-
-                        let note = [track.note, sub.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "; ")
-                        let verifyRequestedJSON: String? = verifyProfile != .none
-                            ? JSONValue.object(["requested": .string(verifyProfile.rawValue)]).prettyPrintedJSONString()
-                            : nil
+                        let note = [track.note, sub.note, packed.warning].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "; ")
                         let rec = RunRecord(
                             runId: runId,
                             conversationId: sub.conversation.id,
                             sessionId: sessionId,
                             batchId: batchId,
                             batchOutputFile: batchOut,
-                            title: track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))",
+                            title: track.roleLabel ?? (tracks.count > 1 ? "Track \(idx + 1)" : nil),
                             roleLabel: track.roleLabel,
-                            mode: .task,
-                            strategy: track.strategy,
+                            mode: track.mode,
+                            strategy: .ephemeralAsk,
                             model: sub.appliedModel,
-                            level: nil,
+                            level: track.mode == .task ? nil : sub.appliedLevel,
                             status: .running,
-                            stage: reviewGate ? "build" : "primary",
-                            reworkCount: 0,
-                            maxRework: 1,
-                            reviewGate: reviewGate,
+                            stage: "primary",
+                            reviewGate: false,
                             detach: detach,
-                            keepHistory: true,
-                            isTemporary: false,
-                            slotId: acq.slotId,
-                            leaseId: acq.leaseId,
-                            branch: acq.branch,
-                            folder: acq.slotPath,
-                            sourceRepo: acq.sourceRepo,
-                            workDir: acq.workDir,
+                            keepHistory: track.keepHistory,
+                            isTemporary: sub.conversation.isTemporary,
+                            folder: sub.appliedFolder ?? track.folder,
                             outputFile: singleOut,
                             runNonce: nonce,
                             note: note.isEmpty ? nil : note,
-                            requestedVerifyProfile: verifyProfile != .none ? verifyProfile.rawValue : nil,
-                            verifyJSON: verifyRequestedJSON
+                            createdAt: orderedCreatedAt,
+                            updatedAt: orderedCreatedAt,
+                            lastProgressAt: orderedCreatedAt
                         )
                         try ledger.upsertRun(rec)
                         launched.append(rec)
-                    } catch {
-                        _ = try? workspace.releaseSlot(acq.leaseId, force: true)
-                        throw error
                     }
-                } else {
-                    let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
-                    let nonce = UUID().uuidString.lowercased()
-                    // Ephemeral Ask or Explicit Folder Task
-                    let packed = try await WorkspaceEngine.packSmallContext(
-                        basePrompt: track.prompt,
-                        files: files,
-                        repoDir: repoDir,
-                        diff: effectiveDiff
-                    )
-                    if let w = packed.warning { warnings.append(w) }
-
-                    let req = SubmitRequest(
-                        prompt: packed.prompt,
-                        mode: track.mode,
-                        model: track.model,
-                        level: track.mode == .task ? nil : track.level,
-                        keepHistory: track.keepHistory,
-                        folder: track.folder
-                    )
-                    let sub = try await uiLock.withLock { try await driver.submit(req) }
-                    let note = [track.note, sub.note, packed.warning].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "; ")
-                    let rec = RunRecord(
-                        runId: runId,
-                        conversationId: sub.conversation.id,
-                        sessionId: sessionId,
-                        batchId: batchId,
-                        batchOutputFile: batchOut,
-                        title: track.roleLabel ?? (tracks.count > 1 ? "Track \(idx + 1)" : nil),
-                        roleLabel: track.roleLabel,
-                        mode: track.mode,
-                        strategy: .ephemeralAsk,
-                        model: sub.appliedModel,
-                        level: track.mode == .task ? nil : sub.appliedLevel,
-                        status: .running,
-                        stage: "primary",
-                        reviewGate: false,
-                        detach: detach,
-                        keepHistory: track.keepHistory,
-                        isTemporary: sub.conversation.isTemporary,
-                        folder: sub.appliedFolder ?? track.folder,
-                        outputFile: singleOut,
-                        runNonce: nonce,
-                        note: note.isEmpty ? nil : note
-                    )
-                    try ledger.upsertRun(rec)
-                    launched.append(rec)
                 }
+            } catch {
+                rollbackBatch()
+                throw error
             }
-        } catch {
-            rollbackBatch()
-            throw error
-        }
 
-        if let sessionId, let last = launched.last {
-            let prev = ledger.getStickySession(sessionId)
-            try? ledger.upsertStickySession(SessionStickyRecord(
-                conversationId: sessionId,
-                stickyActive: true,
-                lastRunId: last.runId,
-                lastSlotId: last.slotId ?? prev?.lastSlotId,
-                lastDigest: prev?.lastDigest,
-                lastStopDigest: prev?.lastStopDigest,
-                phase: prev?.phase ?? "build",
-                midTurnKey: prev?.midTurnKey,
-                updatedAt: Date().timeIntervalSince1970
-            ))
+            if queuedCountInBatch > 0 {
+                warnings.append("Queued \(queuedCountInBatch) task(s) in SQLite WAL FIFO queue; they will start automatically as authorized slots become idle.")
+            }
+
+            if let sessionId, let last = launched.last {
+                let prev = ledger.getStickySession(sessionId)
+                try? ledger.upsertStickySession(SessionStickyRecord(
+                    conversationId: sessionId,
+                    stickyActive: true,
+                    lastRunId: last.runId,
+                    lastSlotId: last.slotId ?? prev?.lastSlotId,
+                    lastDigest: prev?.lastDigest,
+                    lastStopDigest: prev?.lastStopDigest,
+                    phase: prev?.phase ?? "build",
+                    midTurnKey: prev?.midTurnKey,
+                    updatedAt: Date().timeIntervalSince1970
+                ))
+            }
+            return (launched, warnings)
         }
-        return (launched, warnings)
     }
 
-    // MARK: - Event-Driven Single & Batch Wait (`all` | `any`)
+    // MARK: - FIFO Queue Drain (`queued` -> `running`)
+
+    @discardableResult
+    public func drainQueueIfPossible() async -> [RunRecord] {
+        guard ledger.queuedRunCount() > 0 else { return [] }
+
+        // Zero-I/O fast-path: if every physical slot is busy AND no leased slot wrote a terminal
+        // STATUS.json beacon, exit immediately without touching bookmarks/AX `doctor`.
+        let now = Date().timeIntervalSince1970
+        let allSlots = workspace.slotStatus()
+        let hasAnyPhysicalIdle = allSlots.contains { $0.status == "idle" || $0.isExpired(at: now) }
+        var readyToHarvest: [RunRecord] = []
+        if !hasAnyPhysicalIdle {
+            for slot in allSlots where slot.status == "leased" {
+                guard let rid = slot.runId,
+                      let runningRec = ledger.getRun(rid),
+                      runningRec.status == .running,
+                      let folder = runningRec.folder,
+                      let beacon = workspace.readValidBeacon(slotPath: folder, expectedNonce: runningRec.runNonce),
+                      let st = beacon.status?.lowercased(),
+                      st == "done" || st == "failed" else {
+                    continue
+                }
+                readyToHarvest.append(runningRec)
+            }
+            guard !readyToHarvest.isEmpty else { return [] }
+        }
+
+        // Harvest terminal beacons first with `autoDrain: false` so all dequeued tasks ignite
+        // together inside a single outer `withBatchFocusScope`.
+        for rec in readyToHarvest {
+            _ = try? await pollSingleRunOnce(rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+        }
+
+        let authFolders = await currentAuthorizedFolders()
+        guard workspace.idleSlotCount(authorizedFolders: authFolders) > 0 else { return [] }
+        return (try? await driver.withBatchFocusScope {
+            await drainQueueCore(authorizedFolders: authFolders)
+        }) ?? []
+    }
+
+    private func drainQueueCore(authorizedFolders: [AuthorizedFolderEntry]) async -> [RunRecord] {
+        var started: [RunRecord] = []
+        let candidates = ledger.listQueuedRuns(limit: 16)
+        guard !candidates.isEmpty else { return [] }
+
+        // Crash-recovery: unstick stale `"claiming"` rows (>180s old with no live slot lease).
+        let now = Date().timeIntervalSince1970
+        let activeLeaseRunIds = Set(workspace.slotStatus().compactMap { $0.status != "idle" ? $0.runId : nil })
+        for candidate in candidates where candidate.slotId == "claiming"
+            && (now - candidate.updatedAt) > 180
+            && !activeLeaseRunIds.contains(candidate.runId) {
+            _ = try? ledger.mutateRun(candidate.runId) { rec in
+                if rec.status == .queued && rec.slotId == "claiming" {
+                    rec.slotId = nil
+                }
+            }
+        }
+
+        for candidate in candidates {
+            if Task.isCancelled { break }
+            guard workspace.idleSlotCount(authorizedFolders: authorizedFolders) > 0 else { break }
+
+            // Atomically claim this `.queued` run inside SQLite WAL so concurrent callers never double-launch it.
+            var claimedSpec: QueuedTaskSpec? = nil
+            _ = try? ledger.mutateRun(candidate.runId) { rec in
+                guard rec.status == .queued,
+                      rec.slotId == nil,
+                      let raw = rec.queuedSpecJSON,
+                      let data = raw.data(using: .utf8),
+                      let decoded = try? JSONDecoder().decode(QueuedTaskSpec.self, from: data) else {
+                    return
+                }
+                rec.slotId = "claiming"
+                claimedSpec = decoded
+            }
+            guard let spec = claimedSpec else { continue }
+
+            let nonce = UUID().uuidString.lowercased()
+            do {
+                let acq: AcquiredWorkspace
+                let ignitionPrompt: String
+                if let snapPath = spec.restoreSnapshotPath, !snapPath.isEmpty {
+                    acq = try await workspace.acquireSlotFromPartialSnapshot(
+                        snapshotPath: snapPath,
+                        mode: spec.slotMode,
+                        runId: candidate.runId,
+                        oldNonce: candidate.runNonce,
+                        newNonce: nonce,
+                        fallbackBrief: spec.prompt,
+                        sourceRepo: spec.sourceRepo ?? candidate.sourceRepo,
+                        baseCommit: candidate.baseCommit,
+                        branch: candidate.branch,
+                        authorizedFolders: authorizedFolders
+                    )
+                    ignitionPrompt = Self.buildPartialRestoreIgnitionPrompt(nonce: nonce, extraPrompt: spec.prompt)
+                } else {
+                    acq = try await workspace.acquireSlot(
+                        mode: spec.slotMode,
+                        runId: candidate.runId,
+                        runNonce: nonce,
+                        brief: spec.prompt,
+                        sourceRepo: spec.sourceRepo ?? spec.repoDir,
+                        inputFiles: spec.files,
+                        diff: spec.diff,
+                        authorizedFolders: authorizedFolders
+                    )
+                    ignitionPrompt = Self.buildSlotIgnitionPrompt(nonce: nonce)
+                }
+
+                let req = SubmitRequest(
+                    prompt: ignitionPrompt,
+                    mode: .task,
+                    model: spec.model,
+                    level: nil,
+                    keepHistory: true,
+                    folder: acq.slotPath
+                )
+                do {
+                    let sub = try await uiLock.withLock { try await driver.submit(req) }
+                    workspace.bindConversation(slotId: acq.slotId, convId: sub.conversation.id)
+                    let startedAt = Date().timeIntervalSince1970
+                    let noteParts = [spec.note, sub.note, "dequeued_to_\(acq.slotId)"].compactMap { $0 }.filter { !$0.isEmpty }
+                    if let updated = try? ledger.mutateRun(candidate.runId, { rec in
+                        rec.status = .running
+                        rec.conversationId = sub.conversation.id
+                        rec.model = sub.appliedModel
+                        rec.title = spec.roleLabel ?? "Slot \(acq.slotId) (\(spec.slotMode))"
+                        rec.slotId = acq.slotId
+                        rec.leaseId = acq.leaseId
+                        rec.branch = acq.branch
+                        rec.baseCommit = acq.baseCommit ?? rec.baseCommit
+                        rec.folder = acq.slotPath
+                        rec.sourceRepo = acq.sourceRepo ?? rec.sourceRepo
+                        rec.workDir = acq.workDir
+                        rec.runNonce = nonce
+                        rec.queuedSpecJSON = nil
+                        rec.errorReason = nil
+                        rec.createdAt = startedAt
+                        rec.lastProgressAt = startedAt
+                        rec.elapsedSeconds = 0
+                        rec.note = noteParts.isEmpty ? nil : noteParts.joined(separator: "; ")
+                    }) {
+                        started.append(updated)
+                    }
+                } catch {
+                    _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+                    throw error
+                }
+            } catch is CancellationError {
+                // Restore queued state cleanly on cancellation (never strand in `"claiming"` or mark `.failed`).
+                _ = try? ledger.mutateRun(candidate.runId) { rec in
+                    if rec.status == .queued && rec.slotId == "claiming" {
+                        rec.slotId = nil
+                    }
+                }
+                break
+            } catch where WorkspaceEngine.isAllSlotsBusyError(error) {
+                // Another process grabbed the slot first; return run cleanly to `.queued`.
+                _ = try? ledger.mutateRun(candidate.runId) { rec in
+                    if rec.status == .queued && rec.slotId == "claiming" {
+                        rec.slotId = nil
+                    }
+                }
+                break
+            } catch {
+                _ = try? ledger.mutateRun(candidate.runId) { rec in
+                    rec.status = .failed
+                    rec.slotId = nil
+                    rec.queuedSpecJSON = nil
+                    rec.errorReason = error.localizedDescription
+                }
+            }
+        }
+        return started
+    }
+
+    // MARK: - Event-Driven Single & Batch Wait (`all` | `any`, Queued-Aware)
 
     public func awaitRuns(
         runIds: [String],
@@ -269,9 +579,11 @@ public struct ExecutionPipeline: Sendable {
         waitSeconds: Int = 100,
         verifyProfile: VerifyProfile = .none
     ) async throws -> BatchWaitResult {
-        let clampedBudget = deadlineOverrideSeconds ?? TimeInterval(min(120, max(15, waitSeconds)))
-        let deadline = Date().addingTimeInterval(clampedBudget)
+        let clampedBudget = deadlineOverrideSeconds ?? TimeInterval(min(1500, max(15, waitSeconds)))
+        let waitStartedAt = Date()
+        let deadline = waitStartedAt.addingTimeInterval(clampedBudget)
         let stopOnAny = waitMode.lowercased() == "any"
+        var lastHeartbeatAt = waitStartedAt
 
         var states: [String: RunRecord] = [:]
         for id in runIds {
@@ -285,13 +597,24 @@ public struct ExecutionPipeline: Sendable {
         var polls = 0
 
         while true {
+            // Drain FIFO queue whenever any slot may have freed up or expired.
+            _ = await drainQueueIfPossible()
+
             var anyTerminalOrApproval = false
             var allSettled = true
 
             for (idx, id) in runIds.enumerated() {
+                // Always refresh queued/running records from ledger in case `drainQueueIfPossible()` promoted them.
+                if let latest = ledger.getRun(id), (states[id]?.status == .queued || latest.status != states[id]?.status) {
+                    states[id] = latest
+                }
                 guard let current = states[id] else { continue }
                 if current.status.isTerminal {
                     anyTerminalOrApproval = true
+                    continue
+                }
+                if current.status == .queued {
+                    allSettled = false
                     continue
                 }
                 // Stagger low-frequency AX fallback probes across slots so concurrent runs rely primarily on
@@ -311,29 +634,53 @@ public struct ExecutionPipeline: Sendable {
             if allSettled || (stopOnAny && anyTerminalOrApproval) || Date() >= deadline {
                 break
             }
+            if let hbInterval = progressHeartbeatSeconds, hbInterval > 0 {
+                let nowDate = Date()
+                if nowDate.timeIntervalSince(lastHeartbeatAt) >= hbInterval {
+                    lastHeartbeatAt = nowDate
+                    let elapsedSec = Int(nowDate.timeIntervalSince(waitStartedAt))
+                    let snapRuns = runIds.compactMap { states[$0] }
+                    let termCount = snapRuns.filter { $0.status.isTerminal }.count
+                    let activeParts = snapRuns
+                        .filter { !$0.status.isTerminal }
+                        .map { r in
+                            let slotSuffix = r.slotId.map { ":\($0)" } ?? ""
+                            return "\(r.runId)(\(r.status.rawValue)\(slotSuffix))"
+                        }
+                        .joined(separator: ", ")
+                    StderrLog.write("[gdd wait] \(elapsedSec)s elapsed: \(termCount)/\(runIds.count) terminal; pending: \(activeParts)")
+                }
+            }
             polls += 1
             let remaining = max(0.01, deadline.timeIntervalSinceNow)
 
-            // Watch all running slots simultaneously via multi-slot DispatchSource (up to 5s slice to minimize wakeups).
-            let runningSlotTargets: [(slotPath: String, expectedNonce: String)] = runIds
+            // Watch all running slots simultaneously via multi-slot DispatchSource (including other active slots when waiting on queued tasks).
+            var runningSlotTargets: [(slotPath: String, expectedNonce: String)] = runIds
                 .compactMap { states[$0] }
                 .compactMap { r in
                     guard r.status == .running, r.strategy.usesSlot, let f = r.folder else { return nil }
                     return (slotPath: f, expectedNonce: r.runNonce)
                 }
+            if runningSlotTargets.isEmpty && runIds.contains(where: { states[$0]?.status == .queued }) {
+                runningSlotTargets = ledger.listRuns(limit: 12, activeOnly: true).compactMap { r in
+                    guard r.status == .running, r.strategy.usesSlot, let f = r.folder else { return nil }
+                    return (slotPath: f, expectedNonce: r.runNonce)
+                }
+            }
+
             if !runningSlotTargets.isEmpty {
                 let slotSlice = min(remaining, min(5.0, baseSec * Double(min(12, polls))))
                 await workspace.waitForAnyBeaconEvent(slots: runningSlotTargets, maxWait: slotSlice)
-            } else if let runningAsk = runIds.compactMap({ states[$0] }).first(where: { $0.status == .running }) {
+            } else if let runningAsk = runIds.compactMap({ states[$0] }).first(where: { $0.status == .running && !$0.conversationId.isEmpty }) {
                 let askSlice = min(remaining, min(2.0, baseSec * Double(min(3, polls))))
                 await driver.waitForTurnSignal(runningAsk.conversationRef, maxWait: askSlice)
             } else {
-                let waitSlice = min(remaining, min(2.0, baseSec * Double(min(3, polls))))
+                let waitSlice = min(remaining, min(1.0, baseSec * Double(min(3, polls))))
                 try? await Task.sleep(nanoseconds: UInt64(waitSlice * 1_000_000_000))
             }
         }
 
-        let ordered = runIds.compactMap { states[$0] }
+        let ordered = runIds.compactMap { ledger.getRun($0) ?? states[$0] }
         return BatchWaitResult(
             runs: ordered,
             completedIds: ordered.filter { $0.status == .done }.map(\.runId),
@@ -342,9 +689,14 @@ public struct ExecutionPipeline: Sendable {
         )
     }
 
-    // MARK: - Single Run Poll + File Bus Harvest + Bounded Deadlock-Free Flywheel
+    // MARK: - Single Run Poll + File Bus Harvest + Tiered 2x Auto-Resume + Quality Flywheel
 
-    private func pollSingleRunOnce(_ current: RunRecord, verifyProfile: VerifyProfile, checkAXNow: Bool) async throws -> RunRecord {
+    private func pollSingleRunOnce(
+        _ current: RunRecord,
+        verifyProfile: VerifyProfile,
+        checkAXNow: Bool,
+        autoDrain: Bool = true
+    ) async throws -> RunRecord {
         let now = Date().timeIntervalSince1970
         let wallElapsed = max(0, now - current.createdAt)
 
@@ -353,20 +705,35 @@ public struct ExecutionPipeline: Sendable {
            let beacon = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: current.runNonce),
            let st = beacon.status?.lowercased() {
             if st == "done" {
-                return try await finalizeSlotRun(current, beaconMarkdown: beacon.summary, verifyProfile: verifyProfile, wallElapsed: wallElapsed)
+                return try await finalizeSlotRun(
+                    current,
+                    beaconMarkdown: beacon.summary,
+                    verifyProfile: verifyProfile,
+                    wallElapsed: wallElapsed,
+                    autoDrain: autoDrain
+                )
             } else if st == "failed" {
+                guard let previousStage = claimSlotTransition(runId: current.runId) else {
+                    return ledger.getRun(current.runId) ?? current
+                }
                 let err = beacon.summary ?? "Slot task reported failed in STATUS.json."
-                if let lease = current.leaseId ?? current.slotId { _ = try? workspace.releaseSlot(lease, force: true) }
-                return try ledger.mutateRun(current.runId) {
-                    $0.status = .failed; $0.errorReason = err; $0.elapsedSeconds = wallElapsed
-                } ?? current
+                return try await failAndReleaseSlot(
+                    current,
+                    reason: err,
+                    snapshotTag: "final",
+                    restoreStage: previousStage,
+                    note: nil,
+                    wallElapsed: wallElapsed,
+                    autoDrain: autoDrain
+                )
             } else if st == "needs_approval" || st == "blocked" {
-                // Surface beacon-reported approval/blocked states immediately instead of busy-waiting.
+                // Hard-stop redline: NEVER auto-approve, NEVER release slot, renew TTL while awaiting human!
                 let promptText = Security.scrubSecrets(beacon.summary ?? "Slot task reported '\(st)' in STATUS.json.")
                 if let sid = current.slotId { workspace.renewSlotLease(slotId: sid) }
                 return try ledger.mutateRun(current.runId) {
                     $0.status = .needsApproval
                     $0.elapsedSeconds = wallElapsed
+                    $0.lastProgressAt = now
                     $0.approvalPrompt = promptText
                     $0.approvalButtons = beacon.blockingIssues ?? []
                     $0.notifiedStop = false
@@ -385,14 +752,52 @@ public struct ExecutionPipeline: Sendable {
         do {
             turn = try await uiLock.withLock { try await driver.read(current.conversationRef) }
         } catch let err as DriverError where err.isRecoverableTransient {
-            // Do NOT fail slot immediately on transient glitch; surface note & keep running.
+            // Do NOT fail slot immediately on transient/hidden-UI glitch; avoid redundant SQLite writes when unchanged.
+            let nextNote = "transient_retry: \(err.localizedDescription)"
+            if current.note == nextNote && (now - current.updatedAt) < 60 {
+                var copy = current
+                copy.elapsedSeconds = wallElapsed
+                return copy
+            }
+            if current.strategy.usesSlot, let sid = current.slotId, (now - current.updatedAt) >= 60 {
+                workspace.renewSlotLease(slotId: sid)
+            }
             return try ledger.mutateRun(current.runId) {
                 $0.elapsedSeconds = wallElapsed
-                $0.note = "transient_retry: \(err.localizedDescription)"
+                $0.lastProgressAt = now
+                $0.note = nextNote
             } ?? current
+        } catch let err as DriverError where current.strategy.usesSlot {
+            let reason = err.localizedDescription
+            if Self.isQuotaOrRateLimitError(reason) {
+                return try await failSlotOnQuotaCooldown(current, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
+            }
+            let forceNew: Bool
+            switch err {
+            case .conversationNotFound:
+                forceNew = true
+            default:
+                forceNew = false
+            }
+            return try await handleSlotInterruptionFailure(
+                current,
+                reason: reason,
+                forceNewConversation: forceNew,
+                wallElapsed: wallElapsed,
+                autoDrain: autoDrain
+            )
         } catch {
-            if current.strategy.usesSlot, let lease = current.leaseId ?? current.slotId {
-                _ = try? workspace.releaseSlot(lease, force: true)
+            if current.strategy.usesSlot {
+                if Self.isQuotaOrRateLimitError(error.localizedDescription) {
+                    return try await failSlotOnQuotaCooldown(current, reason: error.localizedDescription, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                }
+                return try await handleSlotInterruptionFailure(
+                    current,
+                    reason: error.localizedDescription,
+                    forceNewConversation: false,
+                    wallElapsed: wallElapsed,
+                    autoDrain: autoDrain
+                )
             }
             return try ledger.mutateRun(current.runId) {
                 $0.status = .failed; $0.errorReason = error.localizedDescription; $0.elapsedSeconds = wallElapsed
@@ -407,6 +812,7 @@ public struct ExecutionPipeline: Sendable {
                 return try ledger.mutateRun(current.runId) {
                     $0.status = .running
                     $0.elapsedSeconds = max(elapsed, wallElapsed)
+                    $0.lastProgressAt = now
                     $0.approvalPrompt = nil; $0.approvalButtons = []
                 } ?? current
             }
@@ -414,6 +820,7 @@ public struct ExecutionPipeline: Sendable {
                 return try ledger.mutateRun(current.runId) {
                     $0.status = .running
                     $0.elapsedSeconds = max(elapsed, wallElapsed)
+                    $0.lastProgressAt = now
                     $0.approvalPrompt = nil; $0.approvalButtons = []
                 } ?? current
             }
@@ -429,28 +836,59 @@ public struct ExecutionPipeline: Sendable {
             return try ledger.mutateRun(current.runId) {
                 $0.status = .needsApproval
                 $0.elapsedSeconds = wallElapsed
+                $0.lastProgressAt = now
                 $0.approvalPrompt = Security.scrubSecrets(prompt)
                 $0.approvalButtons = buttons
                 $0.notifiedStop = false
             } ?? current
 
         case .failed(let reason):
-            if reason.lowercased().contains("rate limit") || reason.contains("限流") || reason.contains("额度") {
+            if Self.isQuotaOrRateLimitError(reason) {
+                if current.strategy.usesSlot {
+                    return try await failSlotOnQuotaCooldown(current, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                }
                 ledger.setTierCooldown(tier: current.model, durationSeconds: 900, reason: reason)
+                return try ledger.mutateRun(current.runId) {
+                    $0.status = .failed; $0.errorReason = reason; $0.elapsedSeconds = wallElapsed
+                } ?? current
             }
-            if current.strategy.usesSlot, let lease = current.leaseId ?? current.slotId {
-                _ = try? workspace.releaseSlot(lease, force: true)
+            if current.strategy.usesSlot {
+                return try await handleSlotInterruptionFailure(
+                    current,
+                    reason: reason,
+                    forceNewConversation: false,
+                    wallElapsed: wallElapsed,
+                    autoDrain: autoDrain
+                )
             }
             return try ledger.mutateRun(current.runId) {
                 $0.status = .failed; $0.errorReason = reason; $0.elapsedSeconds = wallElapsed
             } ?? current
 
         case .done(let markdown, let steps):
+            let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
             if current.strategy.usesSlot {
-                return try await finalizeSlotRun(current, beaconMarkdown: markdown, verifyProfile: verifyProfile, wallElapsed: wallElapsed)
+                if cleaned.isEmpty && steps.isEmpty,
+                   let slotPath = current.folder,
+                   workspace.readValidBeacon(slotPath: slotPath, expectedNonce: current.runNonce) == nil,
+                   !Self.slotOutputsContainAnyFile(slotPath: slotPath) {
+                    return try await handleSlotInterruptionFailure(
+                        current,
+                        reason: "empty_response_after_completion: slot turn ended without STATUS.json or readable output.",
+                        forceNewConversation: false,
+                        wallElapsed: wallElapsed,
+                        autoDrain: autoDrain
+                    )
+                }
+                return try await finalizeSlotRun(
+                    current,
+                    beaconMarkdown: markdown,
+                    verifyProfile: verifyProfile,
+                    wallElapsed: wallElapsed,
+                    autoDrain: autoDrain
+                )
             }
             // Never accept an empty Ask response as completed.
-            let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleaned.isEmpty && steps.isEmpty {
                 return try ledger.mutateRun(current.runId) {
                     $0.status = .failed
@@ -468,9 +906,198 @@ public struct ExecutionPipeline: Sendable {
                 $0.steps = steps
                 $0.savedTo = savedTo
                 $0.elapsedSeconds = wallElapsed
+                $0.lastProgressAt = now
                 $0.approvalPrompt = nil; $0.approvalButtons = []
             } ?? current
         }
+    }
+
+    /// Atomically claims exclusive ownership of a running slot's harvest/interruption transition in SQLite WAL
+    /// so concurrent `gdd wait` and `gdd mcp` processes can never double-harvest or release a newly-dequeued slot.
+    private func claimSlotTransition(runId: String, requireUnharvested: Bool = false) -> String? {
+        var previousStage: String? = nil
+        _ = try? ledger.mutateRun(runId) { rec in
+            guard rec.status == .running, rec.stage != "finalizing" else { return }
+            if requireUnharvested && rec.harvested { return }
+            previousStage = rec.stage
+            rec.stage = "finalizing"
+        }
+        return previousStage
+    }
+
+    /// Shared slot-failure finalizer: captures APFS partial snapshot, releases the leased slot,
+    /// optionally drains the FIFO queue, and persists failure metadata atomically.
+    private func failAndReleaseSlot(
+        _ current: RunRecord,
+        reason: String,
+        snapshotTag: String,
+        fallbackSnapshot: String? = nil,
+        restoreStage: String? = nil,
+        note: String?,
+        wallElapsed: Double,
+        autoDrain: Bool,
+        extraMutation: ((inout RunRecord) -> Void)? = nil
+    ) async throws -> RunRecord {
+        var snap: String? = fallbackSnapshot ?? current.partialSnapshotPath
+        if let slotPath = current.folder {
+            snap = (try? await workspace.snapshotPartial(slotPath: slotPath, runId: current.runId, tag: snapshotTag)) ?? snap
+        }
+        if let lease = current.leaseId ?? current.slotId {
+            _ = try? workspace.releaseSlot(lease, force: true)
+        }
+        if autoDrain {
+            _ = await drainQueueIfPossible()
+        }
+        return try ledger.mutateRun(current.runId) { rec in
+            if let restoreStage { rec.stage = restoreStage }
+            rec.status = .failed
+            rec.errorReason = reason
+            rec.partialSnapshotPath = snap ?? rec.partialSnapshotPath
+            rec.elapsedSeconds = wallElapsed
+            if let note { rec.note = note }
+            extraMutation?(&rec)
+        } ?? current
+    }
+
+    private func failSlotOnQuotaCooldown(
+        _ current: RunRecord,
+        reason: String,
+        wallElapsed: Double,
+        autoDrain: Bool = true
+    ) async throws -> RunRecord {
+        guard let previousStage = claimSlotTransition(runId: current.runId) else {
+            return ledger.getRun(current.runId) ?? current
+        }
+        ledger.setTierCooldown(tier: current.model, durationSeconds: 900, reason: reason)
+        return try await failAndReleaseSlot(
+            current,
+            reason: reason,
+            snapshotTag: "quota",
+            restoreStage: previousStage,
+            note: "quota_or_rate_limit_cooldown (partial snapshot saved)",
+            wallElapsed: wallElapsed,
+            autoDrain: autoDrain
+        )
+    }
+
+    /// Tiered auto-resume (up to `maxAutoResume`, default 2) preserving the hot slot directory & APFS partial snapshot:
+    /// - Same conversation first when conversation exists; falls back to opening a new Task conversation attached to the SAME `slotPath`!
+    /// - Once `autoResumeCount >= maxAutoResume`, saves `partial-final` snapshot, releases slot, drains queue, and surfaces `partial_snapshot_path`.
+    private func handleSlotInterruptionFailure(
+        _ current: RunRecord,
+        reason: String,
+        forceNewConversation: Bool,
+        wallElapsed: Double,
+        autoDrain: Bool = true
+    ) async throws -> RunRecord {
+        guard let slotPath = current.folder, let slotId = current.slotId else {
+            return try ledger.mutateRun(current.runId) {
+                $0.status = .failed; $0.errorReason = reason; $0.elapsedSeconds = wallElapsed
+            } ?? current
+        }
+        guard let previousStage = claimSlotTransition(runId: current.runId) else {
+            return ledger.getRun(current.runId) ?? current
+        }
+
+        let maxAllowed = max(0, current.maxAutoResume)
+        if current.autoResumeCount < maxAllowed {
+            let attempt = current.autoResumeCount + 1
+            let snap = try? await workspace.snapshotPartial(slotPath: slotPath, runId: current.runId, tag: "attempt-\(attempt)")
+            workspace.renewSlotLease(slotId: slotId)
+
+            // Remove stale STATUS.json (if any) without touching workspace/ or outputs/!
+            let staleStatus = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
+            if !Security.isSymlink(staleStatus.path) {
+                try? FileManager.default.removeItem(at: staleStatus)
+            }
+
+            let newNonce = UUID().uuidString.lowercased()
+            workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
+            let cleanReason = Security.scrubSecrets(reason)
+
+            var resumedSub: SubmitResult? = nil
+            if !forceNewConversation && !current.conversationId.isEmpty {
+                let sameConvPrompt = """
+                上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。
+                """
+                let sameReq = SubmitRequest(
+                    prompt: sameConvPrompt,
+                    mode: .task,
+                    model: current.model,
+                    level: nil,
+                    keepHistory: true,
+                    folder: nil,
+                    conversation: current.conversationRef
+                )
+                resumedSub = try? await uiLock.withLock { try await driver.submit(sameReq) }
+            }
+
+            if resumedSub == nil {
+                // Relay in a brand-new Task conversation mounted on the SAME preserved slotPath!
+                let relayPrompt = """
+                请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(newNonce)`）。
+                上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查 `outputs/` 与 `workspace/` 中已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。
+                """
+                let relayReq = SubmitRequest(
+                    prompt: relayPrompt,
+                    mode: .task,
+                    model: current.model,
+                    level: nil,
+                    keepHistory: true,
+                    folder: slotPath,
+                    conversation: nil
+                )
+                do {
+                    let sub = try await uiLock.withLock { try await driver.submit(relayReq) }
+                    workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                    resumedSub = sub
+                } catch {
+                    return try await failAndReleaseSlot(
+                        current,
+                        reason: "auto_resume_submit_failed: \(error.localizedDescription) (cause: \(cleanReason))",
+                        snapshotTag: "final",
+                        fallbackSnapshot: snap,
+                        restoreStage: previousStage,
+                        note: nil,
+                        wallElapsed: wallElapsed,
+                        autoDrain: autoDrain
+                    )
+                }
+            }
+
+            if let sub = resumedSub {
+                let now = Date().timeIntervalSince1970
+                return try ledger.mutateRun(current.runId) {
+                    $0.stage = previousStage
+                    $0.status = .running
+                    $0.conversationId = sub.conversation.id
+                    $0.runNonce = newNonce
+                    $0.autoResumeCount = attempt
+                    $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
+                    $0.lastProgressAt = now
+                    $0.errorReason = nil
+                    $0.note = "auto_resume \(attempt)/\(maxAllowed)"
+                    $0.elapsedSeconds = wallElapsed
+                } ?? current
+            }
+        }
+
+        // Auto-resume budget exhausted: capture final APFS snapshot BEFORE releasing slot!
+        return try await failAndReleaseSlot(
+            current,
+            reason: reason,
+            snapshotTag: "final",
+            restoreStage: previousStage,
+            note: "auto_resume_exhausted (\(current.autoResumeCount)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover.",
+            wallElapsed: wallElapsed,
+            autoDrain: autoDrain
+        )
+    }
+
+    private static func slotOutputsContainAnyFile(slotPath: String) -> Bool {
+        let outURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("outputs", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: outURL.path) else { return false }
+        return !items.filter { !$0.hasPrefix(".") }.isEmpty
     }
 
     /// Stage-leased harvest + Host VerifyGate + Deadlock-Free Quality Flywheel (`Carbon` -> `VerifyGate` -> `Neon High` Blind Review -> max-1 rework).
@@ -478,181 +1105,343 @@ public struct ExecutionPipeline: Sendable {
         _ current: RunRecord,
         beaconMarkdown: String?,
         verifyProfile: VerifyProfile,
-        wallElapsed: Double
+        wallElapsed: Double,
+        autoDrain: Bool = true
     ) async throws -> RunRecord {
         guard let slotPath = current.folder, let slotId = current.slotId else {
             return try ledger.mutateRun(current.runId) {
                 $0.status = .done; $0.markdown = beaconMarkdown; $0.elapsedSeconds = wallElapsed; $0.harvested = true
             } ?? current
         }
-        let slotMode = (current.strategy == .slotGit) ? "git" : (current.strategy == .slotReadOnly ? "readonly" : "pack")
-        let slotBaseCommit = workspace.slotStatus().first(where: { $0.slotId == slotId })?.baseCommit
-        let harvest = try await workspace.harvest(
-            slotPath: slotPath, slotId: slotId, mode: slotMode,
-            sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
-            runId: current.runId, expectedNonce: current.runNonce
-        )
-        let primaryMd = harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId)."
-
-        // Instant APFS stage snapshot BEFORE VerifyGate & slot release (prevents 4-slot flywheel deadlock!).
-        let snapshotDir = try? await workspace.snapshotStage(slotPath: slotPath, runId: current.runId, stage: current.stage)
-
-        // Read dedicated `requestedVerifyProfile` so round-1 failure details never overwrite the profile name.
-        var effVerify = verifyProfile
-        if effVerify == .none, let reqRaw = current.requestedVerifyProfile, let parsed = VerifyProfile(rawValue: reqRaw) {
-            effVerify = parsed
-        }
-        if effVerify == .none, let vJSON = current.verifyJSON,
-           let data = vJSON.data(using: .utf8),
-           let val = try? JSONDecoder().decode(JSONValue.self, from: data),
-           let reqStr = val["requested"]?.stringValue,
-           let parsed = VerifyProfile(rawValue: reqStr) {
-            effVerify = parsed
-        }
-        if effVerify == .none && current.reviewGate && current.strategy == .slotGit {
-            effVerify = .auto
+        guard let previousStage = claimSlotTransition(runId: current.runId, requireUnharvested: true) else {
+            return ledger.getRun(current.runId) ?? current
         }
 
-        let verifyWorkDir = snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
-        let verifyOut = await VerifyGate.run(
-            profile: effVerify,
-            workDir: verifyWorkDir,
-            outputFile: current.outputFile,
-            inlineMarkdown: primaryMd,
-            changedFiles: harvest.changedFiles
-        )
-
-        // If VerifyGate failed & rework budget remains -> 1-round surgical rework in the SAME hot slot before spending Neon!
-        if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
-            let nextRound = current.reworkCount + 1
-            let newNonce = UUID().uuidString.lowercased()
-            let reworkMsg = """
-            宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：
-            - 校验项：\(verifyOut.profile)
-            - 摘要：\(verifyOut.summary)
-            - 问题列表：\(verifyOut.issues.joined(separator: "; "))
-            - 输出尾部：
-            \(verifyOut.outputTail ?? "(none)")
-
-            修完后请重新落盘产物，并写入包含新令牌 `run_nonce`: `\(newNonce)` 的 `STATUS.json`。
-            """
-            let req = SubmitRequest(
-                prompt: reworkMsg, mode: .task, model: current.model, level: nil,
-                keepHistory: true, folder: slotPath, conversation: current.conversationRef
+        do {
+            let slotMode = (current.strategy == .slotGit) ? "git" : (current.strategy == .slotReadOnly ? "readonly" : "pack")
+            let slotBaseCommit = workspace.slotStatus().first(where: { $0.slotId == slotId })?.baseCommit ?? current.baseCommit
+            let harvest = try await workspace.harvest(
+                slotPath: slotPath, slotId: slotId, mode: slotMode,
+                sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
+                runId: current.runId, expectedNonce: current.runNonce
             )
-            do {
-                let sub = try await uiLock.withLock { try await driver.submit(req) }
-                workspace.renewSlotLease(slotId: slotId)
-                return try ledger.mutateRun(current.runId) {
-                    $0.status = .running; $0.reworkCount = nextRound; $0.runNonce = newNonce
-                    $0.conversationId = sub.conversation.id
-                    $0.requestedVerifyProfile = effVerify.rawValue
-                    $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
-                    $0.note = "auto_rework_verify round \(nextRound)/\(current.maxRework)"
-                    $0.elapsedSeconds = wallElapsed
-                } ?? current
-            } catch {
-                // Never mark failed verification as `.done` when rework submission fails.
-                if let lease = current.leaseId ?? current.slotId {
-                    _ = try? workspace.releaseSlot(lease, force: true)
-                }
-                return try ledger.mutateRun(current.runId) {
-                    $0.status = .failed
-                    $0.errorReason = "verify_rework_submit_failed: \(error.localizedDescription) (verify: \(verifyOut.summary))"
-                    $0.markdown = primaryMd
-                    $0.harvested = true
-                    $0.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
-                    $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
-                    $0.elapsedSeconds = wallElapsed
-                } ?? current
+            let primaryMd = harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId)."
+
+            // Instant APFS stage snapshot BEFORE VerifyGate & slot release (prevents multi-slot flywheel deadlock!).
+            let snapshotDir = try? await workspace.snapshotStage(slotPath: slotPath, runId: current.runId, stage: previousStage)
+
+            // Read dedicated `requestedVerifyProfile` so round-1 failure details never overwrite the profile name.
+            var effVerify = verifyProfile
+            if effVerify == .none, let reqRaw = current.requestedVerifyProfile, let parsed = VerifyProfile(rawValue: reqRaw) {
+                effVerify = parsed
             }
-        }
+            if effVerify == .none, let vJSON = current.verifyJSON,
+               let data = vJSON.data(using: .utf8),
+               let val = try? JSONDecoder().decode(JSONValue.self, from: data),
+               let reqStr = val["requested"]?.stringValue,
+               let parsed = VerifyProfile(rawValue: reqStr) {
+                effVerify = parsed
+            }
+            if effVerify == .none && current.reviewGate && current.strategy == .slotGit {
+                effVerify = .auto
+            }
 
-        // Release slot IMMEDIATELY after snapshot + harvest (Stage-Level Slot Leasing -> 0 deadlock!).
-        if let lease = current.leaseId ?? current.slotId {
-            _ = try? workspace.releaseSlot(lease, force: true)
-        }
+            let verifyWorkDir = snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
+            let verifyOut = await VerifyGate.run(
+                profile: effVerify,
+                workDir: verifyWorkDir,
+                outputFile: current.outputFile,
+                inlineMarkdown: primaryMd,
+                changedFiles: harvest.changedFiles
+            )
 
-        // Stage 2: Optional independent blind review dispatch (Neon High, fallback to Carbon if Neon cooling down).
-        // Runs asynchronously so the primary slot is released immediately and callers collect the verdict via `gdd wait` / `continue`.
-        var reviewSummaryJSON: String? = current.reviewJSON
-        if current.reviewGate && current.stage == "build" && verifyOut.passed {
-            let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
-            let patchText: String = {
-                guard let p = harvest.patchPath, let d = try? Data(contentsOf: URL(fileURLWithPath: p)) else { return "" }
-                return Security.scrubSecrets(String(decoding: d.prefix(40_000), as: UTF8.self))
-            }()
-            let reviewPrompt = """
-            【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。
-            请严格在结尾输出 JSON 块：`{"verdict":"pass|blocker","blocking_issues":[...]}`（仅命名或风格建议勿列入 blocking_issues）。
+            // If VerifyGate failed & rework budget remains -> 1-round surgical rework in the SAME hot slot before spending Neon!
+            if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
+                let nextRound = current.reworkCount + 1
+                let newNonce = UUID().uuidString.lowercased()
+                workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
+                let reworkMsg = """
+                宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：
+                - 校验项：\(verifyOut.profile)
+                - 摘要：\(verifyOut.summary)
+                - 问题列表：\(verifyOut.issues.joined(separator: "; "))
+                - 输出尾部：
+                \(verifyOut.outputTail ?? "(none)")
 
-            ### 宿主机验证结果
-            \(verifyOut.summary)
-
-            ### 代码变更补丁
-            ```diff
-            \(patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText)
-            ```
-            """
-            do {
-                let sub = try await uiLock.withLock {
-                    try await driver.submit(SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high", keepHistory: false))
-                }
-                let revRec = RunRecord(
-                    conversationId: sub.conversation.id,
-                    sessionId: current.sessionId,
-                    title: "Independent Blind Review (\(current.runId))",
-                    mode: .ask, strategy: .ephemeralAsk, model: sub.appliedModel, level: sub.appliedLevel,
-                    status: .running, stage: "blind_review", keepHistory: false, isTemporary: true
+                修完后请重新落盘产物，并写入包含新令牌 `run_nonce`: `\(newNonce)` 的 `STATUS.json`。
+                """
+                let req = SubmitRequest(
+                    prompt: reworkMsg, mode: .task, model: current.model, level: nil,
+                    keepHistory: true, folder: slotPath, conversation: current.conversationRef
                 )
-                try? ledger.upsertRun(revRec)
-                // Use structured JSON serialization for review metadata.
-                reviewSummaryJSON = JSONValue.object([
-                    "review_run_id": .string(revRec.runId),
-                    "review_model": .string(reviewModel),
-                    "status": .string("dispatched"),
-                    "next_action": .string("Call continue(wait, job_id: \"\(revRec.runId)\") or gdd wait --job-id \(revRec.runId) to collect blind review verdict."),
-                ]).prettyPrintedJSONString()
-            } catch {
-                reviewSummaryJSON = JSONValue.object([
-                    "review_model": .string(reviewModel),
-                    "status": .string("dispatch_failed"),
-                    "error": .string(Security.scrubSecrets(error.localizedDescription)),
-                ]).prettyPrintedJSONString()
+                do {
+                    let sub = try await uiLock.withLock { try await driver.submit(req) }
+                    workspace.renewSlotLease(slotId: slotId)
+                    return try ledger.mutateRun(current.runId) {
+                        $0.stage = previousStage
+                        $0.status = .running; $0.reworkCount = nextRound; $0.runNonce = newNonce
+                        $0.conversationId = sub.conversation.id
+                        $0.requestedVerifyProfile = effVerify.rawValue
+                        $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
+                        $0.note = "auto_rework_verify round \(nextRound)/\(current.maxRework)"
+                        $0.elapsedSeconds = wallElapsed
+                        $0.lastProgressAt = Date().timeIntervalSince1970
+                    } ?? current
+                } catch {
+                    return try await failAndReleaseSlot(
+                        current,
+                        reason: "verify_rework_submit_failed: \(error.localizedDescription) (verify: \(verifyOut.summary))",
+                        snapshotTag: "final",
+                        restoreStage: previousStage,
+                        note: nil,
+                        wallElapsed: wallElapsed,
+                        autoDrain: autoDrain
+                    ) { rec in
+                        rec.markdown = primaryMd
+                        rec.harvested = true
+                        rec.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
+                        rec.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
+                    }
+                }
             }
-        }
 
-        // If verification was explicitly requested and still failed (rework exhausted or non-reworkable),
-        // never mark `.done` or overwrite external `outputFile`.
-        if effVerify != .none && !verifyOut.passed {
+            // If verification failed permanently, capture partial-final snapshot before releasing slot so `resume` remains available.
+            if effVerify != .none && !verifyOut.passed {
+                return try await failAndReleaseSlot(
+                    current,
+                    reason: "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)",
+                    snapshotTag: "final",
+                    restoreStage: previousStage,
+                    note: nil,
+                    wallElapsed: wallElapsed,
+                    autoDrain: autoDrain
+                ) { rec in
+                    rec.markdown = primaryMd
+                    rec.harvested = true
+                    rec.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
+                    rec.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
+                    rec.approvalPrompt = nil; rec.approvalButtons = []
+                }
+            }
+
+            // Release slot IMMEDIATELY after snapshot + harvest (Stage-Level Slot Leasing -> 0 deadlock!), then drain FIFO queue!
+            if let lease = current.leaseId ?? current.slotId {
+                _ = try? workspace.releaseSlot(lease, force: true)
+            }
+            if autoDrain {
+                _ = await drainQueueIfPossible()
+            }
+
+            // Stage 2: Optional independent blind review dispatch (Neon High, fallback to Carbon if Neon cooling down).
+            var reviewSummaryJSON: String? = current.reviewJSON
+            if current.reviewGate && previousStage == "build" && verifyOut.passed {
+                let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
+                let patchText: String = {
+                    guard let p = harvest.patchPath, let d = try? Data(contentsOf: URL(fileURLWithPath: p)) else { return "" }
+                    return Security.scrubSecrets(String(decoding: d.prefix(40_000), as: UTF8.self))
+                }()
+                let reviewPrompt = """
+                【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。
+                请严格在结尾输出 JSON 块：`{"verdict":"pass|blocker","blocking_issues":[...]}`（仅命名或风格建议勿列入 blocking_issues）。
+
+                ### 宿主机验证结果
+                \(verifyOut.summary)
+
+                ### 代码变更补丁
+                ```diff
+                \(patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText)
+                ```
+                """
+                do {
+                    let sub = try await uiLock.withLock {
+                        try await driver.submit(SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high", keepHistory: false))
+                    }
+                    let revRec = RunRecord(
+                        conversationId: sub.conversation.id,
+                        sessionId: current.sessionId,
+                        title: "Independent Blind Review (\(current.runId))",
+                        mode: .ask, strategy: .ephemeralAsk, model: sub.appliedModel, level: sub.appliedLevel,
+                        status: .running, stage: "blind_review", keepHistory: false, isTemporary: true
+                    )
+                    try? ledger.upsertRun(revRec)
+                    reviewSummaryJSON = JSONValue.object([
+                        "review_run_id": .string(revRec.runId),
+                        "review_model": .string(reviewModel),
+                        "status": .string("dispatched"),
+                        "next_action": .string("Call continue(wait, job_id: \"\(revRec.runId)\") or gdd wait --job-id \(revRec.runId) to collect blind review verdict."),
+                    ]).prettyPrintedJSONString()
+                } catch {
+                    reviewSummaryJSON = JSONValue.object([
+                        "review_model": .string(reviewModel),
+                        "status": .string("dispatch_failed"),
+                        "error": .string(Security.scrubSecrets(error.localizedDescription)),
+                    ]).prettyPrintedJSONString()
+                }
+            }
+
+            var savedTo = current.savedTo
+            if let out = current.outputFile, !out.isEmpty, savedTo == nil {
+                savedTo = try Security.writeExplicitOutput(to: out, content: primaryMd)
+            }
+
             return try ledger.mutateRun(current.runId) {
-                $0.status = .failed
-                $0.errorReason = "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)"
+                $0.stage = previousStage
+                $0.status = .done
                 $0.markdown = primaryMd
+                $0.savedTo = savedTo
                 $0.harvested = true
                 $0.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
                 $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
+                $0.reviewJSON = reviewSummaryJSON
                 $0.elapsedSeconds = wallElapsed
+                $0.lastProgressAt = Date().timeIntervalSince1970
                 $0.approvalPrompt = nil; $0.approvalButtons = []
             } ?? current
+        } catch {
+            // Release finalizing claim cleanly if harvest/output writing threw unexpectedly.
+            _ = try? ledger.mutateRun(current.runId) { rec in
+                if rec.stage == "finalizing" {
+                    rec.stage = previousStage
+                }
+            }
+            throw error
+        }
+    }
+
+    // MARK: - Manual One-Click Breakpoint Resume (`continue(action: "resume", job_id: ...)`)
+
+    /// Restores a saved `partialSnapshotPath` into an idle authorized slot (or queues FIFO if all slots are busy) and continues execution.
+    public func resumeRun(
+        runId: String,
+        prompt: String? = nil,
+        outputFile: String? = nil,
+        waitSeconds: Int = 100,
+        noWait: Bool = false
+    ) async throws -> RunRecord {
+        let valid = try Security.validateJobId(runId)
+        guard let existing = ledger.getRun(valid) else {
+            throw SecurityError.invalidPath("Job '\(valid)' not found.")
+        }
+        guard existing.strategy.usesSlot else {
+            throw SecurityError.invalidPath("Action 'resume' applies to isolated slot runs; use action='reply' for Ask conversations.")
+        }
+        guard existing.status == .failed || existing.status == .cancelled else {
+            throw SecurityError.invalidPath("Job '\(valid)' currently has status '\(existing.status.rawValue)'; only failed or cancelled slot runs can be resumed.")
+        }
+        guard let snapPath = existing.partialSnapshotPath,
+              FileManager.default.fileExists(atPath: snapPath) else {
+            throw SecurityError.invalidPath("Job '\(valid)' has no saved partial_snapshot_path on disk to resume from.")
         }
 
-        var savedTo = current.savedTo
-        if let out = current.outputFile, !out.isEmpty, savedTo == nil {
-            savedTo = try Security.writeExplicitOutput(to: out, content: primaryMd)
+        let slotMode: String = (existing.strategy == .slotGit) ? "git" : (existing.strategy == .slotReadOnly ? "readonly" : "pack")
+        let extraInstruction = prompt.map { Security.scrubSecrets($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let authFolders = await currentAuthorizedFolders()
+        let newNonce = UUID().uuidString.lowercased()
+
+        // Try immediate slot restoration if an authorized slot is idle.
+        if workspace.idleSlotCount(authorizedFolders: authFolders) > 0 {
+            do {
+                let acq = try await workspace.acquireSlotFromPartialSnapshot(
+                    snapshotPath: snapPath,
+                    mode: slotMode,
+                    runId: existing.runId,
+                    oldNonce: existing.runNonce,
+                    newNonce: newNonce,
+                    fallbackBrief: extraInstruction ?? "Continue interrupted task from restored files.",
+                    sourceRepo: existing.sourceRepo,
+                    baseCommit: existing.baseCommit,
+                    branch: existing.branch,
+                    authorizedFolders: authFolders
+                )
+                let ignitionPrompt = Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction)
+                let req = SubmitRequest(
+                    prompt: ignitionPrompt,
+                    mode: .task,
+                    model: existing.model,
+                    level: nil,
+                    keepHistory: true,
+                    folder: acq.slotPath
+                )
+                do {
+                    let sub = try await driver.withBatchFocusScope {
+                        try await uiLock.withLock { try await driver.submit(req) }
+                    }
+                    workspace.bindConversation(slotId: acq.slotId, convId: sub.conversation.id)
+                    let now = Date().timeIntervalSince1970
+                    let resumed = try ledger.mutateRun(existing.runId) { rec in
+                        rec.status = .running
+                        rec.conversationId = sub.conversation.id
+                        rec.slotId = acq.slotId
+                        rec.leaseId = acq.leaseId
+                        rec.folder = acq.slotPath
+                        rec.workDir = acq.workDir
+                        rec.branch = acq.branch ?? rec.branch
+                        rec.baseCommit = acq.baseCommit ?? rec.baseCommit
+                        rec.runNonce = newNonce
+                        rec.autoResumeCount = 0
+                        rec.harvested = false
+                        rec.errorReason = nil
+                        rec.queuedSpecJSON = nil
+                        rec.createdAt = now
+                        rec.lastProgressAt = now
+                        rec.elapsedSeconds = 0
+                        rec.note = "manual_resume restored into \(acq.slotId)"
+                        if let outputFile { rec.outputFile = outputFile; rec.savedTo = nil }
+                    } ?? existing
+
+                    if noWait { return resumed }
+                    let waited = try await awaitRuns(runIds: [resumed.runId], waitMode: "all", waitSeconds: waitSeconds)
+                    return waited.runs.first ?? resumed
+                } catch {
+                    _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+                    throw error
+                }
+            } catch where WorkspaceEngine.isAllSlotsBusyError(error) {
+                // Fall through to automatic FIFO queue below!
+            }
         }
 
-        return try ledger.mutateRun(current.runId) {
-            $0.status = .done
-            $0.markdown = primaryMd
-            $0.savedTo = savedTo
-            $0.harvested = true
-            $0.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
-            $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
-            $0.reviewJSON = reviewSummaryJSON
-            $0.elapsedSeconds = wallElapsed
-            $0.approvalPrompt = nil; $0.approvalButtons = []
-        } ?? current
+        // All eligible slots are currently busy -> enqueue restoration spec in SQLite WAL FIFO queue!
+        let spec = QueuedTaskSpec(
+            prompt: extraInstruction ?? "",
+            files: [],
+            repoDir: existing.sourceRepo,
+            sourceRepo: existing.sourceRepo,
+            diff: nil,
+            slotMode: slotMode,
+            verifyProfile: existing.requestedVerifyProfile ?? "none",
+            reviewGate: existing.reviewGate,
+            roleLabel: existing.roleLabel,
+            attachDiff: false,
+            model: existing.model,
+            mode: .task,
+            strategy: existing.strategy,
+            outputFile: outputFile ?? existing.outputFile,
+            note: "manual_resume_from_snapshot",
+            restoreSnapshotPath: snapPath
+        )
+        let specJSON = String(decoding: try JSONEncoder().encode(spec), as: UTF8.self)
+        let now = Date().timeIntervalSince1970
+        let queued = try ledger.mutateRun(existing.runId) { rec in
+            rec.status = .queued
+            rec.slotId = nil
+            rec.leaseId = nil
+            rec.folder = nil
+            rec.workDir = nil
+            rec.autoResumeCount = 0
+            rec.harvested = false
+            rec.errorReason = nil
+            rec.queuedSpecJSON = specJSON
+            rec.createdAt = now
+            rec.lastProgressAt = now
+            rec.elapsedSeconds = 0
+            rec.note = "manual_resume_queued (waiting for idle slot)"
+            if let outputFile { rec.outputFile = outputFile; rec.savedTo = nil }
+        } ?? existing
+
+        if noWait { return queued }
+        let waited = try await awaitRuns(runIds: [queued.runId], waitMode: "all", waitSeconds: waitSeconds)
+        return waited.runs.first ?? queued
     }
 
     // MARK: - Follow-up Reply & Explicit Approval (NEVER Auto-Approves!)
@@ -715,21 +1504,20 @@ public struct ExecutionPipeline: Sendable {
 
         let target: RunRecord
         if let ex = existing {
-            // Detach already-harvested/released slot runs so follow-up never reads a reused slot;
-            // for active slot non-approval follow-ups, persist the rotated `runNonce` and reset `harvested`.
             if ex.strategy.usesSlot, !detachReleasedSlot, let sid = ex.slotId {
                 workspace.renewSlotLease(slotId: sid)
             }
+            let now = Date().timeIntervalSince1970
             target = try ledger.mutateRun(ex.runId) {
                 $0.status = .running
                 $0.model = sub.appliedModel
                 $0.level = (mode == .task) ? nil : sub.appliedLevel
                 $0.approvalPrompt = nil; $0.approvalButtons = []
                 $0.errorReason = nil
-                // Preserve original `createdAt` when resuming via approval so elapsed time stays accurate.
+                $0.lastProgressAt = now
                 if approveButton == nil {
                     $0.elapsedSeconds = 0
-                    $0.createdAt = Date().timeIntervalSince1970
+                    $0.createdAt = now
                 }
                 if detachReleasedSlot {
                     $0.strategy = .ephemeralAsk
@@ -745,7 +1533,7 @@ public struct ExecutionPipeline: Sendable {
                 conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ephemeralAsk,
                 model: sub.appliedModel, level: sub.appliedLevel, status: .running,
                 keepHistory: !sub.conversation.isTemporary, isTemporary: sub.conversation.isTemporary,
-                outputFile: outputFile
+                outputFile: outputFile, lastProgressAt: Date().timeIntervalSince1970
             )
             try ledger.upsertRun(fresh)
             target = fresh
@@ -759,12 +1547,42 @@ public struct ExecutionPipeline: Sendable {
     public func cancelRun(_ runId: String) throws -> RunRecord {
         let valid = try Security.validateJobId(runId)
         guard let existing = ledger.getRun(valid) else { throw SecurityError.invalidPath("Run '\(valid)' not found.") }
-        if let lease = existing.leaseId ?? existing.slotId {
+        if let lease = existing.leaseId ?? existing.slotId, lease != "claiming" {
             _ = try? workspace.releaseSlot(lease, force: true)
         }
         return try ledger.mutateRun(valid) {
             $0.status = .cancelled; $0.errorReason = "Cancelled by user."
+            $0.queuedSpecJSON = nil
             $0.approvalPrompt = nil; $0.approvalButtons = []
         } ?? existing
+    }
+
+    public func cancelRunAndDrain(_ runId: String) async throws -> RunRecord {
+        let cancelled = try cancelRun(runId)
+        _ = await drainQueueIfPossible()
+        return cancelled
+    }
+
+    // MARK: - Ignition Prompt Builders
+
+    private static func buildSlotIgnitionPrompt(nonce: String) -> String {
+        """
+        请读取当前关联文件夹根目录的 `BRIEF.md`，严格按其中要求在隔离目录内完成任务（运行校验令牌 `run_nonce`: `\(nonce)`）。
+        长任务请按阶段及时将已完成进展写入 `outputs/` 或 `workspace/`（20 分钟内完成阶段落盘）；所有交付产物请写入 `outputs/`（代码改动直接提交/写入 `workspace/`），最后一步务必原子写入包含相同 `run_nonce` 的 `STATUS.json`。
+        """
+    }
+
+    private static func buildPartialRestoreIgnitionPrompt(nonce: String, extraPrompt: String?) -> String {
+        let extraSection: String
+        if let extra = extraPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+            extraSection = "\n补充续跑要求：\(extra)"
+        } else {
+            extraSection = ""
+        }
+        return """
+        请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(nonce)`）。
+        注意：当前槽位已从上次中断保存的半成品快照完整恢复，请先检查 `outputs/` 与 `workspace/` 中已有进度直接从断点接力完成，切勿重头重做！\(extraSection)
+        完成后最后一步务必在槽位根目录原子写入包含最新 `run_nonce`（`\(nonce)`）的 `STATUS.json`。
+        """
     }
 }

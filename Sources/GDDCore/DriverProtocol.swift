@@ -198,4 +198,9 @@ public extension GeminiDriving {
         let ns = UInt64(max(0.01, maxWait) * 1_000_000_000)
         try? await Task.sleep(nanoseconds: ns)
     }
+
+    /// Default no-op batch focus scope; concrete drivers may override to coalesce focus/hide handling across batch launches.
+    func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+        try await body()
+    }
 }

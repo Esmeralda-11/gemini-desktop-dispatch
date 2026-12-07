@@ -92,6 +92,18 @@ public enum GeminiSelectors {
         "info", "信息",
     ]
 
+    private static let pureErrorIconLabels: Set<String> = [
+        "warning", "error", "警告", "错误",
+        "info", "信息", "alert",
+        "⚠", "⚠️", "!",
+        "exclamationmark.triangle", "exclamationmark.triangle.fill",
+        "exclamationmark.circle", "exclamationmark.circle.fill",
+    ]
+
+    private static let explicitRetryButtonLabels: Set<String> = [
+        "retry", "try again", "重试", "再试一次", "请重试",
+    ]
+
     private static let permanentApprovalLabels: Set<String> = [
         "always allow", "始终允许", "始终允许此操作", "始终允许此工具",
     ]
@@ -524,6 +536,20 @@ public enum GeminiSelectors {
         return out
     }
 
+    /// Locates a specific `SidebarConversation` by conversation ID inside a window or outline snapshot.
+    public static func findSidebarConversation(id: String, in root: AXNode) -> SidebarConversation? {
+        let outline = (root.role == "AXOutline") ? root : (findSidebarOutline(in: root) ?? root)
+        return extractSidebarConversations(from: outline).first { $0.id == id }
+    }
+
+    /// Locates the `sidebar.conversation.<id>` `AXButton` node inside a window or outline snapshot.
+    public static func findSidebarConversationButton(id: String, in root: AXNode) -> AXNode? {
+        let targetIdent = "sidebar.conversation.\(id)"
+        return root.firstDescendant {
+            $0.role == "AXButton" && $0.identifier == targetIdent
+        }
+    }
+
     // MARK: - Response Extraction, Completion & Approval Cards
 
     /// Fast shallow probe over `rightPane` (and optionally trailing `AXRow`s) to decide whether
@@ -647,6 +673,129 @@ public enum GeminiSelectors {
         return nil
     }
 
+    /// Extracts the real failure message from `chat.failedTurnErrorView`, filtering pure icon descriptions
+    /// (`"warning"`, `"error"`, `"警告"`, `"错误"`) and falling back to sibling error text in the same `AXRow`.
+    public static func extractFailedTurnReason(from errNode: AXNode, inRow row: AXNode? = nil) -> String {
+        func cleanCandidate(_ raw: String) -> String? {
+            let cleaned = raw
+                .replacingOccurrences(of: "\u{FFFC}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            let low = cleaned.lowercased()
+            if pureErrorIconLabels.contains(low)
+                || pureUIButtonLabels.contains(low)
+                || explicitRetryButtonLabels.contains(low)
+                || ignoredThinkingStepLabels.contains(low)
+                || taskChromeLabels.contains(low) {
+                return nil
+            }
+            if disclaimerSubstrings.contains(where: { low.contains($0) }) {
+                return nil
+            }
+            return cleaned
+        }
+
+        func appendUnique(_ text: String, into list: inout [String]) {
+            guard let valid = cleanCandidate(text) else { return }
+            if !list.contains(valid) {
+                list.append(valid)
+            }
+        }
+
+        func collectTexts(from rootNode: AXNode, skipping skippedSubtree: AXNode? = nil) -> [String] {
+            var explicitTexts: [String] = []
+            var fallbackLabels: [String] = []
+
+            func walk(_ node: AXNode) {
+                if let skippedSubtree, node == skippedSubtree {
+                    return
+                }
+                if node.role == "AXButton" || node.role == "AXImage" || isActionBarGroup(node) {
+                    return
+                }
+                if let ident = node.identifier,
+                   ident == "thinkingBubbleHeader" || ident.hasPrefix("task-step") {
+                    return
+                }
+
+                if node.role == "AXStaticText"
+                    || node.role == "AXTextArea"
+                    || node.role == "AXTextField"
+                    || node.role == "AXHeading" {
+                    for cand in [node.value, node.description, node.title].compactMap({ $0 }) {
+                        appendUnique(cand, into: &explicitTexts)
+                    }
+                    return
+                }
+
+                let childList = node.children ?? []
+                let countBefore = explicitTexts.count
+                for child in childList {
+                    walk(child)
+                }
+                if explicitTexts.count == countBefore {
+                    for cand in [node.value, node.description, node.title].compactMap({ $0 }) {
+                        appendUnique(cand, into: &fallbackLabels)
+                    }
+                }
+            }
+
+            walk(rootNode)
+            return !explicitTexts.isEmpty ? explicitTexts : fallbackLabels
+        }
+
+        let fromErrNode = collectTexts(from: errNode)
+        if !fromErrNode.isEmpty {
+            return fromErrNode.joined(separator: "\n")
+        }
+
+        if let row {
+            let fromRow = collectTexts(from: row, skipping: errNode)
+            if !fromRow.isEmpty {
+                return fromRow.joined(separator: "\n")
+            }
+        }
+
+        return "Gemini reported a failed turn."
+    }
+
+    /// Detects whether a failed turn retry button (`"Retry"`, `"Try again"`, `"重试"`, etc.) is present
+    /// in `rows`, excluding normal completed-turn action bar `"Regenerate"` buttons.
+    public static func hasRetryButton(in rows: [AXNode]) -> Bool {
+        let hasCompletedCopy = hasResponseCopyButton(in: rows)
+
+        func check(_ node: AXNode, insideErrorView: Bool) -> Bool {
+            if isActionBarGroup(node) {
+                return false
+            }
+            let nowInErrorView = insideErrorView || (node.identifier == "chat.failedTurnErrorView")
+            if node.role == "AXButton", node.enabled != false {
+                let identLow = (node.identifier ?? "").lowercased()
+                if identLow.contains("retry") {
+                    return true
+                }
+                for raw in [node.title, node.description].compactMap({ $0 }) {
+                    let stripped = stripShortcutSuffix(raw)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if explicitRetryButtonLabels.contains(stripped) {
+                        return true
+                    }
+                    if !hasCompletedCopy && nowInErrorView && (stripped == "regenerate" || stripped == "重新生成") {
+                        return true
+                    }
+                }
+            }
+            guard let children = node.children else { return false }
+            for child in children where check(child, insideErrorView: nowInErrorView) {
+                return true
+            }
+            return false
+        }
+
+        return rows.contains { check($0, insideErrorView: false) }
+    }
+
     public static func extractTurnState(
         from root: AXNode,
         expectedPromptPrefix: String? = nil,
@@ -656,7 +805,7 @@ public enum GeminiSelectors {
         guard !rows.isEmpty else {
             // Only fall back to root-level failure view when there are zero message rows.
             if let errNode = root.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) {
-                return .failed(reason: errNode.longestText ?? "Gemini reported a failed turn.")
+                return .failed(reason: extractFailedTurnReason(from: errNode, inRow: root))
             }
             return .running(elapsed: elapsed)
         }
@@ -669,8 +818,10 @@ public enum GeminiSelectors {
         }
 
         // Scope `chat.failedTurnErrorView` strictly to the latest turn (ignore historical failed turns).
-        if let errNode = activeRows.lazy.compactMap({ $0.firstDescendant { $0.identifier == "chat.failedTurnErrorView" } }).first {
-            return .failed(reason: errNode.longestText ?? "Gemini reported a failed turn.")
+        for activeRow in activeRows {
+            if let errNode = activeRow.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) {
+                return .failed(reason: extractFailedTurnReason(from: errNode, inRow: activeRow))
+            }
         }
 
         if hasResponseCopyButton(in: activeRows) {

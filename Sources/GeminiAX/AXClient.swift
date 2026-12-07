@@ -6,11 +6,15 @@ import GDDCore
 import os
 
 /// Sendable wrapper around a macOS `AXUIElement` reference for Swift 6 concurrency.
-public struct AXElementHandle: @unchecked Sendable {
+public struct AXElementHandle: @unchecked Sendable, Equatable {
     public let element: AXUIElement
 
     public init(_ element: AXUIElement) {
         self.element = element
+    }
+
+    public static func == (lhs: AXElementHandle, rhs: AXElementHandle) -> Bool {
+        CFEqual(lhs.element, rhs.element)
     }
 }
 
@@ -101,25 +105,34 @@ public struct AXClient: Sendable {
         return AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
     }
 
-    /// Ensures `Gemini.app` is running with a usable, non-minimized window in the background,
-    /// immediately restoring the user's prior active app if macOS activates `Gemini.app` during unhide/open.
+    /// Ensures `Gemini.app` is running with a usable, non-minimized window in the background.
+    /// When `Gemini.app` is hidden (`isHidden == true`), SwiftUI culls virtualized controls (sidebar
+    /// rows & mode buttons) even while `kAXWindowsAttribute` still reports a window handle; briefly
+    /// unhides without stealing focus so `submit()` can interact reliably, leaving re-hide to `FocusGuard`.
     public func ensureRunningInBackground() async throws -> pid_t {
         try Task.checkCancellation()
 
         if let existing = runningApp() {
             let pid = existing.processIdentifier
             let appEl = appElement(for: pid)
+            let isHidden = FocusGuard.isAppHidden(existing)
 
-            if !existing.isHidden && hasUsableWindow(appEl: appEl) {
+            if !isHidden && hasUsableWindow(appEl: appEl) {
                 return pid
             }
 
             let focusSnap = FocusGuard.capture(geminiApp: existing)
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false) }
 
-            if existing.isHidden {
+            if isHidden {
+                _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
                 _ = existing.unhide()
                 FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
+                // Allow SwiftUI a short frame to remount virtualized sidebar & mode toggle views.
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if hasUsableWindow(appEl: appEl) {
+                    return pid
+                }
                 if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
                     return pid
                 }
@@ -162,24 +175,26 @@ public struct AXClient: Sendable {
         return pid
     }
 
-    /// Attempts background window recovery for an already-running `Gemini.app` while restoring prior focus.
+    /// Attempts background window recovery for an already-running `Gemini.app` while preserving hidden state
+    /// whenever `kAXWindowsAttribute` already exposes a usable window.
     public func tryRecoverWindowInBackground(for running: NSRunningApplication) async throws {
         try Task.checkCancellation()
         let appEl = appElement(for: running.processIdentifier)
-        if !running.isHidden && hasUsableWindow(appEl: appEl) {
+        if hasUsableWindow(appEl: appEl) {
             return
         }
         let focusSnap = FocusGuard.capture(geminiApp: running)
         defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false) }
 
-        if running.isHidden {
-            _ = running.unhide()
+        if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
             FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false)
             if try await waitForAccessibleWindow(appEl: appEl, timeout: 0.6) {
                 return
             }
         }
-        if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
+        if FocusGuard.isAppHidden(running) {
+            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            _ = running.unhide()
             FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false)
             if try await waitForAccessibleWindow(appEl: appEl, timeout: 0.6) {
                 return
@@ -754,6 +769,14 @@ public struct AXClient: Sendable {
 
     // MARK: - Private Batched AX Helpers
 
+    internal static func cappedChildCount(
+        forRole role: String,
+        totalChildren: Int,
+        outlineRowLimit: Int
+    ) -> Int {
+        role == kAXOutlineRole ? min(totalChildren, max(0, outlineRowLimit)) : totalChildren
+    }
+
     private func firstChildIsAXRow(_ rawChildren: [AXUIElement]) -> Bool {
         guard let first = rawChildren.first else { return false }
         return readRole(first) == "AXRow"
@@ -780,7 +803,7 @@ public struct AXClient: Sendable {
             if skipMessageListRows && role == "AXGroup" && firstChildIsAXRow(rawChildren) {
                 childNodes = nil
             } else {
-                let limit = role == kAXOutlineRole ? min(rawChildren.count, outlineRowLimit) : rawChildren.count
+                let limit = Self.cappedChildCount(forRole: role, totalChildren: rawChildren.count, outlineRowLimit: outlineRowLimit)
                 var built: [AXNode] = []
                 built.reserveCapacity(limit)
                 for idx in 0..<limit {
@@ -824,7 +847,7 @@ public struct AXClient: Sendable {
         if skipMessageListRows && node.role == "AXGroup" && firstChildIsAXRow(rawChildren) {
             return
         }
-        let limit = node.role == kAXOutlineRole ? min(rawChildren.count, outlineRowLimit) : rawChildren.count
+        let limit = Self.cappedChildCount(forRole: node.role, totalChildren: rawChildren.count, outlineRowLimit: outlineRowLimit)
         for idx in 0..<limit {
             walkElements(
                 rawChildren[idx],

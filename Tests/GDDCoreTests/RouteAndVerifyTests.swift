@@ -29,6 +29,17 @@ struct RouteAndVerifyTests {
         #expect(b2.allowDowngrade == false)
         #expect(b2.model == nil)
         #expect(b2.level == nil)
+
+        // v4.1 6-slot upgrade: power profile concurrency is 6, and compare supports up to 12 items.
+        #expect(RoutingProfile.power.defaultConcurrency == 6)
+        #expect(RoutingProfile.balanced.defaultConcurrency == 2)
+        let cmp12 = (1...12).map { "Option \($0)" }.joined(separator: " vs ")
+        let parsed12 = try CommandParser.parse("@g compare \(cmp12)")
+        #expect(parsed12.compareTasks?.count == 12)
+        let cmp13 = (1...13).map { "Option \($0)" }.joined(separator: " vs ")
+        #expect(throws: CommandParseError.tooManyCompareTasks(13)) {
+            _ = try CommandParser.parse("@g compare \(cmp13)")
+        }
     }
 
     @Test("RouteCompiler recognizes product/design build cues, auto-escalates >16KB to slot, and enforces Task level=nil")

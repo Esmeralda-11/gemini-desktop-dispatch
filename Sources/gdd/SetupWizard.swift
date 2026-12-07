@@ -4,7 +4,7 @@ import GDDCore
 import GeminiAX
 
 /// Guided onboarding wizard (`gdd setup`) checking Accessibility trust,
-/// Gemini.app readiness, inode-preserving 4-slot initialization + zero-UI bookmark cross-check,
+/// Gemini.app readiness, inode-preserving 6-slot initialization + zero-UI bookmark cross-check,
 /// SQLite WAL ledger readiness, and persistent `RoutingProfile` setup without stealing focus.
 enum SetupWizard {
     static let accessibilityDeepLink =
@@ -98,7 +98,7 @@ enum SetupWizard {
             }
         }
 
-        // Step 3: Initialize ~/gemini-slots/slot-1..4 via unified SQLite WAL WorkspaceEngine (preserving inodes!).
+        // Step 3: Initialize ~/gemini-slots/slot-1..6 via unified SQLite WAL WorkspaceEngine (preserving inodes!).
         var slotsInitOk = false
         var slotInitError: String? = nil
         var slotChecks: [SlotCheck] = []
@@ -147,7 +147,7 @@ enum SetupWizard {
         } else if interactive {
             print("Step 4/4 — Routing Profile (current: \(activeProfile.rawValue))")
             print("  • balanced (default): concurrency=2, desktop=carbon (quality/speed balance)")
-            print("  • power:              concurrency=4, desktop=carbon (max depth & desktop-first utilization)")
+            print("  • power:              concurrency=6, desktop=carbon (max 6-slot depth & desktop-first utilization)")
             print("  • fast:               concurrency=2, desktop=hydrogen (lowest latency)")
             print("  Select profile [balanced/power/fast] (Enter to keep '\(activeProfile.rawValue)'): ", terminator: "")
             fflush(stdout)
@@ -175,6 +175,7 @@ enum SetupWizard {
                     "slot": .string(item.slotId),
                     "path": .string(item.path),
                     "authorized": .bool(item.authorized),
+                    "status": .string(item.authorized ? "authorized" : "pending_authorization"),
                     "inode_preserved": .bool(item.inodePreserved),
                 ])
             }
@@ -195,8 +196,11 @@ enum SetupWizard {
                 "profile_file": .string(ProfileStore.profileFileURL().path),
                 "ledger_db": .string(GDDPaths.defaultLedgerDatabaseURL.path),
                 "slots_initialized": .bool(slotsInitOk),
+                "slots_total": .int(slotChecks.count),
+                "usable_slot_concurrency": .int(authorizedSlots.count),
                 "all_slots_authorized": .bool(allSlotsAuthorized),
                 "authorized_slots": .array(authorizedSlots.map(JSONValue.string)),
+                "pending_slots": .array(missingSlots.map(JSONValue.string)),
                 "missing_slots": .array(missingSlots.map(JSONValue.string)),
                 "slots": .array(slotChecksJSON),
                 "authorized_folder_count": .int(report.authorizedFolders.count),
@@ -213,6 +217,7 @@ enum SetupWizard {
             return coreReady ? 0 : 1
         }
 
+        let totalSlotCount = max(WorkspaceEngine.defaultSlotCount, slotChecks.count)
         print("Gemini Desktop Dispatch Setup (v\(Tools.version))")
         print("────────────────────────────────────────────────────")
         print("1. Accessibility trust:   \(mark(report.axTrusted)) \(report.axTrusted ? "Trusted" : "Not trusted")")
@@ -228,25 +233,32 @@ enum SetupWizard {
         }
         print("2. Gemini.app installed:  \(mark(report.appInstalled)) \(report.appInstalled ? "Installed" : "Not found in /Applications")")
         print("   Gemini.app running:    \(mark(report.appRunning)) \(report.appRunning ? "Running" : "Not running — launch Gemini.app")")
-        print("3. Isolated slots (1..4): \(mark(slotsInitOk && allSlotsAuthorized)) \(authorizedSlots.count)/\(slotChecks.count) authorized (inodes preserved)")
+        let slotHeaderMark = (slotsInitOk && allSlotsAuthorized) ? "✓" : ((slotsInitOk && !authorizedSlots.isEmpty) ? "◐" : "✗")
+        print("3. Isolated slots (1..\(totalSlotCount)): \(slotHeaderMark) \(authorizedSlots.count)/\(slotChecks.count) authorized, \(missingSlots.count) pending (inodes preserved)")
         for item in slotChecks {
-            let statusLabel = item.authorized ? "authorized" : "missing Gemini.app bookmark"
-            print("   \(mark(item.authorized)) \(item.slotId): \(item.path) (\(statusLabel))")
+            let badge = item.authorized ? "✓" : "○"
+            let statusLabel = item.authorized ? "authorized — ready now" : "pending Gemini.app authorization"
+            print("   \(badge) \(item.slotId): \(item.path) (\(statusLabel))")
         }
-        if !missingSlots.isEmpty {
-            print("   Tip: Authorize \(missingSlots.joined(separator: ", ")) individually in Gemini.app Task mode (exact folder bookmarks required).")
-            if !parentOnlySlots.isEmpty {
-                print("   Note: A parent folder (e.g. ~ or ~/gemini-slots) is authorized, but Gemini.app requires selecting each slot-1..4 subfolder directly.")
-            }
+        if !authorizedSlots.isEmpty && !missingSlots.isEmpty {
+            print("   → Active now: \(authorizedSlots.joined(separator: ", ")) (\(authorizedSlots.count) authorized slots usable immediately; unauthed slots are skipped safely).")
+            print("   → Unlock full \(totalSlotCount)-slot concurrency: authorize \(missingSlots.joined(separator: ", ")) in Gemini.app Task mode (e.g. slot-5 / slot-6).")
+        } else if !missingSlots.isEmpty {
+            print("   → Tip: Authorize \(missingSlots.joined(separator: ", ")) individually in Gemini.app Task mode (exact folder bookmarks required).")
+        }
+        if !parentOnlySlots.isEmpty {
+            print("   Note: A parent folder (e.g. ~ or ~/gemini-slots) is authorized, but Gemini.app requires selecting each slot-1..\(totalSlotCount) subfolder directly.")
         }
         print("4. Routing profile:       ✓ \(activeProfile.rawValue) (concurrency=\(activeProfile.defaultConcurrency), desktop=\(activeProfile.defaultDesktopModel))\(profileUpdated ? " [saved]" : "")")
         print("   SQLite WAL ledger:     ✓ \(GDDPaths.defaultLedgerDatabaseURL.path)")
         print("   Zero-focus readiness:  \(mark(report.focusPreserved)) \(report.focusPreserved ? "Focus preserved (zero-steal AX)" : "Check foreground focus settings")")
         print("────────────────────────────────────────────────────")
         if coreReady && allSlotsAuthorized {
-            print("Ready! You can start dispatching with `gdd` (MCP) or `gdd dispatch`.")
+            print("Ready! All \(slotChecks.count) isolated slots are authorized. You can start dispatching with `gdd` (MCP) or `gdd dispatch`.")
+        } else if coreReady && !authorizedSlots.isEmpty {
+            print("Ready! Authorized slots (\(authorizedSlots.joined(separator: ", "))) work immediately; authorize \(missingSlots.joined(separator: ", ")) in Gemini.app to unlock full \(totalSlotCount)-slot concurrency.")
         } else if coreReady {
-            print("Core ready (Ask/Task work now). Authorize missing slots above for 4-slot isolation.")
+            print("Core ready (Ask mode works now). Authorize slot-1..\(totalSlotCount) above in Gemini.app Task mode to enable isolated slot execution.")
         } else {
             print("Action needed: resolve the ✗ item(s) above, then re-run `gdd setup`.")
         }

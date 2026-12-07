@@ -25,6 +25,61 @@ public enum RunStrategyKind: String, Codable, Sendable, Equatable {
     }
 }
 
+public struct QueuedTaskSpec: Codable, Sendable, Equatable {
+    public var prompt: String
+    public var files: [ContextFileSpec]
+    public var repoDir: String?
+    public var sourceRepo: String?
+    public var diff: String?
+    public var slotMode: String
+    public var verifyProfile: String
+    public var reviewGate: Bool
+    public var roleLabel: String?
+    public var attachDiff: Bool
+    public var model: String
+    public var mode: GeminiMode
+    public var strategy: RunStrategyKind
+    public var outputFile: String?
+    public var note: String?
+    public var restoreSnapshotPath: String?
+
+    public init(
+        prompt: String,
+        files: [ContextFileSpec] = [],
+        repoDir: String? = nil,
+        sourceRepo: String? = nil,
+        diff: String? = nil,
+        slotMode: String = "pack",
+        verifyProfile: String = "none",
+        reviewGate: Bool = false,
+        roleLabel: String? = nil,
+        attachDiff: Bool = false,
+        model: String = "carbon",
+        mode: GeminiMode = .task,
+        strategy: RunStrategyKind = .slotPack,
+        outputFile: String? = nil,
+        note: String? = nil,
+        restoreSnapshotPath: String? = nil
+    ) {
+        self.prompt = prompt
+        self.files = files
+        self.repoDir = repoDir
+        self.sourceRepo = sourceRepo
+        self.diff = diff
+        self.slotMode = slotMode
+        self.verifyProfile = verifyProfile
+        self.reviewGate = reviewGate
+        self.roleLabel = roleLabel
+        self.attachDiff = attachDiff
+        self.model = model
+        self.mode = mode
+        self.strategy = strategy
+        self.outputFile = outputFile
+        self.note = note
+        self.restoreSnapshotPath = restoreSnapshotPath
+    }
+}
+
 public struct RunRecord: Codable, Sendable, Equatable {
     public var runId: String
     public var conversationId: String
@@ -48,6 +103,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var slotId: String?
     public var leaseId: String?
     public var branch: String?
+    public var baseCommit: String?
     public var folder: String?
     public var sourceRepo: String?
     public var workDir: String?
@@ -69,6 +125,11 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var createdAt: Double
     public var updatedAt: Double
     public var elapsedSeconds: Double
+    public var queuedSpecJSON: String?
+    public var autoResumeCount: Int
+    public var maxAutoResume: Int
+    public var partialSnapshotPath: String?
+    public var lastProgressAt: Double?
 
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title, isTemporary: isTemporary)
@@ -97,6 +158,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         slotId: String? = nil,
         leaseId: String? = nil,
         branch: String? = nil,
+        baseCommit: String? = nil,
         folder: String? = nil,
         sourceRepo: String? = nil,
         workDir: String? = nil,
@@ -117,7 +179,12 @@ public struct RunRecord: Codable, Sendable, Equatable {
         notifiedStop: Bool = false,
         createdAt: Double = Date().timeIntervalSince1970,
         updatedAt: Double = Date().timeIntervalSince1970,
-        elapsedSeconds: Double = 0
+        elapsedSeconds: Double = 0,
+        queuedSpecJSON: String? = nil,
+        autoResumeCount: Int = 0,
+        maxAutoResume: Int = 2,
+        partialSnapshotPath: String? = nil,
+        lastProgressAt: Double? = nil
     ) {
         self.runId = runId; self.conversationId = conversationId; self.sessionId = sessionId
         self.batchId = batchId; self.batchOutputFile = batchOutputFile
@@ -125,7 +192,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.model = model; self.level = level; self.status = status; self.stage = stage
         self.reworkCount = reworkCount; self.maxRework = maxRework; self.reviewGate = reviewGate
         self.detach = detach; self.keepHistory = keepHistory; self.isTemporary = isTemporary
-        self.slotId = slotId; self.leaseId = leaseId; self.branch = branch; self.folder = folder
+        self.slotId = slotId; self.leaseId = leaseId; self.branch = branch; self.baseCommit = baseCommit; self.folder = folder
         self.sourceRepo = sourceRepo; self.workDir = workDir; self.outputFile = outputFile
         self.savedTo = savedTo; self.runNonce = runNonce; self.approvalPrompt = approvalPrompt
         self.approvalButtons = approvalButtons; self.markdown = markdown; self.steps = steps
@@ -133,6 +200,74 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.reviewJSON = reviewJSON; self.harvestJSON = harvestJSON; self.harvested = harvested
         self.notifiedStop = notifiedStop; self.createdAt = createdAt; self.updatedAt = updatedAt
         self.elapsedSeconds = elapsedSeconds
+        self.queuedSpecJSON = queuedSpecJSON
+        self.autoResumeCount = autoResumeCount
+        self.maxAutoResume = maxAutoResume
+        self.partialSnapshotPath = partialSnapshotPath
+        self.lastProgressAt = lastProgressAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runId, conversationId, sessionId, batchId, batchOutputFile, title, roleLabel
+        case mode, strategy, model, level, status, stage, reworkCount, maxRework, reviewGate
+        case detach, keepHistory, isTemporary, slotId, leaseId, branch, baseCommit, folder, sourceRepo
+        case workDir, outputFile, savedTo, runNonce, approvalPrompt, approvalButtons, markdown
+        case steps, errorReason, note, requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON
+        case harvested, notifiedStop, createdAt, updatedAt, elapsedSeconds
+        case queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.runId = try c.decode(String.self, forKey: .runId)
+        self.conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.batchId = try c.decodeIfPresent(String.self, forKey: .batchId)
+        self.batchOutputFile = try c.decodeIfPresent(String.self, forKey: .batchOutputFile)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.roleLabel = try c.decodeIfPresent(String.self, forKey: .roleLabel)
+        self.mode = try c.decodeIfPresent(GeminiMode.self, forKey: .mode) ?? .ask
+        self.strategy = try c.decodeIfPresent(RunStrategyKind.self, forKey: .strategy) ?? .ephemeralAsk
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "carbon"
+        self.level = try c.decodeIfPresent(String.self, forKey: .level)
+        self.status = try c.decodeIfPresent(RunStatus.self, forKey: .status) ?? .running
+        self.stage = try c.decodeIfPresent(String.self, forKey: .stage) ?? "primary"
+        self.reworkCount = try c.decodeIfPresent(Int.self, forKey: .reworkCount) ?? 0
+        self.maxRework = try c.decodeIfPresent(Int.self, forKey: .maxRework) ?? 1
+        self.reviewGate = try c.decodeIfPresent(Bool.self, forKey: .reviewGate) ?? false
+        self.detach = try c.decodeIfPresent(Bool.self, forKey: .detach) ?? false
+        self.keepHistory = try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? false
+        self.isTemporary = try c.decodeIfPresent(Bool.self, forKey: .isTemporary) ?? true
+        self.slotId = try c.decodeIfPresent(String.self, forKey: .slotId)
+        self.leaseId = try c.decodeIfPresent(String.self, forKey: .leaseId)
+        self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        self.baseCommit = try c.decodeIfPresent(String.self, forKey: .baseCommit)
+        self.folder = try c.decodeIfPresent(String.self, forKey: .folder)
+        self.sourceRepo = try c.decodeIfPresent(String.self, forKey: .sourceRepo)
+        self.workDir = try c.decodeIfPresent(String.self, forKey: .workDir)
+        self.outputFile = try c.decodeIfPresent(String.self, forKey: .outputFile)
+        self.savedTo = try c.decodeIfPresent(String.self, forKey: .savedTo)
+        self.runNonce = try c.decodeIfPresent(String.self, forKey: .runNonce) ?? UUID().uuidString.lowercased()
+        self.approvalPrompt = try c.decodeIfPresent(String.self, forKey: .approvalPrompt)
+        self.approvalButtons = try c.decodeIfPresent([String].self, forKey: .approvalButtons) ?? []
+        self.markdown = try c.decodeIfPresent(String.self, forKey: .markdown)
+        self.steps = try c.decodeIfPresent([String].self, forKey: .steps) ?? []
+        self.errorReason = try c.decodeIfPresent(String.self, forKey: .errorReason)
+        self.note = try c.decodeIfPresent(String.self, forKey: .note)
+        self.requestedVerifyProfile = try c.decodeIfPresent(String.self, forKey: .requestedVerifyProfile)
+        self.verifyJSON = try c.decodeIfPresent(String.self, forKey: .verifyJSON)
+        self.reviewJSON = try c.decodeIfPresent(String.self, forKey: .reviewJSON)
+        self.harvestJSON = try c.decodeIfPresent(String.self, forKey: .harvestJSON)
+        self.harvested = try c.decodeIfPresent(Bool.self, forKey: .harvested) ?? false
+        self.notifiedStop = try c.decodeIfPresent(Bool.self, forKey: .notifiedStop) ?? false
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        self.updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        self.elapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds) ?? 0
+        self.queuedSpecJSON = try c.decodeIfPresent(String.self, forKey: .queuedSpecJSON)
+        self.autoResumeCount = try c.decodeIfPresent(Int.self, forKey: .autoResumeCount) ?? 0
+        self.maxAutoResume = try c.decodeIfPresent(Int.self, forKey: .maxAutoResume) ?? 2
+        self.partialSnapshotPath = try c.decodeIfPresent(String.self, forKey: .partialSnapshotPath)
+        self.lastProgressAt = try c.decodeIfPresent(Double.self, forKey: .lastProgressAt)
     }
 }
 
@@ -208,11 +343,30 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
 
 public struct LedgerSummary: Sendable, Equatable {
     public var totalRuns: Int
+    public var queuedRuns: Int
     public var runningRuns: Int
     public var needsApprovalRuns: Int
     public var unharvestedDoneRuns: Int
     public var recentRuns: [RunRecord]
     public var approvalRuns: [RunRecord]
+
+    public init(
+        totalRuns: Int,
+        queuedRuns: Int = 0,
+        runningRuns: Int,
+        needsApprovalRuns: Int,
+        unharvestedDoneRuns: Int,
+        recentRuns: [RunRecord],
+        approvalRuns: [RunRecord]
+    ) {
+        self.totalRuns = totalRuns
+        self.queuedRuns = queuedRuns
+        self.runningRuns = runningRuns
+        self.needsApprovalRuns = needsApprovalRuns
+        self.unharvestedDoneRuns = unharvestedDoneRuns
+        self.recentRuns = recentRuns
+        self.approvalRuns = approvalRuns
+    }
 }
 
 /// Lightweight SQL aggregate snapshot for fast hook checks (avoids deserializing run payloads).
@@ -245,11 +399,21 @@ public final class LedgerStore: @unchecked Sendable {
             if let handle { sqlite3_close(handle) }
             throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        if !existed { _ = Darwin.chmod(databaseURL.path, 0o600) }
+        _ = Darwin.chmod(databaseURL.path, 0o600)
         self.db = handle
         // Set busy_timeout before PRAGMA/DDL so short-lived hooks never stall on lock contention.
         sqlite3_busy_timeout(handle, busyTimeoutMs)
         try configureAndMigrate(handle)
+        tightenSidecarPermissions()
+    }
+
+    private func tightenSidecarPermissions() {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = databaseURL.path + suffix
+            if FileManager.default.fileExists(atPath: sidecar) {
+                _ = Darwin.chmod(sidecar, 0o600)
+            }
+        }
     }
 
     deinit {
@@ -368,11 +532,18 @@ public final class LedgerStore: @unchecked Sendable {
 
     // MARK: - Runs
 
-    public func upsertRun(_ record: RunRecord) throws {
+    private static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
         var safe = record
         safe.note = safe.note.map(Security.scrubSecrets)
         safe.errorReason = safe.errorReason.map(Security.scrubSecrets)
         safe.approvalPrompt = safe.approvalPrompt.map(Security.scrubSecrets)
+        safe.markdown = safe.markdown.map(Security.scrubSecrets)
+        safe.queuedSpecJSON = safe.queuedSpecJSON.map(Security.scrubSecrets)
+        return safe
+    }
+
+    public func upsertRun(_ record: RunRecord) throws {
+        let safe = Self.sanitizedForPersistence(record)
         let data = try JSONEncoder().encode(safe)
         let json = String(decoding: data, as: UTF8.self)
 
@@ -425,7 +596,7 @@ public final class LedgerStore: @unchecked Sendable {
         let statements: [(String, Double)] = [
             ("DELETE FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?;", sevenDaysAgo),
             ("DELETE FROM turn_intents WHERE expires_at < ?;", now - 3600),
-            ("DELETE FROM tier_cooldowns WHERE expires_at < ?;", now),
+            ("DELETE FROM tier_cooldowns WHERE until_epoch < ?;", now),
             ("DELETE FROM session_sticky WHERE updated_at < ?;", sevenDaysAgo),
         ]
         for (sql, cutoff) in statements {
@@ -435,6 +606,47 @@ public final class LedgerStore: @unchecked Sendable {
                 sqlite3_bind_double(stmt, 1, cutoff)
                 _ = sqlite3_step(stmt)
             }
+        }
+        pruneExpiredRunArtifactDirectoriesUnlocked(handle, cutoffEpoch: sevenDaysAgo)
+    }
+
+    /// Removes orphaned `<state_dir>/runs/<run_id>/` directories older than 7 days that are no longer
+    /// referenced in the `runs` table so historical snapshots and outputs do not accumulate indefinitely.
+    private func pruneExpiredRunArtifactDirectoriesUnlocked(_ handle: OpaquePointer, cutoffEpoch: Double) {
+        let runsDir = databaseURL.deletingLastPathComponent().appendingPathComponent("runs", isDirectory: true)
+        let fm = FileManager.default
+        guard !Security.isSymlink(runsDir.path),
+              let entries = try? fm.contentsOfDirectory(
+                  at: runsDir,
+                  includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ),
+              !entries.isEmpty else {
+            return
+        }
+
+        var liveIds: Set<String> = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, "SELECT run_id FROM runs;", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let ptr = sqlite3_column_text(stmt, 0) {
+                    liveIds.insert(String(cString: ptr))
+                }
+            }
+        }
+
+        for entry in entries {
+            guard !Security.isSymlink(entry.path) else { continue }
+            let runId = entry.lastPathComponent
+            guard !liveIds.contains(runId) else { continue }
+            let vals = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+            guard vals?.isDirectory == true,
+                  let mtime = vals?.contentModificationDate?.timeIntervalSince1970,
+                  mtime < cutoffEpoch else {
+                continue
+            }
+            try? fm.removeItem(at: entry)
         }
     }
 
@@ -449,9 +661,7 @@ public final class LedgerStore: @unchecked Sendable {
                 }
                 transform(&rec)
                 rec.updatedAt = Date().timeIntervalSince1970
-                rec.note = rec.note.map(Security.scrubSecrets)
-                rec.errorReason = rec.errorReason.map(Security.scrubSecrets)
-                rec.approvalPrompt = rec.approvalPrompt.map(Security.scrubSecrets)
+                rec = Self.sanitizedForPersistence(rec)
                 let json = String(decoding: try JSONEncoder().encode(rec), as: UTF8.self)
                 let sql = """
                 UPDATE runs SET conversation_id=?, session_id=?, batch_id=?, status=?, strategy=?, model=?,
@@ -500,11 +710,48 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func findRuns(byBatchId batchId: String) -> [RunRecord] {
         (try? withDB { handle in
-            let sql = "SELECT payload_json FROM runs WHERE batch_id = ? ORDER BY created_at ASC LIMIT 16;"
+            let sql = "SELECT payload_json FROM runs WHERE batch_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 32;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, batchId)
+            return decodeRunRows(stmt)
+        }) ?? []
+    }
+
+    public func queuedRunCount() -> Int {
+        (try? withDB { handle in
+            Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'queued';"))
+        }) ?? 0
+    }
+
+    /// Returns queued runs in strict FIFO order (`created_at ASC, rowid ASC`).
+    public func listQueuedRuns(limit: Int = 50) -> [RunRecord] {
+        (try? withDB { handle in
+            let sql = "SELECT payload_json FROM runs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            return decodeRunRows(stmt)
+        }) ?? []
+    }
+
+    /// Returns unmonitored non-slot Ask runs stuck in `.running` past `olderThanCutoff`.
+    public func listStaleRunningAskRuns(olderThanCutoff cutoffEpoch: Double, limit: Int = 100) -> [RunRecord] {
+        (try? withDB { handle in
+            let sql = """
+            SELECT payload_json FROM runs
+            WHERE status = 'running'
+              AND strategy = 'ask'
+              AND updated_at <= ?
+            ORDER BY updated_at ASC LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, cutoffEpoch)
+            sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
             return decodeRunRows(stmt)
         }) ?? []
     }
@@ -553,9 +800,10 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func summary(limit: Int = 20) -> LedgerSummary {
         let recent = listRuns(limit: limit, activeOnly: false)
-        let stats: (total: Int, running: Int, unharvested: Int, approvals: [RunRecord]) = (try? withDB { handle in
+        let stats: (total: Int, queued: Int, running: Int, unharvested: Int, approvals: [RunRecord]) = (try? withDB { handle in
             let total = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs;"))
-            let running = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running');"))
+            let queued = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'queued';"))
+            let running = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'running';"))
             let unharvested = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0;"))
             var approvals: [RunRecord] = []
             let sql = "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20;"
@@ -564,10 +812,11 @@ public final class LedgerStore: @unchecked Sendable {
                 defer { sqlite3_finalize(stmt) }
                 approvals = decodeRunRows(stmt)
             }
-            return (total, running, unharvested, approvals)
-        }) ?? (recent.count, 0, 0, [])
+            return (total, queued, running, unharvested, approvals)
+        }) ?? (recent.count, 0, 0, 0, [])
         return LedgerSummary(
             totalRuns: stats.total,
+            queuedRuns: stats.queued,
             runningRuns: stats.running,
             needsApprovalRuns: stats.approvals.count,
             unharvestedDoneRuns: stats.unharvested,
@@ -612,7 +861,7 @@ public final class LedgerStore: @unchecked Sendable {
             WHERE session_id = ?
               AND status = 'running'
               AND strategy IN ('slot_git','slot_pack','slot_readonly')
-            ORDER BY updated_at DESC LIMIT 8;
+            ORDER BY updated_at DESC LIMIT 12;
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
@@ -621,6 +870,33 @@ public final class LedgerStore: @unchecked Sendable {
             return decodeRunRows(stmt)
         }) ?? []
     }
+
+    /// Returns recent runs strictly scoped to `sessionId` (`session_id = ?`, never NULL) within `sinceEpoch`
+    /// for precision partial-batch sibling checks in Codex / Antigravity Stop hooks.
+    public func recentSessionRuns(
+        sessionId: String,
+        sinceEpoch: Double = Date().timeIntervalSince1970 - 2700,
+        limit: Int = 24
+    ) -> [RunRecord] {
+        guard !sessionId.isEmpty, sessionId != "default" else { return [] }
+        return (try? withDB { handle in
+            let sql = """
+            SELECT payload_json FROM runs
+            WHERE session_id = ?
+              AND (updated_at >= ? OR created_at >= ?)
+            ORDER BY updated_at DESC LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, sessionId)
+            sqlite3_bind_double(stmt, 2, sinceEpoch)
+            sqlite3_bind_double(stmt, 3, sinceEpoch)
+            sqlite3_bind_int(stmt, 4, Int32(max(1, limit)))
+            return decodeRunRows(stmt)
+        }) ?? []
+    }
+
     public func unnotifiedAttentionRuns(
         sessionId: String? = nil,
         sinceEpoch: Double = Date().timeIntervalSince1970 - 3600

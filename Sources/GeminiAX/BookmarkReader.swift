@@ -348,9 +348,23 @@ public enum BookmarkReader {
             return AuthorizedFolderEntry(path: normalizePath(matched.path), name: matched.name)
         }
 
-        let availList = authorizedFolders.isEmpty
-            ? "none"
-            : authorizedFolders.map { "\($0.name) (\($0.path))" }.joined(separator: ", ")
+        // Privacy guard: only display isolated slot paths in error messages; omit personal authorized paths
+        // (callers can still inspect the full list explicitly via `gdd doctor --list-folders`).
+        let slotFolders = authorizedFolders.filter { isIsolatedSlotPath($0.path) }
+        let hiddenCount = authorizedFolders.count - slotFolders.count
+        let availSummary: String
+        if authorizedFolders.isEmpty {
+            availSummary = "none"
+        } else {
+            var parts: [String] = []
+            if !slotFolders.isEmpty {
+                parts.append(slotFolders.map { "\($0.name) (\($0.path))" }.joined(separator: ", "))
+            }
+            if hiddenCount > 0 {
+                parts.append("\(hiddenCount) other authorized folder(s) omitted for privacy; run 'gdd doctor --list-folders' to inspect")
+            }
+            availSummary = parts.joined(separator: "; ")
+        }
 
         var parentHint = ""
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
@@ -365,8 +379,13 @@ public enum BookmarkReader {
         }
 
         throw DriverError.unauthorizedFolder(
-            "Folder '\(trimmed)' is not authorized in Gemini.app (exact normalized path match required; basename match is forbidden). Authorized folders: \(availList).\(parentHint) Authorize it once via Gemini.app Task mode -> Folder -> Add new folder."
+            "Folder '\(trimmed)' is not authorized in Gemini.app (exact normalized path match required; basename match is forbidden). Authorized slots/folders: \(availSummary).\(parentHint) Authorize it once via Gemini.app Task mode -> Folder -> Add new folder."
         )
+    }
+
+    private static func isIsolatedSlotPath(_ rawPath: String) -> Bool {
+        let lower = normalizePath(rawPath).lowercased()
+        return lower.contains("/gemini-slots/slot-")
     }
 
     // MARK: - Private Helpers

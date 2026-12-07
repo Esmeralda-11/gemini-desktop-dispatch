@@ -5,7 +5,7 @@ description: Mac Gemini 任务模式自主编程与产品工作包交付规范�
 
 # 本地槽位自主交付规范（Slot Coding Factory）
 
-当你在 Mac `Gemini.app` 任务模式中处理已关联的本地文件夹（尤其是常驻槽位目录 `~/gemini-slots/slot-1` 至 `slot-4`）时，严格按以下工程纪律执行，先确认模式再动手。
+当你在 Mac `Gemini.app` 任务模式中处理已关联的本地文件夹（尤其是常驻槽位目录 `~/gemini-slots/slot-1` 至 `slot-6`）时，严格按以下工程纪律执行，先确认模式再动手。
 
 ## 1. 先识别槽位模式，再接入工作区
 
@@ -38,7 +38,7 @@ description: Mac Gemini 任务模式自主编程与产品工作包交付规范�
 
 1. 将全部交付物（文档草稿、静态网页、结构化表格、评审报告等）写入产物输出目录 `outputs/`，并在回复中列出准确相对路径。
 2. 完成后在槽位根目录写入状态清单文件 `STATUS.json`：保持 `schema` 为 `"gdd-slot-pack/v1"`，原样填入 `BRIEF.md` 中的 `run_nonce`，并更新 `status`（`done` / `needs_approval` / `blocked` / `failed`）、`summary`（1–2 句结论）、`outputs`（产出相对路径数组）以及可选的 `blocking_issues`。
-3. 严禁删除或重命名槽位根目录（`slot-1` 至 `slot-4`），以免破坏 macOS 文件夹持久化授权标识。
+3. 严禁删除或重命名槽位根目录（`slot-1` 至 `slot-6`），以免破坏 macOS 文件夹持久化授权标识。
 
 ## 4. 不可逾越的安全红线与真实汇报
 
