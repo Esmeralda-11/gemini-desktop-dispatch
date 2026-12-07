@@ -146,6 +146,14 @@ args = ["mcp"]
 
 ---
 
+## 可选配套小工具
+
+如果你在多槽位高频派单的同时，想随时查看当前账号的 Gemini 网页额度（当前用量与每周限额），可按需配合独立的 macOS 菜单栏小工具：
+
+- **[gemini-usage-menubar](https://github.com/Esmeralda-11/gemini-usage-menubar)**：原生 SwiftUI 菜单栏毛玻璃浮层，通过只读 Chrome 扩展与本地原生消息桥按需读取官方用量页；支持自定义自动刷新间隔、60 秒手动冷却与多账号切换，不在后台高频轮询。该工具独立维护与安装，完全可选，不影响 `gdd` 本身零外部运行时依赖的特性。
+
+---
+
 ## 致谢
 
 `gdd` 的原生 Swift 6 `AXUIElement` 无障碍驱动思路与 Thinking Level 路由机制，深受 **[WahkoJu](https://github.com/WahkoJu)**（MIT License）相关开源探索的启发，特此致谢。
