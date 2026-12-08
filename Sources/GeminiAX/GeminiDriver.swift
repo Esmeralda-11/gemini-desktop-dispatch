@@ -916,21 +916,23 @@ public struct GeminiDriver: GeminiDriving {
             throw DriverError.unavailable("Accessibility trust is missing.")
         }
 
-        let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+        return try await withAutomationCriticalSection(op: "read") {
+            let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
+            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
 
-        return try await Self.executeReadWithTransientReconnect(
-            backoffNanoseconds: Self.transientReadBackoffNanoseconds,
-            onBeforeRetry: { _ in
-                await state.clearCachedRefs()
-                if let running = ax.runningApp() {
-                    try? await ax.tryRecoverWindowInBackground(for: running)
+            return try await Self.executeReadWithTransientReconnect(
+                backoffNanoseconds: Self.transientReadBackoffNanoseconds,
+                onBeforeRetry: { _ in
+                    await state.clearCachedRefs()
+                    if let running = ax.runningApp() {
+                        try? await ax.tryRecoverWindowInBackground(for: running)
+                    }
+                },
+                operation: {
+                    try await readOnce(conv)
                 }
-            },
-            operation: {
-                try await readOnce(conv)
-            }
-        )
+            )
+        }
     }
 
     /// Event-driven `AXObserver` wakeup overriding the default sleep fallback.

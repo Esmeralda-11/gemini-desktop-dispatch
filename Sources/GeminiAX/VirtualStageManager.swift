@@ -496,6 +496,19 @@ public actor VirtualStageManager {
             )
         }
 
+        if targetMain.frame.contains(winFrame.center) {
+            // Already cleanly on the user's primary display: reveal/raise in place without nudging
+            // the user's window position or fighting their manual placement.
+            _ = windowPositioner.revealAndRaiseGeminiWindow()
+            windowState = .foregroundMain
+            _ = recordMainScreenWindowFrameIfValid(winFrame)
+            return StageIPCResponse(
+                ok: true,
+                status: statusSnapshot(daemonRunning: daemonPID != nil),
+                message: "Gemini.app window is already on primary display (\(source))."
+            )
+        }
+
         if lastMainScreenFrame == nil {
             _ = recordMainScreenWindowFrameIfValid(winFrame)
         }

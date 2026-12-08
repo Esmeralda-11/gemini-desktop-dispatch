@@ -65,10 +65,13 @@ public struct StageAutomationGate: Sendable {
 
     public let lockPath: String
     public let humanSummonPath: String
+    public let uiLockPath: String
 
-    public init(stateDir: URL? = nil, lockPath: String? = nil, humanSummonPath: String? = nil) {
+    public init(stateDir: URL? = nil, lockPath: String? = nil, humanSummonPath: String? = nil, uiLockPath: String? = nil) {
         self.lockPath = lockPath ?? GDDPaths.stageAutomationLockPath(stateDir: stateDir)
         self.humanSummonPath = humanSummonPath ?? GDDPaths.stageHumanSummonPath(stateDir: stateDir)
+        let resolvedDir = stateDir ?? URL(fileURLWithPath: self.lockPath).deletingLastPathComponent()
+        self.uiLockPath = uiLockPath ?? resolvedDir.appendingPathComponent("ui.lock").path
     }
 
     public static func currentEpochMs() -> Int64 {
@@ -122,10 +125,15 @@ public struct StageAutomationGate: Sendable {
     }
 
     /// Non-blocking sub-millisecond probe of the automation gate via `flock(LOCK_SH | LOCK_NB)`.
+    /// Also checks sibling `ui.lock` so older long-lived `gdd mcp` processes holding `UILock`
+    /// (before client restart) are still accurately classified as `.active` background automation.
     public func probeState(
         nowMs: Int64 = Self.currentEpochMs(),
         tailDebounceMs: Int64 = Self.defaultTailDebounceMs
     ) -> AutomationGateState {
+        if isLegacyUILockBusy() {
+            return .active
+        }
         let fd = Darwin.open(lockPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { return .idle }
         defer { _ = Darwin.close(fd) }
@@ -144,6 +152,18 @@ public struct StageAutomationGate: Sendable {
         }
         let elapsedMs = nowMs - (meta.releasedMs ?? meta.acquiredMs)
         return (elapsedMs >= -1_000 && elapsedMs <= tailDebounceMs) ? .tailDebounce : .idle
+    }
+
+    private func isLegacyUILockBusy() -> Bool {
+        let fd = Darwin.open(uiLockPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+        if gatePosixFlock(fd, LOCK_SH | LOCK_NB) != 0 {
+            let err = errno
+            return err == EWOULDBLOCK || err == EAGAIN
+        }
+        _ = gatePosixFlock(fd, LOCK_UN)
+        return false
     }
 
     /// Atomically persists a human Dock/notification passthrough summon timestamp (`0600`).
