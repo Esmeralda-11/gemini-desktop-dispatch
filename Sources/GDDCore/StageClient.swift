@@ -1,224 +1,102 @@
 import Darwin
 import Foundation
 
-/// Outcome of a cross-process `StageClient` IPC call over `<state_dir>/stage.sock`.
 public enum StageClientResult: Sendable, Equatable {
-    /// Daemon processed the request and returned a structured response.
     case response(StageIPCResponse)
-    /// Daemon is not running, socket file is absent, or short IPC timeout elapsed.
     case unavailable(String)
 
-    /// Convenience helper matching `.unavailable` regardless of diagnostic detail.
-    public static var unavailable: StageClientResult {
-        .unavailable("VirtualStageDaemon is not running.")
-    }
-
-    public var isUnavailable: Bool {
-        if case .unavailable = self { return true }
-        return false
-    }
-
-    public var ipcResponse: StageIPCResponse? {
-        if case .response(let resp) = self { return resp }
-        return nil
-    }
+    public static var unavailable: StageClientResult { .unavailable("VirtualStageDaemon is not running.") }
+    public var isUnavailable: Bool { if case .unavailable = self { return true } else { return false } }
+    public var ipcResponse: StageIPCResponse? { if case .response(let r) = self { return r } else { return nil } }
 }
 
-/// Lightweight POSIX `Darwin` Unix-domain socket client for `VirtualStageDaemon` (`stage.sock`).
-///
-/// Designed for sub-millisecond fast-exit when the daemon is offline so normal `gdd` dispatches
-/// never stall waiting on an inactive stage server.
 public struct StageClient: Sendable {
-    /// Maximum accepted single-frame JSON response payload size (256 KB).
     public static let maxPayloadBytes = 256 * 1024
-
-    public let socketPath: String
-    public let lockPath: String
+    public let socketPath, lockPath: String
     public let timeoutMilliseconds: Int32
 
-    public init(
-        stateDir: URL? = nil,
-        socketPath: String? = nil,
-        lockPath: String? = nil,
-        timeoutMilliseconds: Int32 = 400
-    ) {
+    public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, timeoutMilliseconds: Int32 = 400) {
         self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: stateDir)
         self.timeoutMilliseconds = max(25, timeoutMilliseconds)
     }
 
-    /// Queries current virtual stage topology and parked window status.
-    public func status() -> StageClientResult {
-        send(.status, timeoutOverrideMs: timeoutMilliseconds)
-    }
+    public func status() -> StageClientResult { send(.status, timeoutOverrideMs: timeoutMilliseconds) }
+    public func ensure(windowSize: StageSize? = nil) -> StageClientResult { send(.ensure(windowSize: windowSize), timeoutOverrideMs: max(timeoutMilliseconds, 6_000)) }
+    public func park(respectRecallHold: Bool = false, visibleAreaRatio: Double? = nil) -> StageClientResult { send(.park(respectRecallHold: respectRecallHold, visibleAreaRatio: visibleAreaRatio), timeoutOverrideMs: max(timeoutMilliseconds, 3_000)) }
+    public func recall(reason: String? = nil) -> StageClientResult { send(.recall(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 3_000)) }
+    public func releaseHold(reason: String? = nil) -> StageClientResult { send(.releaseHold(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 1_500)) }
+    public func summon(source: String? = nil) -> StageClientResult { send(.summon(source: source), timeoutOverrideMs: max(timeoutMilliseconds, 3_000)) }
+    public func stop() -> StageClientResult { send(.stop, timeoutOverrideMs: max(timeoutMilliseconds, 4_000)) }
 
-    /// Ensures the virtual stage topology is established for `windowSize`.
-    /// Headless virtual display pair creation + CoreGraphics settlement can take ~2-4s on cold start.
-    public func ensure(windowSize: StageSize? = nil) -> StageClientResult {
-        send(.ensure(windowSize: windowSize), timeoutOverrideMs: max(timeoutMilliseconds, 6_000))
-    }
-
-    /// Parks `Gemini.app`'s primary window onto the virtual stage display with post-move verification.
-    public func park(respectRecallHold: Bool = false, visibleAreaRatio: Double? = nil) -> StageClientResult {
-        send(
-            .park(respectRecallHold: respectRecallHold, visibleAreaRatio: visibleAreaRatio),
-            timeoutOverrideMs: max(timeoutMilliseconds, 3_000)
-        )
-    }
-
-    /// Recalls `Gemini.app`'s primary window back onto the user's primary visible display.
-    public func recall(reason: String? = nil) -> StageClientResult {
-        send(.recall(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
-    }
-
-    /// Releases an active primary-display recall hold without pulling the window off the primary display.
-    public func releaseHold(reason: String? = nil) -> StageClientResult {
-        send(.releaseHold(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 1_500))
-    }
-
-    /// Summons `Gemini.app` onto the primary visible display at its remembered frame and raises it to front.
-    public func summon(source: String? = nil) -> StageClientResult {
-        send(.summon(source: source), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
-    }
-
-    /// Instructs the daemon to recall `Gemini.app` to the primary display, destroy virtual screens, and exit.
-    public func stop() -> StageClientResult {
-        send(.stop, timeoutOverrideMs: max(timeoutMilliseconds, 4_000))
-    }
-
-    /// Sends an arbitrary `StageIPCRequest` over `socketPath` with bounded non-blocking `poll` timeouts.
     public func send(_ request: StageIPCRequest, timeoutOverrideMs: Int32? = nil) -> StageClientResult {
         var st = Darwin.stat()
-        guard Darwin.lstat(socketPath, &st) == 0 else {
-            return .unavailable("Stage socket not found at '\(socketPath)'.")
-        }
-        guard (st.st_mode & S_IFMT) == S_IFSOCK else {
-            return .unavailable("Path '\(socketPath)' is not a Unix domain socket.")
-        }
-        guard st.st_uid == Darwin.geteuid() else {
-            return .unavailable("Stage socket UID mismatch on '\(socketPath)'.")
-        }
-
-        guard var addr = Self.makeUnixSockAddr(path: socketPath) else {
-            return .unavailable("Stage socket path exceeds Unix domain sun_path limit.")
-        }
+        guard Darwin.lstat(socketPath, &st) == 0 else { return .unavailable("Stage socket not found at '\(socketPath)'.") }
+        guard (st.st_mode & S_IFMT) == S_IFSOCK else { return .unavailable("Path '\(socketPath)' is not a Unix domain socket.") }
+        guard st.st_uid == Darwin.geteuid() else { return .unavailable("Stage socket UID mismatch on '\(socketPath)'.") }
+        guard var addr = Self.makeUnixSockAddr(path: socketPath) else { return .unavailable("Stage socket path exceeds Unix domain sun_path limit.") }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            return .unavailable("socket(AF_UNIX) failed (errno=\(errno)).")
-        }
+        guard fd >= 0 else { return .unavailable("socket(AF_UNIX) failed (errno=\(errno)).") }
         defer { _ = Darwin.close(fd) }
-
-        Self.configureNoSigPipe(fd)
         _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
-        let origFlags = Darwin.fcntl(fd, F_GETFL, 0)
-        if origFlags >= 0 {
-            _ = Darwin.fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
-        }
+        Self.configureNonBlocking(fd)
 
-        let budgetMs = max(25, timeoutOverrideMs ?? timeoutMilliseconds)
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(budgetMs) * 1_000_000
-
-        let connectRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(25, timeoutOverrideMs ?? timeoutMilliseconds)) * 1_000_000
+        let connectRC = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         if connectRC != 0 {
             let err = errno
-            if err == EINPROGRESS {
-                guard Self.waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else {
-                    return .unavailable("Timed out connecting to stage daemon.")
-                }
-                var soErr: Int32 = 0
-                var soLen = socklen_t(MemoryLayout<Int32>.size)
-                if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0 {
-                    return .unavailable("Stage daemon connection refused (errno=\(soErr)).")
-                }
-            } else {
-                return .unavailable("Stage daemon offline (errno=\(err)).")
+            guard err == EINPROGRESS else { return .unavailable("Stage daemon offline (errno=\(err)).") }
+            guard Self.waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else { return .unavailable("Timed out connecting to stage daemon.") }
+            var soErr: Int32 = 0, soLen = socklen_t(MemoryLayout<Int32>.size)
+            if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0 {
+                return .unavailable("Stage daemon connection refused (errno=\(soErr)).")
             }
         }
-
         return Self.exchange(request, overConnectedFD: fd, deadlineNs: deadlineNs)
     }
 
-    /// Executes line-delimited JSON request/response framing over an already-connected `AF_UNIX` descriptor.
-    public static func exchange(
-        _ request: StageIPCRequest,
-        overConnectedFD fd: Int32,
-        timeoutMilliseconds: Int32 = 1_000
-    ) -> StageClientResult {
-        configureNoSigPipe(fd)
-        let origFlags = Darwin.fcntl(fd, F_GETFL, 0)
-        if origFlags >= 0 {
-            _ = Darwin.fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
-        }
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(25, timeoutMilliseconds)) * 1_000_000
-        return exchange(request, overConnectedFD: fd, deadlineNs: deadlineNs)
+    public static func exchange(_ request: StageIPCRequest, overConnectedFD fd: Int32, timeoutMilliseconds: Int32 = 1_000) -> StageClientResult {
+        configureNonBlocking(fd)
+        return exchange(request, overConnectedFD: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + UInt64(max(25, timeoutMilliseconds)) * 1_000_000)
     }
 
-    private static func exchange(
-        _ request: StageIPCRequest,
-        overConnectedFD fd: Int32,
-        deadlineNs: UInt64
-    ) -> StageClientResult {
-        guard let payload = try? JSONEncoder().encode(request) else {
-            return .unavailable("Failed to encode StageIPCRequest.")
-        }
-        guard writeLineFrame(payload, to: fd, deadlineNs: deadlineNs) else {
-            return .unavailable("Failed to write IPC request to stage daemon.")
-        }
+    private static func exchange(_ request: StageIPCRequest, overConnectedFD fd: Int32, deadlineNs: UInt64) -> StageClientResult {
+        guard let payload = try? JSONEncoder().encode(request) else { return .unavailable("Failed to encode StageIPCRequest.") }
+        guard writeLineFrame(payload, to: fd, deadlineNs: deadlineNs) else { return .unavailable("Failed to write IPC request to stage daemon.") }
         _ = Darwin.shutdown(fd, SHUT_WR)
-
-        guard let lineSlice = readLineFrame(from: fd, deadlineNs: deadlineNs),
-              !lineSlice.isEmpty,
+        guard let lineSlice = readLineFrame(from: fd, deadlineNs: deadlineNs), !lineSlice.isEmpty,
               let decoded = try? JSONDecoder().decode(StageIPCResponse.self, from: lineSlice) else {
             return .unavailable("Invalid or empty JSON response from stage daemon.")
         }
         return .response(decoded)
     }
 
-    /// Writes a single newline-delimited frame to a non-blocking socket descriptor within `deadlineNs`.
     public static func writeLineFrame(_ payload: Data, to fd: Int32, deadlineNs: UInt64) -> Bool {
         var framed = payload
-        if framed.last != 0x0A {
-            framed.append(0x0A)
-        }
+        if framed.last != 0x0A { framed.append(0x0A) }
         return framed.withUnsafeBytes { rawBuf -> Bool in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
             var offset = 0
             while offset < rawBuf.count {
-                guard waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else {
-                    return false
-                }
+                guard waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else { return false }
                 let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if n > 0 {
-                    offset += n
-                } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                    continue
-                } else {
-                    return false
-                }
+                if n > 0 { offset += n }
+                else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+                else { return false }
             }
             return true
         }
     }
 
-    /// Reads a single newline-delimited frame (capped at `maxPayloadBytes`) from a non-blocking descriptor.
     public static func readLineFrame(from fd: Int32, deadlineNs: UInt64) -> Data? {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
+        var buffer = Data(), chunk = [UInt8](repeating: 0, count: 4096)
         while buffer.count < maxPayloadBytes {
-            guard waitForReady(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs) else {
-                return nil
-            }
+            guard waitForReady(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs) else { return nil }
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n > 0 {
                 buffer.append(chunk, count: n)
-                if buffer.contains(0x0A) {
-                    break
-                }
+                if buffer.contains(0x0A) { break }
             } else if n == 0 {
                 break
             } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
@@ -227,23 +105,14 @@ public struct StageClient: Sendable {
                 return nil
             }
         }
-        if let newlineIdx = buffer.firstIndex(of: 0x0A) {
-            return Data(buffer.prefix(upTo: newlineIdx))
-        }
-        return buffer
+        return buffer.firstIndex(of: 0x0A).map { Data(buffer.prefix(upTo: $0)) } ?? buffer
     }
 
-    // MARK: - Low-Level POSIX Socket Helpers
-
-    /// Packs `path` safely into a BSD `sockaddr_un`, returning `nil` if UTF-8 bytes + NUL exceed `sun_path`.
     public static func makeUnixSockAddr(path: String) -> sockaddr_un? {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let utf8 = Array(path.utf8)
-        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
-        guard !utf8.isEmpty, utf8.count < capacity else {
-            return nil
-        }
+        let utf8 = Array(path.utf8), capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard !utf8.isEmpty, utf8.count < capacity else { return nil }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         withUnsafeMutableBytes(of: &addr.sun_path) { buf in
             for i in 0..<capacity { buf[i] = 0 }
@@ -254,13 +123,13 @@ public struct StageClient: Sendable {
 
     public static func configureNoSigPipe(_ fd: Int32) {
         var one: Int32 = 1
-        _ = Darwin.setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_NOSIGPIPE,
-            &one,
-            socklen_t(MemoryLayout<Int32>.size)
-        )
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    private static func configureNonBlocking(_ fd: Int32) {
+        configureNoSigPipe(fd)
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
     }
 
     public static func waitForReady(fd: Int32, events: Int16, deadlineNs: UInt64) -> Bool {
@@ -271,17 +140,11 @@ public struct StageClient: Sendable {
             var pfd = pollfd(fd: fd, events: events, revents: 0)
             let rc = Darwin.poll(&pfd, 1, remainingMs)
             if rc > 0 {
-                if (pfd.revents & Int16(POLLNVAL)) != 0 {
-                    return false
-                }
+                if (pfd.revents & Int16(POLLNVAL)) != 0 { return false }
                 return (pfd.revents & (events | Int16(POLLHUP) | Int16(POLLERR))) != 0
-            } else if rc == 0 {
-                return false
-            } else if errno == EINTR {
-                continue
-            } else {
-                return false
             }
+            if rc < 0 && errno == EINTR { continue }
+            return false
         }
     }
 }
