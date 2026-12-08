@@ -49,6 +49,8 @@ func printUsage() {
       gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>]
                                                         Zero-token background wait for 1..12 runs (auto-drains queue, 60s stderr heartbeat & writes output_file)
       gdd slot (--stdin-json | status | init)           Manage ~/gemini-slots/slot-1..6 natively
+      gdd stage <serve|status|on|off|park|recall> [--json]
+                                                        Manage zero-disturbance off-corner virtual stage
       gdd api (--stdin-json | status)                   Check official Gemini API multimedia status
     """)
 }
@@ -537,6 +539,8 @@ case "api":
         print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
         exit(1)
     }
+case "stage":
+    exit(await StageCommand.run(args: subArgs))
 case "-h", "--help", "help":
     printUsage()
 default:

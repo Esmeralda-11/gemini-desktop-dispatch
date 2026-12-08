@@ -27,6 +27,37 @@ public enum GDDPaths {
         stateDirectoryURL.appendingPathComponent("ui.lock").path
     }
 
+    public static var defaultStageLockFilePath: String {
+        stageLockPath(stateDir: nil)
+    }
+
+    public static var defaultStageSocketFilePath: String {
+        stageSocketPath(stateDir: nil)
+    }
+
+    /// Resolves `<state_dir>/stage.lock` for single-instance `VirtualStageDaemon` mutual exclusion.
+    public static func stageLockPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        return base.appendingPathComponent("stage.lock").path
+    }
+
+    /// Resolves `<state_dir>/stage.sock`, falling back deterministically to a `0700` per-UID `/tmp`
+    /// directory ONLY when `<state_dir>/stage.sock` exceeds the 103-byte BSD `sockaddr_un.sun_path` limit.
+    public static func stageSocketPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        let direct = base.appendingPathComponent("stage.sock").path
+        if direct.utf8.count < 104 {
+            return direct
+        }
+        var fnv: UInt64 = 14_695_981_039_346_656_037
+        for byte in base.path.utf8 {
+            fnv ^= UInt64(byte)
+            fnv &*= 1_099_511_628_211
+        }
+        let hex = String(format: "%016llx", fnv)
+        return "/tmp/gdd-\(Darwin.getuid())/stage-\(hex.prefix(12)).sock"
+    }
+
     public static var defaultSlotsRootURL: URL {
         if let override = ProcessInfo.processInfo.environment["GDD_SLOTS_ROOT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),

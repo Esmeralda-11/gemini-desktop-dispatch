@@ -19,11 +19,14 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CVirtualDisplayBridge"
+        ),
+        .target(
             name: "GDDCore"
         ),
         .target(
             name: "GeminiAX",
-            dependencies: ["GDDCore"]
+            dependencies: ["GDDCore", "CVirtualDisplayBridge"]
         ),
         .executableTarget(
             name: "gdd",

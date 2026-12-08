@@ -2,6 +2,7 @@
 @preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
+import GDDCore
 import os
 
 /// Captures the user's active application and focused window prior to a `Gemini.app` AX interaction
@@ -12,17 +13,37 @@ public struct FocusSnapshot: Sendable, Equatable {
     public let previousBundleIdentifier: String?
     public let previousWindow: AXElementHandle?
     public let geminiWasHidden: Bool
+    public let previousWindowFrame: CGRect?
+    public let previousWindowDisplayID: CGDirectDisplayID?
 
     public init(
         previousAppPID: pid_t?,
         previousBundleIdentifier: String?,
         previousWindow: AXElementHandle?,
-        geminiWasHidden: Bool
+        geminiWasHidden: Bool,
+        previousWindowFrame: CGRect? = nil,
+        previousWindowDisplayID: CGDirectDisplayID? = nil
     ) {
         self.previousAppPID = previousAppPID
         self.previousBundleIdentifier = previousBundleIdentifier
         self.previousWindow = previousWindow
         self.geminiWasHidden = geminiWasHidden
+        self.previousWindowFrame = previousWindowFrame
+        self.previousWindowDisplayID = previousWindowDisplayID
+    }
+}
+
+/// Front-to-back normal-layer (`kCGWindowLayer == 0`) window geometry snapshot used for multi-display
+/// Z-order and spatial overlap detection.
+public struct LayerZeroWindowEntry: Sendable, Equatable {
+    public let pid: pid_t
+    public let frame: CGRect
+    public let displayID: CGDirectDisplayID?
+
+    public init(pid: pid_t, frame: CGRect, displayID: CGDirectDisplayID? = nil) {
+        self.pid = pid
+        self.frame = frame
+        self.displayID = displayID
     }
 }
 
@@ -39,10 +60,13 @@ public struct BatchScopeToken: Sendable, Equatable {
 
 /// Background window management strategy after a `Gemini.app` Accessibility interaction completes.
 public enum BackgroundWindowStrategy: String, Sendable, Equatable {
-    /// Default on macOS 27+: keep `Gemini.app` resident behind the user's active window without
-    /// calling `hide()`, eliminating `hide() -> unhide() -> hide()` window-jump cycles.
+    /// Native off-corner virtual display stage (`GDD_STAGE_MODE=virtual_stage`, or `auto` when active):
+    /// `Gemini.app` runs unobstructed on the diagonal secondary stage with zero primary-screen occlusion.
+    case virtualStage = "virtual_stage"
+    /// Default on macOS 27+ when virtual stage is inactive: keep `Gemini.app` resident behind the user's
+    /// active window without calling `hide()`, eliminating `hide() -> unhide() -> hide()` window-jump cycles.
     case keepBehind = "keep_behind"
-    /// Legacy opt-in (`GDD_BACKGROUND_HIDE=1` / `GDD_AUTO_HIDE=1`): hide `Gemini.app` after dispatch.
+    /// Legacy opt-in (`GDD_STAGE_MODE=auto_hide` or `GDD_BACKGROUND_HIDE=1` / `GDD_AUTO_HIDE=1`): hide after dispatch.
     case autoHide = "auto_hide"
 }
 
@@ -62,8 +86,8 @@ public enum FocusGuard {
         let bundleIdentifier: String?
     }
 
-    /// Injectable backend so unit tests can simulate live window stacks, delayed menu bounces,
-    /// third-app switches, and batch ignitions deterministically without touching the user's desktop.
+    /// Injectable backend so unit tests can simulate live window stacks, multi-display geometry,
+    /// delayed menu bounces, third-app switches, and batch ignitions deterministically.
     internal struct RuntimeHooks: Sendable {
         var frontmostApp: @Sendable () -> AppIdentity?
         var captureFocusedWindow: @Sendable (pid_t) -> AXElementHandle?
@@ -72,6 +96,8 @@ public enum FocusGuard {
         var restorePreviousApp: @Sendable (pid_t, AXElementHandle?, Bool, Bool) -> Void
         var autoHideEnabled: (@Sendable () -> Bool)? = nil
         var layerZeroWindowPIDs: (@Sendable () -> [pid_t])? = nil
+        var layerZeroWindowEntries: (@Sendable () -> [LayerZeroWindowEntry])? = nil
+        var captureFocusedWindowFrame: (@Sendable (pid_t) -> (frame: CGRect?, displayID: CGDirectDisplayID?))? = nil
         var geminiPIDOverride: (@Sendable () -> pid_t?)? = nil
     }
 
@@ -84,13 +110,31 @@ public enum FocusGuard {
 
     private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
 
-    /// Resolves the active background window strategy from environment variables.
-    /// Defaults to `.keepBehind` (`autoHide == false`) so `Gemini.app` stays quietly occluded behind
-    /// the user's windows without triggering `hide() -> unhide() -> hide()` bounce cycles.
-    /// Set `GDD_BACKGROUND_HIDE=1/true/yes` or `GDD_AUTO_HIDE=1/true/yes` to explicitly opt into `.autoHide`.
+    /// Resolves the active background window strategy from `GDD_STAGE_MODE` (`auto` / `virtual_stage` /
+    /// `keep_behind` / `auto_hide`) while maintaining full backward compatibility with `GDD_BACKGROUND_HIDE`
+    /// and `GDD_AUTO_HIDE`.
     public static func backgroundWindowStrategy(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        virtualStageActive: Bool = false
     ) -> BackgroundWindowStrategy {
+        if let rawStageMode = environment["GDD_STAGE_MODE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStageMode.isEmpty,
+           let parsedMode = StageMode.parse(rawStageMode) {
+            switch parsedMode {
+            case .virtualStage:
+                return .virtualStage
+            case .keepBehind:
+                return .keepBehind
+            case .autoHide:
+                return .autoHide
+            case .auto:
+                if virtualStageActive {
+                    return .virtualStage
+                }
+            }
+        }
+
         for key in ["GDD_BACKGROUND_HIDE", "GDD_AUTO_HIDE"] {
             if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !raw.isEmpty {
@@ -98,16 +142,16 @@ public enum FocusGuard {
                     return .autoHide
                 }
                 if raw == "0" || raw == "false" || raw == "no" {
-                    return .keepBehind
+                    return virtualStageActive ? .virtualStage : .keepBehind
                 }
             }
         }
-        return .keepBehind
+        return virtualStageActive ? .virtualStage : .keepBehind
     }
 
-    /// Auto-hide is disabled by default (`false`, i.e. `keepBehind` mode) so background dispatches
-    /// keep `Gemini.app` resident behind user windows without `hide() -> unhide() -> hide()` flashes.
-    /// Set `GDD_BACKGROUND_HIDE=1` / `true` / `yes` (or `GDD_AUTO_HIDE`) to explicitly enable auto-hide.
+    /// Auto-hide is disabled by default (`false`, i.e. `keepBehind` / `virtualStage` mode) so background
+    /// dispatches never trigger `hide() -> unhide() -> hide()` flashes unless explicitly enabled via
+    /// `GDD_STAGE_MODE=auto_hide`, `GDD_BACKGROUND_HIDE=1`, or `GDD_AUTO_HIDE=1`.
     public static func isAutoHideEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
@@ -119,13 +163,48 @@ public enum FocusGuard {
         batchLock.withLock { !$0.activeTokens.isEmpty }
     }
 
-    // MARK: - Live WindowServer & AX Frontmost Detection
+    // MARK: - Live WindowServer & Multi-Display Layer-0 Extraction
 
-    /// Extracts front-to-back `kCGWindowOwnerPID` values for visible normal-layer (`kCGWindowLayer == 0`)
-    /// windows (`alpha > 0.01`, `width > 10`, `height > 10`).
-    internal static func extractLayerZeroWindowPIDs(from windowInfoList: [[String: Any]]) -> [pid_t] {
-        var pids: [pid_t] = []
-        pids.reserveCapacity(min(windowInfoList.count, 16))
+    /// Extracts full `CGRect` (`X, Y, Width, Height`) from a `CGWindowListCopyWindowInfo` `kCGWindowBounds` dictionary.
+    internal static func extractWindowFrame(from rawBounds: Any?) -> CGRect? {
+        guard let rawBounds else { return nil }
+        if let dict = rawBounds as? [String: Any],
+           let w = (dict["Width"] as? NSNumber)?.doubleValue,
+           let h = (dict["Height"] as? NSNumber)?.doubleValue {
+            let x = (dict["X"] as? NSNumber)?.doubleValue ?? 0.0
+            let y = (dict["Y"] as? NSNumber)?.doubleValue ?? 0.0
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+        let cfRef = rawBounds as AnyObject
+        if CFGetTypeID(cfRef) == CFDictionaryGetTypeID(),
+           let rect = CGRect(dictionaryRepresentation: cfRef as! CFDictionary) {
+            return rect
+        }
+        return nil
+    }
+
+    /// Resolves the online `CGDirectDisplayID` containing `frame`'s center point (if any).
+    internal static func resolveDisplayID(for frame: CGRect) -> CGDirectDisplayID? {
+        guard frame.width > 0, frame.height > 0 else { return nil }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        var matchedID: CGDirectDisplayID = kCGNullDirectDisplay
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(center, 1, &matchedID, &count) == .success,
+           count > 0,
+           matchedID != kCGNullDirectDisplay {
+            return matchedID
+        }
+        return nil
+    }
+
+    /// Extracts front-to-back normal-layer (`kCGWindowLayer == 0`) window entries (`alpha > 0.01`,
+    /// `width > 10`, `height > 10`) including full global frame and owning display ID.
+    internal static func extractLayerZeroWindowEntries(
+        from windowInfoList: [[String: Any]],
+        displayResolver: (CGRect) -> CGDirectDisplayID? = resolveDisplayID(for:)
+    ) -> [LayerZeroWindowEntry] {
+        var entries: [LayerZeroWindowEntry] = []
+        entries.reserveCapacity(min(windowInfoList.count, 16))
 
         for entry in windowInfoList {
             guard let layerNum = entry[kCGWindowLayer as String] as? NSNumber,
@@ -136,9 +215,9 @@ public enum FocusGuard {
             guard alpha > 0.01 else {
                 continue
             }
-            guard let bounds = extractWindowSize(from: entry[kCGWindowBounds as String]),
-                  bounds.width > 10,
-                  bounds.height > 10 else {
+            guard let frame = extractWindowFrame(from: entry[kCGWindowBounds as String]),
+                  frame.width > 10,
+                  frame.height > 10 else {
                 continue
             }
             guard let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber else {
@@ -148,26 +227,27 @@ public enum FocusGuard {
             guard pid > 0 else {
                 continue
             }
-            if pids.last != pid {
-                pids.append(pid)
-            }
+            entries.append(
+                LayerZeroWindowEntry(
+                    pid: pid,
+                    frame: frame,
+                    displayID: displayResolver(frame)
+                )
+            )
         }
-        return pids
+        return entries
     }
 
-    private static func extractWindowSize(from rawBounds: Any?) -> CGSize? {
-        guard let rawBounds else { return nil }
-        if let dict = rawBounds as? [String: Any],
-           let w = (dict["Width"] as? NSNumber)?.doubleValue,
-           let h = (dict["Height"] as? NSNumber)?.doubleValue {
-            return CGSize(width: w, height: h)
+    /// Backward-compatible helper extracting consecutive-deduplicated front-to-back `kCGWindowOwnerPID`
+    /// values for visible normal-layer (`kCGWindowLayer == 0`) windows.
+    internal static func extractLayerZeroWindowPIDs(from windowInfoList: [[String: Any]]) -> [pid_t] {
+        let entries = extractLayerZeroWindowEntries(from: windowInfoList, displayResolver: { _ in nil })
+        var pids: [pid_t] = []
+        pids.reserveCapacity(entries.count)
+        for item in entries where pids.last != item.pid {
+            pids.append(item.pid)
         }
-        let cfRef = rawBounds as AnyObject
-        if CFGetTypeID(cfRef) == CFDictionaryGetTypeID(),
-           let rect = CGRect(dictionaryRepresentation: cfRef as! CFDictionary) {
-            return rect.size
-        }
-        return nil
+        return pids
     }
 
     private static func queryAXFocusedApplication() -> NSRunningApplication? {
@@ -225,24 +305,27 @@ public enum FocusGuard {
     }
 
     /// Real-time frontmost application detector for RunLoop-less CLI / `gdd mcp` processes.
-    ///
-    /// Priority:
-    /// 1. `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)`
-    ///    topmost `kCGWindowLayer == 0` non-transparent window (`width > 10`, `height > 10`).
-    /// 2. Cross-checked with `AXUIElementCreateSystemWide()` `kAXFocusedApplicationAttribute`
-    ///    (catches modal `NSMenu` / `NSPopover` focus at non-zero window layers and windowless active apps).
-    /// 3. Falls back to `NSWorkspace.shared.frontmostApplication` only when both live queries are unavailable.
     public static func liveFrontmostApp() -> NSRunningApplication? {
-        liveFrontmostWithLayerZeroPIDs().app
+        liveFrontmostWithLayerZeroState().app
     }
 
-    private static func liveFrontmostWithLayerZeroPIDs() -> (app: NSRunningApplication?, layerZeroPIDs: [pid_t]) {
+    private static func liveFrontmostWithLayerZeroState() -> (
+        app: NSRunningApplication?,
+        layerZeroPIDs: [pid_t],
+        layerZeroEntries: [LayerZeroWindowEntry]
+    ) {
         let windowInfoList = (CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]]) ?? []
 
-        let layerZeroPIDs = extractLayerZeroWindowPIDs(from: windowInfoList)
+        let entries = extractLayerZeroWindowEntries(from: windowInfoList)
+        var layerZeroPIDs: [pid_t] = []
+        layerZeroPIDs.reserveCapacity(entries.count)
+        for item in entries where layerZeroPIDs.last != item.pid {
+            layerZeroPIDs.append(item.pid)
+        }
+
         var cgRegularApp: NSRunningApplication? = nil
         var cgFallbackApp: NSRunningApplication? = nil
         for pid in layerZeroPIDs {
@@ -268,33 +351,41 @@ public enum FocusGuard {
                 // Modal menu/popover on Gemini.app sits above layer 0 while taking AX keyboard focus.
                 if axApp.bundleIdentifier == AXClient.geminiBundleIdentifier
                     && isApplicationAXFrontmost(axApp.processIdentifier) {
-                    return (axApp, layerZeroPIDs)
+                    return (axApp, layerZeroPIDs, entries)
                 }
                 // User focused an app with zero on-screen layer-0 windows (e.g. Finder on Desktop).
                 if axApp.activationPolicy == .regular
                     && !layerZeroPIDs.contains(axApp.processIdentifier)
                     && isApplicationAXFrontmost(axApp.processIdentifier)
                     && !isApplicationAXFrontmost(cgApp.processIdentifier) {
-                    return (axApp, layerZeroPIDs)
+                    return (axApp, layerZeroPIDs, entries)
                 }
             }
-            return (cgApp, layerZeroPIDs)
+            return (cgApp, layerZeroPIDs, entries)
         }
 
         if let axApp {
-            return (axApp, layerZeroPIDs)
+            return (axApp, layerZeroPIDs, entries)
         }
 
-        return (NSWorkspace.shared.frontmostApplication, layerZeroPIDs)
+        return (NSWorkspace.shared.frontmostApplication, layerZeroPIDs, entries)
     }
 
-    private static func currentFrontmostAndLayerZeroPIDs() -> (frontmost: AppIdentity?, layerZeroPIDs: [pid_t]) {
+    private static func currentFrontmostAndLayerZeroState() -> (
+        frontmost: AppIdentity?,
+        layerZeroPIDs: [pid_t],
+        layerZeroEntries: [LayerZeroWindowEntry]?
+    ) {
         if let hooks = testHooks {
-            return (hooks.frontmostApp(), hooks.layerZeroWindowPIDs?() ?? [])
+            return (
+                hooks.frontmostApp(),
+                hooks.layerZeroWindowPIDs?() ?? [],
+                hooks.layerZeroWindowEntries?()
+            )
         }
-        let live = liveFrontmostWithLayerZeroPIDs()
+        let live = liveFrontmostWithLayerZeroState()
         let identity = live.app.map { AppIdentity(pid: $0.processIdentifier, bundleIdentifier: $0.bundleIdentifier) }
-        return (identity, live.layerZeroPIDs)
+        return (identity, live.layerZeroPIDs, live.layerZeroEntries)
     }
 
     private static func currentFrontmostIdentity() -> AppIdentity? {
@@ -308,7 +399,7 @@ public enum FocusGuard {
     // MARK: - Capture & Batch Scope
 
     private static func captureFreshSnapshot(geminiApp: NSRunningApplication?) -> FocusSnapshot {
-        let front = currentFrontmostIdentity()
+        let (front, _, layerZeroEntries) = currentFrontmostAndLayerZeroState()
         let geminiPID = geminiApp?.processIdentifier
         let isFrontGemini = (front?.bundleIdentifier == AXClient.geminiBundleIdentifier)
             || (geminiPID != nil && front?.pid == geminiPID)
@@ -316,11 +407,28 @@ public enum FocusGuard {
         let prevBundle: String? = isFrontGemini ? nil : front?.bundleIdentifier
 
         var prevWinHandle: AXElementHandle? = nil
+        var prevWinFrame: CGRect? = nil
+        var prevWinDisplayID: CGDirectDisplayID? = nil
+
         if let pid = prevPID {
             if let hooks = testHooks {
                 prevWinHandle = hooks.captureFocusedWindow(pid)
+                if let hookedGeo = hooks.captureFocusedWindowFrame?(pid) {
+                    prevWinFrame = hookedGeo.frame
+                    prevWinDisplayID = hookedGeo.displayID
+                } else if let topEntry = layerZeroEntries?.first(where: { $0.pid == pid }) {
+                    prevWinFrame = topEntry.frame
+                    prevWinDisplayID = topEntry.displayID
+                }
             } else {
                 prevWinHandle = copyFocusedOrMainWindow(for: pid)
+                if let winEl = prevWinHandle?.element, let axFrame = copyAXWindowFrame(winEl) {
+                    prevWinFrame = axFrame
+                    prevWinDisplayID = resolveDisplayID(for: axFrame)
+                } else if let topEntry = layerZeroEntries?.first(where: { $0.pid == pid }) {
+                    prevWinFrame = topEntry.frame
+                    prevWinDisplayID = topEntry.displayID
+                }
             }
         }
 
@@ -328,8 +436,35 @@ public enum FocusGuard {
             previousAppPID: prevPID,
             previousBundleIdentifier: prevBundle,
             previousWindow: prevWinHandle,
-            geminiWasHidden: isAppHidden(geminiApp)
+            geminiWasHidden: isAppHidden(geminiApp),
+            previousWindowFrame: prevWinFrame,
+            previousWindowDisplayID: prevWinDisplayID
         )
+    }
+
+    private static func copyAXWindowFrame(_ window: AXUIElement) -> CGRect? {
+        AXUIElementSetMessagingTimeout(window, 0.3)
+        var rawPos: CFTypeRef?
+        var rawSize: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &rawPos) == .success,
+              let rawPos,
+              CFGetTypeID(rawPos) == AXValueGetTypeID(),
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &rawSize) == .success,
+              let rawSize,
+              CFGetTypeID(rawSize) == AXValueGetTypeID() else {
+            return nil
+        }
+        let posVal = rawPos as! AXValue
+        let sizeVal = rawSize as! AXValue
+        guard AXValueGetType(posVal) == .cgPoint, AXValueGetType(sizeVal) == .cgSize else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        AXValueGetValue(posVal, .cgPoint, &pt)
+        AXValueGetValue(sizeVal, .cgSize, &sz)
+        guard sz.width > 0, sz.height > 0 else { return nil }
+        return CGRect(origin: pt, size: sz)
     }
 
     private static func copyFocusedOrMainWindow(for pid: pid_t) -> AXElementHandle? {
@@ -479,15 +614,10 @@ public enum FocusGuard {
             .first(where: { !$0.isTerminated })
     }
 
-    // MARK: - Focus & Hide Decision Engine
+    // MARK: - Focus, Multi-Display Overlap & Hide Decision Engine
 
-    /// Pure Z-order helper: returns `true` iff a normal-layer (`kCGWindowLayer == 0`) window belonging
-    /// to `geminiPID` currently sits above `previousPID` in the front-to-back window list.
-    ///
-    /// Note (public-API scope): compares the frontmost layer-0 window index per PID (`firstIndex(of:)`),
-    /// since mapping an arbitrary `AXUIElement` to a specific `CGWindowID` requires private APIs.
-    /// Under the default `keepBehind` strategy, `rehideIfWasHidden` is ignored unless `autoHide` is
-    /// explicitly enabled via `GDD_BACKGROUND_HIDE=1` / `GDD_AUTO_HIDE=1`.
+    /// Pure single-display Z-order helper preserved for backward compatibility: returns `true` iff
+    /// `geminiPID` appears before `previousPID` in `layerZeroPIDs`.
     internal static func isGeminiAbovePreviousWindow(
         layerZeroPIDs: [pid_t],
         previousPID: pid_t?,
@@ -509,6 +639,57 @@ public enum FocusGuard {
         return false
     }
 
+    /// Multi-display spatial Z-order check: returns `true` ONLY when a `Gemini.app` normal-layer window
+    /// sits above `previousPID`'s topmost window in Z-order AND either shares the same display or
+    /// geometrically intersects its rectangle.
+    ///
+    /// When `Gemini.app` coexists on a separate display (such as the diagonal virtual stage) without
+    /// overlapping the user's primary-screen window, returns `false` so zero redundant `kAXRaiseAction`
+    /// calls are dispatched to the user's active window.
+    public static func isGeminiOverlappingAbovePreviousWindow(
+        entries: [LayerZeroWindowEntry],
+        previousPID: pid_t?,
+        geminiPID: pid_t?
+    ) -> Bool {
+        guard let prevPID = previousPID,
+              let gemPID = geminiPID,
+              prevPID > 0,
+              gemPID > 0,
+              prevPID != gemPID else {
+            return false
+        }
+        guard let prevIdx = entries.firstIndex(where: { $0.pid == prevPID }),
+              prevIdx > 0 else {
+            return false
+        }
+        let prevEntry = entries[prevIdx]
+
+        for idx in 0..<prevIdx {
+            let candidate = entries[idx]
+            guard candidate.pid == gemPID else { continue }
+
+            let sameDisplay: Bool
+            if let gemDisp = candidate.displayID,
+               let prevDisp = prevEntry.displayID,
+               gemDisp != kCGNullDirectDisplay,
+               prevDisp != kCGNullDirectDisplay {
+                sameDisplay = (gemDisp == prevDisp)
+            } else {
+                sameDisplay = false
+            }
+
+            let intersection = candidate.frame.intersection(prevEntry.frame)
+            let framesOverlap = !intersection.isNull
+                && intersection.width > 0
+                && intersection.height > 0
+
+            if sameDisplay || framesOverlap {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func currentAutoHideEnabled() -> Bool {
         if let hooked = testHooks?.autoHideEnabled {
             return hooked()
@@ -517,18 +698,6 @@ public enum FocusGuard {
     }
 
     /// Pure decision helper exposed internally for deterministic unit testing.
-    ///
-    /// Rules:
-    /// 1. Spectator guard (`snapshot.previousAppPID == nil`): user was operating `Gemini.app` prior to
-    ///    dispatch -> never hide `Gemini.app` and never touch focus `(false, false, false)`.
-    /// 2. `Gemini.app` stole focus -> restore frontmost to `previousAppPID` and raise previous window.
-    /// 3. User is still in `previousApp` AND `Gemini.app` did not steal focus: raise `previousWindow`
-    ///    ONLY when `geminiAbovePreviousWindow == true` (never redundantly call `kAXRaiseAction` when
-    ///    `Gemini.app` stayed occluded behind the user's window!).
-    /// 4. Auto-hide (`shouldHideGemini`): enabled ONLY when `rehideIfWasHidden && autoHideEnabled`
-    ///    (default `keepBehind` mode has `autoHideEnabled == false`, severing the `hide -> unhide -> hide` loop).
-    /// 5. Third-app guard (current frontmost is neither `Gemini.app` nor `previousApp`): never pull
-    ///    the user back to `previousApp`; only silently hide `Gemini.app` if `shouldHide`.
     internal static func restorationPlan(
         snapshot: FocusSnapshot,
         currentFrontmostBundleID: String?,
@@ -562,8 +731,8 @@ public enum FocusGuard {
     }
 
     /// Immediately hands focus and window order back to `snapshot.previousAppPID` if `Gemini.app`
-    /// stole focus or floated above the user's window, and hides `Gemini.app` only when explicit
-    /// auto-hide is enabled (suppressing mid-batch hiding until the outermost batch scope exits).
+    /// stole focus or floated above the user's window on the same display, and hides `Gemini.app` only
+    /// when explicit auto-hide is enabled (suppressing mid-batch hiding until outermost batch exit).
     public static func restoreIfStolen(
         _ snapshot: FocusSnapshot,
         geminiApp: NSRunningApplication?,
@@ -579,12 +748,7 @@ public enum FocusGuard {
     }
 
     /// Restores focus/Z-order (+ hides `Gemini.app` if explicit auto-hide is enabled) immediately,
-    /// then re-checks the live window stack after ~80ms (`verifyDelayNanoseconds`). If `Gemini.app`
-    /// bounced back to the foreground or above the user's window due to `NSMenu` / `NSPopover`
-    /// dismissal animation (and the user did not switch to a third app), immediately restores again.
-    ///
-    /// When called inside an active batch scope (`withBatchScope` / `beginBatchScope`), restores
-    /// focus without hiding or sleeping mid-batch so unified final restoration runs once at batch end.
+    /// then re-checks the live window stack after ~80ms (`verifyDelayNanoseconds`).
     public static func restoreIfStolenAsync(
         _ snapshot: FocusSnapshot,
         geminiApp: NSRunningApplication?,
@@ -674,16 +838,23 @@ public enum FocusGuard {
         rehideIfWasHidden: Bool,
         isVerificationBounceCheck: Bool
     ) {
-        // Single WindowServer snapshot yields BOTH frontmost identity and layer-0 Z-order (50% less IPC).
-        let (currentFront, layerZeroPIDs) = currentFrontmostAndLayerZeroPIDs()
+        let (currentFront, layerZeroPIDs, layerZeroEntries) = currentFrontmostAndLayerZeroState()
         let effectiveGeminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
         let geminiAbovePrevious: Bool
         if let prevPID = snapshot.previousAppPID, let gemPID = effectiveGeminiPID {
-            geminiAbovePrevious = isGeminiAbovePreviousWindow(
-                layerZeroPIDs: layerZeroPIDs,
-                previousPID: prevPID,
-                geminiPID: gemPID
-            )
+            if let entries = layerZeroEntries {
+                geminiAbovePrevious = isGeminiOverlappingAbovePreviousWindow(
+                    entries: entries,
+                    previousPID: prevPID,
+                    geminiPID: gemPID
+                )
+            } else {
+                geminiAbovePrevious = isGeminiAbovePreviousWindow(
+                    layerZeroPIDs: layerZeroPIDs,
+                    previousPID: prevPID,
+                    geminiPID: gemPID
+                )
+            }
         } else {
             geminiAbovePrevious = false
         }
@@ -701,8 +872,6 @@ public enum FocusGuard {
         let geminiCurrentlyHidden = isAppHidden(geminiApp)
         let needsHideAction = plan.shouldHideGemini && (!geminiCurrentlyHidden || plan.shouldRestoreFrontmost)
 
-        // On the +80ms anti-bounce check, return with zero AX overhead when neither focus restore,
-        // Z-order window raise, nor hiding is needed.
         if isVerificationBounceCheck
             && !plan.shouldRestoreFrontmost
             && !plan.shouldRaisePreviousWindow
@@ -725,7 +894,6 @@ public enum FocusGuard {
             return
         }
 
-        // If user switched to a third app (or Gemini stayed quietly behind), both flags are false -> zero AX raise/activate!
         guard plan.shouldRestoreFrontmost || plan.shouldRaisePreviousWindow else {
             return
         }
@@ -763,9 +931,6 @@ public enum FocusGuard {
                 AXUIElementSetMessagingTimeout(fallbackWin.element, 0.5)
                 raisedWindow = (AXUIElementPerformAction(fallbackWin.element, kAXRaiseAction as CFString) == .success)
             }
-            // Fallback when neither captured nor queried AX window is available (e.g. custom/Electron windows):
-            // re-check live frontmost first so we never pull the user back if they switched to a third app
-            // while AX raise timed out.
             if !raisedWindow && !plan.shouldRestoreFrontmost {
                 let recheckFront = currentFrontmostIdentity()
                 let safeToActivatePrev = recheckFront == nil
