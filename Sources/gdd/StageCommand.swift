@@ -106,14 +106,73 @@ enum StageCommand {
 
     // MARK: - Subcommands
 
+    /// Synchronous main-thread entry point for `gdd stage serve`, invoked directly from top-level `main.swift`
+    /// BEFORE Swift async main takes over the OS main thread.
+    static func runServeSynchronouslyOnMainThread(args: [String]) -> Int32 {
+        var outputJSON = false
+        var customSocket: String? = nil
+        var customLock: String? = nil
+
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            switch arg {
+            case "--json":
+                outputJSON = true
+                idx += 1
+            case "-h", "--help", "help":
+                printStageUsage()
+                return 0
+            case "--socket":
+                guard idx + 1 < args.count else {
+                    return emitError("Missing value for --socket.", outputJSON: outputJSON)
+                }
+                customSocket = args[idx + 1]
+                idx += 2
+            case "--lock":
+                guard idx + 1 < args.count else {
+                    return emitError("Missing value for --lock.", outputJSON: outputJSON)
+                }
+                customLock = args[idx + 1]
+                idx += 2
+            default:
+                if arg.hasPrefix("--socket=") {
+                    customSocket = String(arg.dropFirst("--socket=".count))
+                    idx += 1
+                } else if arg.hasPrefix("--lock=") {
+                    customLock = String(arg.dropFirst("--lock=".count))
+                    idx += 1
+                } else {
+                    return emitError("Unknown option '\(arg)' for `gdd stage serve`.", outputJSON: outputJSON)
+                }
+            }
+        }
+
+        let inferredStateDir = customSocket.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+            ?? customLock.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+        let daemon = VirtualStageDaemon(
+            stateDir: inferredStateDir,
+            socketPath: customSocket,
+            lockPath: customLock
+        )
+        do {
+            try daemon.runSynchronouslyOnMainThread(installSignalHandlers: true)
+            return 0
+        } catch {
+            return emitError(error.localizedDescription, outputJSON: outputJSON)
+        }
+    }
+
     private static func runServe(
         socketPath: String?,
         lockPath: String?,
         outputJSON: Bool
     ) async -> Int32 {
-        let daemon = VirtualStageDaemon(socketPath: socketPath, lockPath: lockPath)
+        let inferredStateDir = socketPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+            ?? lockPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+        let daemon = VirtualStageDaemon(stateDir: inferredStateDir, socketPath: socketPath, lockPath: lockPath)
         do {
-            try await daemon.run(installSignalHandlers: true, useAppKitRunLoop: true)
+            try await daemon.run(installSignalHandlers: true, useAppKitRunLoop: false)
             return 0
         } catch {
             return emitError(error.localizedDescription, outputJSON: outputJSON)

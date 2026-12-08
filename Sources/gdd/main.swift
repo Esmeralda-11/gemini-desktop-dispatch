@@ -14,6 +14,13 @@ if cliArgs.first == "hook" {
     exit(0)
 }
 
+// MARK: - Real Main-Thread AppKit (.prohibited) Daemon Entry (`gdd stage serve`)
+// Must run synchronously on the OS main thread BEFORE Swift's top-level `await` enters `dispatch_main()`,
+// so `NSApplication.shared.run()` and `CFRunLoopGetMain()` deliver `NSWorkspace` & `AXObserver` events reliably.
+if cliArgs.first == "stage", cliArgs.dropFirst().first == "serve" {
+    exit(StageCommand.runServeSynchronouslyOnMainThread(args: Array(cliArgs.dropFirst(2))))
+}
+
 func makePersistentExecutor(
     driver: any GeminiDriving,
     deadlineOverrideSeconds: TimeInterval? = nil,

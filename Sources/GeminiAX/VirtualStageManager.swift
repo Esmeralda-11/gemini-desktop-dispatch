@@ -30,6 +30,7 @@ public actor VirtualStageManager {
     private var lastMainScreenFrame: StageRect?
     private var transientClampedMainFrame: StageRect?
     private var isWindowTransactionInFlight: Bool = false
+    private var lastWindowTransactionEndedAtUptimeNs: UInt64?
     private var recallHoldReason: String?
     private var degradedReason: String?
 
@@ -133,14 +134,29 @@ public actor VirtualStageManager {
         guard mainDisp.frame.contains(frame.center) else {
             return false
         }
-        // Preserve the user's un-clamped preference across temporary compact-display clamps unless user moved/resized it.
-        if let clamped = transientClampedMainFrame, clamped == frame, lastMainScreenFrame != nil {
+        // Preserve the user's un-clamped preference across temporary compact-display clamps
+        // (with 2pt WindowServer rounding tolerance) unless the user actively moved/resized the window.
+        if let clamped = transientClampedMainFrame,
+           Self.approximatelyEqual(clamped, frame, tolerance: 2.0),
+           lastMainScreenFrame != nil {
+            return false
+        }
+        if let lastTxnEnd = lastWindowTransactionEndedAtUptimeNs,
+           DispatchTime.now().uptimeNanoseconds &- lastTxnEnd < 600_000_000,
+           lastMainScreenFrame != nil {
             return false
         }
         transientClampedMainFrame = nil
         lastMainScreenFrame = frame
         _ = prefsStore?.saveLastMainScreenFrame(frame)
         return true
+    }
+
+    private static func approximatelyEqual(_ a: StageRect, _ b: StageRect, tolerance: Double) -> Bool {
+        abs(a.x - b.x) <= tolerance
+            && abs(a.y - b.y) <= tolerance
+            && abs(a.width - b.width) <= tolerance
+            && abs(a.height - b.height) <= tolerance
     }
 
     /// Transitions `.foregroundMain` -> `.backgroundMain` when the user switches focus away from `Gemini.app`.
@@ -437,6 +453,8 @@ public actor VirtualStageManager {
             windowState = .cloakedOnStage
         } else if degradedReason != nil {
             windowState = .degradedKeepBehind
+        } else if windowPositioner.isGeminiFrontmost() {
+            windowState = .foregroundMain
         } else {
             windowState = .backgroundMain
         }
@@ -489,20 +507,21 @@ public actor VirtualStageManager {
             visibleMain: visibleMain
         )
 
+        // P0-4: Fast-path <20ms human summon — position, reveal, and raise IMMEDIATELY BEFORE
+        // the 30ms post-move verification loop so clicking the Dock icon feels instant.
         let verified = await applyClampedMainWindowFrame(
             currentWindowFrame: winFrame,
             desiredRect: desiredRect,
-            targetMain: targetMain
+            targetMain: targetMain,
+            revealImmediatelyBeforeVerify: true
         )
-        _ = windowPositioner.revealAndRaiseGeminiWindow()
-        windowState = .foregroundMain
-
-        if lastMainScreenFrame == nil, StageWindowPrefsStore.isValidMainScreenFrame(desiredRect) {
-            lastMainScreenFrame = desiredRect
-            _ = prefsStore?.saveLastMainScreenFrame(desiredRect)
-        }
 
         if verified {
+            windowState = .foregroundMain
+            if lastMainScreenFrame == nil, StageWindowPrefsStore.isValidMainScreenFrame(desiredRect) {
+                lastMainScreenFrame = desiredRect
+                _ = prefsStore?.saveLastMainScreenFrame(desiredRect)
+            }
             return StageIPCResponse(
                 ok: true,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -576,9 +595,12 @@ public actor VirtualStageManager {
                                     windowSize: liveWin.size
                                 )
                                 isWindowTransactionInFlight = true
+                                defer {
+                                    isWindowTransactionInFlight = false
+                                    lastWindowTransactionEndedAtUptimeNs = DispatchTime.now().uptimeNanoseconds
+                                }
                                 _ = windowPositioner.setGeminiWindowOrigin(parkOrigin)
                                 await sleepIfNeeded(moveVerifyDelayNanoseconds)
-                                isWindowTransactionInFlight = false
                                 windowState = .cloakedOnStage
                             }
                         } else {
@@ -723,15 +745,20 @@ public actor VirtualStageManager {
     private func applyClampedMainWindowFrame(
         currentWindowFrame: StageRect,
         desiredRect: StageRect,
-        targetMain: DisplayInfo
+        targetMain: DisplayInfo,
+        revealImmediatelyBeforeVerify: Bool = false
     ) async -> Bool {
-        if let remembered = lastMainScreenFrame, desiredRect != remembered {
+        if let remembered = lastMainScreenFrame,
+           !Self.approximatelyEqual(desiredRect, remembered, tolerance: 2.0) {
             transientClampedMainFrame = desiredRect
         } else {
             transientClampedMainFrame = nil
         }
         isWindowTransactionInFlight = true
-        defer { isWindowTransactionInFlight = false }
+        defer {
+            isWindowTransactionInFlight = false
+            lastWindowTransactionEndedAtUptimeNs = DispatchTime.now().uptimeNanoseconds
+        }
 
         let sizeChanged = abs(desiredRect.width - currentWindowFrame.width) > 0.5
             || abs(desiredRect.height - currentWindowFrame.height) > 0.5
@@ -742,14 +769,20 @@ public actor VirtualStageManager {
         let originChanged = abs(desiredRect.x - currentWindowFrame.x) > 1.0
             || abs(desiredRect.y - currentWindowFrame.y) > 1.0
         if !originChanged && targetMain.frame.contains(currentWindowFrame.center) {
+            if revealImmediatelyBeforeVerify {
+                _ = windowPositioner.revealAndRaiseGeminiWindow()
+            }
             return true
         }
 
-        for _ in 0..<maxWindowMoveAttempts {
+        for attempt in 0..<maxWindowMoveAttempts {
             if sizeChanged {
                 _ = windowPositioner.setGeminiWindowSize(desiredRect.size)
             }
             _ = windowPositioner.setGeminiWindowOrigin(desiredRect.origin)
+            if revealImmediatelyBeforeVerify && attempt == 0 {
+                _ = windowPositioner.revealAndRaiseGeminiWindow()
+            }
             await sleepIfNeeded(moveVerifyDelayNanoseconds)
             if let actual = windowPositioner.readGeminiWindowFrame(),
                targetMain.frame.contains(actual.center) {

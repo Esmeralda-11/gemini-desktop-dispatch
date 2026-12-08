@@ -561,10 +561,15 @@ public struct GeminiDriver: GeminiDriving {
         op: String,
         _ body: () async throws -> T
     ) async rethrows -> T {
-        let lease = automationGate.beginAutomation(op: op)
+        let gate = automationGate
+        let lease: AutomationLease? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: gate.beginAutomationWaiting(op: op, timeoutMs: 4_000))
+            }
+        }
         defer {
             if let lease {
-                automationGate.endAutomation(lease)
+                gate.endAutomation(lease)
             }
         }
         return try await body()

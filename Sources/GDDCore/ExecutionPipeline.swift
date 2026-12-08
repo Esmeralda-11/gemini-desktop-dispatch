@@ -86,12 +86,30 @@ public struct ExecutionPipeline: Sendable {
         return nil
     }
 
+    private final class PollApprovalReleaseFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var didRelease = false
+
+        func markReleasedIfFirst() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if didRelease { return false }
+            didRelease = true
+            return true
+        }
+    }
+
+    @TaskLocal private static var currentPollApprovalReleaseFlag: PollApprovalReleaseFlag? = nil
+
     private func hasPendingApprovalRuns() -> Bool {
-        ledger.listRuns(limit: 50, activeOnly: true).contains { $0.status == .needsApproval }
+        ledger.summary().needsApprovalRuns > 0
     }
 
     private func releaseApprovalHoldIfCleared(wasNeedsApproval: Bool) async {
         guard wasNeedsApproval, !hasPendingApprovalRuns() else { return }
+        if let flag = Self.currentPollApprovalReleaseFlag, !flag.markReleasedIfFirst() {
+            return
+        }
         await driver.releaseRecallHold(reason: "needs_approval")
     }
 
@@ -457,12 +475,9 @@ public struct ExecutionPipeline: Sendable {
     @discardableResult
     public func drainQueueIfPossible() async -> [RunRecord] {
         guard ledger.queuedRunCount() > 0 else { return [] }
-        if await driver.isUserActivelyUsingGeminiForeground() {
-            return []
-        }
 
-        // Zero-I/O fast-path: if every physical slot is busy AND no leased slot wrote a terminal
-        // STATUS.json beacon, exit immediately without touching bookmarks/AX `doctor`.
+        // Zero-I/O fast-path FIRST: if every physical slot is busy AND no leased slot wrote a terminal
+        // STATUS.json beacon, exit immediately without touching bookmarks or AX foreground probes.
         let now = Date().timeIntervalSince1970
         let allSlots = workspace.slotStatus()
         let hasAnyPhysicalIdle = allSlots.contains { $0.status == "idle" || $0.isExpired(at: now) }
@@ -487,6 +502,11 @@ public struct ExecutionPipeline: Sendable {
         // together inside a single outer `withBatchFocusScope`.
         for rec in readyToHarvest {
             _ = try? await pollSingleRunOnce(rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+        }
+
+        // Human foreground yield (checked only once we actually have an idle slot ready to ignite).
+        if await driver.isUserActivelyUsingGeminiForeground() {
+            return []
         }
 
         guard ledger.queuedRunCount() > 0 else { return [] }
@@ -773,22 +793,18 @@ public struct ExecutionPipeline: Sendable {
         autoDrain: Bool = true
     ) async throws -> RunRecord {
         let wasNeedsApproval = (current.status == .needsApproval)
-        let updated = try await pollSingleRunOnceCore(
-            current,
-            verifyProfile: verifyProfile,
-            checkAXNow: checkAXNow,
-            autoDrain: autoDrain
-        )
-        if wasNeedsApproval && updated.status != .needsApproval {
-            let handledBeforeAutoDrain = current.strategy.usesSlot
-                && current.folder != nil
-                && current.slotId != nil
-                && (updated.status == .failed || (updated.status == .done && updated.harvested))
-            if !handledBeforeAutoDrain {
+        return try await Self.$currentPollApprovalReleaseFlag.withValue(PollApprovalReleaseFlag()) {
+            let updated = try await pollSingleRunOnceCore(
+                current,
+                verifyProfile: verifyProfile,
+                checkAXNow: checkAXNow,
+                autoDrain: autoDrain
+            )
+            if wasNeedsApproval && updated.status != .needsApproval {
                 await releaseApprovalHoldIfCleared(wasNeedsApproval: true)
             }
+            return updated
         }
-        return updated
     }
 
     private func pollSingleRunOnceCore(

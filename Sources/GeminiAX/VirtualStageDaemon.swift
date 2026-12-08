@@ -58,12 +58,80 @@ public final class VirtualStageDaemon: Sendable {
         }
     }
 
+    /// Runs the single-instance daemon synchronously on the real OS main thread (`gdd stage serve`),
+    /// pumping `NSApplication.shared` (`setActivationPolicy(.prohibited)`) so `NSWorkspace` and `AXObserver`
+    /// events fire with 0ms latency while Unix-domain socket IPC runs concurrently on a background task.
+    /// Must be invoked directly on the main thread before Swift's async main takes over `dispatch_main()`.
+    public func runSynchronouslyOnMainThread(installSignalHandlers: Bool = true) throws {
+        precondition(Thread.isMainThread, "runSynchronouslyOnMainThread must run on the OS main thread")
+        try acquireSingleInstanceLock()
+        do {
+            try bindPrivateSocket()
+        } catch {
+            cleanupDescriptors()
+            throw error
+        }
+
+        var signalSources: [any DispatchSourceSignal] = []
+        if installSignalHandlers {
+            signalSources = installTerminationSignalSources()
+        }
+        defer {
+            for src in signalSources {
+                src.cancel()
+            }
+            cleanupDescriptors()
+        }
+
+        let serveTask = Task.detached(priority: .userInitiated) { [self] in
+            await self.serveLoop()
+            self.requestStop()
+        }
+
+        let gate = StageAutomationGate(stateDir: stateDir)
+        let mgr = manager
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            _ = app.setActivationPolicy(.prohibited)
+            LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+            let monitor = StageEventMonitor(manager: mgr, automationGate: gate)
+            monitor.start()
+
+            // First-turn runloop check closes the narrow race window between setting `appKitRunLoopActive`
+            // and `app.run()` starting its internal event pump.
+            DispatchQueue.main.async { [self] in
+                if self.state.withLock({ $0.stopRequested }) {
+                    self.stopAppKitRunLoopOnMain()
+                }
+            }
+
+            let shouldEnterLoop = self.state.withLock { s -> Bool in
+                if s.stopRequested {
+                    return false
+                }
+                s.appKitRunLoopActive = true
+                return true
+            }
+            if shouldEnterLoop {
+                app.run()
+                self.state.withLock { $0.appKitRunLoopActive = false }
+            }
+            monitor.stop()
+        }
+
+        // Wait synchronously (off main event loop now that `app.run()` exited) for IPC drain and recall-before-destroy.
+        let shutdownDone = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) { [self] in
+            await serveTask.value
+            _ = await self.performSafeShutdownOnce(reason: "daemon_exit")
+            shutdownDone.signal()
+        }
+        _ = shutdownDone.wait(timeout: .now() + .seconds(5))
+    }
+
     /// Runs the single-instance IPC loop until a `stop` command, `SIGTERM`, `SIGINT`, or Task cancellation arrives.
-    /// - When `useAppKitRunLoop` is `true` (`gdd stage serve`), pumps `NSApplication.shared` (`setActivationPolicy(.prohibited)`)
-    ///   on `CFRunLoopGetMain()` to deliver `NSWorkspace` / `AXObserver` events to `StageEventMonitor` while servicing
-    ///   Unix-domain socket IPC concurrently on a background task.
-    /// - When `useAppKitRunLoop` is `false` (default for unit tests), runs the pure headless socket loop directly.
-    /// Always recalls `Gemini.app` back to the primary display BEFORE destroying virtual display handles.
+    /// Used by headless unit tests (`useAppKitRunLoop == false`); production `gdd stage serve` uses
+    /// `runSynchronouslyOnMainThread(installSignalHandlers:)` directly on the OS main thread.
     public func run(
         installSignalHandlers: Bool = true,
         useAppKitRunLoop: Bool = false
@@ -87,23 +155,11 @@ public final class VirtualStageDaemon: Sendable {
             cleanupDescriptors()
         }
 
-        if useAppKitRunLoop {
-            let serveTask = Task.detached(priority: .userInitiated) { [self] in
-                await self.serveLoop()
-                self.requestStop()
-            }
-            await withTaskCancellationHandler {
-                await runAppKitMainLoop()
-            } onCancel: {
-                self.requestStop()
-            }
-            await serveTask.value
-        } else {
-            await withTaskCancellationHandler {
-                await serveLoop()
-            } onCancel: {
-                self.requestStop()
-            }
+        _ = useAppKitRunLoop
+        await withTaskCancellationHandler {
+            await serveLoop()
+        } onCancel: {
+            self.requestStop()
         }
 
         // Run safe shutdown in an unstructured Task so parent Task cancellation never short-circuits
@@ -113,64 +169,28 @@ public final class VirtualStageDaemon: Sendable {
         }.value
     }
 
-    // MARK: - Main-Thread AppKit (.prohibited) Event Loop
-
-    private func runAppKitMainLoop() async {
-        let gate = StageAutomationGate(stateDir: stateDir)
-        let mgr = manager
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let mainLoop = CFRunLoopGetMain()
-            CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.defaultMode.rawValue) { [self] in
-                MainActor.assumeIsolated {
-                    let app = NSApplication.shared
-                    _ = app.setActivationPolicy(.prohibited)
-                    let monitor = StageEventMonitor(manager: mgr, automationGate: gate)
-                    monitor.start()
-
-                    let shouldEnterLoop = self.state.withLock { s -> Bool in
-                        if s.stopRequested {
-                            return false
-                        }
-                        s.appKitRunLoopActive = true
-                        return true
-                    }
-                    if shouldEnterLoop {
-                        app.run()
-                        self.state.withLock { $0.appKitRunLoopActive = false }
-                    }
-
-                    monitor.stop()
-                    continuation.resume()
-                }
-            }
-            CFRunLoopWakeUp(mainLoop)
-        }
-    }
+    // MARK: - Main-Thread AppKit (.prohibited) Stop Helper
 
     private func stopAppKitRunLoopOnMain() {
-        let mainLoop = CFRunLoopGetMain()
-        CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
+        DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 let app = NSApplication.shared
-                if app.isRunning {
-                    app.stop(nil)
-                    if let wakeup = NSEvent.otherEvent(
-                        with: .applicationDefined,
-                        location: .zero,
-                        modifierFlags: [],
-                        timestamp: 0,
-                        windowNumber: 0,
-                        context: nil,
-                        subtype: 0,
-                        data1: 0,
-                        data2: 0
-                    ) {
-                        app.postEvent(wakeup, atStart: true)
-                    }
+                app.stop(nil)
+                if let wakeup = NSEvent.otherEvent(
+                    with: .applicationDefined,
+                    location: .zero,
+                    modifierFlags: [],
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    subtype: 0,
+                    data1: 0,
+                    data2: 0
+                ) {
+                    app.postEvent(wakeup, atStart: true)
                 }
             }
         }
-        CFRunLoopWakeUp(mainLoop)
     }
 
     // MARK: - Single-Instance Lock & 0600 Socket Setup

@@ -30,6 +30,8 @@ public final class AutomationLease: @unchecked Sendable {
     deinit {
         let orphanFD = consumeFD()
         if orphanFD >= 0 {
+            // Stamp `releasedMs` even on deinit so the 350ms tail debounce window is never lost.
+            StageAutomationGate.writeReleaseMetadata(op: op, acquiredMs: acquiredMs, releasedMs: StageAutomationGate.currentEpochMs(), toFD: orphanFD)
             _ = gatePosixFlock(orphanFD, LOCK_UN)
             _ = Darwin.close(orphanFD)
         }
@@ -73,18 +75,40 @@ public struct StageAutomationGate: Sendable {
         Int64((Date().timeIntervalSince1970 * 1_000.0).rounded())
     }
 
-    /// Acquires a non-blocking exclusive `flock` on `stage_automation.lock` (`0600`) and stamps `acquiredMs`.
+    /// Acquires a non-blocking exclusive `flock` on `stage_automation.lock` (`0600`, `O_NOFOLLOW`) and stamps `acquiredMs`.
     public func beginAutomation(op: String, nowMs: Int64 = Self.currentEpochMs()) -> AutomationLease? {
         try? GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: lockPath).deletingLastPathComponent())
-        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return nil }
-        _ = Darwin.fchmod(fd, 0o600)
+        guard Darwin.fchmod(fd, 0o600) == 0 else {
+            _ = Darwin.close(fd)
+            return nil
+        }
         guard gatePosixFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
             _ = Darwin.close(fd)
             return nil
         }
         Self.writeMetadata(LockMetadata(pid: Darwin.getpid(), op: op, acquiredMs: nowMs, releasedMs: nil), toFD: fd)
         return AutomationLease(op: op, acquiredMs: nowMs, fd: fd)
+    }
+
+    /// Acquires `stage_automation.lock` with bounded backoff polling (call off Swift's cooperative pool),
+    /// ensuring concurrent callers wait cleanly instead of running unprotected while another submission holds the lock.
+    public func beginAutomationWaiting(op: String, timeoutMs: Int = 4_000) -> AutomationLease? {
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeoutMs)) * 1_000_000
+        while true {
+            if let lease = beginAutomation(op: op) {
+                return lease
+            }
+            if DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+                return nil
+            }
+            Darwin.usleep(12_000)
+        }
+    }
+
+    internal static func writeReleaseMetadata(op: String, acquiredMs: Int64, releasedMs: Int64, toFD fd: Int32) {
+        writeMetadata(LockMetadata(pid: Darwin.getpid(), op: op, acquiredMs: acquiredMs, releasedMs: releasedMs), toFD: fd)
     }
 
     /// Stamps `releasedMs` while holding `LOCK_EX`, then unlocks and closes the lease descriptor.
@@ -102,7 +126,7 @@ public struct StageAutomationGate: Sendable {
         nowMs: Int64 = Self.currentEpochMs(),
         tailDebounceMs: Int64 = Self.defaultTailDebounceMs
     ) -> AutomationGateState {
-        let fd = Darwin.open(lockPath, O_RDONLY | O_CLOEXEC)
+        let fd = Darwin.open(lockPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { return .idle }
         defer { _ = Darwin.close(fd) }
 
@@ -155,8 +179,21 @@ public struct StageAutomationGate: Sendable {
 
     private static func readUpTo4KB(fromFD fd: Int32) -> Data {
         _ = Darwin.lseek(fd, 0, SEEK_SET)
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let n = Darwin.read(fd, &buf, buf.count)
-        return n > 0 ? Data(buf[0..<n]) : Data()
+        var result = Data()
+        var buf = [UInt8](repeating: 0, count: 1024)
+        while result.count < 4096 {
+            let maxRead = min(buf.count, 4096 - result.count)
+            let n = Darwin.read(fd, &buf, maxRead)
+            if n > 0 {
+                result.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        return result
     }
 }

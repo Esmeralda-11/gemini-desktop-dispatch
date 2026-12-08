@@ -356,27 +356,46 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, axVal) == .success
     }
 
-    public func visibleMainDisplayFrame() -> StageRect? {
+    private static let cachedVisibleMainFrame = OSAllocatedUnfairLock<StageRect?>(initialState: nil)
+
+    /// Captures `NSScreen.screens` visible frame safely on the main thread (called on daemon startup
+    /// and on `NSApplication.didChangeScreenParametersNotification`) so background actors never touch AppKit off-main-thread.
+    @MainActor
+    public static func refreshCachedVisibleMainFrameOnMainThread() {
         let mainID = CGMainDisplayID()
         let screens = NSScreen.screens
         let key = NSDeviceDescriptionKey("NSScreenNumber")
-        if !screens.isEmpty {
-            let zeroScreenHeight = Double(screens[0].frame.size.height)
-            if let target = screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == mainID }) ?? screens.first {
-                let vf = target.visibleFrame
-                if vf.width > 0, vf.height > 0, zeroScreenHeight > 0 {
-                    // Convert Cocoa bottom-left screen coordinates to Quartz/AX top-left global coordinates.
-                    let quartzY = zeroScreenHeight - Double(vf.origin.y + vf.size.height)
-                    return StageRect(
-                        x: Double(vf.origin.x),
-                        y: quartzY,
-                        width: Double(vf.size.width),
-                        height: Double(vf.size.height)
-                    )
-                }
-            }
+        guard !screens.isEmpty else {
+            cachedVisibleMainFrame.withLock { $0 = nil }
+            return
         }
+        let zeroScreenHeight = Double(screens[0].frame.size.height)
+        guard let target = screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == mainID }) ?? screens.first else {
+            return
+        }
+        let vf = target.visibleFrame
+        guard vf.width > 0, vf.height > 0, zeroScreenHeight > 0 else { return }
+        let quartzY = zeroScreenHeight - Double(vf.origin.y + vf.size.height)
+        let rect = StageRect(
+            x: Double(vf.origin.x),
+            y: quartzY,
+            width: Double(vf.size.width),
+            height: Double(vf.size.height)
+        )
+        cachedVisibleMainFrame.withLock { $0 = rect }
+    }
+
+    public func visibleMainDisplayFrame() -> StageRect? {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { Self.refreshCachedVisibleMainFrameOnMainThread() }
+        }
+        let mainID = CGMainDisplayID()
         let bounds = CGDisplayBounds(mainID)
+        if let cached = Self.cachedVisibleMainFrame.withLock({ $0 }),
+           bounds.width > 0, bounds.height > 0,
+           StageRect(bounds).contains(cached.center) {
+            return cached
+        }
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         let topInset = bounds.height > 440 ? 38.0 : 0.0
         return StageRect(

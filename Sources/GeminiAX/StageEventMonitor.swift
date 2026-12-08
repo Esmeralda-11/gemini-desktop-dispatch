@@ -16,7 +16,7 @@ public enum StageActivationDecision: Sendable, Equatable {
 public enum StageActivationClassifier {
     public static let defaultClickRecencyThresholdSeconds: Double = 0.30
     public static let defaultDeferredRecheckMilliseconds: Int = 150
-    public static let defaultDeferredRecheckScheduleMilliseconds: [Int] = [150, 300, 500]
+    public static let defaultDeferredRecheckScheduleMilliseconds: [Int] = [150, 350, 650, 1100, 1800]
 
     public static func classify(
         gateState: AutomationGateState,
@@ -24,13 +24,15 @@ public enum StageActivationClassifier {
         cursorLocation: StagePoint?,
         mainFrame: StageRect?,
         mainVisibleFrame: StageRect?,
+        isCursorOverSystemSummonSurface: Bool = true,
         clickRecencyThresholdSeconds: Double = defaultClickRecencyThresholdSeconds,
         deferredRecheckMilliseconds: Int = defaultDeferredRecheckMilliseconds
     ) -> StageActivationDecision {
         if gateState == .idle {
             return .summonImmediately(source: "human_activate", recordHumanSummon: false)
         }
-        if let clickAge = secondsSinceLastLeftClick,
+        if isCursorOverSystemSummonSurface,
+           let clickAge = secondsSinceLastLeftClick,
            clickAge.isFinite, clickAge >= 0.0, clickAge < clickRecencyThresholdSeconds,
            let cursor = cursorLocation, let mainFrame, let mainVisibleFrame,
            StageTopologyPlanner.isPointInSummonHotzone(cursor, mainFrame: mainFrame, mainVisibleFrame: mainVisibleFrame) {
@@ -140,7 +142,10 @@ public final class StageEventMonitor {
         }
         appCenterTokens.append(
             NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.scheduleTopologyReconcile(reason: "screen_parameters_changed") }
+                MainActor.assumeIsolated {
+                    LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+                    self?.scheduleTopologyReconcile(reason: "screen_parameters_changed")
+                }
             }
         )
         if let running = axClient.runningApp() {
@@ -188,12 +193,21 @@ public final class StageEventMonitor {
         let cursor = cursorLocationOverride ?? CGEvent(source: nil).map { StagePoint($0.location) }
         let displays = displayController.onlineDisplays()
         let mainFrame = (displays.first(where: \.isMain) ?? displays.first)?.frame
+        let cursorOverSystemSurface: Bool
+        if cursorLocationOverride != nil {
+            cursorOverSystemSurface = true
+        } else if let cursor {
+            cursorOverSystemSurface = Self.isCursorOverDockOrNotificationWindow(at: cursor)
+        } else {
+            cursorOverSystemSurface = false
+        }
         let decision = StageActivationClassifier.classify(
             gateState: gateState,
             secondsSinceLastLeftClick: clickAge,
             cursorLocation: cursor,
             mainFrame: mainFrame,
-            mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame
+            mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,
+            isCursorOverSystemSummonSurface: cursorOverSystemSurface
         )
 
         switch decision {
@@ -201,16 +215,16 @@ public final class StageEventMonitor {
             deferredRecheckTask?.cancel(); deferredRecheckTask = nil
             if recordSummon { automationGate.recordHumanSummon() }
             let mgr = manager
-            Task { _ = await mgr.summonToMainDisplay(source: source) }
+            Task.detached(priority: .userInitiated) { _ = await mgr.summonToMainDisplay(source: source) }
         case .ignoreAndScheduleRecheck(let delayMs):
             deferredRecheckTask?.cancel()
             let configured = deferredRecheckScheduleMilliseconds
-            var ladder = configured.isEmpty ? [max(1, delayMs)] : Array(configured.prefix(3))
+            var ladder = configured.isEmpty ? [max(1, delayMs)] : configured
             if configured == StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds {
                 ladder[0] = max(1, delayMs)
             }
             let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
-            deferredRecheckTask = Task {
+            deferredRecheckTask = Task.detached(priority: .userInitiated) {
                 for stepMs in ladder {
                     try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
                     guard !Task.isCancelled else { return }
@@ -233,40 +247,72 @@ public final class StageEventMonitor {
         }
     }
 
+    /// Zero-permission Quartz window-list check confirming whether `point` sits directly over a
+    /// `Dock` or `NotificationCenter` window, eliminating false-positive summons when the user clicks
+    /// a browser/editor toolbar or status bar inside edge zones during background GDD automation.
+    private static func isCursorOverDockOrNotificationWindow(at point: StagePoint) -> Bool {
+        let infoList = (CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]]) ?? []
+        let allowedOwners: Set<String> = ["dock", "notification center", "notificationcenter"]
+        for entry in infoList {
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+            guard let frame = FocusGuard.extractWindowFrame(from: entry[kCGWindowBounds as String]),
+                  frame.width > 10, frame.height > 10 else { continue }
+            let rect = StageRect(frame)
+            guard rect.contains(point) else { continue }
+            if let owner = (entry[kCGWindowOwnerName as String] as? String)?.lowercased(),
+               allowedOwners.contains(owner) {
+                return true
+            }
+            // First opaque normal-layer window under cursor belongs to a regular app -> not Dock/Notification.
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer == 0 {
+                return false
+            }
+        }
+        return false
+    }
+
     internal func handleAXNotification(_ notification: String) {
         if notification == kAXWindowDeminiaturizedNotification {
-            if automationGate.probeState() == .idle {
-                let mgr = manager
-                Task { _ = await mgr.summonToMainDisplay(source: "window_deminiaturized") }
+            let (mgr, gate) = (manager, automationGate)
+            Task.detached(priority: .userInitiated) {
+                guard gate.probeState() == .idle else { return }
+                _ = await mgr.summonToMainDisplay(source: "window_deminiaturized")
             }
         } else if notification == kAXWindowCreatedNotification || notification == kAXMainWindowChangedNotification {
-            if automationGate.probeState() == .idle && windowPositioner.isGeminiFrontmost() {
-                let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
-                Task { [weak self] in
-                    let snap = await mgr.statusSnapshot()
-                    guard gate.probeState() == .idle, positioner.isGeminiFrontmost() else {
-                        self?.scheduleDebouncedFrameRecord()
-                        return
-                    }
-                    let landedOnStage: Bool
-                    if snap.isGeminiParked {
-                        landedOnStage = true
-                    } else if let stageFrame = snap.stageDisplay?.frame,
-                              let winFrame = snap.geminiWindowFrame ?? positioner.readGeminiWindowFrame() {
-                        landedOnStage = stageFrame.contains(winFrame.center)
-                    } else {
-                        landedOnStage = false
-                    }
-                    if landedOnStage {
+            let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard gate.probeState() == .idle, positioner.isGeminiFrontmost() else {
+                    await MainActor.run { self?.scheduleDebouncedFrameRecord() }
+                    return
+                }
+                let snap = await mgr.statusSnapshot()
+                guard gate.probeState() == .idle, positioner.isGeminiFrontmost() else {
+                    await MainActor.run { self?.scheduleDebouncedFrameRecord() }
+                    return
+                }
+                let landedOnStage: Bool
+                if snap.isGeminiParked {
+                    landedOnStage = true
+                } else if let stageFrame = snap.stageDisplay?.frame,
+                          let winFrame = snap.geminiWindowFrame ?? positioner.readGeminiWindowFrame() {
+                    landedOnStage = stageFrame.contains(winFrame.center)
+                } else {
+                    landedOnStage = false
+                }
+                if landedOnStage {
+                    await MainActor.run {
                         self?.frameDebounceTask?.cancel()
                         self?.frameDebounceTask = nil
-                        _ = await mgr.summonToMainDisplay(source: "window_created_on_stage")
-                    } else {
-                        self?.scheduleDebouncedFrameRecord()
                     }
+                    _ = await mgr.summonToMainDisplay(source: "window_created_on_stage")
+                } else {
+                    await MainActor.run { self?.scheduleDebouncedFrameRecord() }
                 }
-            } else {
-                scheduleDebouncedFrameRecord()
             }
         } else if Self.watchedAXNotifications.contains(notification) {
             scheduleDebouncedFrameRecord()
@@ -276,7 +322,7 @@ public final class StageEventMonitor {
     private func scheduleDebouncedFrameRecord() {
         frameDebounceTask?.cancel()
         let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
-        frameDebounceTask = Task {
+        frameDebounceTask = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled, gate.probeState() == .idle, let frame = positioner.readGeminiWindowFrame() else { return }
             _ = await mgr.recordMainScreenWindowFrameIfValid(frame)
