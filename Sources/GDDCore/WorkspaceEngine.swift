@@ -943,6 +943,10 @@ public struct WorkspaceEngine: Sendable {
                     throw SecurityError.sensitivePathBlocked("Refusing to fetch branch with sensitive files: \(blocked.joined(separator: ", "))")
                 }
                 let patchRes = try await runGit(cwd: ws, args: ["diff", "--binary", "\(base)..\(head)"])
+                let patchText = String(decoding: patchRes.stdout, as: UTF8.self)
+                if Security.scrubSecrets(patchText) != patchText {
+                    warnings.append("Outbound patch 'changes.patch' appears to contain secret/credential material; please review manually before applying.")
+                }
                 let pURL = runArtifactDir.appendingPathComponent("changes.patch")
                 try GDDPaths.atomicWritePrivate(patchRes.stdout, to: pURL)
                 patchPath = pURL.path

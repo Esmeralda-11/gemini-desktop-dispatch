@@ -42,7 +42,7 @@ func printUsage() {
       gdd continue --stdin-json [--no-wait]             Run `continue` tool from JSON on stdin
       gdd inspect [summary|doctor|slots|factory|api|profile] [--models] [--list-folders] [--json]
                                                         Run `inspect` diagnostics & status
-      gdd doctor [--models] [--list-folders] [--self-test] [--json]
+      gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json]
                                                         Check Gemini.app, Accessibility, SQLite WAL, hooks & 6 slots
       gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
                                                         Parse and run an @g / @g2 command or prompt
@@ -66,8 +66,9 @@ func readStdinJSONObject() throws -> [String: JSONValue] {
 }
 
 func runDoctor(args: [String], driver: any GeminiDriving) async -> Int32 {
-    let includeModels = args.contains("--models")
-    let listFolders = args.contains("--list-folders")
+    let includeModels = args.contains("--models") || args.contains("--include-models")
+    let includePrivateFolders = args.contains("--include-private-folders")
+    let listFolders = args.contains("--list-folders") || includePrivateFolders
     let selfTest = args.contains("--self-test")
     let outputJSON = args.contains("--json")
 
@@ -85,8 +86,16 @@ func runDoctor(args: [String], driver: any GeminiDriving) async -> Int32 {
                     "list_folders": .bool(listFolders),
                 ])
             )
-            print(outcome.payload.prettyPrintedJSONString())
-            return (outcome.payload["ok"]?.boolValue ?? false) ? 0 : 1
+            var payload = outcome.payload
+            if listFolders, includePrivateFolders, var obj = payload.objectValue {
+                let fullDoc = await driver.doctor(includeModels: false, includeFolders: true)
+                obj["authorized_folders"] = .array(
+                    fullDoc.authorizedFolders.map { .object(["name": .string($0.name), "path": .string($0.path)]) }
+                )
+                payload = .object(obj)
+            }
+            print(payload.prettyPrintedJSONString())
+            return (payload["ok"]?.boolValue ?? false) ? 0 : 1
         } catch {
             print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
             return 1
@@ -121,9 +130,21 @@ func runDoctor(args: [String], driver: any GeminiDriving) async -> Int32 {
         }
     }
     if listFolders {
-        print("  folders (\(report.authorizedFolders.count)):")
-        for entry in report.authorizedFolders {
-            print("    - \(entry.name): \(entry.path)")
+        if includePrivateFolders {
+            print("  folders (\(report.authorizedFolders.count)):")
+            for entry in report.authorizedFolders {
+                print("    - \(entry.name): \(entry.path)")
+            }
+        } else {
+            let slotFolders = report.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
+            let hiddenCount = report.authorizedFolders.count - slotFolders.count
+            print("  folders (\(slotFolders.count)):")
+            for entry in slotFolders {
+                print("    - \(entry.name): \(entry.path)")
+            }
+            if hiddenCount > 0 {
+                print("    (+ \(hiddenCount) other authorized folder(s) omitted for privacy; pass --include-private-folders to inspect locally)")
+            }
         }
     }
     for note in report.notes {

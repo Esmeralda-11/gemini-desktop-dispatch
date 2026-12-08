@@ -487,7 +487,7 @@ public struct ToolExecutor: Sendable {
             _ = pipeline.reapStaleRuns()
             let profile = ProfileStore.load(stateDir: profileStateDir)
             let sum = pipeline.ledger.summary(limit: 20)
-            let queuedTasks = pipeline.ledger.listQueuedRuns(limit: 20).map(runToJSON)
+            let queuedTasks = pipeline.ledger.listQueuedRuns(limit: 20).map(runSummaryToJSON)
             let slots = pipeline.workspace.slotStatus()
             let now = Date().timeIntervalSince1970
             let idle = slots.filter { $0.effectiveState(at: now) == "idle" }.count
@@ -524,7 +524,7 @@ public struct ToolExecutor: Sendable {
                 ]),
                 "tier_cooldowns": .object(cooldowns.mapValues(JSONValue.string)),
                 "api": pipeline.apiClient.statusJSON(),
-                "recent_runs": .array(sum.recentRuns.prefix(10).map(runToJSON)),
+                "recent_runs": .array(sum.recentRuns.prefix(10).map(runSummaryToJSON)),
             ]))
 
         case "doctor":
@@ -541,6 +541,8 @@ public struct ToolExecutor: Sendable {
             } else {
                 doc = await pipeline.driver.doctor(includeModels: false, includeFolders: listFolders)
             }
+            let slotFolders = doc.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
+            let hiddenCount = doc.authorizedFolders.count - slotFolders.count
             let sum = pipeline.ledger.summary(limit: 10)
             return ToolCallOutcome(payload: .object([
                 "ok": .bool(doc.ok),
@@ -553,8 +555,9 @@ public struct ToolExecutor: Sendable {
                 "focus_preserved": .bool(doc.focusPreserved),
                 "available_models": .array(doc.availableModels.map(JSONValue.string)),
                 "available_levels_by_model": .object(doc.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
-                "authorized_folders": .array(doc.authorizedFolders.map { .object(["name": .string($0.name), "path": .string($0.path)]) }),
-                "notes": .array(doc.notes.map(JSONValue.string)),
+                "authorized_folders": .array(slotFolders.map { .object(["name": .string($0.name), "path": .string($0.path)]) }),
+                "other_authorized_folder_count": .int(hiddenCount),
+                "notes": .array(doc.notes.map { .string(Security.scrubSecrets($0)) }),
                 "queued_runs": .int(sum.queuedRuns),
                 "running_runs": .int(sum.runningRuns),
                 "needs_approval_runs": .int(sum.needsApprovalRuns),
@@ -679,6 +682,45 @@ public struct ToolExecutor: Sendable {
         if let er = plan.escalationReason { obj["escalation_reason"] = .string(er) }
         if !warnings.isEmpty { obj["warnings"] = .array(warnings.map(JSONValue.string)) }
         return .object(obj)
+    }
+
+    private func runSummaryToJSON(_ r: RunRecord) -> JSONValue { .object(runSummaryToDict(r)) }
+
+    private func runSummaryToDict(_ r: RunRecord) -> [String: JSONValue] {
+        let hasMarkdown = !(r.markdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        var obj: [String: JSONValue] = [
+            "ok": .bool(r.status != .failed),
+            "version": .string(Tools.version),
+            "job_id": .string(r.runId),
+            "conversation_id": .string(r.conversationId),
+            "conv_id": .string(r.conversationId),
+            "status": .string(r.status.rawValue),
+            "strategy": .string(r.strategy.rawValue),
+            "stage": .string(r.stage),
+            "mode": .string(r.mode.rawValue),
+            "model": .string(r.model),
+            "elapsed_seconds": .double((r.elapsedSeconds * 10).rounded() / 10),
+            "temporary_chat": .bool(r.isTemporary),
+            "has_markdown": .bool(hasMarkdown),
+            "footer": .string(Presets.formatFooter(model: r.model, level: r.level, elapsedSeconds: r.elapsedSeconds, isTemporary: r.isTemporary, mode: r.mode)),
+        ]
+        if let l = r.level { obj["level"] = .string(l) }
+        if let t = r.title { obj["title"] = .string(t) }
+        if let role = r.roleLabel { obj["role"] = .string(role) }
+        if let s = r.slotId, s != "claiming" { obj["slot_id"] = .string(s) }
+        if let br = r.branch { obj["branch"] = .string(br) }
+        if let f = r.folder { obj["folder"] = .string(f) }
+        if let st = r.savedTo { obj["saved_to"] = .string(st); obj["output_file"] = .string(st) }
+        if let err = r.errorReason { obj["error"] = .string(err) }
+        if let note = r.note { obj["note"] = .string(note) }
+        if r.autoResumeCount > 0 { obj["auto_resume_count"] = .int(r.autoResumeCount) }
+        if let psp = r.partialSnapshotPath {
+            obj["partial_snapshot_path"] = .string(psp)
+            if r.status == .failed {
+                obj["resume_hint"] = .string("Call continue(action: \"resume\", job_id: \"\(r.runId)\") to restore partial snapshot into an idle slot and continue.")
+            }
+        }
+        return obj
     }
 
     private func runToJSON(_ r: RunRecord) -> JSONValue { .object(runToDict(r)) }

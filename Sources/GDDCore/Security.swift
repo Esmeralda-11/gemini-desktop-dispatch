@@ -124,7 +124,9 @@ public enum Security {
             #"xox[baprs]-[0-9A-Za-z\-]{10,}"#,
             #")|"#,
             #"\b(?i:Bearer)\s+[0-9A-Za-z\-._~+/]+=*|"#,
-            #"\b(?i:x-goog-api-key)\s*[:=]\s*\S+"#,
+            #"\b(?i:Authorization)\s*:\s*(?i:Basic)\s+[A-Za-z0-9+/=]{8,}|"#,
+            #"\b(?i:x-goog-api-key)\s*[:=]\s*[^\s"'`<>\\]+|"#,
+            #"(?<![A-Za-z0-9_-])(?i:x-api-key)\s*[:=]\s*(?:"[^\s"'`<>\\]{8,}"|'[^\s"'`<>\\]{8,}'|[^\s"'`<>\\]{8,})"#,
         ].joined(),
         options: []
     )
@@ -255,6 +257,14 @@ public enum Security {
         let a = canonicalizePath(pathA)
         let b = canonicalizePath(pathB)
         return isSubpath(a, of: b) || isSubpath(b, of: a)
+    }
+
+    /// Single source of truth: returns `true` when standardized/canonicalized `rawPath` contains `/gemini-slots/slot-` (case-insensitive).
+    public static func isIsolatedSlotPath(_ rawPath: String) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let canonical = canonicalizePath(trimmed)
+        return normalizeForMacCompare(canonical).contains("/gemini-slots/slot-")
     }
 
     private static func normalizeForMacCompare(_ path: String) -> String {
@@ -466,17 +476,15 @@ public enum Security {
         return resolved
     }
 
-    /// Single explicit output-file writer gated by `validateOutputPath`.
+    /// Single explicit output-file writer gated by `validateOutputPath` (`0600` private permissions).
     @discardableResult
     public static func writeExplicitOutput(to path: String, content: String) throws -> String {
         let validatedPath = try validateOutputPath(path)
         let url = URL(fileURLWithPath: validatedPath)
-        let parent = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         guard let data = content.data(using: .utf8) else {
             throw SecurityError.invalidPath("Failed to encode output as UTF-8.")
         }
-        try data.write(to: url, options: .atomic)
+        try GDDPaths.atomicWritePrivate(data, to: url)
         return validatedPath
     }
 

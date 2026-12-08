@@ -349,8 +349,8 @@ public enum BookmarkReader {
         }
 
         // Privacy guard: only display isolated slot paths in error messages; omit personal authorized paths
-        // (callers can still inspect the full list explicitly via `gdd doctor --list-folders`).
-        let slotFolders = authorizedFolders.filter { isIsolatedSlotPath($0.path) }
+        // (callers can still inspect the full list locally via `gdd doctor --list-folders --include-private-folders`).
+        let slotFolders = authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
         let hiddenCount = authorizedFolders.count - slotFolders.count
         let availSummary: String
         if authorizedFolders.isEmpty {
@@ -361,7 +361,7 @@ public enum BookmarkReader {
                 parts.append(slotFolders.map { "\($0.name) (\($0.path))" }.joined(separator: ", "))
             }
             if hiddenCount > 0 {
-                parts.append("\(hiddenCount) other authorized folder(s) omitted for privacy; run 'gdd doctor --list-folders' to inspect")
+                parts.append("\(hiddenCount) other authorized folder(s) omitted for privacy; run 'gdd doctor --list-folders --include-private-folders' to inspect locally")
             }
             availSummary = parts.joined(separator: "; ")
         }
@@ -381,11 +381,6 @@ public enum BookmarkReader {
         throw DriverError.unauthorizedFolder(
             "Folder '\(trimmed)' is not authorized in Gemini.app (exact normalized path match required; basename match is forbidden). Authorized slots/folders: \(availSummary).\(parentHint) Authorize it once via Gemini.app Task mode -> Folder -> Add new folder."
         )
-    }
-
-    private static func isIsolatedSlotPath(_ rawPath: String) -> Bool {
-        let lower = normalizePath(rawPath).lowercased()
-        return lower.contains("/gemini-slots/slot-")
     }
 
     // MARK: - Private Helpers

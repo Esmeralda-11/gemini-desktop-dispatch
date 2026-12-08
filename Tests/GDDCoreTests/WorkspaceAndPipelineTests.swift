@@ -1056,4 +1056,166 @@ struct WorkspaceAndPipelineTests {
             #expect(loaded.errorReason == nil)
         }
     }
+
+    @Test("Privacy hardening: doctor filters non-slot folders & scrubs notes, summary strips markdown/approval_prompt while keeping approval contract, and harvest warns on patch secrets")
+    func runtimePrivacyDoctorSummaryAndHarvestSecretWarning() async throws {
+        let root = try makeTempDir("gdd-privacy-v41")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("gemini-slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+
+        let driver = MockGeminiDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let slots = try ws.initSlots(count: 2)
+
+        // 1. inspect(scope: "doctor", list_folders: true) exposes ONLY isolated slot paths, returns other_authorized_folder_count, and scrubs notes.
+        await driver.setAuthorizedFolders([
+            AuthorizedFolderEntry(path: slots[0].path, name: "slot-1"),
+            AuthorizedFolderEntry(path: slots[1].path, name: "slot-2"),
+            AuthorizedFolderEntry(path: "/Users/alice/Confidential-Tax-2026", name: "Confidential-Tax-2026"),
+            AuthorizedFolderEntry(path: "/Volumes/PrivateVault/ClientContracts", name: "ClientContracts"),
+        ])
+        await driver.setDoctorNotes([
+            "Debug header Authorization: Basic dXNlcjpzZWNyZXRwYXNzMTIz",
+            "Fallback x-api-key: hidden_doctor_note_key_98765",
+        ])
+
+        let exec = try ToolExecutor(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: stateDir,
+            slotsRoot: slotsRoot
+        )
+
+        let docOutcome = await exec.execute(name: "inspect", arguments: .object([
+            "scope": .string("doctor"),
+            "list_folders": .bool(true),
+        ]))
+        #expect(docOutcome.isError == false)
+        let exposedFolders = try #require(docOutcome.payload["authorized_folders"]?.arrayValue)
+        #expect(exposedFolders.count == 2)
+        let exposedPaths = exposedFolders.compactMap { $0["path"]?.stringValue }
+        #expect(exposedPaths.allSatisfy { Security.isIsolatedSlotPath($0) })
+        #expect(!docOutcome.payload.prettyPrintedJSONString().contains("Confidential-Tax-2026"))
+        #expect(!docOutcome.payload.prettyPrintedJSONString().contains("ClientContracts"))
+        #expect(docOutcome.payload["other_authorized_folder_count"]?.intValue == 2)
+        let docNotes = (docOutcome.payload["notes"]?.arrayValue ?? []).compactMap(\.stringValue)
+        #expect(docNotes.count == 2)
+        #expect(docNotes.allSatisfy { !$0.contains("dXNlcjpzZWNyZXRwYXNzMTIz") && !$0.contains("hidden_doctor_note_key_98765") && $0.contains("[REDACTED]") })
+
+        // 2. inspect(scope: "summary") strips `markdown` & `approval_prompt` from `recent_runs` and `queued_tasks`,
+        //    while `needs_approval_tasks` preserves full `approval_prompt` & `approval_buttons`, and explicit `continue` keeps full `markdown`!
+        let now = Date().timeIntervalSince1970
+        try ledger.upsertRun(RunRecord(
+            runId: "job-done-secret-chat",
+            conversationId: "conv-done-1",
+            title: "Sensitive Discussion",
+            mode: .ask,
+            strategy: .ephemeralAsk,
+            model: "carbon",
+            status: .done,
+            markdown: "SUPER_PRIVATE_CROSS_SESSION_CONVERSATION_BODY",
+            createdAt: now - 10,
+            updatedAt: now - 5
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-queued-body",
+            conversationId: "",
+            title: "Queued Build",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .queued,
+            approvalPrompt: "SHOULD_NOT_LEAK_IN_QUEUED_SUMMARY",
+            markdown: "QUEUED_MARKDOWN_BODY",
+            createdAt: now - 4,
+            updatedAt: now - 4
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-needs-human",
+            conversationId: "conv-appr-1",
+            title: "Approval Run",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .needsApproval,
+            slotId: "slot-1",
+            approvalPrompt: "Allow running `swift test` in workspace?",
+            approvalButtons: ["允许", "始终允许"],
+            markdown: "APPROVAL_PARTIAL_BODY_OMITTED_FROM_RECENT",
+            createdAt: now - 2,
+            updatedAt: now - 1
+        ))
+
+        let sumOutcome = await exec.execute(name: "inspect", arguments: .object(["scope": .string("summary")]))
+        #expect(sumOutcome.isError == false)
+
+        let recentRuns = try #require(sumOutcome.payload["recent_runs"]?.arrayValue)
+        #expect(recentRuns.count == 3)
+        for item in recentRuns {
+            #expect(item["markdown"] == nil)
+            #expect(item["approval_prompt"] == nil)
+        }
+        let doneSummaryItem = try #require(recentRuns.first(where: { $0["job_id"]?.stringValue == "job-done-secret-chat" }))
+        #expect(doneSummaryItem["has_markdown"]?.boolValue == true)
+
+        let queuedSummary = try #require(sumOutcome.payload["queued_tasks"]?.arrayValue)
+        #expect(queuedSummary.count == 1)
+        #expect(queuedSummary[0]["markdown"] == nil)
+        #expect(queuedSummary[0]["approval_prompt"] == nil)
+        #expect(queuedSummary[0]["has_markdown"]?.boolValue == true)
+
+        // Human approval hard-stop contract preserved in `needs_approval_tasks`!
+        let approvalTasks = try #require(sumOutcome.payload["needs_approval_tasks"]?.arrayValue)
+        #expect(approvalTasks.count == 1)
+        #expect(approvalTasks[0]["job_id"]?.stringValue == "job-needs-human")
+        #expect(approvalTasks[0]["approval_prompt"]?.stringValue == "Allow running `swift test` in workspace?")
+        #expect(approvalTasks[0]["approval_buttons"]?.arrayValue?.compactMap(\.stringValue) == ["允许", "始终允许"])
+
+        // Explicit by-ID `continue(action: "wait", job_id: ...)` still returns full `markdown`!
+        let explicitWait = await exec.execute(name: "continue", arguments: .object([
+            "action": .string("wait"),
+            "job_id": .string("job-done-secret-chat"),
+        ]))
+        #expect(explicitWait.isError == false)
+        #expect(explicitWait.payload["markdown"]?.stringValue == "SUPER_PRIVATE_CROSS_SESSION_CONVERSATION_BODY")
+
+        // 3. WorkspaceEngine.harvest warns when `changes.patch` contains secret sample text without corrupting patch applicability.
+        let sourceRepo = root.appendingPathComponent("repo-patch-scan", isDirectory: true)
+        try await initSampleGitRepo(at: sourceRepo)
+        let acq = try await ws.acquireSlot(
+            mode: "git",
+            runId: "job-patch-scan",
+            runNonce: "nonce-patch-scan",
+            brief: "Add config client",
+            sourceRepo: sourceRepo.path
+        )
+        let sampleCode = """
+        let endpoint = "https://example.com"
+        let sampleHeader = "x-api-key: hardcoded_test_secret_123456"
+        """
+        try sampleCode.write(
+            to: URL(fileURLWithPath: acq.workDir, isDirectory: true).appendingPathComponent("Client.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let harvestReport = try await ws.harvest(
+            slotPath: acq.slotPath,
+            slotId: acq.slotId,
+            mode: acq.mode,
+            sourceRepo: acq.sourceRepo,
+            baseCommit: acq.baseCommit,
+            branch: acq.branch,
+            runId: "job-patch-scan",
+            expectedNonce: acq.runNonce
+        )
+        #expect(harvestReport.changedFiles == ["Client.swift"])
+        #expect(harvestReport.cleanMergeable == true)
+        #expect(harvestReport.warnings.contains { $0.contains("changes.patch") && ($0.contains("secret") || $0.contains("credential")) })
+    }
 }

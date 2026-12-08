@@ -217,8 +217,8 @@ if "${TARGET_DIR}/bin/gdd" setup --non-interactive; then
   echo "🎉 v${VERSION} 安装与初始化自检全部通过！"
 else
   echo ""
-  echo "⚠️  gdd setup --non-interactive 提示未完全就绪，回退执行 gdd doctor --list-folders 诊断..."
-  if "${TARGET_DIR}/bin/gdd" doctor --list-folders; then
+  echo "⚠️  gdd setup --non-interactive 提示未完全就绪，回退执行 gdd doctor 诊断..."
+  if "${TARGET_DIR}/bin/gdd" doctor; then
     echo ""
     echo "✓ 桌面端基础连通正常（已授权槽位可立即可用；补授权 slot-5 / slot-6 即可解锁 6 槽并发）。"
   else

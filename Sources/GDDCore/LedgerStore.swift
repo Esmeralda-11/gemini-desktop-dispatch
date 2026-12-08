@@ -383,14 +383,12 @@ public final class LedgerStore: @unchecked Sendable {
     private let lock = NSLock()
     private var db: OpaquePointer?
     private var didPruneExpired = false
+    private var walPermissionsTightened = false
+    private var shmPermissionsTightened = false
 
     public init(databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, busyTimeoutMs: Int32 = 5_000) throws {
         self.databaseURL = databaseURL
-        let fm = FileManager.default
-        let existed = fm.fileExists(atPath: databaseURL.path)
-        if !existed {
-            try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
-        }
+        try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         let rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
@@ -408,11 +406,16 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     private func tightenSidecarPermissions() {
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = databaseURL.path + suffix
-            if FileManager.default.fileExists(atPath: sidecar) {
-                _ = Darwin.chmod(sidecar, 0o600)
-            }
+        if walPermissionsTightened && shmPermissionsTightened {
+            return
+        }
+        let walPath = databaseURL.path + "-wal"
+        if !walPermissionsTightened, !Security.isSymlink(walPath), Darwin.chmod(walPath, 0o600) == 0 {
+            walPermissionsTightened = true
+        }
+        let shmPath = databaseURL.path + "-shm"
+        if !shmPermissionsTightened, !Security.isSymlink(shmPath), Darwin.chmod(shmPath, 0o600) == 0 {
+            shmPermissionsTightened = true
         }
     }
 
@@ -532,8 +535,9 @@ public final class LedgerStore: @unchecked Sendable {
 
     // MARK: - Runs
 
-    private static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
+    public static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
         var safe = record
+        safe.title = safe.title.map(Security.scrubSecrets)
         safe.note = safe.note.map(Security.scrubSecrets)
         if safe.status == .failed {
             let normalized = FailureReasonSanitizer.sanitize(
@@ -561,6 +565,10 @@ public final class LedgerStore: @unchecked Sendable {
         }
         safe.approvalPrompt = safe.approvalPrompt.map(Security.scrubSecrets)
         safe.markdown = safe.markdown.map(Security.scrubSecrets)
+        safe.steps = safe.steps.map(Security.scrubSecrets)
+        safe.verifyJSON = safe.verifyJSON.map(Security.scrubSecrets)
+        safe.reviewJSON = safe.reviewJSON.map(Security.scrubSecrets)
+        safe.harvestJSON = safe.harvestJSON.map(Security.scrubSecrets)
         safe.queuedSpecJSON = safe.queuedSpecJSON.map(Security.scrubSecrets)
         return safe
     }
@@ -611,6 +619,7 @@ public final class LedgerStore: @unchecked Sendable {
                 didPruneExpired = true
                 pruneExpiredUnlocked(handle, now: safe.updatedAt)
             }
+            tightenSidecarPermissions()
         }
     }
 
@@ -711,6 +720,7 @@ public final class LedgerStore: @unchecked Sendable {
                     throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
                 }
                 try execUnlocked(handle, sql: "COMMIT;")
+                tightenSidecarPermissions()
                 return rec
             } catch {
                 try? execUnlocked(handle, sql: "ROLLBACK;")
@@ -990,6 +1000,7 @@ public final class LedgerStore: @unchecked Sendable {
             guard rc == SQLITE_DONE else {
                 throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
             }
+            tightenSidecarPermissions()
         }
     }
 
@@ -1011,7 +1022,21 @@ public final class LedgerStore: @unchecked Sendable {
                         }
                     }
                 }
+                let initialKeys = Set(map.keys)
                 let result = try body(&map)
+                let removedKeys = initialKeys.subtracting(map.keys)
+                for removedKey in removedKeys {
+                    let del = "DELETE FROM slot_leases WHERE slot_id = ?;"
+                    var dstmt: OpaquePointer?
+                    guard sqlite3_prepare_v2(handle, del, -1, &dstmt, nil) == SQLITE_OK, let dstmt else {
+                        throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
+                    }
+                    defer { sqlite3_finalize(dstmt) }
+                    bindText(dstmt, 1, removedKey)
+                    guard sqlite3_step(dstmt) == SQLITE_DONE else {
+                        throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
+                    }
+                }
                 let now = Date().timeIntervalSince1970
                 let enc = JSONEncoder()
                 for (_, rec) in map {
@@ -1039,6 +1064,7 @@ public final class LedgerStore: @unchecked Sendable {
                     }
                 }
                 try execUnlocked(handle, sql: "COMMIT;")
+                tightenSidecarPermissions()
                 return result
             } catch {
                 try? execUnlocked(handle, sql: "ROLLBACK;")
@@ -1073,6 +1099,7 @@ public final class LedgerStore: @unchecked Sendable {
             guard rc == SQLITE_DONE else {
                 throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
             }
+            tightenSidecarPermissions()
         }
     }
 
@@ -1156,6 +1183,7 @@ public final class LedgerStore: @unchecked Sendable {
             guard rc == SQLITE_DONE else {
                 throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
             }
+            tightenSidecarPermissions()
         }
     }
 
@@ -1173,6 +1201,7 @@ public final class LedgerStore: @unchecked Sendable {
             sqlite3_bind_double(stmt, 2, until)
             bindText(stmt, 3, Security.scrubSecrets(reason))
             _ = sqlite3_step(stmt)
+            tightenSidecarPermissions()
         }
     }
 

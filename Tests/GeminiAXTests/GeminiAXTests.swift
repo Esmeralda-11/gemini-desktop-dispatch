@@ -1954,6 +1954,7 @@ struct GeminiAXTests {
             #expect(!msg.contains("personal-tax-docs-2026"))
             #expect(!msg.contains("private-client-vault"))
             #expect(msg.contains("2 other authorized folder(s) omitted for privacy"))
+            #expect(msg.contains("run 'gdd doctor --list-folders --include-private-folders' to inspect locally"))
         }
 
         // Hidden-mode `.transientWindowLost("... while hidden")` returns immediately without sleeping 3x retries.

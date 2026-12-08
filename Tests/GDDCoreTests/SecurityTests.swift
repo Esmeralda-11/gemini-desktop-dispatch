@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import GDDCore
@@ -221,5 +222,56 @@ struct SecurityTests {
         #expect(!scrubbed.contains("MIIEowIBAAKCAQEAtestkeyline1"))
         #expect(!scrubbed.contains("lQOYBFtestpgpkeyblock"))
         #expect(scrubbed.contains("[REDACTED]"))
+    }
+
+    @Test("isIsolatedSlotPath normalizes case/traversal, writeExplicitOutput enforces 0600, and scrubSecrets covers Basic & x-api-key")
+    func isolatedSlotPathPrivateOutputAndExtendedSecretPatterns() throws {
+        // 1. Unified isolated slot path check (case-insensitive, canonicalized against '..' traversal).
+        #expect(Security.isIsolatedSlotPath("~/gemini-slots/slot-1") == true)
+        #expect(Security.isIsolatedSlotPath("/tmp/GEMINI-SLOTS/SLOT-6/") == true)
+        #expect(Security.isIsolatedSlotPath("/Users/alice/gemini-slots/slot-2/workspace") == true)
+        #expect(Security.isIsolatedSlotPath("/Users/alice/gemini-slots") == false)
+        #expect(Security.isIsolatedSlotPath("/Users/alice/Documents/private-vault") == false)
+        #expect(Security.isIsolatedSlotPath("/tmp/gemini-slots/slot-1/../../private-vault") == false)
+        #expect(Security.isIsolatedSlotPath("   ") == false)
+
+        // 2. writeExplicitOutput enforces 0600 private permissions atomically.
+        let outDir = "/tmp/gdd-priv-out-\(UUID().uuidString)"
+        let outFile = "\(outDir)/report.md"
+        defer { try? FileManager.default.removeItem(atPath: outDir) }
+        let writtenPath = try Security.writeExplicitOutput(to: outFile, content: "private report")
+        var st = stat()
+        #expect(stat(writtenPath, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+        var dirSt = stat()
+        #expect(stat(outDir, &dirSt) == 0)
+        #expect((dirSt.st_mode & 0o777) == 0o700)
+
+        // 3. Authorization: Basic and x-api-key scrubbing (case-insensitive) without harming benign code identifiers.
+        let benignIdentifiers = """
+        let id1 = "sk-scheduler"
+        let id2 = "task-scheduler-1234567890abcdef"
+        let headerKey = "x-api-key"
+        let headerConst = "x-api-key-header = default_header"
+        let placeholder = "x-api-key: <YOUR_API_KEY>"
+        let shortBasic = "Authorization: Basic short"
+        """
+        #expect(Security.scrubSecrets(benignIdentifiers) == benignIdentifiers)
+
+        let secretSamples = """
+        h1 = Authorization: Basic dXNlcjpzdXBlcnNlY3JldHBhc3M=
+        h2 = authorization:   basic   YWRtaW46cGFzc3dvcmQxMjM0NTY=
+        h3 = x-api-key: live_key_9876543210abcdef
+        h4 = X-API-KEY=prod_secret_token_12345678
+        h5 = "note":"X-Api-Key: json_embedded_secret_12345"
+        """
+        let scrubbedSamples = Security.scrubSecrets(secretSamples)
+        #expect(!scrubbedSamples.contains("dXNlcjpzdXBlcnNlY3JldHBhc3M="))
+        #expect(!scrubbedSamples.contains("YWRtaW46cGFzc3dvcmQxMjM0NTY="))
+        #expect(!scrubbedSamples.contains("live_key_9876543210abcdef"))
+        #expect(!scrubbedSamples.contains("prod_secret_token_12345678"))
+        #expect(!scrubbedSamples.contains("json_embedded_secret_12345"))
+        // Closing JSON quote must remain intact.
+        #expect(scrubbedSamples.contains(#""note":"[REDACTED]""#))
     }
 }

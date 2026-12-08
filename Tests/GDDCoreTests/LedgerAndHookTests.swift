@@ -498,4 +498,96 @@ struct LedgerAndHookTests {
         #expect(!FileManager.default.fileExists(atPath: staleRunDir.path))
         #expect(FileManager.default.fileExists(atPath: liveRunDir.path))
     }
+
+    @Test("LedgerStore scrubs title/steps/verifyJSON/reviewJSON/harvestJSON, enforces 0700/0600 on existing DB & WAL sidecars, and deletes removed slot keys")
+    func ledgerExtendedScrubbingWalSidecarPermsAndSlotDelete() throws {
+        let dir = try makeTempDir("gdd-ledger-hardening")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Direct LedgerStore.sanitizedForPersistence & persisted upsertRun/mutateRun scrubbing on all new fields.
+        let rawRecord = RunRecord(
+            runId: "job-scrub-all",
+            title: "Task with x-api-key: secret_title_key_12345",
+            status: .done,
+            markdown: "Body Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==",
+            steps: [
+                "Step 1 clean",
+                "Step 2 leaked Authorization: Basic YWRtaW46dG9wX3NlY3JldA==",
+                "Step 3 leaked x-api-key=step_secret_token_98765",
+            ],
+            verifyJSON: #"{"passed":true,"summary":"Used x-api-key: verify_secret_123456"}"#,
+            reviewJSON: #"{"verdict":"pass","note":"Authorization: Basic cmV2aWV3OnNlY3JldDEyMw=="}"#,
+            harvestJSON: #"{"warnings":["Found sk-proj-1234567890abcdef123456 in diff"]}"#
+        )
+        let directSafe = LedgerStore.sanitizedForPersistence(rawRecord)
+        #expect(directSafe.title?.contains("secret_title_key_12345") == false)
+        #expect(directSafe.steps[0] == "Step 1 clean")
+        #expect(directSafe.steps[1].contains("YWRtaW46dG9wX3NlY3JldA==") == false)
+        #expect(directSafe.steps[2].contains("step_secret_token_98765") == false)
+        #expect(directSafe.verifyJSON?.contains("verify_secret_123456") == false)
+        #expect(directSafe.reviewJSON?.contains("cmV2aWV3OnNlY3JldDEyMw==") == false)
+        #expect(directSafe.harvestJSON?.contains("sk-proj-1234567890abcdef123456") == false)
+        // Verify scrubbed JSON strings remain valid JSON objects.
+        #expect((try? JSONDecoder().decode(JSONValue.self, from: Data((directSafe.verifyJSON ?? "").utf8))) != nil)
+        #expect((try? JSONDecoder().decode(JSONValue.self, from: Data((directSafe.reviewJSON ?? "").utf8))) != nil)
+        #expect((try? JSONDecoder().decode(JSONValue.self, from: Data((directSafe.harvestJSON ?? "").utf8))) != nil)
+
+        // 2. Scope first LedgerStore instance so sqlite3_close checkpoints & removes -wal/-shm, then loosen parent dir to 0755.
+        let dbURL = dir.appendingPathComponent("gdd.sqlite3")
+        do {
+            let initialLedger = try LedgerStore(databaseURL: dbURL)
+            try initialLedger.upsertRun(rawRecord)
+        }
+        _ = Darwin.chmod(dir.path, 0o755)
+
+        // Reopen existing DB: init MUST re-tighten parent directory to 0700 even when DB already existed,
+        // and first write transaction MUST tighten newly-created -wal and -shm sidecars to 0600!
+        let reopened = try LedgerStore(databaseURL: dbURL)
+        var dirSt = stat()
+        #expect(stat(dir.path, &dirSt) == 0)
+        #expect((dirSt.st_mode & 0o777) == 0o700)
+
+        let persisted = try #require(reopened.getRun("job-scrub-all"))
+        #expect(persisted.title?.contains("secret_title_key_12345") == false)
+        #expect(persisted.steps[1].contains("[REDACTED]") == true)
+        #expect(persisted.verifyJSON?.contains("[REDACTED]") == true)
+        #expect(persisted.reviewJSON?.contains("[REDACTED]") == true)
+        #expect(persisted.harvestJSON?.contains("[REDACTED]") == true)
+
+        // Trigger a write transaction on the reopened connection so SQLite materializes fresh -wal / -shm sidecars,
+        // and verify they are tightened to 0600 while the connection is still open.
+        _ = try reopened.mutateRun("job-scrub-all") {
+            $0.title = "Updated x-api-key: mutated_secret_999999"
+        }
+        let updatedRun = try #require(reopened.getRun("job-scrub-all"))
+        #expect(updatedRun.title?.contains("mutated_secret_999999") == false)
+
+        for suffix in ["", "-wal", "-shm"] {
+            let path = dbURL.path + suffix
+            if FileManager.default.fileExists(atPath: path) {
+                var fst = stat()
+                #expect(stat(path, &fst) == 0)
+                #expect((fst.st_mode & 0o777) == 0o600)
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: dbURL.path + "-wal"))
+
+        // 3. withSlotTransaction deletes keys removed from map in SQLite slot_leases.
+        try reopened.withSlotTransaction { map in
+            map["slot-1"] = SlotLeaseRecord(slotId: "slot-1", path: "/tmp/gemini-slots/slot-1", status: "idle")
+            map["slot-2"] = SlotLeaseRecord(slotId: "slot-2", path: "/tmp/gemini-slots/slot-2", status: "idle")
+            map["slot-3"] = SlotLeaseRecord(slotId: "slot-3", path: "/tmp/gemini-slots/slot-3", status: "idle")
+        }
+        #expect(reopened.loadAllSlots().map(\.slotId) == ["slot-1", "slot-2", "slot-3"])
+
+        try reopened.withSlotTransaction { map in
+            map.removeValue(forKey: "slot-2")
+            map.removeValue(forKey: "slot-3")
+        }
+        #expect(reopened.loadAllSlots().map(\.slotId) == ["slot-1"])
+
+        // Confirm deletion persisted to disk across another fresh reader.
+        let verifier = try LedgerStore(databaseURL: dbURL)
+        #expect(verifier.loadAllSlots().map(\.slotId) == ["slot-1"])
+    }
 }
