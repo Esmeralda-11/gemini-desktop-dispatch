@@ -181,6 +181,8 @@ public final class VirtualStageDaemon: Sendable {
     }
 
     private func installTerminationSignalSources() -> [any DispatchSourceSignal] {
+        // Detach daemon lifetime from parent terminal hangup (`SIGHUP`) so `gdd stage on` survives shell exit.
+        Darwin.signal(SIGHUP, SIG_IGN)
         let queue = DispatchQueue(label: "com.gdd.virtual-stage.signals", qos: .userInitiated)
         var sources: [any DispatchSourceSignal] = []
         for sig in [SIGTERM, SIGINT] {

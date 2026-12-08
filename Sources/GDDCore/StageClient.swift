@@ -53,23 +53,24 @@ public struct StageClient: Sendable {
     }
 
     /// Ensures the virtual stage topology is established for `windowSize`.
+    /// Headless virtual display pair creation + CoreGraphics settlement can take ~2-4s on cold start.
     public func ensure(windowSize: StageSize? = nil) -> StageClientResult {
-        send(.ensure(windowSize: windowSize), timeoutOverrideMs: max(timeoutMilliseconds, 2_000))
+        send(.ensure(windowSize: windowSize), timeoutOverrideMs: max(timeoutMilliseconds, 6_000))
     }
 
     /// Parks `Gemini.app`'s primary window onto the virtual stage display with post-move verification.
     public func park(respectRecallHold: Bool = false) -> StageClientResult {
-        send(.park(respectRecallHold: respectRecallHold), timeoutOverrideMs: max(timeoutMilliseconds, 1_500))
+        send(.park(respectRecallHold: respectRecallHold), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
     }
 
     /// Recalls `Gemini.app`'s primary window back onto the user's primary visible display.
     public func recall(reason: String? = nil) -> StageClientResult {
-        send(.recall(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 1_500))
+        send(.recall(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
     }
 
     /// Instructs the daemon to recall `Gemini.app` to the primary display, destroy virtual screens, and exit.
     public func stop() -> StageClientResult {
-        send(.stop, timeoutOverrideMs: max(timeoutMilliseconds, 2_500))
+        send(.stop, timeoutOverrideMs: max(timeoutMilliseconds, 4_000))
     }
 
     /// Sends an arbitrary `StageIPCRequest` over `socketPath` with bounded non-blocking `poll` timeouts.
