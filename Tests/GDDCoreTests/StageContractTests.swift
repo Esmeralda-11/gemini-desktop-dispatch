@@ -325,4 +325,190 @@ struct StageContractTests {
         #expect(safeSockPath.utf8.count < 104)
         #expect(StageClient.makeUnixSockAddr(path: safeSockPath) != nil)
     }
+
+    @Test("StageTopologyPlanner.clampFrame clamps oversized cross-resolution windows and respects menu bar and Dock bounds")
+    func clampFrameCrossResolutionMenuBarAndDockBounds() {
+        // 1. Oversized 1800x1100 window from 4K external monitor restored onto 1440x900 MacBook (visibleMain 1440x800).
+        let macbookVisible = StageRect(x: 0, y: 38, width: 1440, height: 800)
+        let oversized4K = StageRect(x: 260, y: 140, width: 1800, height: 1100)
+        let clampedOversized = StageTopologyPlanner.clampFrame(oversized4K, toVisibleMain: macbookVisible)
+        #expect(clampedOversized == StageRect(x: 0, y: 38, width: 1440, height: 800))
+
+        // 2. Top-left offscreen / intruding into 38pt menu bar is pushed down and right into visibleMain.
+        let desktopVisible = StageRect(x: 0, y: 38, width: 1920, height: 972) // maxY = 1010 (70pt Dock)
+        let intrudingTopLeft = StageRect(x: -120, y: 8, width: 1100, height: 720)
+        let clampedTopLeft = StageTopologyPlanner.clampFrame(intrudingTopLeft, toVisibleMain: desktopVisible)
+        #expect(clampedTopLeft == StageRect(x: 0, y: 38, width: 1100, height: 720))
+
+        // 3. Bottom-right overflow intruding into Dock is pulled up and left so maxX <= 1920 and maxY <= 1010.
+        let intrudingDock = StageRect(x: 1200, y: 480, width: 1000, height: 700)
+        let clampedDock = StageTopologyPlanner.clampFrame(intrudingDock, toVisibleMain: desktopVisible)
+        #expect(clampedDock == StageRect(x: 920, y: 310, width: 1000, height: 700))
+        #expect(clampedDock.maxX == desktopVisible.maxX)
+        #expect(clampedDock.maxY == desktopVisible.maxY)
+
+        // 4. Valid interior window remains completely untouched.
+        let validInterior = StageRect(x: 180, y: 92, width: 1280, height: 800)
+        #expect(StageTopologyPlanner.clampFrame(validInterior, toVisibleMain: desktopVisible) == validInterior)
+    }
+
+    @Test("StageTopologyPlanner.computeVisibleAreaRatio computes exact 2D grid exposure for 70% side-by-side, 15% covered, and multi-overlapping windows")
+    func visibleAreaRatioCoordinateCompressionAndMultiOverlap() {
+        let screenBounds = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let target = StageRect(x: 100, y: 100, width: 1000, height: 800) // area = 800,000
+
+        // 1. Unoccluded inside bounds -> 1.0 (100%).
+        #expect(abs(StageTopologyPlanner.computeVisibleAreaRatio(target: target, occludersAbove: [], within: screenBounds) - 1.0) < 1e-9)
+
+        // 2. Side-by-side 70% exposed (30% covered on left: 300x800 occluded) -> 0.70 (>= 0.40 skip park!).
+        let thirtyPercentCover = StageRect(x: 0, y: 80, width: 400, height: 900)
+        let ratio70 = StageTopologyPlanner.computeVisibleAreaRatio(
+            target: target,
+            occludersAbove: [thirtyPercentCover],
+            within: screenBounds
+        )
+        #expect(abs(ratio70 - 0.70) < 1e-9)
+
+        // 3. Heavily covered 15% exposed (85% covered: 850x800 occluded) -> 0.15 (< 0.40 allow park!).
+        let eightyFivePercentCover = StageRect(x: 100, y: 100, width: 850, height: 800)
+        let ratio15 = StageTopologyPlanner.computeVisibleAreaRatio(
+            target: target,
+            occludersAbove: [eightyFivePercentCover],
+            within: screenBounds
+        )
+        #expect(abs(ratio15 - 0.15) < 1e-9)
+
+        // 4. Multiple overlapping occluders MUST NOT double-count their overlapping region!
+        let square = StageRect(x: 0, y: 0, width: 1000, height: 1000)
+        let occA = StageRect(x: 0, y: 0, width: 600, height: 600)
+        let occB = StageRect(x: 300, y: 300, width: 600, height: 600)
+        let occDuplicate = StageRect(x: 100, y: 100, width: 400, height: 400)
+        let multiRatio = StageTopologyPlanner.computeVisibleAreaRatio(
+            target: square,
+            occludersAbove: [occA, occB, occDuplicate],
+            within: screenBounds
+        )
+        #expect(abs(multiRatio - 0.37) < 1e-9)
+
+        // 5. Target completely outside bounds (e.g. parked on secondary screen) -> 0.0.
+        let parkedTarget = StageRect(x: 2050, y: 1150, width: 1280, height: 800)
+        #expect(StageTopologyPlanner.computeVisibleAreaRatio(target: parkedTarget, occludersAbove: [], within: screenBounds) == 0.0)
+    }
+
+    @Test("StageTopologyPlanner.isPointInSummonHotzone recognizes bottom/left/right visible Docks, auto-hidden Dock 64pt bands, and top-right 360x140 banner")
+    func summonHotzoneDockOrientationsAutoHideAndNotificationBanner() {
+        let mainFrame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        // 1. Visible Bottom Dock (38pt menu bar, 70pt bottom Dock -> visible y: 38..<1010).
+        let bottomDockVisible = StageRect(x: 0, y: 38, width: 1920, height: 972)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1045), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1750, y: 65), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 24, y: 500), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == false)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == false)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 30, y: 12), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == false)
+
+        // 2. Visible Left Dock (76pt left Dock, 38pt menu bar).
+        let leftDockVisible = StageRect(x: 76, y: 38, width: 1844, height: 1042)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 36, y: 520), mainFrame: mainFrame, mainVisibleFrame: leftDockVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1060), mainFrame: mainFrame, mainVisibleFrame: leftDockVisible) == false)
+
+        // 3. Visible Right Dock (76pt right Dock, 38pt menu bar).
+        let rightDockVisible = StageRect(x: 0, y: 38, width: 1844, height: 1042)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1880, y: 520), mainFrame: mainFrame, mainVisibleFrame: rightDockVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1060), mainFrame: mainFrame, mainVisibleFrame: rightDockVisible) == false)
+
+        // 4. Auto-hidden Dock (0pt Dock delta -> bottom/left/right 64pt bands + top-right 360x140 notification).
+        let autoHiddenVisible = StageRect(x: 0, y: 38, width: 1920, height: 1042)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1040), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 32, y: 600), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1888, y: 600), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1600, y: 110), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 24, y: 14), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == false)
+        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == false)
+    }
+
+    @Test("StageAutomationGate enforces 0600 flock mutual exclusion, 350ms tail debounce window, and 0600 human summon beacon")
+    func stageAutomationGateLockTailWindowAndHumanSummonPermissions() throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-gate-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let gate = StageAutomationGate(stateDir: tempDir)
+        #expect(gate.probeState(nowMs: 1_000) == .idle)
+        #expect(gate.latestHumanSummonMs() == nil)
+
+        // Acquire exclusive automation lock -> active, 0600 permissions, blocks overlapping non-blocking acquisition.
+        let lease = try #require(gate.beginAutomation(op: "submit_turn", nowMs: 10_000))
+        #expect(lease.op == "submit_turn")
+        #expect(lease.acquiredMs == 10_000)
+        #expect(gate.probeState(nowMs: 10_050) == .active)
+        #expect(gate.beginAutomation(op: "contended_turn", nowMs: 10_060) == nil)
+
+        var lockStat = Darwin.stat()
+        #expect(Darwin.lstat(gate.lockPath, &lockStat) == 0)
+        #expect((lockStat.st_mode & 0o777) == 0o600)
+
+        // Release lock at 10_200ms -> 350ms tail debounce holds through 10_550ms and clears at 10_551ms.
+        gate.endAutomation(lease, nowMs: 10_200)
+        #expect(gate.probeState(nowMs: 10_200, tailDebounceMs: 350) == .tailDebounce)
+        #expect(gate.probeState(nowMs: 10_549, tailDebounceMs: 350) == .tailDebounce) // +349ms
+        #expect(gate.probeState(nowMs: 10_550, tailDebounceMs: 350) == .tailDebounce) // +350ms
+        #expect(gate.probeState(nowMs: 10_551, tailDebounceMs: 350) == .idle)         // +351ms
+
+        // Human summon timestamp atomic 0600 persistence.
+        gate.recordHumanSummon(atMs: 55_667)
+        #expect(gate.latestHumanSummonMs() == 55_667)
+
+        var summonStat = Darwin.stat()
+        #expect(Darwin.lstat(gate.humanSummonPath, &summonStat) == 0)
+        #expect((summonStat.st_mode & 0o777) == 0o600)
+    }
+
+    @Test("StageWindowPrefsStore enforces 0600 atomic IO, >= 480x360 dimension bounds, and Stage 2.0 IPC Codable compatibility")
+    func stageWindowPrefsStorePermissionsValidationAndIPCCompatibility() throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = StageWindowPrefsStore(stateDir: tempDir)
+        #expect(store.loadLastMainScreenFrame() == nil)
+
+        // Rejects undersized or non-finite frames before touching disk.
+        #expect(store.saveLastMainScreenFrame(StageRect(x: 10, y: 40, width: 479, height: 400)) == false)
+        #expect(store.saveLastMainScreenFrame(StageRect(x: 10, y: 40, width: 640, height: 359)) == false)
+        #expect(store.saveLastMainScreenFrame(StageRect(x: .nan, y: 40, width: 800, height: 600)) == false)
+        #expect(store.loadLastMainScreenFrame() == nil)
+
+        // Boundary 480x360 and realistic 1286x820 frames succeed with 0600 permissions.
+        let minValid = StageRect(x: 20, y: 40, width: 480, height: 360)
+        #expect(store.saveLastMainScreenFrame(minValid, updatedAtMs: 1_000) == true)
+        #expect(store.loadLastMainScreenFrame() == minValid)
+
+        let preferred = StageRect(x: 164, y: 88, width: 1286, height: 820)
+        #expect(store.saveLastMainScreenFrame(preferred, updatedAtMs: 2_000) == true)
+        #expect(store.loadLastMainScreenFrame() == preferred)
+        #expect(store.loadPrefs()?.updatedAtMs == 2_000)
+
+        var prefsStat = Darwin.stat()
+        #expect(Darwin.lstat(store.fileURL.path, &prefsStat) == 0)
+        #expect((prefsStat.st_mode & 0o777) == 0o600)
+
+        // Invalid save attempt does NOT overwrite existing valid preference.
+        #expect(store.saveLastMainScreenFrame(StageRect(x: 0, y: 0, width: 320, height: 200)) == false)
+        #expect(store.loadLastMainScreenFrame() == preferred)
+
+        // Corrupt / tampered undersized frame on disk is rejected on read.
+        let tamperedJSON = Data(#"{"lastMainScreenFrame":{"x":0,"y":0,"width":240,"height":180},"updatedAtMs":3000}"#.utf8)
+        try GDDPaths.atomicWritePrivate(tamperedJSON, to: store.fileURL)
+        #expect(store.loadLastMainScreenFrame() == nil)
+
+        // Stage 2.0 IPC requests & snapshot round-trip cleanly.
+        for ipcReq in [
+            StageIPCRequest.park(respectRecallHold: true, visibleAreaRatio: 0.72),
+            StageIPCRequest.releaseHold(reason: "needs_approval"),
+            StageIPCRequest.summon(source: "human_passthrough_dock"),
+        ] {
+            let encoded = try JSONEncoder().encode(ipcReq)
+            let decoded = try JSONDecoder().decode(StageIPCRequest.self, from: encoded)
+            #expect(decoded == ipcReq)
+        }
+    }
 }

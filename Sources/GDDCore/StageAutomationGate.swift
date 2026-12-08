@@ -1,0 +1,162 @@
+import Darwin
+import Foundation
+
+// Disambiguate C `flock(2)` from Darwin's `struct flock`.
+@_silgen_name("flock")
+private func gatePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+/// Instantaneous cross-process Accessibility automation state observed by `StageEventMonitor`.
+public enum AutomationGateState: String, Codable, Sendable, Equatable {
+    case active = "active"
+    case tailDebounce = "tail_debounce"
+    case idle = "idle"
+}
+
+/// Exclusive cross-process automation critical-section lease backed by an open `0600` file descriptor.
+/// Kernel automatically releases the `flock` if the owning process exits or crashes unexpectedly.
+public final class AutomationLease: @unchecked Sendable {
+    public let op: String
+    public let acquiredMs: Int64
+
+    private let lock = NSLock()
+    private var fd: Int32
+
+    internal init(op: String, acquiredMs: Int64, fd: Int32) {
+        self.op = op
+        self.acquiredMs = acquiredMs
+        self.fd = fd
+    }
+
+    deinit {
+        let orphanFD = consumeFD()
+        if orphanFD >= 0 {
+            _ = gatePosixFlock(orphanFD, LOCK_UN)
+            _ = Darwin.close(orphanFD)
+        }
+    }
+
+    internal func consumeFD() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = fd
+        fd = -1
+        return current
+    }
+}
+
+/// Zero-dependency cross-process automation critical-section gate (`stage_automation.lock`, `0600`)
+/// and human Dock passthrough summon timestamp beacon (`stage_human_summon.json`, `0600`).
+public struct StageAutomationGate: Sendable {
+    public static let defaultTailDebounceMs: Int64 = 350
+
+    private struct LockMetadata: Codable {
+        var pid: Int32
+        var op: String
+        var acquiredMs: Int64
+        var releasedMs: Int64?
+    }
+
+    private struct HumanSummonBeacon: Codable {
+        var pid: Int32
+        var summonedAtMs: Int64
+    }
+
+    public let lockPath: String
+    public let humanSummonPath: String
+
+    public init(stateDir: URL? = nil, lockPath: String? = nil, humanSummonPath: String? = nil) {
+        self.lockPath = lockPath ?? GDDPaths.stageAutomationLockPath(stateDir: stateDir)
+        self.humanSummonPath = humanSummonPath ?? GDDPaths.stageHumanSummonPath(stateDir: stateDir)
+    }
+
+    public static func currentEpochMs() -> Int64 {
+        Int64((Date().timeIntervalSince1970 * 1_000.0).rounded())
+    }
+
+    /// Acquires a non-blocking exclusive `flock` on `stage_automation.lock` (`0600`) and stamps `acquiredMs`.
+    public func beginAutomation(op: String, nowMs: Int64 = Self.currentEpochMs()) -> AutomationLease? {
+        try? GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: lockPath).deletingLastPathComponent())
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        _ = Darwin.fchmod(fd, 0o600)
+        guard gatePosixFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            _ = Darwin.close(fd)
+            return nil
+        }
+        Self.writeMetadata(LockMetadata(pid: Darwin.getpid(), op: op, acquiredMs: nowMs, releasedMs: nil), toFD: fd)
+        return AutomationLease(op: op, acquiredMs: nowMs, fd: fd)
+    }
+
+    /// Stamps `releasedMs` while holding `LOCK_EX`, then unlocks and closes the lease descriptor.
+    public func endAutomation(_ lease: AutomationLease, nowMs: Int64 = Self.currentEpochMs()) {
+        let fd = lease.consumeFD()
+        guard fd >= 0 else { return }
+        let meta = LockMetadata(pid: Darwin.getpid(), op: lease.op, acquiredMs: lease.acquiredMs, releasedMs: nowMs)
+        Self.writeMetadata(meta, toFD: fd)
+        _ = gatePosixFlock(fd, LOCK_UN)
+        _ = Darwin.close(fd)
+    }
+
+    /// Non-blocking sub-millisecond probe of the automation gate via `flock(LOCK_SH | LOCK_NB)`.
+    public func probeState(
+        nowMs: Int64 = Self.currentEpochMs(),
+        tailDebounceMs: Int64 = Self.defaultTailDebounceMs
+    ) -> AutomationGateState {
+        let fd = Darwin.open(lockPath, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return .idle }
+        defer { _ = Darwin.close(fd) }
+
+        if gatePosixFlock(fd, LOCK_SH | LOCK_NB) != 0 {
+            let err = errno
+            return (err == EWOULDBLOCK || err == EAGAIN) ? .active : .idle
+        }
+        let data = Self.readUpTo4KB(fromFD: fd)
+        _ = gatePosixFlock(fd, LOCK_UN)
+
+        guard tailDebounceMs > 0,
+              !data.isEmpty,
+              let meta = try? JSONDecoder().decode(LockMetadata.self, from: data) else {
+            return .idle
+        }
+        let elapsedMs = nowMs - (meta.releasedMs ?? meta.acquiredMs)
+        return (elapsedMs >= -1_000 && elapsedMs <= tailDebounceMs) ? .tailDebounce : .idle
+    }
+
+    /// Atomically persists a human Dock/notification passthrough summon timestamp (`0600`).
+    public func recordHumanSummon(atMs: Int64 = Self.currentEpochMs()) {
+        guard let payload = try? JSONEncoder().encode(HumanSummonBeacon(pid: Darwin.getpid(), summonedAtMs: atMs)) else { return }
+        try? GDDPaths.atomicWritePrivate(payload, to: URL(fileURLWithPath: humanSummonPath))
+    }
+
+    /// Reads the most recent human passthrough summon timestamp (`ms`), or `nil` if absent.
+    public func latestHumanSummonMs() -> Int64? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: humanSummonPath)),
+              let beacon = try? JSONDecoder().decode(HumanSummonBeacon.self, from: data) else {
+            return nil
+        }
+        return beacon.summonedAtMs
+    }
+
+    private static func writeMetadata(_ meta: LockMetadata, toFD fd: Int32) {
+        guard let data = try? JSONEncoder().encode(meta) else { return }
+        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        _ = Darwin.ftruncate(fd, 0)
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var offset = 0
+            while offset < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if n > 0 { offset += n }
+                else if n < 0 && errno == EINTR { continue }
+                else { break }
+            }
+        }
+    }
+
+    private static func readUpTo4KB(fromFD fd: Int32) -> Data {
+        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = Darwin.read(fd, &buf, buf.count)
+        return n > 0 ? Data(buf[0..<n]) : Data()
+    }
+}

@@ -1,3 +1,5 @@
+@preconcurrency import AppKit
+@preconcurrency import CoreFoundation
 import Darwin
 import Foundation
 import GDDCore
@@ -8,8 +10,10 @@ import os
 private func stagePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 /// Single-instance lightweight Unix-domain socket daemon owning the lifetime of `CGVirtualDisplay`
-/// handles and guaranteeing recall-before-destroy window safety on `stop`, `SIGTERM`, and `SIGINT`.
+/// handles, driving main-thread `NSWorkspace`/`AXObserver` events in `gdd stage serve` (`useAppKitRunLoop: true`),
+/// and guaranteeing recall-before-destroy window safety on `stop`, `SIGTERM`, and `SIGINT`.
 public final class VirtualStageDaemon: Sendable {
+    public let stateDir: URL?
     public let socketPath: String
     public let lockPath: String
     public let manager: VirtualStageManager
@@ -19,6 +23,7 @@ public final class VirtualStageDaemon: Sendable {
         var listenFD: Int32 = -1
         var stopRequested: Bool = false
         var shutdownCompleted: Bool = false
+        var appKitRunLoopActive: Bool = false
     }
 
     private let state = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
@@ -29,23 +34,40 @@ public final class VirtualStageDaemon: Sendable {
         lockPath: String? = nil,
         manager: VirtualStageManager? = nil
     ) {
+        self.stateDir = stateDir
         self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: stateDir)
-        self.manager = manager ?? VirtualStageManager(daemonPID: Darwin.getpid())
+        self.manager = manager ?? VirtualStageManager(
+            prefsStore: StageWindowPrefsStore(stateDir: stateDir),
+            daemonPID: Darwin.getpid()
+        )
     }
 
     deinit {
         cleanupDescriptors()
     }
 
-    /// Requests graceful shutdown of the daemon loop (safe to invoke from signal handlers or tests).
+    /// Requests graceful shutdown of the daemon loop (safe to invoke from signal handlers, IPC, or tests).
     public func requestStop() {
-        state.withLock { $0.stopRequested = true }
+        let shouldWakeAppKit = state.withLock { s -> Bool in
+            s.stopRequested = true
+            return s.appKitRunLoopActive
+        }
+        if shouldWakeAppKit {
+            stopAppKitRunLoopOnMain()
+        }
     }
 
     /// Runs the single-instance IPC loop until a `stop` command, `SIGTERM`, `SIGINT`, or Task cancellation arrives.
+    /// - When `useAppKitRunLoop` is `true` (`gdd stage serve`), pumps `NSApplication.shared` (`setActivationPolicy(.prohibited)`)
+    ///   on `CFRunLoopGetMain()` to deliver `NSWorkspace` / `AXObserver` events to `StageEventMonitor` while servicing
+    ///   Unix-domain socket IPC concurrently on a background task.
+    /// - When `useAppKitRunLoop` is `false` (default for unit tests), runs the pure headless socket loop directly.
     /// Always recalls `Gemini.app` back to the primary display BEFORE destroying virtual display handles.
-    public func run(installSignalHandlers: Bool = true) async throws {
+    public func run(
+        installSignalHandlers: Bool = true,
+        useAppKitRunLoop: Bool = false
+    ) async throws {
         try acquireSingleInstanceLock()
         do {
             try bindPrivateSocket()
@@ -65,10 +87,23 @@ public final class VirtualStageDaemon: Sendable {
             cleanupDescriptors()
         }
 
-        await withTaskCancellationHandler {
-            await serveLoop()
-        } onCancel: {
-            self.requestStop()
+        if useAppKitRunLoop {
+            let serveTask = Task.detached(priority: .userInitiated) { [self] in
+                await self.serveLoop()
+                self.requestStop()
+            }
+            await withTaskCancellationHandler {
+                await runAppKitMainLoop()
+            } onCancel: {
+                self.requestStop()
+            }
+            await serveTask.value
+        } else {
+            await withTaskCancellationHandler {
+                await serveLoop()
+            } onCancel: {
+                self.requestStop()
+            }
         }
 
         // Run safe shutdown in an unstructured Task so parent Task cancellation never short-circuits
@@ -76,6 +111,66 @@ public final class VirtualStageDaemon: Sendable {
         _ = await Task {
             await self.performSafeShutdownOnce(reason: "daemon_exit")
         }.value
+    }
+
+    // MARK: - Main-Thread AppKit (.prohibited) Event Loop
+
+    private func runAppKitMainLoop() async {
+        let gate = StageAutomationGate(stateDir: stateDir)
+        let mgr = manager
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let mainLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.defaultMode.rawValue) { [self] in
+                MainActor.assumeIsolated {
+                    let app = NSApplication.shared
+                    _ = app.setActivationPolicy(.prohibited)
+                    let monitor = StageEventMonitor(manager: mgr, automationGate: gate)
+                    monitor.start()
+
+                    let shouldEnterLoop = self.state.withLock { s -> Bool in
+                        if s.stopRequested {
+                            return false
+                        }
+                        s.appKitRunLoopActive = true
+                        return true
+                    }
+                    if shouldEnterLoop {
+                        app.run()
+                        self.state.withLock { $0.appKitRunLoopActive = false }
+                    }
+
+                    monitor.stop()
+                    continuation.resume()
+                }
+            }
+            CFRunLoopWakeUp(mainLoop)
+        }
+    }
+
+    private func stopAppKitRunLoopOnMain() {
+        let mainLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated {
+                let app = NSApplication.shared
+                if app.isRunning {
+                    app.stop(nil)
+                    if let wakeup = NSEvent.otherEvent(
+                        with: .applicationDefined,
+                        location: .zero,
+                        modifierFlags: [],
+                        timestamp: 0,
+                        windowNumber: 0,
+                        context: nil,
+                        subtype: 0,
+                        data1: 0,
+                        data2: 0
+                    ) {
+                        app.postEvent(wakeup, atStart: true)
+                    }
+                }
+            }
+        }
+        CFRunLoopWakeUp(mainLoop)
     }
 
     // MARK: - Single-Instance Lock & 0600 Socket Setup
@@ -137,9 +232,6 @@ public final class VirtualStageDaemon: Sendable {
         StageClient.configureNoSigPipe(fd)
         _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
 
-        // Parent directory is enforced 0700 (owner-only), so binding without mutating the
-        // process-global umask avoids cross-thread directory-permission races while still
-        // preventing any non-owner access before `chmod(0600)` completes.
         let bindRC = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -181,7 +273,6 @@ public final class VirtualStageDaemon: Sendable {
     }
 
     private func installTerminationSignalSources() -> [any DispatchSourceSignal] {
-        // Detach daemon lifetime from parent terminal hangup (`SIGHUP`) so `gdd stage on` survives shell exit.
         Darwin.signal(SIGHUP, SIG_IGN)
         let queue = DispatchQueue(label: "com.gdd.virtual-stage.signals", qos: .userInitiated)
         var sources: [any DispatchSourceSignal] = []
@@ -239,9 +330,6 @@ public final class VirtualStageDaemon: Sendable {
         }
     }
 
-    /// Processes a single connected `AF_UNIX` client socket descriptor (reads request on an off-pool
-    /// dispatch queue so blocking `poll` never starves Swift's cooperative pool, runs state machine,
-    /// writes JSON response, and closes `clientFD`).
     internal func handleClientConnection(clientFD: Int32) async {
         defer { _ = Darwin.close(clientFD) }
 

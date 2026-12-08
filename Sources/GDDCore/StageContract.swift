@@ -186,6 +186,15 @@ public enum StageTopologyAction: Codable, Sendable, Equatable {
     case fallbackKeepBehind(reason: StageFallbackReason)
 }
 
+/// Five-state window lifecycle tracked by `VirtualStageManager` across primary screen and virtual stage.
+public enum StageWindowState: String, Codable, Sendable, Equatable, CaseIterable {
+    case foregroundMain = "foreground_main"
+    case backgroundMain = "background_main"
+    case pinnedForHuman = "pinned_for_human"
+    case cloakedOnStage = "cloaked_on_stage"
+    case degradedKeepBehind = "degraded_keep_behind"
+}
+
 /// Observable status snapshot of the virtual stage daemon and current display/window topology.
 public struct StageStatusSnapshot: Codable, Sendable, Equatable {
     public var daemonRunning: Bool
@@ -201,6 +210,8 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
     public var recallHoldReason: String?
     public var degradedReason: String?
     public var onlineDisplayCount: Int
+    public var windowState: StageWindowState?
+    public var lastMainScreenFrame: StageRect?
 
     public init(
         daemonRunning: Bool,
@@ -215,7 +226,9 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
         isGeminiParked: Bool = false,
         recallHoldReason: String? = nil,
         degradedReason: String? = nil,
-        onlineDisplayCount: Int = 0
+        onlineDisplayCount: Int = 0,
+        windowState: StageWindowState? = nil,
+        lastMainScreenFrame: StageRect? = nil
     ) {
         self.daemonRunning = daemonRunning
         self.daemonPID = daemonPID
@@ -230,6 +243,8 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
         self.recallHoldReason = recallHoldReason
         self.degradedReason = degradedReason
         self.onlineDisplayCount = onlineDisplayCount
+        self.windowState = windowState
+        self.lastMainScreenFrame = lastMainScreenFrame
     }
 }
 
@@ -239,6 +254,8 @@ public enum StageIPCAction: String, Codable, Sendable, Equatable {
     case ensure
     case park
     case recall
+    case releaseHold = "release_hold"
+    case summon
     case stop
 }
 
@@ -248,19 +265,26 @@ public struct StageIPCRequest: Codable, Sendable, Equatable {
     public var windowSize: StageSize?
     public var reason: String?
     /// When `true`, `.park` refuses to move `Gemini.app` off the primary display if an active
-    /// `recallHoldReason` (such as `"needs_approval"`, `"setup"`, or manual recall) is held.
+    /// `recallHoldReason` (such as `"needs_approval"`, `"setup"`, or manual recall) is held,
+    /// if `Gemini.app` is currently frontmost, or if side-by-side visible area ratio is `>= 0.40`.
     public var respectRecallHold: Bool?
+    public var visibleAreaRatio: Double?
+    public var source: String?
 
     public init(
         action: StageIPCAction,
         windowSize: StageSize? = nil,
         reason: String? = nil,
-        respectRecallHold: Bool? = nil
+        respectRecallHold: Bool? = nil,
+        visibleAreaRatio: Double? = nil,
+        source: String? = nil
     ) {
         self.action = action
         self.windowSize = windowSize
         self.reason = reason
         self.respectRecallHold = respectRecallHold
+        self.visibleAreaRatio = visibleAreaRatio
+        self.source = source
     }
 
     public static let status = StageIPCRequest(action: .status)
@@ -268,11 +292,24 @@ public struct StageIPCRequest: Codable, Sendable, Equatable {
         StageIPCRequest(action: .ensure, windowSize: windowSize)
     }
     public static let park = StageIPCRequest(action: .park)
-    public static func park(respectRecallHold: Bool) -> StageIPCRequest {
-        StageIPCRequest(action: .park, respectRecallHold: respectRecallHold)
+    public static func park(respectRecallHold: Bool, visibleAreaRatio: Double? = nil) -> StageIPCRequest {
+        StageIPCRequest(
+            action: .park,
+            respectRecallHold: respectRecallHold,
+            visibleAreaRatio: visibleAreaRatio
+        )
+    }
+    public static func park(visibleAreaRatio: Double?) -> StageIPCRequest {
+        StageIPCRequest(action: .park, visibleAreaRatio: visibleAreaRatio)
     }
     public static func recall(reason: String? = nil) -> StageIPCRequest {
         StageIPCRequest(action: .recall, reason: reason)
+    }
+    public static func releaseHold(reason: String? = nil) -> StageIPCRequest {
+        StageIPCRequest(action: .releaseHold, reason: reason)
+    }
+    public static func summon(source: String? = nil) -> StageIPCRequest {
+        StageIPCRequest(action: .summon, reason: source, source: source)
     }
     public static let stop = StageIPCRequest(action: .stop)
 }
@@ -532,5 +569,165 @@ public enum StageTopologyPlanner {
             stageSize: requiredStageSize,
             stageOrigin: stageOrigin
         )
+    }
+
+    // MARK: - Stage 2.0 Visible Frame Clamping, 2D Visible Ratio & Summon Hotzones
+
+    /// Safely clamps `frame`'s dimensions and top-left coordinates inside `visibleMain`
+    /// so a restored window never overflows the menu bar, Dock, or reduced screen resolution.
+    public static func clampFrame(_ frame: StageRect, toVisibleMain visibleMain: StageRect) -> StageRect {
+        guard visibleMain.width > 0, visibleMain.height > 0,
+              visibleMain.width.isFinite, visibleMain.height.isFinite else {
+            return frame
+        }
+        let rawW = (frame.width.isFinite && frame.width > 0)
+            ? frame.width
+            : StageDisplayConstants.defaultWindowSize.width
+        let rawH = (frame.height.isFinite && frame.height > 0)
+            ? frame.height
+            : StageDisplayConstants.defaultWindowSize.height
+        let clampedW = min(rawW, visibleMain.width)
+        let clampedH = min(rawH, visibleMain.height)
+
+        let rawX = frame.x.isFinite ? frame.x : visibleMain.minX
+        let rawY = frame.y.isFinite ? frame.y : visibleMain.minY
+        let maxAllowedX = max(visibleMain.minX, visibleMain.maxX - clampedW)
+        let maxAllowedY = max(visibleMain.minY, visibleMain.maxY - clampedH)
+        let clampedX = min(max(rawX, visibleMain.minX), maxAllowedX)
+        let clampedY = min(max(rawY, visibleMain.minY), maxAllowedY)
+        return StageRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+    }
+
+    /// Computes the exact unoccluded fraction (`0.0...1.0`) of `target` visible inside `bounds`
+    /// after subtracting the union of `occludersAbove` via 2D coordinate compression.
+    public static func computeVisibleAreaRatio(
+        target: StageRect,
+        occludersAbove: [StageRect],
+        within bounds: StageRect
+    ) -> Double {
+        guard target.width > 0, target.height > 0,
+              target.width.isFinite, target.height.isFinite,
+              bounds.width > 0, bounds.height > 0,
+              bounds.width.isFinite, bounds.height.isFinite else {
+            return 0.0
+        }
+        let targetArea = target.width * target.height
+        guard targetArea > 0, let base = intersectRect(target, bounds) else {
+            return 0.0
+        }
+        let clippedOccluders = occludersAbove.compactMap { intersectRect($0, base) }
+        if clippedOccluders.isEmpty {
+            return min(1.0, max(0.0, (base.width * base.height) / targetArea))
+        }
+
+        var xs: [Double] = [base.minX, base.maxX]
+        var ys: [Double] = [base.minY, base.maxY]
+        xs.reserveCapacity(2 + clippedOccluders.count * 2)
+        ys.reserveCapacity(2 + clippedOccluders.count * 2)
+        for occ in clippedOccluders {
+            xs.append(occ.minX)
+            xs.append(occ.maxX)
+            ys.append(occ.minY)
+            ys.append(occ.maxY)
+        }
+        xs.sort()
+        ys.sort()
+
+        var visibleArea = 0.0
+        for ix in 0..<(xs.count - 1) {
+            let x0 = xs[ix]
+            let x1 = xs[ix + 1]
+            let cellW = x1 - x0
+            guard cellW > 0 else { continue }
+            let midX = (x0 + x1) * 0.5
+            let activeX = clippedOccluders.filter { midX >= $0.minX && midX < $0.maxX }
+            if activeX.isEmpty {
+                visibleArea += cellW * base.height
+                continue
+            }
+            for iy in 0..<(ys.count - 1) {
+                let y0 = ys[iy]
+                let y1 = ys[iy + 1]
+                let cellH = y1 - y0
+                guard cellH > 0 else { continue }
+                let midY = (y0 + y1) * 0.5
+                if !activeX.contains(where: { midY >= $0.minY && midY < $0.maxY }) {
+                    visibleArea += cellW * cellH
+                }
+            }
+        }
+        return min(1.0, max(0.0, visibleArea / targetArea))
+    }
+
+    /// Recognizes human click coordinates inside the primary screen's Dock strip (bottom, left, or right
+    /// delta between `mainFrame` and `mainVisibleFrame`, falling back to 64pt bottom/left/right edge strips
+    /// when Dock auto-hide leaves `~0pt` delta) as well as the top-right `360×140` notification banner zone.
+    public static func isPointInSummonHotzone(
+        _ point: StagePoint,
+        mainFrame: StageRect,
+        mainVisibleFrame: StageRect
+    ) -> Bool {
+        guard mainFrame.contains(point) else { return false }
+
+        // 1. Top-right 360x140 macOS notification banner zone.
+        let bannerW = min(360.0, mainFrame.width)
+        let bannerH = min(140.0, mainFrame.height)
+        let bannerRect = StageRect(
+            x: mainFrame.maxX - bannerW,
+            y: mainFrame.minY,
+            width: bannerW,
+            height: bannerH
+        )
+        if bannerRect.contains(point) {
+            return true
+        }
+
+        // 2. Visible Dock strip derived from `mainFrame` minus `mainVisibleFrame` (excluding top menu bar).
+        let usableTopY = max(mainFrame.minY, min(mainFrame.maxY, mainVisibleFrame.minY))
+        let leftDock = max(0.0, mainVisibleFrame.minX - mainFrame.minX)
+        let rightDock = max(0.0, mainFrame.maxX - mainVisibleFrame.maxX)
+        let bottomDock = max(0.0, mainFrame.maxY - mainVisibleFrame.maxY)
+
+        let autoHideSliverThreshold = 4.0
+        let hasVisibleDock = leftDock > autoHideSliverThreshold
+            || rightDock > autoHideSliverThreshold
+            || bottomDock > autoHideSliverThreshold
+
+        if hasVisibleDock {
+            if bottomDock > autoHideSliverThreshold && point.y >= mainFrame.maxY - bottomDock {
+                return true
+            }
+            if leftDock > autoHideSliverThreshold && point.y >= usableTopY && point.x < mainFrame.minX + leftDock {
+                return true
+            }
+            if rightDock > autoHideSliverThreshold && point.y >= usableTopY && point.x >= mainFrame.maxX - rightDock {
+                return true
+            }
+            return false
+        }
+
+        // 3. Auto-hidden Dock fallback: bottom/left/right 64pt strips (below menu bar for left/right edges).
+        let autoHideBand = 64.0
+        if point.y >= mainFrame.maxY - min(autoHideBand, mainFrame.height) {
+            return true
+        }
+        if point.y >= usableTopY {
+            if point.x < mainFrame.minX + min(autoHideBand, mainFrame.width) {
+                return true
+            }
+            if point.x >= mainFrame.maxX - min(autoHideBand, mainFrame.width) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func intersectRect(_ a: StageRect, _ b: StageRect) -> StageRect? {
+        let x0 = max(a.minX, b.minX)
+        let y0 = max(a.minY, b.minY)
+        let x1 = min(a.maxX, b.maxX)
+        let y1 = min(a.maxY, b.maxY)
+        guard x1 > x0, y1 > y0 else { return nil }
+        return StageRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 }

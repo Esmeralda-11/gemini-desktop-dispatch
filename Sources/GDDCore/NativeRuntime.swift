@@ -41,6 +41,24 @@ public enum GDDPaths {
         return base.appendingPathComponent("stage.lock").path
     }
 
+    /// Resolves `<state_dir>/stage_automation.lock` for cross-process AX critical-section gating.
+    public static func stageAutomationLockPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        return base.appendingPathComponent("stage_automation.lock").path
+    }
+
+    /// Resolves `<state_dir>/stage_human_summon.json` for recording human Dock passthrough summons.
+    public static func stageHumanSummonPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        return base.appendingPathComponent("stage_human_summon.json").path
+    }
+
+    /// Resolves `<state_dir>/stage_window_prefs.json` for persisting user's preferred primary-display frame.
+    public static func stageWindowPrefsPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        return base.appendingPathComponent("stage_window_prefs.json").path
+    }
+
     /// Resolves `<state_dir>/stage.sock`, falling back deterministically to a `0700` per-UID `/tmp`
     /// directory ONLY when `<state_dir>/stage.sock` exceeds the 103-byte BSD `sockaddr_un.sun_path` limit.
     public static func stageSocketPath(stateDir: URL? = nil) -> String {

@@ -130,6 +130,21 @@ public protocol GeminiWindowPositioning: Sendable {
     func readGeminiWindowFrame() -> StageRect?
     @discardableResult
     func setGeminiWindowOrigin(_ origin: StagePoint) -> Bool
+    func visibleMainDisplayFrame() -> StageRect?
+    func isGeminiFrontmost() -> Bool
+    @discardableResult
+    func revealAndRaiseGeminiWindow() -> Bool
+    @discardableResult
+    func setGeminiWindowSize(_ size: StageSize) -> Bool
+}
+
+extension GeminiWindowPositioning {
+    public func visibleMainDisplayFrame() -> StageRect? { nil }
+    public func isGeminiFrontmost() -> Bool { false }
+    @discardableResult
+    public func revealAndRaiseGeminiWindow() -> Bool { false }
+    @discardableResult
+    public func setGeminiWindowSize(_ size: StageSize) -> Bool { false }
 }
 
 // MARK: - Live Production Adapters
@@ -339,6 +354,113 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         guard let axVal = AXValueCreate(.cgPoint, &pt) else { return false }
         AXUIElementSetMessagingTimeout(window, 0.8)
         return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, axVal) == .success
+    }
+
+    public func visibleMainDisplayFrame() -> StageRect? {
+        let mainID = CGMainDisplayID()
+        let screens = NSScreen.screens
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        if !screens.isEmpty {
+            let zeroScreenHeight = Double(screens[0].frame.size.height)
+            if let target = screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == mainID }) ?? screens.first {
+                let vf = target.visibleFrame
+                if vf.width > 0, vf.height > 0, zeroScreenHeight > 0 {
+                    // Convert Cocoa bottom-left screen coordinates to Quartz/AX top-left global coordinates.
+                    let quartzY = zeroScreenHeight - Double(vf.origin.y + vf.size.height)
+                    return StageRect(
+                        x: Double(vf.origin.x),
+                        y: quartzY,
+                        width: Double(vf.size.width),
+                        height: Double(vf.size.height)
+                    )
+                }
+            }
+        }
+        let bounds = CGDisplayBounds(mainID)
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let topInset = bounds.height > 440 ? 38.0 : 0.0
+        return StageRect(
+            x: Double(bounds.origin.x),
+            y: Double(bounds.origin.y) + topInset,
+            width: Double(bounds.size.width),
+            height: max(1.0, Double(bounds.size.height) - topInset)
+        )
+    }
+
+    public func isGeminiFrontmost() -> Bool {
+        guard let running = ax.runningApp() else { return false }
+        if ax.isAXTrusted() {
+            let appEl = AXUIElementCreateApplication(running.processIdentifier)
+            AXUIElementSetMessagingTimeout(appEl, 0.4)
+            var raw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFrontmostAttribute as CFString, &raw) == .success,
+               let raw,
+               CFGetTypeID(raw) == CFBooleanGetTypeID() {
+                return CFBooleanGetValue((raw as! CFBoolean))
+            }
+        }
+        if let liveFront = FocusGuard.liveFrontmostApp() {
+            return liveFront.processIdentifier == running.processIdentifier
+                || liveFront.bundleIdentifier == AXClient.geminiBundleIdentifier
+        }
+        return running.isActive
+    }
+
+    @discardableResult
+    public func revealAndRaiseGeminiWindow() -> Bool {
+        guard let running = ax.runningApp() else { return false }
+        let appEl = AXUIElementCreateApplication(running.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.8)
+
+        if FocusGuard.isAppHidden(running) || running.isHidden {
+            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            _ = running.unhide()
+        }
+
+        var targetWindow: AXUIElement? = nil
+        if ax.isAXTrusted() {
+            var raw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &raw) == .success,
+               let windows = raw as? [AXUIElement],
+               !windows.isEmpty {
+                let candidates = windows.enumerated().map { idx, win in
+                    AXClient.WindowCandidate(index: idx, size: copySize(win), isMinimized: isMinimized(win))
+                }
+                if let bestIdx = AXClient.selectBestWindowIndex(from: candidates) {
+                    targetWindow = windows[bestIdx]
+                } else {
+                    let minIdx = candidates.first(where: {
+                        $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false
+                    })?.index ?? 0
+                    targetWindow = windows[minIdx]
+                }
+            }
+        }
+
+        if let win = targetWindow {
+            AXUIElementSetMessagingTimeout(win, 0.8)
+            if isMinimized(win) {
+                _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+
+        _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        let activated = running.activate()
+        return targetWindow != nil || activated
+    }
+
+    @discardableResult
+    public func setGeminiWindowSize(_ size: StageSize) -> Bool {
+        guard size.width > 0, size.height > 0,
+              let window = locatePrimaryGeminiWindow() else {
+            return false
+        }
+        var cgSize = size.cgSize
+        guard let axVal = AXValueCreate(.cgSize, &cgSize) else { return false }
+        AXUIElementSetMessagingTimeout(window, 0.8)
+        return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, axVal) == .success
     }
 
     private func locatePrimaryGeminiWindow() -> AXUIElement? {

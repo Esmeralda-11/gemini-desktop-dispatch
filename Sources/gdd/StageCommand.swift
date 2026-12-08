@@ -3,12 +3,13 @@ import Foundation
 import GDDCore
 import GeminiAX
 
-/// CLI subcommand handler for `gdd stage <serve|status|on|off|park|recall> [--json]`.
+/// CLI subcommand handler for `gdd stage <serve|status|on|off|park|recall|summon|release-hold> [--json]`.
 enum StageCommand {
     static func run(args: [String]) async -> Int32 {
         var subcommand: String? = nil
         var outputJSON = false
         var reason: String? = nil
+        var source: String? = nil
         var customSocket: String? = nil
         var customLock: String? = nil
 
@@ -28,6 +29,12 @@ enum StageCommand {
                 }
                 reason = args[idx + 1]
                 idx += 2
+            case "--source":
+                guard idx + 1 < args.count else {
+                    return emitError("Missing value for --source.", outputJSON: outputJSON)
+                }
+                source = args[idx + 1]
+                idx += 2
             case "--socket":
                 guard idx + 1 < args.count else {
                     return emitError("Missing value for --socket.", outputJSON: outputJSON)
@@ -43,6 +50,9 @@ enum StageCommand {
             default:
                 if arg.hasPrefix("--reason=") {
                     reason = String(arg.dropFirst("--reason=".count))
+                    idx += 1
+                } else if arg.hasPrefix("--source=") {
+                    source = String(arg.dropFirst("--source=".count))
                     idx += 1
                 } else if arg.hasPrefix("--socket=") {
                     customSocket = String(arg.dropFirst("--socket=".count))
@@ -82,9 +92,13 @@ enum StageCommand {
             return runPark(client: client, outputJSON: outputJSON)
         case "recall":
             return await runRecall(client: client, reason: reason, outputJSON: outputJSON)
+        case "summon":
+            return await runSummon(client: client, source: source ?? reason, outputJSON: outputJSON)
+        case "release-hold", "release_hold":
+            return runReleaseHold(client: client, reason: reason, outputJSON: outputJSON)
         default:
             return emitError(
-                "Unknown stage subcommand '\(action)'. Expected serve, status, on, off, park, or recall.",
+                "Unknown stage subcommand '\(action)'. Expected serve, status, on, off, park, recall, summon, or release-hold.",
                 outputJSON: outputJSON
             )
         }
@@ -99,7 +113,7 @@ enum StageCommand {
     ) async -> Int32 {
         let daemon = VirtualStageDaemon(socketPath: socketPath, lockPath: lockPath)
         do {
-            try await daemon.run(installSignalHandlers: true)
+            try await daemon.run(installSignalHandlers: true, useAppKitRunLoop: true)
             return 0
         } catch {
             return emitError(error.localizedDescription, outputJSON: outputJSON)
@@ -113,7 +127,7 @@ enum StageCommand {
             return resp.ok ? 0 : 1
         case .unavailable:
             // Daemon is offline: build a passive, side-effect-free local topology snapshot.
-            let localManager = VirtualStageManager(daemonPID: nil)
+            let localManager = VirtualStageManager(prefsStore: StageWindowPrefsStore(), daemonPID: nil)
             let snap = await localManager.statusSnapshot(daemonRunning: false)
             let offlineResp = StageIPCResponse(
                 ok: true,
@@ -163,7 +177,6 @@ enum StageCommand {
                 emitResponse(ensureResp, outputJSON: outputJSON)
                 return 1
             }
-            // If Gemini.app currently has an accessible window, park it immediately and surface IPC errors explicitly.
             if winSize != nil {
                 switch client.park(respectRecallHold: false) {
                 case .response(let parkResp):
@@ -183,8 +196,6 @@ enum StageCommand {
     private static func runOff(client: StageClient, outputJSON: Bool) async -> Int32 {
         switch client.stop() {
         case .response(let resp):
-            // Wait briefly for the exiting daemon to unlink its socket & release stage.lock
-            // so back-to-back `gdd stage off && gdd stage on` commands never race the lock.
             for _ in 0..<20 {
                 if !FileManager.default.fileExists(atPath: client.socketPath) {
                     break
@@ -227,11 +238,45 @@ enum StageCommand {
             emitResponse(resp, outputJSON: outputJSON)
             return resp.ok ? 0 : 1
         case .unavailable:
-            // Emergency local rescue: recall Gemini.app onto the primary display even if daemon is offline.
-            let localManager = VirtualStageManager(daemonPID: nil)
+            let localManager = VirtualStageManager(prefsStore: StageWindowPrefsStore(), daemonPID: nil)
             let resp = await localManager.recallGeminiWindow(reason: reason ?? "offline_recall")
             emitResponse(resp, outputJSON: outputJSON)
             return resp.ok ? 0 : 1
+        }
+    }
+
+    private static func runSummon(
+        client: StageClient,
+        source: String?,
+        outputJSON: Bool
+    ) async -> Int32 {
+        let effectiveSource = source ?? "cli_summon"
+        switch client.summon(source: effectiveSource) {
+        case .response(let resp):
+            emitResponse(resp, outputJSON: outputJSON)
+            return resp.ok ? 0 : 1
+        case .unavailable:
+            let localManager = VirtualStageManager(prefsStore: StageWindowPrefsStore(), daemonPID: nil)
+            let resp = await localManager.summonToMainDisplay(source: effectiveSource)
+            emitResponse(resp, outputJSON: outputJSON)
+            return resp.ok ? 0 : 1
+        }
+    }
+
+    private static func runReleaseHold(
+        client: StageClient,
+        reason: String?,
+        outputJSON: Bool
+    ) -> Int32 {
+        switch client.releaseHold(reason: reason) {
+        case .response(let resp):
+            emitResponse(resp, outputJSON: outputJSON)
+            return resp.ok ? 0 : 1
+        case .unavailable(let detail):
+            return emitError(
+                "Virtual stage daemon is not running (\(detail)).",
+                outputJSON: outputJSON
+            )
         }
     }
 
@@ -294,6 +339,9 @@ enum StageCommand {
             print("  daemon_running:            \(snap.daemonRunning)\(snap.daemonPID.map { " (pid=\($0))" } ?? "")")
             print("  virtual_display_available: \(snap.virtualDisplayAvailable)")
             print("  active_mode:               \(snap.activeMode.rawValue)")
+            if let winState = snap.windowState {
+                print("  window_state:              \(winState.rawValue)")
+            }
             print("  headless:                  \(snap.isHeadless)")
             print("  online_displays:           \(snap.onlineDisplayCount)")
             if let main = snap.mainDisplay {
@@ -304,6 +352,9 @@ enum StageCommand {
                 print("  stage_display:             id=\(stage.id) \(Int(stage.frame.width))x\(Int(stage.frame.height)) @ (\(Int(stage.frame.x)),\(Int(stage.frame.y)))\(reuseTag)")
             }
             print("  gemini_parked:             \(snap.isGeminiParked)")
+            if let lastMain = snap.lastMainScreenFrame {
+                print("  last_main_frame:           \(Int(lastMain.width))x\(Int(lastMain.height)) @ (\(Int(lastMain.x)),\(Int(lastMain.y)))")
+            }
             if let hold = snap.recallHoldReason {
                 print("  recall_hold_reason:        \(hold)")
             }
@@ -333,7 +384,11 @@ enum StageCommand {
           gdd stage off [--json]               Recall Gemini.app window to primary screen, destroy virtual stage & stop
           gdd stage park [--json]              Move Gemini.app window onto active virtual stage with 30ms verification
           gdd stage recall [--reason R] [--json]
-                                               Recall Gemini.app window back onto primary visible screen
+                                               Recall Gemini.app window back onto primary visible screen with hold
+          gdd stage summon [--source S] [--json]
+                                               Summon Gemini.app onto primary visible screen at remembered frame & raise
+          gdd stage release-hold [--reason R] [--json]
+                                               Release primary-screen recall hold without moving Gemini.app off screen
           gdd stage serve                      Run single-instance VirtualStageDaemon in foreground
         """)
     }

@@ -128,8 +128,8 @@ public enum FocusGuard {
         stateDir: URL? = nil,
         probeOverride: (() -> Bool)? = nil
     ) -> Bool {
-        if probeOverride == nil, stateDir == nil, let hooked = testHooks?.virtualStageActive {
-            return hooked()
+        if probeOverride == nil, stateDir == nil, let hooks = testHooks {
+            return hooks.virtualStageActive?() ?? false
         }
         let useSharedCache = (stateDir == nil && probeOverride == nil)
         let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -225,7 +225,7 @@ public enum FocusGuard {
     public static func liveBackgroundWindowStrategy(
         environment: [String: String]? = nil
     ) -> BackgroundWindowStrategy {
-        let env = environment ?? testHooks?.environmentOverride?() ?? ProcessInfo.processInfo.environment
+        let env = environment ?? testHooks?.environmentOverride?() ?? (testHooks != nil ? [:] : ProcessInfo.processInfo.environment)
         if let rawStageMode = env["GDD_STAGE_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawStageMode.isEmpty,
            let parsedMode = StageMode.parse(rawStageMode),
@@ -789,7 +789,7 @@ public enum FocusGuard {
             if hookedAutoHide() {
                 return .autoHide
             }
-            let env = testHooks?.environmentOverride?() ?? ProcessInfo.processInfo.environment
+            let env = testHooks?.environmentOverride?() ?? [:]
             return backgroundWindowStrategy(
                 environment: env,
                 virtualStageActive: isVirtualStageCurrentlyActive()

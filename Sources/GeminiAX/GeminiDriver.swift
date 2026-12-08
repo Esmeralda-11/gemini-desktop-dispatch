@@ -636,9 +636,16 @@ public struct GeminiDriver: GeminiDriving {
                 case .status:
                     result = client.status()
                 case .park:
-                    result = client.park(respectRecallHold: request.respectRecallHold ?? false)
+                    result = client.park(
+                        respectRecallHold: request.respectRecallHold ?? false,
+                        visibleAreaRatio: request.visibleAreaRatio
+                    )
                 case .recall:
                     result = client.recall(reason: request.reason)
+                case .releaseHold:
+                    result = client.releaseHold(reason: request.reason)
+                case .summon:
+                    result = client.summon(source: request.source ?? request.reason)
                 case .ensure:
                     result = client.ensure(windowSize: request.windowSize)
                 case .stop:

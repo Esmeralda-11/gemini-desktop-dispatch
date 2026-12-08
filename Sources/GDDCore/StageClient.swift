@@ -59,13 +59,26 @@ public struct StageClient: Sendable {
     }
 
     /// Parks `Gemini.app`'s primary window onto the virtual stage display with post-move verification.
-    public func park(respectRecallHold: Bool = false) -> StageClientResult {
-        send(.park(respectRecallHold: respectRecallHold), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
+    public func park(respectRecallHold: Bool = false, visibleAreaRatio: Double? = nil) -> StageClientResult {
+        send(
+            .park(respectRecallHold: respectRecallHold, visibleAreaRatio: visibleAreaRatio),
+            timeoutOverrideMs: max(timeoutMilliseconds, 3_000)
+        )
     }
 
     /// Recalls `Gemini.app`'s primary window back onto the user's primary visible display.
     public func recall(reason: String? = nil) -> StageClientResult {
         send(.recall(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
+    }
+
+    /// Releases an active primary-display recall hold without pulling the window off the primary display.
+    public func releaseHold(reason: String? = nil) -> StageClientResult {
+        send(.releaseHold(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 1_500))
+    }
+
+    /// Summons `Gemini.app` onto the primary visible display at its remembered frame and raises it to front.
+    public func summon(source: String? = nil) -> StageClientResult {
+        send(.summon(source: source), timeoutOverrideMs: max(timeoutMilliseconds, 3_000))
     }
 
     /// Instructs the daemon to recall `Gemini.app` to the primary display, destroy virtual screens, and exit.
