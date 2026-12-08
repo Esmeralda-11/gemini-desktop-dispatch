@@ -79,6 +79,8 @@ public enum BackgroundWindowStrategy: String, Sendable, Equatable {
 public enum FocusGuard {
     /// Default anti-bounce verification delay (~80ms) after menu/popover teardown animations.
     public static let defaultVerifyDelayNanoseconds: UInt64 = 80_000_000
+    /// Short TTL (1.5s) for lightweight virtual-stage active probing so hot Accessibility paths never block.
+    public static let defaultStageProbeTTLNanoseconds: UInt64 = 1_500_000_000
 
     /// Lightweight representation of a live running application for deterministic testing and live routing.
     internal struct AppIdentity: Sendable, Equatable {
@@ -95,6 +97,8 @@ public enum FocusGuard {
         var hideGemini: @Sendable (NSRunningApplication?) -> Void
         var restorePreviousApp: @Sendable (pid_t, AXElementHandle?, Bool, Bool) -> Void
         var autoHideEnabled: (@Sendable () -> Bool)? = nil
+        var virtualStageActive: (@Sendable () -> Bool)? = nil
+        var environmentOverride: (@Sendable () -> [String: String])? = nil
         var layerZeroWindowPIDs: (@Sendable () -> [pid_t])? = nil
         var layerZeroWindowEntries: (@Sendable () -> [LayerZeroWindowEntry])? = nil
         var captureFocusedWindowFrame: (@Sendable (pid_t) -> (frame: CGRect?, displayID: CGDirectDisplayID?))? = nil
@@ -108,7 +112,64 @@ public enum FocusGuard {
         var rootSnapshot: FocusSnapshot? = nil
     }
 
+    private struct StageProbeCache {
+        var active: Bool = false
+        var expiresAtUptimeNs: UInt64 = 0
+    }
+
     private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
+    private static let stageProbeLock = OSAllocatedUnfairLock<StageProbeCache>(initialState: StageProbeCache())
+
+    /// Lightweight, short-TTL cached probe checking whether `VirtualStageDaemon` currently has an active virtual stage.
+    /// When `stage.sock` is absent, `StageClient` exits via `lstat` in <0.05ms and caches `false` for `ttlNanoseconds`.
+    public static func isVirtualStageCurrentlyActive(
+        ttlNanoseconds: UInt64 = defaultStageProbeTTLNanoseconds,
+        stateDir: URL? = nil,
+        probeOverride: (() -> Bool)? = nil
+    ) -> Bool {
+        if probeOverride == nil, stateDir == nil, let hooked = testHooks?.virtualStageActive {
+            return hooked()
+        }
+        let useSharedCache = (stateDir == nil && probeOverride == nil)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if useSharedCache,
+           let cached = stageProbeLock.withLock({ $0.expiresAtUptimeNs > nowNs ? $0.active : nil }) {
+            return cached
+        }
+        let active: Bool
+        if let probeOverride {
+            active = probeOverride()
+        } else {
+            let status = StageClient(stateDir: stateDir, timeoutMilliseconds: 60).status().ipcResponse?.status
+            active = (status?.daemonRunning == true && status?.activeMode == .virtualStage)
+        }
+        if useSharedCache && ttlNanoseconds > 0 {
+            let expiry = nowNs &+ ttlNanoseconds
+            stageProbeLock.withLock {
+                $0.active = active
+                $0.expiresAtUptimeNs = expiry
+            }
+        }
+        return active
+    }
+
+    internal static func updateVirtualStageActiveCache(
+        _ active: Bool,
+        ttlNanoseconds: UInt64 = defaultStageProbeTTLNanoseconds
+    ) {
+        let expiry = DispatchTime.now().uptimeNanoseconds &+ ttlNanoseconds
+        stageProbeLock.withLock {
+            $0.active = active
+            $0.expiresAtUptimeNs = expiry
+        }
+    }
+
+    internal static func clearVirtualStageActiveCache() {
+        stageProbeLock.withLock {
+            $0.active = false
+            $0.expiresAtUptimeNs = 0
+        }
+    }
 
     /// Resolves the active background window strategy from `GDD_STAGE_MODE` (`auto` / `virtual_stage` /
     /// `keep_behind` / `auto_hide`) while maintaining full backward compatibility with `GDD_BACKGROUND_HIDE`
@@ -147,6 +208,27 @@ public enum FocusGuard {
             }
         }
         return virtualStageActive ? .virtualStage : .keepBehind
+    }
+
+    /// Resolves the live background window strategy by combining environment configuration with the short-TTL stage probe.
+    public static func liveBackgroundWindowStrategy(
+        environment: [String: String]? = nil
+    ) -> BackgroundWindowStrategy {
+        let env = environment ?? testHooks?.environmentOverride?() ?? ProcessInfo.processInfo.environment
+        if let rawStageMode = env["GDD_STAGE_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStageMode.isEmpty,
+           let parsedMode = StageMode.parse(rawStageMode),
+           parsedMode != .auto {
+            return backgroundWindowStrategy(environment: env, virtualStageActive: false)
+        }
+        for key in ["GDD_BACKGROUND_HIDE", "GDD_AUTO_HIDE"] {
+            if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               raw == "1" || raw == "true" || raw == "yes" {
+                return .autoHide
+            }
+        }
+        let stageActive = isVirtualStageCurrentlyActive()
+        return backgroundWindowStrategy(environment: env, virtualStageActive: stageActive)
     }
 
     /// Auto-hide is disabled by default (`false`, i.e. `keepBehind` / `virtualStage` mode) so background
@@ -690,11 +772,22 @@ public enum FocusGuard {
         return false
     }
 
-    private static func currentAutoHideEnabled() -> Bool {
-        if let hooked = testHooks?.autoHideEnabled {
-            return hooked()
+    private static func currentBackgroundWindowStrategy() -> BackgroundWindowStrategy {
+        if let hookedAutoHide = testHooks?.autoHideEnabled {
+            if hookedAutoHide() {
+                return .autoHide
+            }
+            let env = testHooks?.environmentOverride?() ?? ProcessInfo.processInfo.environment
+            return backgroundWindowStrategy(
+                environment: env,
+                virtualStageActive: isVirtualStageCurrentlyActive()
+            ) == .virtualStage ? .virtualStage : .keepBehind
         }
-        return isAutoHideEnabled()
+        return liveBackgroundWindowStrategy()
+    }
+
+    private static func currentAutoHideEnabled() -> Bool {
+        currentBackgroundWindowStrategy() == .autoHide
     }
 
     /// Pure decision helper exposed internally for deterministic unit testing.
@@ -838,6 +931,7 @@ public enum FocusGuard {
         rehideIfWasHidden: Bool,
         isVerificationBounceCheck: Bool
     ) {
+        let activeStrategy = currentBackgroundWindowStrategy()
         let (currentFront, layerZeroPIDs, layerZeroEntries) = currentFrontmostAndLayerZeroState()
         let effectiveGeminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
         let geminiAbovePrevious: Bool
@@ -848,6 +942,9 @@ public enum FocusGuard {
                     previousPID: prevPID,
                     geminiPID: gemPID
                 )
+            } else if activeStrategy == .virtualStage {
+                // In active virtualStage mode, flat PID order without display frames must not trigger cross-screen raises.
+                geminiAbovePrevious = false
             } else {
                 geminiAbovePrevious = isGeminiAbovePreviousWindow(
                     layerZeroPIDs: layerZeroPIDs,
@@ -866,7 +963,7 @@ public enum FocusGuard {
             geminiPID: effectiveGeminiPID,
             geminiAbovePreviousWindow: geminiAbovePrevious,
             rehideIfWasHidden: rehideIfWasHidden,
-            autoHideEnabled: currentAutoHideEnabled()
+            autoHideEnabled: activeStrategy == .autoHide
         )
 
         let geminiCurrentlyHidden = isAppHidden(geminiApp)

@@ -77,6 +77,9 @@ enum SetupWizard {
         }
 
         let interactive = !nonInteractive && !outputJSON && (isatty(STDIN_FILENO) != 0)
+        if interactive {
+            await driver.recallWindowToMainDisplay(reason: "setup")
+        }
 
         // Step 1 & 2: Zero-UI readiness & authorized folders probe (never opens popovers).
         let report = await driver.doctor(includeModels: false, includeFolders: true)

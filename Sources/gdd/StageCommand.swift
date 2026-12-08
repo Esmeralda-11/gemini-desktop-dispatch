@@ -246,7 +246,11 @@ enum StageCommand {
         if size > 0 {
             var buf = [CChar](repeating: 0, count: Int(size))
             if _NSGetExecutablePath(&buf, &size) == 0 {
-                let path = String(cString: buf)
+                let nulIndex = buf.firstIndex(of: 0) ?? buf.endIndex
+                let path = String(
+                    decoding: buf[..<nulIndex].map { UInt8(bitPattern: $0) },
+                    as: UTF8.self
+                )
                 if FileManager.default.isExecutableFile(atPath: path) {
                     return URL(fileURLWithPath: path).standardizedFileURL
                 }

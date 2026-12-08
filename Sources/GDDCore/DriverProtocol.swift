@@ -185,6 +185,10 @@ public protocol GeminiDriving: Sendable {
     func submit(_ req: SubmitRequest) async throws -> SubmitResult
     func read(_ conv: ConversationRef) async throws -> TurnState
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
+    func currentAttachedFolderHint() async -> String?
+    func recallWindowToMainDisplay(reason: String) async
+    func parkWindowOnStageIfEnabled() async
+    func rescueWindowIfOffscreen() async
 }
 
 public extension GeminiDriving {
@@ -203,6 +207,20 @@ public extension GeminiDriving {
     func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
         try await body()
     }
+
+    /// Zero-popover read-only hint of the folder currently attached in Gemini.app's Task composer.
+    func currentAttachedFolderHint() async -> String? {
+        nil
+    }
+
+    /// Recalls Gemini.app's primary window back onto the user's main display when human attention is required.
+    func recallWindowToMainDisplay(reason: String) async {}
+
+    /// Parks Gemini.app's primary window onto the active virtual stage display if enabled and online.
+    func parkWindowOnStageIfEnabled() async {}
+
+    /// Rescues Gemini.app's primary window onto the main display if its center drifted off all online screens.
+    func rescueWindowIfOffscreen() async {}
 }
 
 /// Shared sanitizer preventing bare icon/status tokens (`"warning"`, `"error"`, `"警告"`, `"错误"`, SF Symbols,

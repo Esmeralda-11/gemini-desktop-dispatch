@@ -643,4 +643,280 @@ struct VirtualStageAndFocusTests {
             #expect(sim.withLock { $0.raisedPIDs } == [4242])
         }
     }
+
+    @Test("GeminiDriver PID-isolated attached-folder cache hit, passive badge fallback, and PID-change invalidation")
+    func geminiDriverPIDIsolatedAttachedFolderCacheAndPassiveBadgeFallback() async {
+        struct DriverHintSim {
+            var activePID: pid_t? = 1001
+            var passiveChipName: String? = "slot-3"
+            var passiveProbeCount: Int = 0
+            var authorized: [AuthorizedFolderEntry] = [
+                AuthorizedFolderEntry(path: "/tmp/gdd-pid-cache/slot-1", name: "slot-1"),
+                AuthorizedFolderEntry(path: "/tmp/gdd-pid-cache/slot-3", name: "slot-3"),
+            ]
+        }
+
+        let sim = OSAllocatedUnfairLock<DriverHintSim>(initialState: DriverHintSim())
+        let driver = GeminiDriver(
+            folderProvider: { sim.withLock { $0.authorized } },
+            runningPIDOverride: { sim.withLock { $0.activePID } },
+            passiveAttachedChipProbeOverride: {
+                sim.withLock { state in
+                    state.passiveProbeCount += 1
+                    return state.passiveChipName
+                }
+            }
+        )
+
+        // 1. Cold cache + visible unambiguous badge "slot-3" resolves and warms cache for PID 1001.
+        let expectedSlot3 = BookmarkReader.normalizePath("/tmp/gdd-pid-cache/slot-3")
+        let hint1 = await driver.currentAttachedFolderHint()
+        #expect(hint1 == expectedSlot3)
+        #expect(sim.withLock { $0.passiveProbeCount } == 1)
+
+        // 2. Subsequent call on same PID 1001 hits in-memory cache (0 passive AX probes!).
+        sim.withLock { $0.passiveChipName = "slot-1" }
+        let hint2 = await driver.currentAttachedFolderHint()
+        #expect(hint2 == expectedSlot3)
+        #expect(sim.withLock { $0.passiveProbeCount } == 1)
+
+        // 3. Explicit mount update on PID 1001 overwrites cache cleanly.
+        let expectedSlot1 = BookmarkReader.normalizePath("/tmp/gdd-pid-cache/slot-1")
+        await driver.recordAttachedFolderForTesting(expectedSlot1, pid: 1001)
+        #expect(await driver.currentAttachedFolderHint() == expectedSlot1)
+        #expect(await driver.cachedAttachedFolder(for: 1001) == expectedSlot1)
+
+        // 4. Gemini.app restarts under new PID 2002 -> PID 1001 cache invalidates automatically!
+        sim.withLock {
+            $0.activePID = 2002
+            $0.passiveChipName = nil
+        }
+        #expect(await driver.currentAttachedFolderHint() == nil)
+        #expect(await driver.cachedAttachedFolder(for: 1001) == nil)
+        #expect(await driver.cachedAttachedFolder(for: 2002) == nil)
+
+        // 5. Ambiguous badge name (two authorized folders sharing basename) never guesses -> returns nil.
+        sim.withLock {
+            $0.authorized = [
+                AuthorizedFolderEntry(path: "/tmp/gdd-a/slot-3", name: "slot-3"),
+                AuthorizedFolderEntry(path: "/tmp/gdd-b/slot-3", name: "slot-3"),
+            ]
+            $0.passiveChipName = "slot-3"
+        }
+        #expect(await driver.currentAttachedFolderHint() == nil)
+    }
+
+    @Test("GeminiDriver parkWindowOnStageIfEnabled, recallWindowToMainDisplay, and rescueWindowIfOffscreen obey strict single-screen no-op and offscreen self-healing")
+    func geminiDriverStageParkRecallAndOffscreenRescueSemantics() async throws {
+        defer { FocusGuard.clearVirtualStageActiveCache() }
+
+        let mainDisplay = makePrimaryMacBookDisplay() // (0, 0, 1920, 1080)
+        let secondaryStage = DisplayInfo(
+            id: 500,
+            frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.gddVendorID,
+            modelNumber: StageDisplayConstants.gddStageProductID,
+            serialNumber: StageDisplayConstants.gddStageSerialNumber,
+            name: StageDisplayConstants.stageDisplayName
+        )
+
+        struct StageIPCStub {
+            var daemonOnline: Bool = false
+            var activeMode: StageMode = .virtualStage
+            var isGeminiParked: Bool = false
+            var env: [String: String] = [:]
+            var sentActions: [StageIPCAction] = []
+            var recallReasons: [String?] = []
+        }
+
+        let ipcStub = OSAllocatedUnfairLock<StageIPCStub>(initialState: StageIPCStub())
+        let harness = MockStageHarness(
+            displays: [mainDisplay],
+            mainID: 1,
+            windowFrame: StageRect(x: 120, y: 90, width: 1280, height: 800)
+        )
+
+        let driver = GeminiDriver(
+            displayController: harness,
+            windowPositioner: harness,
+            stageClientOverride: { req, _ in
+                ipcStub.withLock { stub in
+                    stub.sentActions.append(req.action)
+                    guard stub.daemonOnline else {
+                        return .unavailable("Stage daemon offline.")
+                    }
+                    if req.action == .park {
+                        stub.isGeminiParked = true
+                        stub.activeMode = .virtualStage
+                    } else if req.action == .recall {
+                        stub.isGeminiParked = false
+                        stub.recallReasons.append(req.reason)
+                    }
+                    let snap = StageStatusSnapshot(
+                        daemonRunning: true,
+                        daemonPID: 777,
+                        virtualDisplayAvailable: true,
+                        activeMode: stub.activeMode,
+                        isHeadless: false,
+                        mainDisplay: mainDisplay,
+                        stageDisplay: secondaryStage,
+                        isGeminiParked: stub.isGeminiParked,
+                        onlineDisplayCount: 2
+                    )
+                    return .response(StageIPCResponse(ok: true, status: snap))
+                }
+            },
+            environmentProvider: { ipcStub.withLock { $0.env } },
+            stageMoveVerifyDelayNanoseconds: 0
+        )
+
+        // 1. Daemon offline: parkWindowOnStageIfEnabled exits immediately after status check (0 park calls).
+        await driver.parkWindowOnStageIfEnabled()
+        #expect(ipcStub.withLock { $0.sentActions } == [.status])
+
+        // 2. Daemon online + virtualStage active + window currently unparked -> sends .park!
+        ipcStub.withLock {
+            $0.sentActions.removeAll()
+            $0.daemonOnline = true
+            $0.activeMode = .virtualStage
+            $0.isGeminiParked = false
+        }
+        await driver.parkWindowOnStageIfEnabled()
+        #expect(ipcStub.withLock { $0.sentActions } == [.status, .park])
+
+        // Already parked on stage -> skips redundant .park IPC!
+        ipcStub.withLock { $0.sentActions.removeAll() }
+        await driver.parkWindowOnStageIfEnabled()
+        #expect(ipcStub.withLock { $0.sentActions } == [.status])
+
+        // Explicit GDD_STAGE_MODE=keep_behind -> skips .park even if unparked!
+        ipcStub.withLock {
+            $0.sentActions.removeAll()
+            $0.isGeminiParked = false
+            $0.env = ["GDD_STAGE_MODE": "keep_behind"]
+        }
+        await driver.parkWindowOnStageIfEnabled()
+        #expect(ipcStub.withLock { $0.sentActions } == [.status])
+        ipcStub.withLock { $0.env = [:] }
+
+        // 3. recallWindowToMainDisplay while daemon online -> delegates via IPC .recall(reason:)!
+        ipcStub.withLock { $0.sentActions.removeAll() }
+        await driver.recallWindowToMainDisplay(reason: "needs_approval")
+        #expect(ipcStub.withLock { $0.sentActions } == [.recall])
+        #expect(ipcStub.withLock { $0.recallReasons } == ["needs_approval"])
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
+
+        // 4. Daemon offline + single-screen user (window already on main display) -> ZERO local move calls!
+        ipcStub.withLock {
+            $0.daemonOnline = false
+            $0.sentActions.removeAll()
+        }
+        await driver.recallWindowToMainDisplay(reason: "setup")
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
+
+        // Daemon offline + window parked on secondary screen -> local VirtualStageManager fallback recalls to main display!
+        harness.state.withLock {
+            $0.displays = [mainDisplay, secondaryStage]
+            $0.windowFrame = StageRect(x: 2000, y: 1150, width: 1280, height: 800)
+        }
+        await driver.recallWindowToMainDisplay(reason: "setup")
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 1)
+        let recalledFrame = try #require(harness.readGeminiWindowFrame())
+        #expect(mainDisplay.frame.contains(recalledFrame.center) == true)
+
+        // 5. rescueWindowIfOffscreen:
+        //    (a) Window on main display -> strictly NO-OP (0 moves)!
+        harness.state.withLock { $0.setOriginCallCount = 0 }
+        await driver.rescueWindowIfOffscreen()
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
+
+        //    (b) Window on an ONLINE secondary stage display -> strictly NO-OP (0 moves)!
+        harness.state.withLock {
+            $0.displays = [mainDisplay, secondaryStage]
+            $0.windowFrame = StageRect(x: 2000, y: 1150, width: 1280, height: 800)
+            $0.setOriginCallCount = 0
+        }
+        await driver.rescueWindowIfOffscreen()
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
+
+        //    (c) Secondary display unplugged / destroyed, leaving window stranded at (2000, 1150) off all online screens -> rescues to main display!
+        harness.state.withLock {
+            $0.displays = [mainDisplay]
+            $0.setOriginCallCount = 0
+        }
+        await driver.rescueWindowIfOffscreen()
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 1)
+        let rescuedFrame = try #require(harness.readGeminiWindowFrame())
+        #expect(mainDisplay.frame.contains(rescuedFrame.center) == true)
+    }
+
+    @Test("FocusGuard short-TTL virtual-stage probe caches hot path and enforces .virtualStage (0 hide, 0 cross-screen raise)")
+    func focusGuardShortTTLStageProbeAndVirtualStageZeroHideZeroRaise() async throws {
+        FocusGuard.clearVirtualStageActiveCache()
+        defer { FocusGuard.clearVirtualStageActiveCache() }
+
+        let probeCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let stageFlag = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        // 1. Direct probeOverride + cache update verifies short-TTL hit without re-probing on hot path.
+        let direct = FocusGuard.isVirtualStageCurrentlyActive(probeOverride: {
+            probeCalls.withLock { $0 += 1 }
+            return stageFlag.withLock { $0 }
+        })
+        #expect(direct == true)
+        #expect(probeCalls.withLock { $0 } == 1)
+
+        FocusGuard.updateVirtualStageActiveCache(true, ttlNanoseconds: 40_000_000)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
+        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: [:]) == .virtualStage)
+        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto"]) == .virtualStage)
+        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "keep_behind"]) == .keepBehind)
+        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto_hide"]) == .autoHide)
+
+        // 2. Inside active virtual-stage runtime: 0 hide() calls and 0 redundant cross-screen raises!
+        struct StageFocusSim {
+            var frontmost: FocusGuard.AppIdentity? = FocusGuard.AppIdentity(
+                pid: 4242,
+                bundleIdentifier: "com.google.antigravity"
+            )
+            var hideCalls: Int = 0
+            var raisedPIDs: [pid_t] = []
+            var restoredFrontPIDs: [pid_t] = []
+        }
+
+        let sim = OSAllocatedUnfairLock<StageFocusSim>(initialState: StageFocusSim())
+        let hooks = FocusGuard.RuntimeHooks(
+            frontmostApp: { sim.withLock { $0.frontmost } },
+            captureFocusedWindow: { _ in nil },
+            isGeminiHidden: { _ in false },
+            hideGemini: { _ in sim.withLock { $0.hideCalls += 1 } },
+            restorePreviousApp: { pid, _, restoreFront, raiseWin in
+                sim.withLock { s in
+                    if restoreFront { s.restoredFrontPIDs.append(pid) }
+                    if raiseWin { s.raisedPIDs.append(pid) }
+                }
+            },
+            virtualStageActive: { true },
+            environmentOverride: { ["GDD_STAGE_MODE": "auto"] },
+            layerZeroWindowPIDs: { [9999, 4242] },
+            layerZeroWindowEntries: nil,
+            geminiPIDOverride: { 9999 }
+        )
+
+        await FocusGuard.$testHooks.withValue(hooks) {
+            #expect(FocusGuard.liveBackgroundWindowStrategy() == .virtualStage)
+            let snap = FocusGuard.capture(geminiApp: nil)
+            await FocusGuard.restoreIfStolenAsync(
+                snap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 5_000_000
+            )
+            #expect(sim.withLock { $0.hideCalls } == 0)
+            #expect(sim.withLock { $0.raisedPIDs.isEmpty } == true)
+            #expect(sim.withLock { $0.restoredFrontPIDs.isEmpty } == true)
+        }
+    }
 }

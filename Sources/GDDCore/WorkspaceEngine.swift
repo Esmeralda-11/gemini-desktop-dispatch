@@ -188,6 +188,48 @@ public struct WorkspaceEngine: Sendable {
         return matched.isEmpty ? slots : matched
     }
 
+    private static let standardSlotIds: Set<String> = Set((1...defaultSlotCount).map { "slot-\($0)" })
+
+    /// Resolves a read-only attached-folder path hint to a canonical slot root (`slot-1`..`slot-6`),
+    /// strictly honoring case/trailing-slash normalization and `authorizedFolders` whitelist filtering.
+    public func slotId(
+        matchingFolderHint hint: String?,
+        authorizedFolders: [AuthorizedFolderEntry]?
+    ) -> String? {
+        guard let rawHint = hint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHint.isEmpty else {
+            return nil
+        }
+        let expanded = NSString(string: rawHint).expandingTildeInPath
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        if Security.isSymlink(standardized) {
+            return nil
+        }
+        let normHint = Self.normalizePathForAuthMatch(rawHint)
+        guard !normHint.isEmpty else { return nil }
+
+        let loaded = ledger.loadAllSlots().filter { Self.standardSlotIds.contains($0.slotId) }
+        let candidates: [(slotId: String, path: String)]
+        if loaded.isEmpty {
+            candidates = (1...Self.defaultSlotCount).map { idx in
+                let sid = "slot-\(idx)"
+                return (sid, slotsRoot.appendingPathComponent(sid, isDirectory: true).path)
+            }
+        } else {
+            candidates = loaded.map { ($0.slotId, $0.path) }
+        }
+
+        guard let matched = candidates.first(where: { Self.normalizePathForAuthMatch($0.path) == normHint }) else {
+            return nil
+        }
+        if let auth = authorizedFolders {
+            guard Self.isFolderAuthorized(matched.path, in: auth) else {
+                return nil
+            }
+        }
+        return matched.slotId
+    }
+
     public static func isAllSlotsBusyError(_ error: Error) -> Bool {
         guard case SecurityError.invalidPath(let msg) = error else { return false }
         return msg.hasPrefix(allSlotsBusyPrefix) && msg.contains("slots are busy")
@@ -491,6 +533,7 @@ public struct WorkspaceEngine: Sendable {
         sourceRepo: String? = nil,
         baseCommit: String? = nil,
         branch: String? = nil,
+        preferredSlot: String? = nil,
         ttlSec: Double = defaultTTLSeconds,
         authorizedFolders: [AuthorizedFolderEntry]? = nil
     ) async throws -> AcquiredWorkspace {
@@ -504,7 +547,7 @@ public struct WorkspaceEngine: Sendable {
             runId: runId,
             sourceRepo: sourceRepo,
             baseRef: "HEAD",
-            preferredSlot: nil,
+            preferredSlot: preferredSlot,
             overrideBranch: branch,
             ttlSec: ttlSec,
             authorizedFolders: authorizedFolders

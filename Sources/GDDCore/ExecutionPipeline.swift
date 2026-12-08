@@ -51,6 +51,37 @@ public struct ExecutionPipeline: Sendable {
         return doc.authorizedFolders
     }
 
+    private func resolvePreferredSlotId(
+        sessionId: String?,
+        authorizedFolders: [AuthorizedFolderEntry]
+    ) async -> String? {
+        let now = Date().timeIntervalSince1970
+        let eligibleSlots = workspace.slotStatus(authorizedFolders: authorizedFolders)
+        let idleEligibleIds = Set(
+            eligibleSlots
+                .filter { $0.status == "idle" || $0.isExpired(at: now) }
+                .map(\.slotId)
+        )
+        guard !idleEligibleIds.isEmpty else { return nil }
+
+        // Priority 1: Live hot slot attached in Gemini.app (0-NSMenu fast-skip path; strict whitelist).
+        if let hint = await driver.currentAttachedFolderHint(),
+           let hotSlotId = workspace.slotId(matchingFolderHint: hint, authorizedFolders: authorizedFolders),
+           idleEligibleIds.contains(hotSlotId) {
+            return hotSlotId
+        }
+
+        // Priority 2: Session sticky lastSlotId if currently idle and eligible.
+        if let sessionId, !sessionId.isEmpty,
+           let stickySlotId = ledger.getStickySession(sessionId)?.lastSlotId,
+           idleEligibleIds.contains(stickySlotId) {
+            return stickySlotId
+        }
+
+        // Priority 3: Fallback to sequential slot selection.
+        return nil
+    }
+
     public static func isQuotaOrRateLimitError(_ message: String) -> Bool {
         let lower = message.lowercased()
         return lower.contains("rate limit")
@@ -148,6 +179,7 @@ public struct ExecutionPipeline: Sendable {
             authFolders = await currentAuthorizedFolders()
         }
 
+        await driver.parkWindowOnStageIfEnabled()
         return try await driver.withBatchFocusScope {
             // Drain older FIFO queued runs first if idle authorized slots exist.
             _ = await drainQueueCore(authorizedFolders: authFolders)
@@ -187,6 +219,10 @@ public struct ExecutionPipeline: Sendable {
 
                         var acquired: AcquiredWorkspace? = nil
                         if workspace.idleSlotCount(authorizedFolders: authFolders) > 0 {
+                            let preferredSlot = await resolvePreferredSlotId(
+                                sessionId: sessionId,
+                                authorizedFolders: authFolders
+                            )
                             do {
                                 let acq = try await workspace.acquireSlot(
                                     mode: slotMode,
@@ -196,6 +232,7 @@ public struct ExecutionPipeline: Sendable {
                                     sourceRepo: track.sourceRepo ?? repoDir,
                                     inputFiles: files,
                                     diff: effectiveDiff,
+                                    preferredSlot: preferredSlot,
                                     authorizedFolders: authFolders
                                 )
                                 warnings.append(contentsOf: acq.warnings)
@@ -433,6 +470,7 @@ public struct ExecutionPipeline: Sendable {
 
         let authFolders = await currentAuthorizedFolders()
         guard workspace.idleSlotCount(authorizedFolders: authFolders) > 0 else { return [] }
+        await driver.parkWindowOnStageIfEnabled()
         return (try? await driver.withBatchFocusScope {
             await drainQueueCore(authorizedFolders: authFolders)
         }) ?? []
@@ -476,6 +514,10 @@ public struct ExecutionPipeline: Sendable {
             guard let spec = claimedSpec else { continue }
 
             let nonce = UUID().uuidString.lowercased()
+            let preferredSlot = await resolvePreferredSlotId(
+                sessionId: candidate.sessionId,
+                authorizedFolders: authorizedFolders
+            )
             do {
                 let acq: AcquiredWorkspace
                 let ignitionPrompt: String
@@ -490,6 +532,7 @@ public struct ExecutionPipeline: Sendable {
                         sourceRepo: spec.sourceRepo ?? candidate.sourceRepo,
                         baseCommit: candidate.baseCommit,
                         branch: candidate.branch,
+                        preferredSlot: preferredSlot,
                         authorizedFolders: authorizedFolders
                     )
                     ignitionPrompt = Self.buildPartialRestoreIgnitionPrompt(nonce: nonce, extraPrompt: spec.prompt)
@@ -502,6 +545,7 @@ public struct ExecutionPipeline: Sendable {
                         sourceRepo: spec.sourceRepo ?? spec.repoDir,
                         inputFiles: spec.files,
                         diff: spec.diff,
+                        preferredSlot: preferredSlot,
                         authorizedFolders: authorizedFolders
                     )
                     ignitionPrompt = Self.buildSlotIgnitionPrompt(nonce: nonce)
@@ -753,6 +797,9 @@ public struct ExecutionPipeline: Sendable {
                 // Hard-stop redline: NEVER auto-approve, NEVER release slot, renew TTL while awaiting human!
                 let promptText = Security.scrubSecrets(beacon.summary ?? "Slot task reported '\(st)' in STATUS.json.")
                 if let sid = current.slotId { workspace.renewSlotLease(slotId: sid) }
+                if current.status != .needsApproval {
+                    await driver.recallWindowToMainDisplay(reason: "needs_approval")
+                }
                 return try ledger.mutateRun(current.runId) {
                     $0.status = .needsApproval
                     $0.elapsedSeconds = wallElapsed
@@ -869,6 +916,9 @@ public struct ExecutionPipeline: Sendable {
             // Hard-stop iron law: NEVER auto-approve, NEVER release slot, and renew TTL while awaiting user!
             if current.strategy.usesSlot, let sid = current.slotId {
                 workspace.renewSlotLease(slotId: sid)
+            }
+            if current.status != .needsApproval {
+                await driver.recallWindowToMainDisplay(reason: "needs_approval")
             }
             return try ledger.mutateRun(current.runId) {
                 $0.status = .needsApproval
@@ -1455,6 +1505,10 @@ public struct ExecutionPipeline: Sendable {
 
         // Try immediate slot restoration if an authorized slot is idle.
         if workspace.idleSlotCount(authorizedFolders: authFolders) > 0 {
+            let preferredSlot = await resolvePreferredSlotId(
+                sessionId: existing.sessionId,
+                authorizedFolders: authFolders
+            )
             do {
                 let acq = try await workspace.acquireSlotFromPartialSnapshot(
                     snapshotPath: snapPath,
@@ -1466,6 +1520,7 @@ public struct ExecutionPipeline: Sendable {
                     sourceRepo: existing.sourceRepo,
                     baseCommit: existing.baseCommit,
                     branch: existing.branch,
+                    preferredSlot: preferredSlot,
                     authorizedFolders: authFolders
                 )
                 let ignitionPrompt = Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction)
@@ -1478,6 +1533,7 @@ public struct ExecutionPipeline: Sendable {
                     folder: acq.slotPath
                 )
                 do {
+                    await driver.parkWindowOnStageIfEnabled()
                     let sub = try await driver.withBatchFocusScope {
                         try await uiLock.withLock { try await driver.submit(req) }
                     }

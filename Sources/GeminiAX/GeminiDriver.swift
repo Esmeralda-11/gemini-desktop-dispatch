@@ -47,6 +47,7 @@ public struct GeminiDriver: GeminiDriving {
         private var insertionOrder: [String] = []
         private var cachedWindowEntry: (pid: pid_t, handle: AXElementHandle)?
         private var cachedCapabilities: CachedCapabilities?
+        private var lastAttachedFolderByPID: [pid_t: String] = [:]
 
         func recordSubmission(conversationId: String, promptPrefix: String?, folder: String? = nil, pid: pid_t? = nil) {
             if metadata[conversationId] == nil {
@@ -78,6 +79,27 @@ public struct GeminiDriver: GeminiDriving {
 
         func clearCachedRefs() {
             cachedWindowEntry = nil
+        }
+
+        func lastAttachedFolder(for pid: pid_t) -> String? {
+            guard pid > 0 else { return nil }
+            if lastAttachedFolderByPID.keys.contains(where: { $0 != pid }) {
+                let current = lastAttachedFolderByPID[pid]
+                lastAttachedFolderByPID.removeAll(keepingCapacity: true)
+                if let current {
+                    lastAttachedFolderByPID[pid] = current
+                }
+                return current
+            }
+            return lastAttachedFolderByPID[pid]
+        }
+
+        func setLastAttachedFolder(_ folderPath: String?, for pid: pid_t) {
+            guard pid > 0 else { return }
+            lastAttachedFolderByPID.removeAll(keepingCapacity: true)
+            if let folderPath, !folderPath.isEmpty {
+                lastAttachedFolderByPID[pid] = folderPath
+            }
         }
 
         func capabilities(
@@ -126,10 +148,19 @@ public struct GeminiDriver: GeminiDriving {
         500_000_000,
     ]
 
+    internal typealias StageClientHook = @Sendable (_ request: StageIPCRequest, _ timeoutMs: Int32) -> StageClientResult
+
     private let ax: AXClient
     private let state = DriverState()
     private let folderProvider: @Sendable () -> [AuthorizedFolderEntry]
     private let capabilityProbeOverride: CapabilityProbe?
+    private let displayController: any SystemDisplayControlling
+    private let windowPositioner: any GeminiWindowPositioning
+    private let stageClientOverride: StageClientHook?
+    private let environmentProvider: @Sendable () -> [String: String]
+    private let runningPIDOverride: (@Sendable () -> pid_t?)?
+    private let passiveAttachedChipProbeOverride: (@Sendable () -> String?)?
+    private let stageMoveVerifyDelayNanoseconds: UInt64
 
     public init(
         ax: AXClient = AXClient(),
@@ -140,6 +171,13 @@ public struct GeminiDriver: GeminiDriving {
         self.ax = ax
         self.folderProvider = folderProvider
         self.capabilityProbeOverride = nil
+        self.displayController = LiveSystemDisplayController()
+        self.windowPositioner = LiveGeminiWindowPositioner(ax: ax)
+        self.stageClientOverride = nil
+        self.environmentProvider = { ProcessInfo.processInfo.environment }
+        self.runningPIDOverride = nil
+        self.passiveAttachedChipProbeOverride = nil
+        self.stageMoveVerifyDelayNanoseconds = 30_000_000
     }
 
     internal init(
@@ -147,11 +185,27 @@ public struct GeminiDriver: GeminiDriving {
         folderProvider: @escaping @Sendable () -> [AuthorizedFolderEntry] = {
             BookmarkReader.readAuthorizedFolders()
         },
-        capabilityProbeOverride: @escaping CapabilityProbe
+        capabilityProbeOverride: CapabilityProbe? = nil,
+        displayController: (any SystemDisplayControlling)? = nil,
+        windowPositioner: (any GeminiWindowPositioning)? = nil,
+        stageClientOverride: StageClientHook? = nil,
+        environmentProvider: @escaping @Sendable () -> [String: String] = {
+            ProcessInfo.processInfo.environment
+        },
+        runningPIDOverride: (@Sendable () -> pid_t?)? = nil,
+        passiveAttachedChipProbeOverride: (@Sendable () -> String?)? = nil,
+        stageMoveVerifyDelayNanoseconds: UInt64 = 30_000_000
     ) {
         self.ax = ax
         self.folderProvider = folderProvider
         self.capabilityProbeOverride = capabilityProbeOverride
+        self.displayController = displayController ?? LiveSystemDisplayController()
+        self.windowPositioner = windowPositioner ?? LiveGeminiWindowPositioner(ax: ax)
+        self.stageClientOverride = stageClientOverride
+        self.environmentProvider = environmentProvider
+        self.runningPIDOverride = runningPIDOverride
+        self.passiveAttachedChipProbeOverride = passiveAttachedChipProbeOverride
+        self.stageMoveVerifyDelayNanoseconds = stageMoveVerifyDelayNanoseconds
     }
 
     /// Pure state-machine rule enforcing the Ask vs Task model/thinking-level boundary:
@@ -241,6 +295,7 @@ public struct GeminiDriver: GeminiDriving {
 
         var windowHandle: AXElementHandle? = nil
         if let running, trusted {
+            await rescueWindowIfOffscreen()
             let pid = running.processIdentifier
             let appEl = ax.appElement(for: pid)
             do {
@@ -366,7 +421,13 @@ public struct GeminiDriver: GeminiDriving {
         do {
             let pid = try await ax.ensureRunningInBackground()
             let appEl = ax.appElement(for: pid)
-            let window = try await ax.findMainWindow(appEl: appEl)
+            let window: AXUIElement
+            do {
+                window = try await ax.findMainWindow(appEl: appEl)
+            } catch let err as DriverError where err.isRecoverableTransient {
+                await rescueWindowIfOffscreen()
+                window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 2)
+            }
             await state.setCachedWindow(AXElementHandle(window), pid: pid)
 
             let result: SubmitResult
@@ -394,16 +455,24 @@ public struct GeminiDriver: GeminiDriving {
 
             do {
                 result = try await runSubmission(window)
-            } catch let err as DriverError where Self.shouldLazyUnhideRetryOnHiddenSubmitError(
-                err,
-                isHidden: FocusGuard.isAppHidden(ax.runningApp())
-            ) {
-                // Lazy-unhide recovery when `ensureRunningInBackground()` skipped upfront `unhide()`
-                // and SwiftUI culled sidebar/approval/composer controls while hidden.
-                try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
-                let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
-                await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
-                result = try await runSubmission(refreshedWindow)
+            } catch let err as DriverError {
+                let isHidden = FocusGuard.isAppHidden(ax.runningApp())
+                if Self.shouldLazyUnhideRetryOnHiddenSubmitError(err, isHidden: isHidden) {
+                    // Lazy-unhide recovery when `ensureRunningInBackground()` skipped upfront `unhide()`
+                    // and SwiftUI culled sidebar/approval/composer controls while hidden.
+                    try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
+                    await rescueWindowIfOffscreen()
+                    let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
+                    await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
+                    result = try await runSubmission(refreshedWindow)
+                } else if case .transientWindowLost = err {
+                    await rescueWindowIfOffscreen()
+                    let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
+                    await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
+                    result = try await runSubmission(refreshedWindow)
+                } else {
+                    throw err
+                }
             }
             await FocusGuard.restoreIfStolenAsync(
                 focusSnap,
@@ -444,6 +513,189 @@ public struct GeminiDriver: GeminiDriving {
         try await FocusGuard.withBatchScope(geminiApp: ax.runningApp()) {
             try await body()
         }
+    }
+
+    // MARK: - Slot Folder Affinity Hint, Stage Parking, Approval Recall & Offscreen Rescue
+
+    internal static func resolveUnambiguousAuthorizedPath(
+        forAttachedChipName chipName: String?,
+        authorizedFolders: [AuthorizedFolderEntry]
+    ) -> String? {
+        guard let trimmed = chipName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let matches = authorizedFolders.filter {
+            $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        guard matches.count == 1 else { return nil }
+        return BookmarkReader.normalizePath(matches[0].path)
+    }
+
+    internal func recordAttachedFolderForTesting(_ folderPath: String?, pid: pid_t) async {
+        await state.setLastAttachedFolder(folderPath, for: pid)
+    }
+
+    internal func cachedAttachedFolder(for pid: pid_t) async -> String? {
+        await state.lastAttachedFolder(for: pid)
+    }
+
+    /// Zero-popover, zero-unhide read-only hint of the folder currently attached in Gemini.app.
+    public func currentAttachedFolderHint() async -> String? {
+        let pid: pid_t?
+        if let runningPIDOverride {
+            pid = runningPIDOverride()
+        } else {
+            pid = ax.runningApp()?.processIdentifier
+        }
+        guard let pid, pid > 0 else { return nil }
+
+        if let cached = await state.lastAttachedFolder(for: pid) {
+            return cached
+        }
+
+        if let passiveProbe = passiveAttachedChipProbeOverride {
+            if let resolved = Self.resolveUnambiguousAuthorizedPath(
+                forAttachedChipName: passiveProbe(),
+                authorizedFolders: folderProvider()
+            ) {
+                await state.setLastAttachedFolder(resolved, for: pid)
+                return resolved
+            }
+            return nil
+        }
+
+        guard ax.isAXTrusted(),
+              let running = ax.runningApp(),
+              running.processIdentifier == pid,
+              !FocusGuard.isAppHidden(running) else {
+            return nil
+        }
+
+        let window: AXUIElement?
+        if let cachedWin = await state.cachedWindow(for: pid), ax.isWindowElementAlive(cachedWin.element) {
+            window = cachedWin.element
+        } else {
+            let appEl = ax.appElement(for: pid)
+            if let found = try? await ax.findMainWindow(appEl: appEl, maxAttempts: 1) {
+                await state.setCachedWindow(AXElementHandle(found), pid: pid)
+                window = found
+            } else {
+                window = nil
+            }
+        }
+        guard let window else { return nil }
+
+        let rightPane = ax.findRightPaneElement(in: window) ?? window
+        guard let paneSnap = try? await ax.snapshotTree(
+            rightPane,
+            maxDepth: 6,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            maxAttempts: 1
+        ) else {
+            return nil
+        }
+        let chipName = GeminiSelectors.detectAttachedFolderName(in: paneSnap)
+        guard let resolved = Self.resolveUnambiguousAuthorizedPath(
+            forAttachedChipName: chipName,
+            authorizedFolders: folderProvider()
+        ) else {
+            return nil
+        }
+        await state.setLastAttachedFolder(resolved, for: pid)
+        return resolved
+    }
+
+    private func sendStageIPC(_ request: StageIPCRequest, timeoutMilliseconds: Int32) -> StageClientResult {
+        if let stageClientOverride {
+            return stageClientOverride(request, timeoutMilliseconds)
+        }
+        let client = StageClient(timeoutMilliseconds: timeoutMilliseconds)
+        switch request.action {
+        case .status:
+            return client.status()
+        case .park:
+            return client.park()
+        case .recall:
+            return client.recall(reason: request.reason)
+        case .ensure:
+            return client.ensure(windowSize: request.windowSize)
+        case .stop:
+            return client.stop()
+        }
+    }
+
+    public func parkWindowOnStageIfEnabled() async {
+        let statusRes = sendStageIPC(.status, timeoutMilliseconds: 150)
+        guard let snap = statusRes.ipcResponse?.status, snap.daemonRunning else {
+            FocusGuard.updateVirtualStageActiveCache(false)
+            return
+        }
+        FocusGuard.updateVirtualStageActiveCache(snap.activeMode == .virtualStage)
+
+        let configuredMode = environmentProvider()["GDD_STAGE_MODE"].flatMap(StageMode.parse)
+        if configuredMode == .keepBehind || configuredMode == .autoHide {
+            return
+        }
+        let shouldPark = (snap.activeMode == .virtualStage || configuredMode == .virtualStage)
+            && !snap.isGeminiParked
+        guard shouldPark else { return }
+
+        if let parkSnap = sendStageIPC(.park, timeoutMilliseconds: 1_500).ipcResponse?.status {
+            FocusGuard.updateVirtualStageActiveCache(parkSnap.daemonRunning && parkSnap.activeMode == .virtualStage)
+        }
+    }
+
+    public func recallWindowToMainDisplay(reason: String) async {
+        let ipcResult = sendStageIPC(.recall(reason: reason), timeoutMilliseconds: 1_500)
+        if case .response(let resp) = ipcResult {
+            if let snap = resp.status {
+                FocusGuard.updateVirtualStageActiveCache(snap.daemonRunning && snap.activeMode == .virtualStage)
+            }
+            return
+        }
+
+        FocusGuard.updateVirtualStageActiveCache(false)
+        guard let winFrame = windowPositioner.readGeminiWindowFrame(),
+              winFrame.width > 0,
+              winFrame.height > 0 else {
+            return
+        }
+        let displays = displayController.onlineDisplays()
+        guard let mainDisplay = displays.first(where: \.isMain) ?? displays.first else {
+            return
+        }
+        guard !mainDisplay.frame.contains(winFrame.center) else {
+            return
+        }
+        let localManager = VirtualStageManager(
+            displayController: displayController,
+            windowPositioner: windowPositioner,
+            moveVerifyDelayNanoseconds: stageMoveVerifyDelayNanoseconds,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: nil
+        )
+        _ = await localManager.recallGeminiWindow(reason: reason)
+    }
+
+    public func rescueWindowIfOffscreen() async {
+        guard let winFrame = windowPositioner.readGeminiWindowFrame(),
+              winFrame.width > 0,
+              winFrame.height > 0 else {
+            return
+        }
+        let onlineFrames = displayController.onlineDisplays()
+            .map(\.frame)
+            .filter { $0.width > 0 && $0.height > 0 }
+        guard !onlineFrames.isEmpty else { return }
+        guard StageTopologyPlanner.isWindowOffscreen(
+            windowFrame: winFrame,
+            onlineDisplayFrames: onlineFrames
+        ) else {
+            return
+        }
+        await recallWindowToMainDisplay(reason: "offscreen_rescue")
     }
 
     public func read(_ conv: ConversationRef) async throws -> TurnState {
@@ -1550,11 +1802,13 @@ public struct GeminiDriver: GeminiDriving {
                targetFolder: targetEntry,
                authorizedFolders: authorizedFolders
            ) {
+            await state.setLastAttachedFolder(targetEntry.path, for: pid)
             return targetEntry.path
         }
 
         // Detach mismatched or unwanted folder chip.
         if currentAttached != nil {
+            await state.setLastAttachedFolder(nil, for: pid)
             if let removeBtn = ax.findFirstElement(in: rightPane, maxDepth: 6, skipMessageListRows: true, matching: {
                 $0.role == "AXButton" && (($0.primaryLabel ?? "").lowercased() == "remove" || ($0.primaryLabel ?? "") == "移除")
             }) {
@@ -1587,6 +1841,7 @@ public struct GeminiDriver: GeminiDriving {
             let updatedPane = ax.findRightPaneElement(in: window) ?? window
             if let snap = try? await ax.snapshotTree(updatedPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true),
                GeminiSelectors.detectAttachedFolderName(in: snap) != nil {
+                await state.setLastAttachedFolder(targetEntry.path, for: pid)
                 return targetEntry.path
             }
             try await Task.sleep(nanoseconds: 75_000_000)
