@@ -40,13 +40,7 @@ public final class VirtualStageDaemon: Sendable {
 
     /// Requests graceful shutdown of the daemon loop (safe to invoke from signal handlers or tests).
     public func requestStop() {
-        let listenFD = state.withLock { s -> Int32 in
-            s.stopRequested = true
-            return s.listenFD
-        }
-        if listenFD >= 0 {
-            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
-        }
+        state.withLock { $0.stopRequested = true }
     }
 
     /// Runs the single-instance IPC loop until a `stop` command, `SIGTERM`, `SIGINT`, or Task cancellation arrives.
@@ -77,7 +71,11 @@ public final class VirtualStageDaemon: Sendable {
             self.requestStop()
         }
 
-        _ = await performSafeShutdownOnce(reason: "daemon_exit")
+        // Run safe shutdown in an unstructured Task so parent Task cancellation never short-circuits
+        // the 30ms post-move window recall verification before virtual displays are destroyed.
+        _ = await Task {
+            await self.performSafeShutdownOnce(reason: "daemon_exit")
+        }.value
     }
 
     // MARK: - Single-Instance Lock & 0600 Socket Setup
@@ -93,7 +91,13 @@ public final class VirtualStageDaemon: Sendable {
                 "Unable to open stage lock file '\(lockPath)' (errno=\(errno))."
             )
         }
-        _ = Darwin.fchmod(fd, 0o600)
+        guard Darwin.fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw VirtualStageError.daemonSocketBindFailed(
+                "fchmod(0600) failed on stage lock '\(lockPath)' (errno=\(err))."
+            )
+        }
 
         guard stagePosixFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
             let err = errno
@@ -150,7 +154,14 @@ public final class VirtualStageDaemon: Sendable {
             )
         }
 
-        _ = Darwin.chmod(socketPath, 0o600)
+        guard Darwin.chmod(socketPath, 0o600) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(socketPath)
+            throw VirtualStageError.daemonSocketBindFailed(
+                "chmod(0600) failed on stage socket '\(socketPath)' (errno=\(err))."
+            )
+        }
 
         guard Darwin.listen(fd, 16) == 0 else {
             let err = errno
@@ -193,7 +204,7 @@ public final class VirtualStageDaemon: Sendable {
                 break
             }
 
-            let acceptedFD = await pollAndAcceptClient(listenFD: snapshot.fd, pollSliceMs: 150)
+            let acceptedFD = await pollAndAcceptClient(listenFD: snapshot.fd, pollSliceMs: 100)
             if acceptedFD < 0 {
                 continue
             }
@@ -226,7 +237,8 @@ public final class VirtualStageDaemon: Sendable {
         }
     }
 
-    /// Processes a single connected `AF_UNIX` client socket descriptor (reads request, runs state machine,
+    /// Processes a single connected `AF_UNIX` client socket descriptor (reads request on an off-pool
+    /// dispatch queue so blocking `poll` never starves Swift's cooperative pool, runs state machine,
     /// writes JSON response, and closes `clientFD`).
     internal func handleClientConnection(clientFD: Int32) async {
         defer { _ = Darwin.close(clientFD) }
@@ -237,34 +249,12 @@ public final class VirtualStageDaemon: Sendable {
             _ = Darwin.fcntl(clientFD, F_SETFL, origFlags | O_NONBLOCK)
         }
 
-        let readDeadline = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
-        var requestBytes = Data()
-        var buf = [UInt8](repeating: 0, count: 4096)
-
-        while requestBytes.count < StageClient.maxPayloadBytes {
-            guard StageClient.waitForReady(fd: clientFD, events: Int16(POLLIN), deadlineNs: readDeadline) else {
-                break
+        let lineSlice: Data = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let readDeadline = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
+                let frame = StageClient.readLineFrame(from: clientFD, deadlineNs: readDeadline) ?? Data()
+                continuation.resume(returning: frame)
             }
-            let n = Darwin.read(clientFD, &buf, buf.count)
-            if n > 0 {
-                requestBytes.append(buf, count: n)
-                if requestBytes.contains(0x0A) {
-                    break
-                }
-            } else if n == 0 {
-                break
-            } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
-                continue
-            } else {
-                break
-            }
-        }
-
-        let lineSlice: Data
-        if let nl = requestBytes.firstIndex(of: 0x0A) {
-            lineSlice = requestBytes.prefix(upTo: nl)
-        } else {
-            lineSlice = requestBytes
         }
 
         let response: StageIPCResponse
@@ -286,24 +276,12 @@ public final class VirtualStageDaemon: Sendable {
             )
         }
 
-        if var encoded = try? JSONEncoder().encode(response) {
-            encoded.append(0x0A)
-            let writeDeadline = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
-            encoded.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                var offset = 0
-                while offset < rawBuf.count {
-                    guard StageClient.waitForReady(fd: clientFD, events: Int16(POLLOUT), deadlineNs: writeDeadline) else {
-                        break
-                    }
-                    let n = Darwin.write(clientFD, base.advanced(by: offset), rawBuf.count - offset)
-                    if n > 0 {
-                        offset += n
-                    } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                        continue
-                    } else {
-                        break
-                    }
+        if let encoded = try? JSONEncoder().encode(response) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let writeDeadline = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
+                    _ = StageClient.writeLineFrame(encoded, to: clientFD, deadlineNs: writeDeadline)
+                    continuation.resume()
                 }
             }
         }

@@ -530,5 +530,13 @@ struct SlotAffinityAndRecallTests {
         #expect(slot3Lease.status == "leased")
         // Still strictly 3 initial submissions total -> ZERO auto-approval clicks!
         #expect(await driver.getSubmittedCount() == 3)
+
+        // 4. P0-2 regression guard: while ANY run is `.needsApproval`, empty/background queue draining
+        // and sibling launches MUST NOT re-park the recalled Gemini.app window back onto the hidden virtual stage!
+        let parksBeforeApprovalWait = await driver.parkCallCount
+        _ = await pipeline.drainQueueIfPossible()
+        #expect(await driver.parkCallCount == parksBeforeApprovalWait)
+        _ = try await pipeline.launchPlan(tracks: [makePackTrack("Sibling while approval pending")], detach: true)
+        #expect(await driver.parkCallCount == parksBeforeApprovalWait)
     }
 }

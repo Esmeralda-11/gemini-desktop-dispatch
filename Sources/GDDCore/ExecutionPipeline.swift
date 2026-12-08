@@ -71,15 +71,28 @@ public struct ExecutionPipeline: Sendable {
             return hotSlotId
         }
 
-        // Priority 2: Session sticky lastSlotId if currently idle and eligible.
+        // Priority 2: Session sticky lastSlotId if currently idle and strictly passing the same
+        // standard slot-1..6 + authorizedFolders whitelist guard as Priority 1.
         if let sessionId, !sessionId.isEmpty,
            let stickySlotId = ledger.getStickySession(sessionId)?.lastSlotId,
            idleEligibleIds.contains(stickySlotId) {
-            return stickySlotId
+            let stickyPath = workspace.slotsRoot.appendingPathComponent(stickySlotId, isDirectory: true).path
+            if workspace.slotId(matchingFolderHint: stickyPath, authorizedFolders: authorizedFolders) == stickySlotId {
+                return stickySlotId
+            }
         }
 
         // Priority 3: Fallback to sequential slot selection.
         return nil
+    }
+
+    private func hasPendingApprovalRuns() -> Bool {
+        ledger.listRuns(limit: 50, activeOnly: true).contains { $0.status == .needsApproval }
+    }
+
+    private func parkStageUnlessApprovalPending() async {
+        guard !hasPendingApprovalRuns() else { return }
+        await driver.parkWindowOnStageIfEnabled()
     }
 
     public static func isQuotaOrRateLimitError(_ message: String) -> Bool {
@@ -179,7 +192,7 @@ public struct ExecutionPipeline: Sendable {
             authFolders = await currentAuthorizedFolders()
         }
 
-        await driver.parkWindowOnStageIfEnabled()
+        await parkStageUnlessApprovalPending()
         return try await driver.withBatchFocusScope {
             // Drain older FIFO queued runs first if idle authorized slots exist.
             _ = await drainQueueCore(authorizedFolders: authFolders)
@@ -468,9 +481,10 @@ public struct ExecutionPipeline: Sendable {
             _ = try? await pollSingleRunOnce(rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
         }
 
+        guard ledger.queuedRunCount() > 0 else { return [] }
         let authFolders = await currentAuthorizedFolders()
         guard workspace.idleSlotCount(authorizedFolders: authFolders) > 0 else { return [] }
-        await driver.parkWindowOnStageIfEnabled()
+        await parkStageUnlessApprovalPending()
         return (try? await driver.withBatchFocusScope {
             await drainQueueCore(authorizedFolders: authFolders)
         }) ?? []
@@ -1533,7 +1547,7 @@ public struct ExecutionPipeline: Sendable {
                     folder: acq.slotPath
                 )
                 do {
-                    await driver.parkWindowOnStageIfEnabled()
+                    await parkStageUnlessApprovalPending()
                     let sub = try await driver.withBatchFocusScope {
                         try await uiLock.withLock { try await driver.submit(req) }
                     }

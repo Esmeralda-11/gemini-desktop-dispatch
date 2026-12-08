@@ -21,6 +21,7 @@ public actor VirtualStageManager {
     private var expectedMainDisplayID: UInt32?
     private var reusedExternalDisplay: Bool = false
     private var activeMode: StageMode = .keepBehind
+    private var recallHoldReason: String?
     private var degradedReason: String?
 
     public init(
@@ -49,7 +50,7 @@ public actor VirtualStageManager {
         case .ensure:
             return await ensureStage(requestedWindowSize: request.windowSize)
         case .park:
-            return await parkGeminiWindow()
+            return await parkGeminiWindow(respectRecallHold: request.respectRecallHold ?? false)
         case .recall:
             return await recallGeminiWindow(reason: request.reason)
         case .stop:
@@ -83,6 +84,7 @@ public actor VirtualStageManager {
             stageDisplay: stageDisp,
             geminiWindowFrame: winFrame,
             isGeminiParked: parked,
+            recallHoldReason: recallHoldReason,
             degradedReason: degradedReason,
             onlineDisplayCount: displays.count
         )
@@ -175,8 +177,7 @@ public actor VirtualStageManager {
             )
 
         case .fallbackKeepBehind(let reason):
-            activeMode = .keepBehind
-            degradedReason = reason.rawValue
+            degradeToKeepBehind(reason: reason.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -188,14 +189,25 @@ public actor VirtualStageManager {
 
     /// Moves `Gemini.app`'s main window onto the virtual stage and verifies after 30ms via live read-back
     /// that the window's geometric center landed inside the stage display (never trusting `AXError.success`).
-    public func parkGeminiWindow() async -> StageIPCResponse {
+    public func parkGeminiWindow(respectRecallHold: Bool = false) async -> StageIPCResponse {
+        if respectRecallHold, let hold = recallHoldReason {
+            return StageIPCResponse(
+                ok: true,
+                status: statusSnapshot(daemonRunning: daemonPID != nil),
+                message: "Skipped automatic park while primary-display recall hold is active (\(hold))."
+            )
+        }
+        recallHoldReason = nil
+
         let initialWindowFrame = windowPositioner.readGeminiWindowFrame()
         let ensureResp = await ensureStage(requestedWindowSize: initialWindowFrame?.size)
         guard ensureResp.ok else {
             return ensureResp
         }
 
-        guard let winFrame = initialWindowFrame ?? windowPositioner.readGeminiWindowFrame() else {
+        // Re-read the post-topology window frame first because creating or resizing a display
+        // can shift WindowServer coordinates relative to the pre-ensure snapshot.
+        guard let winFrame = windowPositioner.readGeminiWindowFrame() ?? initialWindowFrame else {
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -254,6 +266,9 @@ public actor VirtualStageManager {
 
     /// Recalls `Gemini.app`'s window back to the visible primary screen and verifies its center landed inside `mainFrame`.
     public func recallGeminiWindow(reason: String? = nil) async -> StageIPCResponse {
+        let normalizedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        recallHoldReason = (normalizedReason?.isEmpty == false) ? normalizedReason : "manual"
+
         guard let winFrame = windowPositioner.readGeminiWindowFrame() else {
             return StageIPCResponse(
                 ok: true,
@@ -297,9 +312,10 @@ public actor VirtualStageManager {
         if let winFrame = windowPositioner.readGeminiWindowFrame() {
             let displays = displayController.onlineDisplays()
             let ownedStageID = ownedStageAllocation?.displayID
-            let isOnOwnedStage: Bool = {
-                if let ownedStageID,
-                   let stageDisp = displays.first(where: { $0.id == ownedStageID }) {
+            let activeOrOwnedStageID = activeStageDisplayID ?? ownedStageID
+            let isOnActiveStage: Bool = {
+                if let stageID = activeOrOwnedStageID,
+                   let stageDisp = displays.first(where: { $0.id == stageID }) {
                     return stageDisp.frame.contains(winFrame.center)
                 }
                 return false
@@ -310,7 +326,7 @@ public actor VirtualStageManager {
             let wouldBecomeOffscreen = !survivingFrames.isEmpty
                 && StageTopologyPlanner.isWindowOffscreen(windowFrame: winFrame, onlineDisplayFrames: survivingFrames)
 
-            if isOnOwnedStage || wouldBecomeOffscreen,
+            if isOnActiveStage || wouldBecomeOffscreen,
                let survivingMain = selectRecallTargetDisplay(from: displays, excludingOwnedForTeardown: true) {
                 recalledCleanly = await moveAndVerifyWindow(winFrame: winFrame, onto: survivingMain)
             }
@@ -321,6 +337,7 @@ public actor VirtualStageManager {
         activeStageDisplayID = nil
         expectedMainDisplayID = nil
         reusedExternalDisplay = false
+        recallHoldReason = nil
         activeMode = .keepBehind
         degradedReason = nil
 
@@ -357,8 +374,7 @@ public actor VirtualStageManager {
         do {
             stageAlloc = try displayController.createVirtualDisplay(stageSpec)
         } catch {
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.displayConfigurationFailed.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.displayConfigurationFailed.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -375,8 +391,7 @@ public actor VirtualStageManager {
             ])
         } catch {
             displayController.destroyVirtualDisplay(token: stageAlloc.token)
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.displayConfigurationFailed.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.displayConfigurationFailed.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -396,9 +411,7 @@ public actor VirtualStageManager {
         guard mainProtected else {
             displayController.destroyVirtualDisplay(token: stageAlloc.token)
             ownedStageAllocation = nil
-            activeStageDisplayID = nil
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.usurpedMainDisplayRollback.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.usurpedMainDisplayRollback.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -425,6 +438,11 @@ public actor VirtualStageManager {
         stageSize: StageSize,
         stageOrigin: StagePoint
     ) async -> StageIPCResponse {
+        let preExistingPlaceholderIDs = Set(
+            displayController.onlineDisplays()
+                .filter(StageTopologyPlanner.isHeadlessPlaceholderDisplay)
+                .map(\.id)
+        )
         let primarySpec = VirtualDisplaySpec(
             name: StageDisplayConstants.primaryDisplayName,
             width: Int(primarySize.width),
@@ -451,8 +469,7 @@ public actor VirtualStageManager {
         do {
             primaryAlloc = try displayController.createVirtualDisplay(primarySpec)
         } catch {
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.displayConfigurationFailed.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.displayConfigurationFailed.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -465,8 +482,7 @@ public actor VirtualStageManager {
             stageAlloc = try displayController.createVirtualDisplay(stageSpec)
         } catch {
             displayController.destroyVirtualDisplay(token: primaryAlloc.token)
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.displayConfigurationFailed.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.displayConfigurationFailed.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -476,16 +492,26 @@ public actor VirtualStageManager {
         }
 
         let zeroOrigin = StagePoint(x: 0, y: 0)
+        // If an OS headless placeholder stayed online after virtual display creation, move it off (0, 0)
+        // so WindowServer cleanly promotes our owned primary virtual display at (0, 0) to CGMainDisplayID().
+        var originUpdates: [(displayID: UInt32, origin: StagePoint)] = [
+            (displayID: primaryAlloc.displayID, origin: zeroOrigin),
+            (displayID: stageAlloc.displayID, origin: stageOrigin),
+        ]
+        if !preExistingPlaceholderIDs.isEmpty {
+            let stillOnlinePlaceholders = displayController.onlineDisplays()
+                .filter { preExistingPlaceholderIDs.contains($0.id) && $0.id != primaryAlloc.displayID && $0.id != stageAlloc.displayID }
+            for (idx, placeholder) in stillOnlinePlaceholders.enumerated() {
+                let parkedX = -(placeholder.frame.width > 0 ? placeholder.frame.width : 1920) * Double(idx + 1)
+                originUpdates.append((displayID: placeholder.id, origin: StagePoint(x: parkedX, y: 0)))
+            }
+        }
         do {
-            try displayController.configureDisplayOrigins([
-                (displayID: primaryAlloc.displayID, origin: zeroOrigin),
-                (displayID: stageAlloc.displayID, origin: stageOrigin),
-            ])
+            try displayController.configureDisplayOrigins(originUpdates)
         } catch {
             displayController.destroyVirtualDisplay(token: stageAlloc.token)
             displayController.destroyVirtualDisplay(token: primaryAlloc.token)
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.displayConfigurationFailed.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.displayConfigurationFailed.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -505,8 +531,7 @@ public actor VirtualStageManager {
         guard mainProtected else {
             displayController.destroyVirtualDisplay(token: stageAlloc.token)
             displayController.destroyVirtualDisplay(token: primaryAlloc.token)
-            activeMode = .keepBehind
-            degradedReason = StageFallbackReason.usurpedMainDisplayRollback.rawValue
+            degradeToKeepBehind(reason: StageFallbackReason.usurpedMainDisplayRollback.rawValue)
             return StageIPCResponse(
                 ok: false,
                 status: statusSnapshot(daemonRunning: daemonPID != nil),
@@ -608,6 +633,13 @@ public actor VirtualStageManager {
             }
         }
         return false
+    }
+
+    private func degradeToKeepBehind(reason: String) {
+        activeStageDisplayID = nil
+        reusedExternalDisplay = false
+        activeMode = .keepBehind
+        degradedReason = reason
     }
 
     private func destroyOwnedDisplays() {

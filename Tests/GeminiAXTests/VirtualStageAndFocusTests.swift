@@ -919,4 +919,91 @@ struct VirtualStageAndFocusTests {
             #expect(sim.withLock { $0.restoredFrontPIDs.isEmpty } == true)
         }
     }
+
+    @Test("Blind-review P0/P1 regressions: external Crisp shutdown recalls window, recallHold blocks passive re-park, and degrade clears activeStageDisplayID")
+    func blindReviewP0P1StageHardeningRegressions() async throws {
+        // 1. P0-3: Reusing external Crisp virtual stage (vendor 0xEEEE, 1440x900) -> shutdown() MUST recall Gemini.app back to main display!
+        let mainDisp = DisplayInfo(
+            id: 20,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "Main1080p"
+        )
+        let crispStage = DisplayInfo(
+            id: 22,
+            frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "GeminiStage"
+        )
+        let harness = MockStageHarness(
+            displays: [mainDisp, crispStage],
+            mainID: 20,
+            windowFrame: StageRect(x: 120, y: 120, width: 1286, height: 752)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 4321
+        )
+
+        let parkResp = await manager.parkGeminiWindow()
+        #expect(parkResp.ok == true)
+        #expect(parkResp.status?.reusedExternalDisplay == true)
+        #expect(parkResp.status?.isGeminiParked == true)
+
+        // 2. P0-2: Recalling for needs_approval activates recallHoldReason; passive auto-park MUST NOT kick window back to stage!
+        let recallResp = await manager.recallGeminiWindow(reason: "needs_approval")
+        #expect(recallResp.ok == true)
+        #expect(recallResp.status?.recallHoldReason == "needs_approval")
+        #expect(recallResp.status?.isGeminiParked == false)
+
+        let passivePark = await manager.parkGeminiWindow(respectRecallHold: true)
+        #expect(passivePark.ok == true)
+        #expect(passivePark.status?.isGeminiParked == false)
+        #expect(passivePark.status?.recallHoldReason == "needs_approval")
+
+        // Explicit park clears recallHoldReason and parks again.
+        let explicitPark = await manager.parkGeminiWindow(respectRecallHold: false)
+        #expect(explicitPark.ok == true)
+        #expect(explicitPark.status?.isGeminiParked == true)
+        #expect(explicitPark.status?.recallHoldReason == nil)
+
+        // Now shutdown while parked on reused external Crisp stage -> MUST move window back to mainDisplay (id=20)!
+        let stopResp = await manager.shutdown(reason: "ipc_stop")
+        #expect(stopResp.ok == true)
+        let finalFrame = try #require(harness.readGeminiWindowFrame())
+        #expect(mainDisp.frame.contains(finalFrame.center) == true)
+        #expect(crispStage.frame.contains(finalFrame.center) == false)
+
+        // 3. P1-3: When existing reused stage becomes too small and fallback to keepBehind happens,
+        // activeStageDisplayID MUST be cleared so statusSnapshot never falsely reports .virtualStage.
+        let tinyHarness = MockStageHarness(
+            displays: [mainDisp, crispStage],
+            mainID: 20,
+            windowFrame: StageRect(x: 120, y: 120, width: 1286, height: 752),
+            virtualDisplayAvailable: false
+        )
+        let manager2 = VirtualStageManager(
+            displayController: tinyHarness,
+            windowPositioner: tinyHarness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 4321
+        )
+        let initialReuse = await manager2.ensureStage(requestedWindowSize: StageSize(width: 1286, height: 752))
+        #expect(initialReuse.ok == true)
+        #expect(initialReuse.status?.activeMode == StageMode.virtualStage)
+
+        // Window grows wider than reused 1440px stage while CGVirtualDisplay is unavailable -> degrades cleanly to keepBehind!
+        let degraded = await manager2.ensureStage(requestedWindowSize: StageSize(width: 1800, height: 900))
+        #expect(degraded.ok == false)
+        #expect(degraded.status?.activeMode == StageMode.keepBehind)
+        #expect(degraded.status?.stageDisplay == nil)
+    }
 }

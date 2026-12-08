@@ -115,6 +115,7 @@ public enum FocusGuard {
     private struct StageProbeCache {
         var active: Bool = false
         var expiresAtUptimeNs: UInt64 = 0
+        var generation: UInt64 = 0
     }
 
     private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
@@ -132,8 +133,13 @@ public enum FocusGuard {
         }
         let useSharedCache = (stateDir == nil && probeOverride == nil)
         let nowNs = DispatchTime.now().uptimeNanoseconds
-        if useSharedCache,
-           let cached = stageProbeLock.withLock({ $0.expiresAtUptimeNs > nowNs ? $0.active : nil }) {
+        let snapshot: (cached: Bool?, generation: UInt64) = useSharedCache
+            ? stageProbeLock.withLock {
+                let hit: Bool? = $0.expiresAtUptimeNs > nowNs ? $0.active : nil
+                return (hit, $0.generation)
+            }
+            : (nil, 0)
+        if let cached = snapshot.cached {
             return cached
         }
         let active: Bool
@@ -144,10 +150,13 @@ public enum FocusGuard {
             active = (status?.daemonRunning == true && status?.activeMode == .virtualStage)
         }
         if useSharedCache && ttlNanoseconds > 0 {
-            let expiry = nowNs &+ ttlNanoseconds
+            let expiry = DispatchTime.now().uptimeNanoseconds &+ ttlNanoseconds
             stageProbeLock.withLock {
-                $0.active = active
-                $0.expiresAtUptimeNs = expiry
+                // Only commit if no newer explicit update arrived while the off-lock probe was in flight.
+                if $0.generation == snapshot.generation {
+                    $0.active = active
+                    $0.expiresAtUptimeNs = expiry
+                }
             }
         }
         return active
@@ -159,6 +168,7 @@ public enum FocusGuard {
     ) {
         let expiry = DispatchTime.now().uptimeNanoseconds &+ ttlNanoseconds
         stageProbeLock.withLock {
+            $0.generation &+= 1
             $0.active = active
             $0.expiresAtUptimeNs = expiry
         }
@@ -166,6 +176,7 @@ public enum FocusGuard {
 
     internal static func clearVirtualStageActiveCache() {
         stageProbeLock.withLock {
+            $0.generation &+= 1
             $0.active = false
             $0.expiresAtUptimeNs = 0
         }
@@ -435,9 +446,10 @@ public enum FocusGuard {
                     && isApplicationAXFrontmost(axApp.processIdentifier) {
                     return (axApp, layerZeroPIDs, entries)
                 }
-                // User focused an app with zero on-screen layer-0 windows (e.g. Finder on Desktop).
+                // Trust the AX focused regular app whenever it confirms AX-frontmost while the global
+                // layer-0 top window owner (e.g. Gemini.app parked on a virtual stage display) is NOT
+                // AX-frontmost, preventing spectator-guard false positives across multi-display stacks.
                 if axApp.activationPolicy == .regular
-                    && !layerZeroPIDs.contains(axApp.processIdentifier)
                     && isApplicationAXFrontmost(axApp.processIdentifier)
                     && !isApplicationAXFrontmost(cgApp.processIdentifier) {
                     return (axApp, layerZeroPIDs, entries)

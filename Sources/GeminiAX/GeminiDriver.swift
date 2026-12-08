@@ -42,12 +42,17 @@ public struct GeminiDriver: GeminiDriving {
             var submittedPID: pid_t?
         }
 
+        private struct CachedAttachedFolder: Sendable {
+            let path: String
+            let updatedAt: Date
+        }
+
         private static let maxMetadataEntries = 256
         private var metadata: [String: Meta] = [:]
         private var insertionOrder: [String] = []
         private var cachedWindowEntry: (pid: pid_t, handle: AXElementHandle)?
         private var cachedCapabilities: CachedCapabilities?
-        private var lastAttachedFolderByPID: [pid_t: String] = [:]
+        private var lastAttachedFolderByPID: [pid_t: CachedAttachedFolder] = [:]
 
         func recordSubmission(conversationId: String, promptPrefix: String?, folder: String? = nil, pid: pid_t? = nil) {
             if metadata[conversationId] == nil {
@@ -81,7 +86,11 @@ public struct GeminiDriver: GeminiDriving {
             cachedWindowEntry = nil
         }
 
-        func lastAttachedFolder(for pid: pid_t) -> String? {
+        func lastAttachedFolder(
+            for pid: pid_t,
+            now: Date = Date(),
+            ttl: TimeInterval = GeminiDriver.attachedFolderCacheTTL
+        ) -> String? {
             guard pid > 0 else { return nil }
             if lastAttachedFolderByPID.keys.contains(where: { $0 != pid }) {
                 let current = lastAttachedFolderByPID[pid]
@@ -89,16 +98,21 @@ public struct GeminiDriver: GeminiDriving {
                 if let current {
                     lastAttachedFolderByPID[pid] = current
                 }
-                return current
             }
-            return lastAttachedFolderByPID[pid]
+            guard let entry = lastAttachedFolderByPID[pid] else { return nil }
+            let age = now.timeIntervalSince(entry.updatedAt)
+            if age < 0 || age >= ttl {
+                lastAttachedFolderByPID.removeValue(forKey: pid)
+                return nil
+            }
+            return entry.path
         }
 
-        func setLastAttachedFolder(_ folderPath: String?, for pid: pid_t) {
+        func setLastAttachedFolder(_ folderPath: String?, for pid: pid_t, now: Date = Date()) {
             guard pid > 0 else { return }
             lastAttachedFolderByPID.removeAll(keepingCapacity: true)
             if let folderPath, !folderPath.isEmpty {
-                lastAttachedFolderByPID[pid] = folderPath
+                lastAttachedFolderByPID[pid] = CachedAttachedFolder(path: folderPath, updatedAt: now)
             }
         }
 
@@ -140,6 +154,9 @@ public struct GeminiDriver: GeminiDriving {
         kAXValueChangedNotification,
         kAXTitleChangedNotification,
     ]
+
+    /// 45-second TTL for PID-scoped attached folder hints so long-lived `gdd mcp` servers never pin stale folders.
+    internal static let attachedFolderCacheTTL: TimeInterval = 45.0
 
     /// 3-retry short backoff schedule (`150ms`, `300ms`, `500ms`) for transient `WINDOW_NOT_FOUND` recovery.
     internal static let transientReadBackoffNanoseconds: [UInt64] = [
@@ -607,48 +624,68 @@ public struct GeminiDriver: GeminiDriving {
         return resolved
     }
 
-    private func sendStageIPC(_ request: StageIPCRequest, timeoutMilliseconds: Int32) -> StageClientResult {
+    private func sendStageIPCAsync(_ request: StageIPCRequest, timeoutMilliseconds: Int32) async -> StageClientResult {
         if let stageClientOverride {
             return stageClientOverride(request, timeoutMilliseconds)
         }
-        let client = StageClient(timeoutMilliseconds: timeoutMilliseconds)
-        switch request.action {
-        case .status:
-            return client.status()
-        case .park:
-            return client.park()
-        case .recall:
-            return client.recall(reason: request.reason)
-        case .ensure:
-            return client.ensure(windowSize: request.windowSize)
-        case .stop:
-            return client.stop()
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let client = StageClient(timeoutMilliseconds: timeoutMilliseconds)
+                let result: StageClientResult
+                switch request.action {
+                case .status:
+                    result = client.status()
+                case .park:
+                    result = client.park(respectRecallHold: request.respectRecallHold ?? false)
+                case .recall:
+                    result = client.recall(reason: request.reason)
+                case .ensure:
+                    result = client.ensure(windowSize: request.windowSize)
+                case .stop:
+                    result = client.stop()
+                }
+                continuation.resume(returning: result)
+            }
         }
     }
 
     public func parkWindowOnStageIfEnabled() async {
-        let statusRes = sendStageIPC(.status, timeoutMilliseconds: 150)
+        let statusRes = await sendStageIPCAsync(.status, timeoutMilliseconds: 150)
         guard let snap = statusRes.ipcResponse?.status, snap.daemonRunning else {
             FocusGuard.updateVirtualStageActiveCache(false)
             return
         }
         FocusGuard.updateVirtualStageActiveCache(snap.activeMode == .virtualStage)
 
-        let configuredMode = environmentProvider()["GDD_STAGE_MODE"].flatMap(StageMode.parse)
-        if configuredMode == .keepBehind || configuredMode == .autoHide {
+        // Never override an active human recall hold (e.g. needs_approval, setup, or manual recall).
+        if snap.recallHoldReason != nil {
             return
         }
-        let shouldPark = (snap.activeMode == .virtualStage || configuredMode == .virtualStage)
-            && !snap.isGeminiParked
-        guard shouldPark else { return }
 
-        if let parkSnap = sendStageIPC(.park, timeoutMilliseconds: 1_500).ipcResponse?.status {
+        // Honor both `GDD_STAGE_MODE` and legacy `GDD_BACKGROUND_HIDE` / `GDD_AUTO_HIDE` identically to FocusGuard.
+        let strategy = FocusGuard.backgroundWindowStrategy(
+            environment: environmentProvider(),
+            virtualStageActive: snap.activeMode == .virtualStage
+        )
+        guard strategy == .virtualStage, !snap.isGeminiParked else {
+            return
+        }
+
+        if let parkSnap = await sendStageIPCAsync(.park(respectRecallHold: true), timeoutMilliseconds: 1_500).ipcResponse?.status {
             FocusGuard.updateVirtualStageActiveCache(parkSnap.daemonRunning && parkSnap.activeMode == .virtualStage)
         }
     }
 
     public func recallWindowToMainDisplay(reason: String) async {
-        let ipcResult = sendStageIPC(.recall(reason: reason), timeoutMilliseconds: 1_500)
+        // When recalling for human attention (`needs_approval` / `setup`), gently unhide if hidden
+        // without stealing focus so the user can actually see the approval card even in auto_hide mode.
+        if (reason == "needs_approval" || reason == "setup"),
+           let running = ax.runningApp(),
+           running.isHidden {
+            _ = running.unhide()
+        }
+
+        let ipcResult = await sendStageIPCAsync(.recall(reason: reason), timeoutMilliseconds: 1_500)
         if case .response(let resp) = ipcResult {
             if let snap = resp.status {
                 FocusGuard.updateVirtualStageActiveCache(snap.daemonRunning && snap.activeMode == .virtualStage)
@@ -676,7 +713,10 @@ public struct GeminiDriver: GeminiDriving {
             topologySettleDelayNanoseconds: 0,
             daemonPID: nil
         )
-        _ = await localManager.recallGeminiWindow(reason: reason)
+        let recallResp = await localManager.recallGeminiWindow(reason: reason)
+        if !recallResp.ok, let msg = recallResp.message {
+            StderrLog.write("Offline recallWindowToMainDisplay(\(reason)) failed: \(msg)")
+        }
     }
 
     public func rescueWindowIfOffscreen() async {
@@ -1840,7 +1880,12 @@ public struct GeminiDriver: GeminiDriving {
             try Task.checkCancellation()
             let updatedPane = ax.findRightPaneElement(in: window) ?? window
             if let snap = try? await ax.snapshotTree(updatedPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true),
-               GeminiSelectors.detectAttachedFolderName(in: snap) != nil {
+               let attachedChip = GeminiSelectors.detectAttachedFolderName(in: snap),
+               GeminiSelectors.canFastSkipAttachedFolder(
+                   currentAttachedName: attachedChip,
+                   targetFolder: targetEntry,
+                   authorizedFolders: authorizedFolders
+               ) {
                 await state.setLastAttachedFolder(targetEntry.path, for: pid)
                 return targetEntry.path
             }

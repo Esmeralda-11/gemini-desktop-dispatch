@@ -44,6 +44,12 @@ enum StageCommand {
                 if arg.hasPrefix("--reason=") {
                     reason = String(arg.dropFirst("--reason=".count))
                     idx += 1
+                } else if arg.hasPrefix("--socket=") {
+                    customSocket = String(arg.dropFirst("--socket=".count))
+                    idx += 1
+                } else if arg.hasPrefix("--lock=") {
+                    customLock = String(arg.dropFirst("--lock=".count))
+                    idx += 1
                 } else if arg.hasPrefix("-") {
                     return emitError("Unknown option '\(arg)' for `gdd stage`.", outputJSON: outputJSON)
                 } else if subcommand == nil {
@@ -71,7 +77,7 @@ enum StageCommand {
                 outputJSON: outputJSON
             )
         case "off":
-            return runOff(client: client, outputJSON: outputJSON)
+            return await runOff(client: client, outputJSON: outputJSON)
         case "park":
             return runPark(client: client, outputJSON: outputJSON)
         case "recall":
@@ -157,10 +163,15 @@ enum StageCommand {
                 emitResponse(ensureResp, outputJSON: outputJSON)
                 return 1
             }
-            // If Gemini.app currently has an accessible window, park it immediately; otherwise keep stage armed.
-            if winSize != nil, case .response(let parkResp) = client.park() {
-                emitResponse(parkResp, outputJSON: outputJSON)
-                return parkResp.ok ? 0 : 1
+            // If Gemini.app currently has an accessible window, park it immediately and surface IPC errors explicitly.
+            if winSize != nil {
+                switch client.park(respectRecallHold: false) {
+                case .response(let parkResp):
+                    emitResponse(parkResp, outputJSON: outputJSON)
+                    return parkResp.ok ? 0 : 1
+                case .unavailable(let detail):
+                    return emitError("Stage daemon unreachable during park: \(detail)", outputJSON: outputJSON)
+                }
             }
             emitResponse(ensureResp, outputJSON: outputJSON)
             return 0
@@ -169,9 +180,17 @@ enum StageCommand {
         }
     }
 
-    private static func runOff(client: StageClient, outputJSON: Bool) -> Int32 {
+    private static func runOff(client: StageClient, outputJSON: Bool) async -> Int32 {
         switch client.stop() {
         case .response(let resp):
+            // Wait briefly for the exiting daemon to unlink its socket & release stage.lock
+            // so back-to-back `gdd stage off && gdd stage on` commands never race the lock.
+            for _ in 0..<20 {
+                if !FileManager.default.fileExists(atPath: client.socketPath) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
             emitResponse(resp, outputJSON: outputJSON)
             return resp.ok ? 0 : 1
         case .unavailable:
@@ -285,6 +304,9 @@ enum StageCommand {
                 print("  stage_display:             id=\(stage.id) \(Int(stage.frame.width))x\(Int(stage.frame.height)) @ (\(Int(stage.frame.x)),\(Int(stage.frame.y)))\(reuseTag)")
             }
             print("  gemini_parked:             \(snap.isGeminiParked)")
+            if let hold = snap.recallHoldReason {
+                print("  recall_hold_reason:        \(hold)")
+            }
             if let degraded = snap.degradedReason {
                 print("  degraded_reason:           \(degraded)")
             }

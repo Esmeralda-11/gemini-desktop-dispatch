@@ -198,6 +198,7 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
     public var stageDisplay: DisplayInfo?
     public var geminiWindowFrame: StageRect?
     public var isGeminiParked: Bool
+    public var recallHoldReason: String?
     public var degradedReason: String?
     public var onlineDisplayCount: Int
 
@@ -212,6 +213,7 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
         stageDisplay: DisplayInfo? = nil,
         geminiWindowFrame: StageRect? = nil,
         isGeminiParked: Bool = false,
+        recallHoldReason: String? = nil,
         degradedReason: String? = nil,
         onlineDisplayCount: Int = 0
     ) {
@@ -225,6 +227,7 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
         self.stageDisplay = stageDisplay
         self.geminiWindowFrame = geminiWindowFrame
         self.isGeminiParked = isGeminiParked
+        self.recallHoldReason = recallHoldReason
         self.degradedReason = degradedReason
         self.onlineDisplayCount = onlineDisplayCount
     }
@@ -244,11 +247,20 @@ public struct StageIPCRequest: Codable, Sendable, Equatable {
     public var action: StageIPCAction
     public var windowSize: StageSize?
     public var reason: String?
+    /// When `true`, `.park` refuses to move `Gemini.app` off the primary display if an active
+    /// `recallHoldReason` (such as `"needs_approval"`, `"setup"`, or manual recall) is held.
+    public var respectRecallHold: Bool?
 
-    public init(action: StageIPCAction, windowSize: StageSize? = nil, reason: String? = nil) {
+    public init(
+        action: StageIPCAction,
+        windowSize: StageSize? = nil,
+        reason: String? = nil,
+        respectRecallHold: Bool? = nil
+    ) {
         self.action = action
         self.windowSize = windowSize
         self.reason = reason
+        self.respectRecallHold = respectRecallHold
     }
 
     public static let status = StageIPCRequest(action: .status)
@@ -256,6 +268,9 @@ public struct StageIPCRequest: Codable, Sendable, Equatable {
         StageIPCRequest(action: .ensure, windowSize: windowSize)
     }
     public static let park = StageIPCRequest(action: .park)
+    public static func park(respectRecallHold: Bool) -> StageIPCRequest {
+        StageIPCRequest(action: .park, respectRecallHold: respectRecallHold)
+    }
     public static func recall(reason: String? = nil) -> StageIPCRequest {
         StageIPCRequest(action: .recall, reason: reason)
     }
@@ -383,6 +398,17 @@ public enum StageTopologyPlanner {
         StagePoint(x: mainFrame.maxX, y: mainFrame.maxY)
     }
 
+    /// Multi-monitor-safe diagonal anchor: places the virtual stage beyond the bottom-right corner of the
+    /// union bounding box of all existing online displays so a right-side physical monitor is never overlapped.
+    public static func computeDiagonalStageOrigin(avoiding displays: [DisplayInfo], fallbackMain: StageRect) -> StagePoint {
+        let validFrames = displays.map(\.frame).filter { $0.width > 0 && $0.height > 0 }
+        guard let maxX = validFrames.map(\.maxX).max(),
+              let maxY = validFrames.map(\.maxY).max() else {
+            return computeDiagonalStageOrigin(mainFrame: fallbackMain)
+        }
+        return StagePoint(x: maxX, y: maxY)
+    }
+
     /// Computes the target top-left window origin to park `Gemini.app` cleanly centered inside `stageFrame`.
     public static func computeParkWindowOrigin(stageFrame: StageRect, windowSize: StageSize) -> StagePoint {
         let safeW = windowSize.width.isFinite ? max(1.0, windowSize.width) : StageDisplayConstants.defaultWindowSize.width
@@ -500,7 +526,7 @@ public enum StageTopologyPlanner {
             return .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable)
         }
 
-        let stageOrigin = computeDiagonalStageOrigin(mainFrame: mainDisplay.frame)
+        let stageOrigin = computeDiagonalStageOrigin(avoiding: displays, fallbackMain: mainDisplay.frame)
         return .createSingleStage(
             mainDisplay: mainDisplay,
             stageSize: requiredStageSize,

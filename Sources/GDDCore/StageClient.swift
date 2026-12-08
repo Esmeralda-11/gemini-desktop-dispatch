@@ -58,8 +58,8 @@ public struct StageClient: Sendable {
     }
 
     /// Parks `Gemini.app`'s primary window onto the virtual stage display with post-move verification.
-    public func park() -> StageClientResult {
-        send(.park, timeoutOverrideMs: max(timeoutMilliseconds, 1_500))
+    public func park(respectRecallHold: Bool = false) -> StageClientResult {
+        send(.park(respectRecallHold: respectRecallHold), timeoutOverrideMs: max(timeoutMilliseconds, 1_500))
     }
 
     /// Recalls `Gemini.app`'s primary window back onto the user's primary visible display.
@@ -96,6 +96,7 @@ public struct StageClient: Sendable {
         defer { _ = Darwin.close(fd) }
 
         Self.configureNoSigPipe(fd)
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
         let origFlags = Darwin.fcntl(fd, F_GETFL, 0)
         if origFlags >= 0 {
             _ = Darwin.fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
@@ -148,13 +149,29 @@ public struct StageClient: Sendable {
         overConnectedFD fd: Int32,
         deadlineNs: UInt64
     ) -> StageClientResult {
-        let encoder = JSONEncoder()
-        guard var payload = try? encoder.encode(request) else {
+        guard let payload = try? JSONEncoder().encode(request) else {
             return .unavailable("Failed to encode StageIPCRequest.")
         }
-        payload.append(0x0A) // '\n' frame delimiter
+        guard writeLineFrame(payload, to: fd, deadlineNs: deadlineNs) else {
+            return .unavailable("Failed to write IPC request to stage daemon.")
+        }
+        _ = Darwin.shutdown(fd, SHUT_WR)
 
-        let wroteAll = payload.withUnsafeBytes { rawBuf -> Bool in
+        guard let lineSlice = readLineFrame(from: fd, deadlineNs: deadlineNs),
+              !lineSlice.isEmpty,
+              let decoded = try? JSONDecoder().decode(StageIPCResponse.self, from: lineSlice) else {
+            return .unavailable("Invalid or empty JSON response from stage daemon.")
+        }
+        return .response(decoded)
+    }
+
+    /// Writes a single newline-delimited frame to a non-blocking socket descriptor within `deadlineNs`.
+    public static func writeLineFrame(_ payload: Data, to fd: Int32, deadlineNs: UInt64) -> Bool {
+        var framed = payload
+        if framed.last != 0x0A {
+            framed.append(0x0A)
+        }
+        return framed.withUnsafeBytes { rawBuf -> Bool in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
             var offset = 0
             while offset < rawBuf.count {
@@ -172,21 +189,20 @@ public struct StageClient: Sendable {
             }
             return true
         }
-        guard wroteAll else {
-            return .unavailable("Failed to write IPC request to stage daemon.")
-        }
-        _ = Darwin.shutdown(fd, SHUT_WR)
+    }
 
-        var responseBytes = Data()
+    /// Reads a single newline-delimited frame (capped at `maxPayloadBytes`) from a non-blocking descriptor.
+    public static func readLineFrame(from fd: Int32, deadlineNs: UInt64) -> Data? {
+        var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
-        while responseBytes.count < maxPayloadBytes {
+        while buffer.count < maxPayloadBytes {
             guard waitForReady(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs) else {
-                return .unavailable("Timed out waiting for stage daemon response.")
+                return nil
             }
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n > 0 {
-                responseBytes.append(chunk, count: n)
-                if responseBytes.contains(0x0A) {
+                buffer.append(chunk, count: n)
+                if buffer.contains(0x0A) {
                     break
                 }
             } else if n == 0 {
@@ -194,21 +210,13 @@ public struct StageClient: Sendable {
             } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
                 continue
             } else {
-                return .unavailable("Failed reading stage daemon response (errno=\(errno)).")
+                return nil
             }
         }
-
-        let lineSlice: Data
-        if let newlineIdx = responseBytes.firstIndex(of: 0x0A) {
-            lineSlice = responseBytes.prefix(upTo: newlineIdx)
-        } else {
-            lineSlice = responseBytes
+        if let newlineIdx = buffer.firstIndex(of: 0x0A) {
+            return Data(buffer.prefix(upTo: newlineIdx))
         }
-        guard !lineSlice.isEmpty,
-              let decoded = try? JSONDecoder().decode(StageIPCResponse.self, from: lineSlice) else {
-            return .unavailable("Invalid or empty JSON response from stage daemon.")
-        }
-        return .response(decoded)
+        return buffer
     }
 
     // MARK: - Low-Level POSIX Socket Helpers

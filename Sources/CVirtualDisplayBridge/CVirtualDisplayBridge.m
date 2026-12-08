@@ -49,13 +49,14 @@ static id _Nullable gdd_build_settings(uint32_t width, uint32_t height, double r
     id<GDDVDModeProto> mode1x = [((id<GDDVDModeProto>)[modeCls alloc]) initWithWidth:width height:height refreshRate:hz];
     if (!mode1x) { return nil; }
     NSMutableArray *modes = [NSMutableArray arrayWithObject:mode1x];
+    id<GDDVDModeProto> mode2x = nil;
     if (hiDPI && width <= 3840 && height <= 2160) {
-        id<GDDVDModeProto> mode2x = [((id<GDDVDModeProto>)[modeCls alloc]) initWithWidth:(width * 2u) height:(height * 2u) refreshRate:hz];
+        mode2x = [((id<GDDVDModeProto>)[modeCls alloc]) initWithWidth:(width * 2u) height:(height * 2u) refreshRate:hz];
         if (mode2x) { [modes insertObject:mode2x atIndex:0]; }
     }
     id<GDDVDSettingsProto> settings = [[settingsCls alloc] init];
     if (!settings) { return nil; }
-    settings.hiDPI = hiDPI ? 1u : 0u;
+    settings.hiDPI = (mode2x != nil) ? 1u : 0u;
     settings.modes = modes;
     return settings;
 }
@@ -136,7 +137,18 @@ bool gdd_vd_reconfigure(
     @autoreleasepool {
         GDDVirtualDisplayBox *box = (__bridge GDDVirtualDisplayBox *)handle;
         id settings = gdd_build_settings(width, height, refreshRate, hiDPI);
-        if (!box.display || !settings || ![box.display applySettings:settings]) {
+        if (!settings) {
+            if (outError) { *outError = "Failed to build CGVirtualDisplaySettings during reconfigure"; }
+            return false;
+        }
+        __block BOOL applied = NO;
+        dispatch_sync(box.queue, ^{
+            id<GDDVDDisplayProto> disp = box.display;
+            if (disp) {
+                applied = [disp applySettings:settings];
+            }
+        });
+        if (!applied) {
             if (outError) { *outError = "CGVirtualDisplay applySettings failed during reconfigure"; }
             return false;
         }
@@ -147,7 +159,11 @@ bool gdd_vd_reconfigure(
 CGDirectDisplayID gdd_vd_display_id(GDDVirtualDisplayRef _Nullable handle) {
     if (!handle) { return kCGNullDirectDisplay; }
     GDDVirtualDisplayBox *box = (__bridge GDDVirtualDisplayBox *)handle;
-    return box.display ? box.display.displayID : kCGNullDirectDisplay;
+    __block CGDirectDisplayID resolved = kCGNullDirectDisplay;
+    dispatch_sync(box.queue, ^{
+        resolved = box.display ? box.display.displayID : kCGNullDirectDisplay;
+    });
+    return resolved;
 }
 
 void gdd_vd_destroy(GDDVirtualDisplayRef _Nullable handle) {

@@ -153,7 +153,8 @@ struct StageContractTests {
         let expectedOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: crispVirtual.frame, windowSize: winSize)
         #expect(reusePlan == .reuseExistingStage(display: crispVirtual, parkOrigin: expectedOrigin))
 
-        // 2. Physical second monitor alone (without Crisp) is NEVER hijacked as a hidden stage; creates a new virtual stage instead.
+        // 2. Physical second monitor alone (without Crisp) is NEVER hijacked as a hidden stage;
+        // creates a new virtual stage beyond the union bottom-right corner `(max(maxX), max(maxY))` so no screen overlaps.
         let dualPhysicalPlan = StageTopologyPlanner.planTopology(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
@@ -164,11 +165,39 @@ struct StageContractTests {
             dualPhysicalPlan == .createSingleStage(
                 mainDisplay: mainScreen,
                 stageSize: StageSize(width: 1456, height: 944),
-                stageOrigin: StagePoint(x: 1728, y: 1117)
+                stageOrigin: StagePoint(x: 1728, y: 1440)
             )
         )
 
-        // 3. Undersized Crisp display (e.g. 1280x800 < 1456x944) is NOT reused for a 1286px window; creates properly sized stage.
+        // 2b. Left main + right physical monitor standard layout: stage must NOT overlap the right physical monitor!
+        let rightPhysicalDell = DisplayInfo(
+            id: 67,
+            frame: StageRect(x: 1728, y: 0, width: 2560, height: 1440),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            name: "DELL U2723QE"
+        )
+        let rightDualPlan = StageTopologyPlanner.planTopology(
+            displays: [mainScreen, rightPhysicalDell],
+            windowSize: winSize,
+            preferReuseExternal: true,
+            virtualDisplayAvailable: true
+        )
+        #expect(
+            rightDualPlan == .createSingleStage(
+                mainDisplay: mainScreen,
+                stageSize: StageSize(width: 1456, height: 944),
+                stageOrigin: StagePoint(x: 4288, y: 1440)
+            )
+        )
+        if case .createSingleStage(_, let size, let origin) = rightDualPlan {
+            let newStageRect = StageRect(origin: origin, size: size)
+            #expect(!newStageRect.intersects(mainScreen.frame))
+            #expect(!newStageRect.intersects(rightPhysicalDell.frame))
+        }
+
+        // 3. Undersized Crisp display (e.g. 1280x800 < 1440x900) is NOT reused for a 1286px window; creates properly sized stage beyond union corner.
         let tinyCrisp = DisplayInfo(
             id: 56,
             frame: StageRect(x: 1728, y: 0, width: 1280, height: 800),
@@ -187,7 +216,7 @@ struct StageContractTests {
             resizePlan == .createSingleStage(
                 mainDisplay: mainScreen,
                 stageSize: StageSize(width: 1456, height: 944),
-                stageOrigin: StagePoint(x: 1728, y: 1117)
+                stageOrigin: StagePoint(x: 3008, y: 1117)
             )
         )
 

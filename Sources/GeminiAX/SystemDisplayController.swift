@@ -136,8 +136,18 @@ public protocol GeminiWindowPositioning: Sendable {
 
 /// Production `CoreGraphics` + `CVirtualDisplayBridge` display controller.
 public final class LiveSystemDisplayController: SystemDisplayControlling, Sendable {
-    private struct HandleBox: @unchecked Sendable {
+    /// ARC-owned wrapper guaranteeing `gdd_vd_destroy` runs only after every concurrent
+    /// caller holding a strong reference (e.g. an in-flight `reconfigureVirtualDisplay`) finishes.
+    private final class HandleBox: @unchecked Sendable {
         let rawHandle: GDDVirtualDisplayRef
+
+        init(rawHandle: GDDVirtualDisplayRef) {
+            self.rawHandle = rawHandle
+        }
+
+        deinit {
+            gdd_vd_destroy(rawHandle)
+        }
     }
 
     private let handles = OSAllocatedUnfairLock<[UUID: HandleBox]>(initialState: [:])
@@ -145,14 +155,7 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
     public init() {}
 
     deinit {
-        let remaining = handles.withLock { dict -> [HandleBox] in
-            let all = Array(dict.values)
-            dict.removeAll()
-            return all
-        }
-        for box in remaining {
-            gdd_vd_destroy(box.rawHandle)
-        }
+        handles.withLock { $0.removeAll() }
     }
 
     public var isVirtualDisplayAvailable: Bool {
@@ -263,9 +266,7 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
     }
 
     public func destroyVirtualDisplay(token: UUID) {
-        if let box = handles.withLock({ $0.removeValue(forKey: token) }) {
-            gdd_vd_destroy(box.rawHandle)
-        }
+        _ = handles.withLock { $0.removeValue(forKey: token) }
     }
 
     public func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws {
@@ -291,9 +292,10 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
                 )
             }
         }
+        // Note: `CGCompleteDisplayConfiguration` ALWAYS consumes and frees `configRef`,
+        // regardless of whether it succeeds or fails — NEVER call `CGCancelDisplayConfiguration` afterward.
         let completeErr = CGCompleteDisplayConfiguration(configRef, .forSession)
         guard completeErr == .success else {
-            _ = CGCancelDisplayConfiguration(configRef)
             throw VirtualStageError.displayConfigurationFailed(
                 "CGCompleteDisplayConfiguration failed (CGError \(completeErr.rawValue))."
             )
