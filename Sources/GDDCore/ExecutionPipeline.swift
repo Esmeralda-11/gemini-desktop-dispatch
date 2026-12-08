@@ -20,6 +20,7 @@ public struct ExecutionPipeline: Sendable {
     public let workspace: WorkspaceEngine
     public let apiClient: ApiMediaClient
     public let pollIntervalNanoseconds: UInt64
+    public let relayRetryDelayNanoseconds: UInt64
     public let deadlineOverrideSeconds: TimeInterval?
     public let progressHeartbeatSeconds: TimeInterval?
 
@@ -30,6 +31,7 @@ public struct ExecutionPipeline: Sendable {
         workspace: WorkspaceEngine? = nil,
         apiClient: ApiMediaClient = ApiMediaClient(),
         pollIntervalNanoseconds: UInt64 = 400_000_000,
+        relayRetryDelayNanoseconds: UInt64 = 350_000_000,
         deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil
     ) {
@@ -39,6 +41,7 @@ public struct ExecutionPipeline: Sendable {
         self.workspace = workspace ?? WorkspaceEngine(ledger: ledger)
         self.apiClient = apiClient
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
+        self.relayRetryDelayNanoseconds = relayRetryDelayNanoseconds
         self.deadlineOverrideSeconds = deadlineOverrideSeconds
         self.progressHeartbeatSeconds = progressHeartbeatSeconds
     }
@@ -560,11 +563,17 @@ public struct ExecutionPipeline: Sendable {
                 }
                 break
             } catch {
+                let safeReason = FailureReasonSanitizer.sanitize(
+                    error.localizedDescription,
+                    stage: "queue_drain_launch",
+                    runId: candidate.runId,
+                    slotId: candidate.slotId
+                )
                 _ = try? ledger.mutateRun(candidate.runId) { rec in
                     rec.status = .failed
                     rec.slotId = nil
                     rec.queuedSpecJSON = nil
-                    rec.errorReason = error.localizedDescription
+                    rec.errorReason = safeReason
                 }
             }
         }
@@ -716,7 +725,21 @@ public struct ExecutionPipeline: Sendable {
                 guard let previousStage = claimSlotTransition(runId: current.runId) else {
                     return ledger.getRun(current.runId) ?? current
                 }
-                let err = beacon.summary ?? "Slot task reported failed in STATUS.json."
+                let rawBeaconReason: String?
+                if let summary = beacon.summary, !FailureReasonSanitizer.isVagueOrIconOnly(summary) {
+                    rawBeaconReason = summary
+                } else if let issues = beacon.blockingIssues?.filter({ !FailureReasonSanitizer.isVagueOrIconOnly($0) }), !issues.isEmpty {
+                    rawBeaconReason = issues.joined(separator: "; ")
+                } else {
+                    rawBeaconReason = beacon.summary
+                }
+                let err = FailureReasonSanitizer.sanitize(
+                    rawBeaconReason ?? "Slot task reported failed in STATUS.json.",
+                    stage: "file_bus_beacon",
+                    runId: current.runId,
+                    slotId: current.slotId,
+                    conversationId: current.conversationId
+                )
                 return try await failAndReleaseSlot(
                     current,
                     reason: err,
@@ -768,7 +791,14 @@ public struct ExecutionPipeline: Sendable {
                 $0.note = nextNote
             } ?? current
         } catch let err as DriverError where current.strategy.usesSlot {
-            let reason = err.localizedDescription
+            let reason = FailureReasonSanitizer.sanitize(
+                err.localizedDescription,
+                stage: "driver_read",
+                runId: current.runId,
+                slotId: current.slotId,
+                conversationId: current.conversationId,
+                extraContext: "code=\(err.errorCode)"
+            )
             if Self.isQuotaOrRateLimitError(reason) {
                 return try await failSlotOnQuotaCooldown(current, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
             }
@@ -787,20 +817,27 @@ public struct ExecutionPipeline: Sendable {
                 autoDrain: autoDrain
             )
         } catch {
+            let safeErrReason = FailureReasonSanitizer.sanitize(
+                error.localizedDescription,
+                stage: "driver_read",
+                runId: current.runId,
+                slotId: current.slotId,
+                conversationId: current.conversationId
+            )
             if current.strategy.usesSlot {
-                if Self.isQuotaOrRateLimitError(error.localizedDescription) {
-                    return try await failSlotOnQuotaCooldown(current, reason: error.localizedDescription, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                if Self.isQuotaOrRateLimitError(safeErrReason) {
+                    return try await failSlotOnQuotaCooldown(current, reason: safeErrReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                 }
                 return try await handleSlotInterruptionFailure(
                     current,
-                    reason: error.localizedDescription,
+                    reason: safeErrReason,
                     forceNewConversation: false,
                     wallElapsed: wallElapsed,
                     autoDrain: autoDrain
                 )
             }
             return try ledger.mutateRun(current.runId) {
-                $0.status = .failed; $0.errorReason = error.localizedDescription; $0.elapsedSeconds = wallElapsed
+                $0.status = .failed; $0.errorReason = safeErrReason; $0.elapsedSeconds = wallElapsed
             } ?? current
         }
 
@@ -842,7 +879,14 @@ public struct ExecutionPipeline: Sendable {
                 $0.notifiedStop = false
             } ?? current
 
-        case .failed(let reason):
+        case .failed(let rawReason):
+            let reason = FailureReasonSanitizer.sanitize(
+                rawReason,
+                stage: "ax_turn_failed",
+                runId: current.runId,
+                slotId: current.slotId,
+                conversationId: current.conversationId
+            )
             if Self.isQuotaOrRateLimitError(reason) {
                 if current.strategy.usesSlot {
                     return try await failSlotOnQuotaCooldown(current, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
@@ -948,10 +992,17 @@ public struct ExecutionPipeline: Sendable {
         if autoDrain {
             _ = await drainQueueIfPossible()
         }
+        let safeReason = FailureReasonSanitizer.sanitize(
+            reason,
+            stage: restoreStage ?? current.stage,
+            runId: current.runId,
+            slotId: current.slotId,
+            conversationId: current.conversationId
+        )
         return try ledger.mutateRun(current.runId) { rec in
             if let restoreStage { rec.stage = restoreStage }
             rec.status = .failed
-            rec.errorReason = reason
+            rec.errorReason = safeReason
             rec.partialSnapshotPath = snap ?? rec.partialSnapshotPath
             rec.elapsedSeconds = wallElapsed
             if let note { rec.note = note }
@@ -983,6 +1034,19 @@ public struct ExecutionPipeline: Sendable {
     /// Tiered auto-resume (up to `maxAutoResume`, default 2) preserving the hot slot directory & APFS partial snapshot:
     /// - Same conversation first when conversation exists; falls back to opening a new Task conversation attached to the SAME `slotPath`!
     /// - Once `autoResumeCount >= maxAutoResume`, saves `partial-final` snapshot, releases slot, drains queue, and surfaces `partial_snapshot_path`.
+    private static func isRetryableRelaySubmitError(_ error: Error) -> Bool {
+        if error is CancellationError || error is SecurityError || error is PresetError {
+            return false
+        }
+        if let drvErr = error as? DriverError, case .unauthorizedFolder = drvErr {
+            return false
+        }
+        if isQuotaOrRateLimitError(error.localizedDescription) {
+            return false
+        }
+        return true
+    }
+
     private func handleSlotInterruptionFailure(
         _ current: RunRecord,
         reason: String,
@@ -990,9 +1054,16 @@ public struct ExecutionPipeline: Sendable {
         wallElapsed: Double,
         autoDrain: Bool = true
     ) async throws -> RunRecord {
+        let normalizedReason = FailureReasonSanitizer.sanitize(
+            reason,
+            stage: current.stage,
+            runId: current.runId,
+            slotId: current.slotId,
+            conversationId: current.conversationId
+        )
         guard let slotPath = current.folder, let slotId = current.slotId else {
             return try ledger.mutateRun(current.runId) {
-                $0.status = .failed; $0.errorReason = reason; $0.elapsedSeconds = wallElapsed
+                $0.status = .failed; $0.errorReason = normalizedReason; $0.elapsedSeconds = wallElapsed
             } ?? current
         }
         guard let previousStage = claimSlotTransition(runId: current.runId) else {
@@ -1013,9 +1084,10 @@ public struct ExecutionPipeline: Sendable {
 
             let newNonce = UUID().uuidString.lowercased()
             workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
-            let cleanReason = Security.scrubSecrets(reason)
+            let cleanReason = Security.scrubSecrets(normalizedReason)
 
             var resumedSub: SubmitResult? = nil
+            var didRetryRelay = false
             if !forceNewConversation && !current.conversationId.isEmpty {
                 let sameConvPrompt = """
                 上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。
@@ -1047,18 +1119,58 @@ public struct ExecutionPipeline: Sendable {
                     folder: slotPath,
                     conversation: nil
                 )
+                var lastRelayError: Error?
                 do {
                     let sub = try await uiLock.withLock { try await driver.submit(relayReq) }
                     workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
                     resumedSub = sub
                 } catch {
+                    lastRelayError = error
+                    if Self.isRetryableRelaySubmitError(error) {
+                        do {
+                            if relayRetryDelayNanoseconds > 0 {
+                                try await Task.sleep(nanoseconds: relayRetryDelayNanoseconds)
+                            }
+                            try Task.checkCancellation()
+                        } catch {
+                            _ = try? ledger.mutateRun(current.runId) {
+                                $0.stage = previousStage
+                            }
+                            throw error
+                        }
+                        didRetryRelay = true
+                        do {
+                            let sub = try await uiLock.withLock { try await driver.submit(relayReq) }
+                            workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                            resumedSub = sub
+                            lastRelayError = nil
+                        } catch {
+                            lastRelayError = error
+                        }
+                    }
+                }
+
+                if resumedSub == nil, let relayError = lastRelayError {
+                    let doc = await driver.doctor(includeModels: false, includeFolders: false)
+                    let docNotes = doc.notes.isEmpty ? "none" : Security.scrubSecrets(doc.notes.joined(separator: " | "))
+                    let prevConv = current.conversationId.isEmpty ? "none" : current.conversationId
+                    let safeSubmitErr = Security.scrubSecrets(
+                        FailureReasonSanitizer.sanitize(
+                            relayError.localizedDescription,
+                            stage: "auto_resume_relay_submit",
+                            runId: current.runId,
+                            slotId: slotId,
+                            conversationId: current.conversationId
+                        )
+                    )
+                    let diagSummary = "slot=\(slotId), attempt=\(attempt)/\(maxAllowed), prev_conv=\(prevConv), force_new=\(forceNewConversation), retried=\(didRetryRelay), app_running=\(doc.appRunning), ax_trusted=\(doc.axTrusted), doctor_notes=\(docNotes)"
                     return try await failAndReleaseSlot(
                         current,
-                        reason: "auto_resume_submit_failed: \(error.localizedDescription) (cause: \(cleanReason))",
+                        reason: "auto_resume_submit_failed: \(safeSubmitErr) (cause: \(cleanReason); diag: \(diagSummary))",
                         snapshotTag: "final",
                         fallbackSnapshot: snap,
                         restoreStage: previousStage,
-                        note: nil,
+                        note: "auto_resume_relay_failed (\(attempt)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover.",
                         wallElapsed: wallElapsed,
                         autoDrain: autoDrain
                     )
@@ -1067,6 +1179,9 @@ public struct ExecutionPipeline: Sendable {
 
             if let sub = resumedSub {
                 let now = Date().timeIntervalSince1970
+                let resumeNote = didRetryRelay
+                    ? "auto_resume \(attempt)/\(maxAllowed) (relay_retried)"
+                    : "auto_resume \(attempt)/\(maxAllowed)"
                 return try ledger.mutateRun(current.runId) {
                     $0.stage = previousStage
                     $0.status = .running
@@ -1076,7 +1191,7 @@ public struct ExecutionPipeline: Sendable {
                     $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
                     $0.lastProgressAt = now
                     $0.errorReason = nil
-                    $0.note = "auto_resume \(attempt)/\(maxAllowed)"
+                    $0.note = resumeNote
                     $0.elapsedSeconds = wallElapsed
                 } ?? current
             }
@@ -1085,7 +1200,7 @@ public struct ExecutionPipeline: Sendable {
         // Auto-resume budget exhausted: capture final APFS snapshot BEFORE releasing slot!
         return try await failAndReleaseSlot(
             current,
-            reason: reason,
+            reason: normalizedReason,
             snapshotTag: "final",
             restoreStage: previousStage,
             note: "auto_resume_exhausted (\(current.autoResumeCount)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover.",

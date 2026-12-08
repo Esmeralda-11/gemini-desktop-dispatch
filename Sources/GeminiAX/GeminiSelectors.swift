@@ -162,25 +162,175 @@ public enum GeminiSelectors {
 
     // MARK: - Mode (`ask` / `task`)
 
+    private static let taskModeButtonLabels: Set<String> = [
+        "任务", "task", "assign", "任务模式", "task mode", "assign task", "分配任务",
+    ]
+
+    private static let askModeButtonLabels: Set<String> = [
+        "对话", "ask", "chat", "提问", "对话模式", "ask mode",
+    ]
+
+    private static func normalizeControlLabel(_ raw: String) -> String {
+        var out = stripShortcutSuffix(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip trailing parenthetical shortcut hints like " (⇧⌘O)" or "（⇧⌘T）".
+        for (openCh, closeCh) in [("(", ")"), ("（", "）")] {
+            if out.hasSuffix(closeCh),
+               let openRange = out.range(of: openCh, options: .backwards) {
+                let inside = out[openRange.upperBound..<out.index(before: out.endIndex)]
+                if inside.contains("⌘") || inside.contains("⇧") || inside.contains("⌥") || inside.contains("⌃") {
+                    out = String(out[..<openRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return out.lowercased()
+    }
+
+    public static func isModeButton(_ node: AXNode, mode: GeminiMode) -> Bool {
+        if let ident = node.identifier {
+            if ident.hasPrefix("sidebar.")
+                || ident == "copy-button"
+                || ident.hasPrefix("copy-button-")
+                || ident == "code-widget"
+                || ident == "stop_button"
+                || ident == "send_button"
+                || ident == "tab_stop_model_selector"
+                || ident == "tempChat_button"
+                || ident == "sidebar_toggle" {
+                return false
+            }
+        }
+        let targetID = mode == .task ? "chat-input-mode-assign" : "chat-input-mode-ask"
+        let otherID = mode == .task ? "chat-input-mode-ask" : "chat-input-mode-assign"
+        let idAllowedRoles: Set<String> = ["AXButton", "AXRadioButton", "AXCheckBox", "AXMenuButton"]
+        if let ident = node.identifier {
+            if ident == otherID {
+                return false
+            }
+            if ident == targetID, idAllowedRoles.contains(node.role) {
+                return true
+            }
+        }
+        guard node.role == "AXButton" || node.role == "AXRadioButton" else {
+            return false
+        }
+        let fallbackNames = mode == .task ? taskModeButtonLabels : askModeButtonLabels
+        for cand in node.textCandidates {
+            if fallbackNames.contains(normalizeControlLabel(cand)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isModeButtonSelected(_ node: AXNode) -> Bool {
+        if node.selected == true {
+            return true
+        }
+        if node.role == "AXRadioButton" || node.role == "AXCheckBox" {
+            let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if val == "1" || val == "true" {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func detectMode(in rightPane: AXNode) -> GeminiMode? {
-        if let assignBtn = findModeButton(in: rightPane, mode: .task), assignBtn.selected == true {
+        let taskBtn = findModeButton(in: rightPane, mode: .task)
+        let askBtn = findModeButton(in: rightPane, mode: .ask)
+        if let taskBtn, isModeButtonSelected(taskBtn) {
             return .task
         }
-        if let askBtn = findModeButton(in: rightPane, mode: .ask), askBtn.selected == true {
+        if let askBtn, isModeButtonSelected(askBtn) {
             return .ask
+        }
+        // Fallback ONLY when mode toggle pills are omitted (e.g. already-mounted Task surface):
+        // recognize Task-exclusive folder attachment controls or Task-only composer placeholder.
+        if taskBtn == nil && askBtn == nil && !isTempChatActive(in: rightPane) {
+            if findFolderAttachButton(in: rightPane) != nil || detectAttachedFolderName(in: rightPane) != nil {
+                return .task
+            }
+            if let composer = findComposerInput(in: rightPane) {
+                let label = (composer.description ?? composer.title ?? composer.value ?? "").lowercased()
+                if label.contains("分配任务") || label.contains("assign a task") {
+                    return .task
+                }
+            }
         }
         return nil
     }
 
     public static func findModeButton(in rightPane: AXNode, mode: GeminiMode) -> AXNode? {
-        let targetID = mode == .task ? "chat-input-mode-assign" : "chat-input-mode-ask"
-        let fallbackNames: Set<String> = mode == .task ? ["任务", "task", "assign"] : ["对话", "ask", "chat"]
-        return rightPane.firstDescendant { node in
-            guard node.role == "AXButton" else { return false }
-            if node.identifier == targetID { return true }
-            let label = (node.primaryLabel ?? "").lowercased()
-            return fallbackNames.contains(label)
+        func search(_ node: AXNode) -> AXNode? {
+            if node.role == "AXOutline"
+                || node.role == "AXMenuBar"
+                || node.role == "AXMenuBarItem"
+                || node.role == "AXScrollBar" {
+                return nil
+            }
+            if isModeButton(node, mode: mode) {
+                return node
+            }
+            guard let children = node.children else { return nil }
+            for child in children {
+                if let hit = search(child) {
+                    return hit
+                }
+            }
+            return nil
         }
+        return search(rightPane)
+    }
+
+    /// Returns `true` when `paneSnap` has transitioned away from an existing locked conversation
+    /// onto a blank New Chat surface capable of switching into `mode`.
+    public static func isBlankNewChatReady(in paneSnap: AXNode, for mode: GeminiMode) -> Bool {
+        guard collectMessageRows(from: paneSnap).isEmpty else {
+            return false
+        }
+        if detectMode(in: paneSnap) == mode {
+            return true
+        }
+        if findModeButton(in: paneSnap, mode: mode) != nil {
+            return true
+        }
+        if mode == .ask,
+           findModeButton(in: paneSnap, mode: .task) == nil,
+           findComposerInput(in: paneSnap) != nil {
+            return true
+        }
+        return false
+    }
+
+    public static func hasActiveConversationRows(in paneSnap: AXNode) -> Bool {
+        !collectMessageRows(from: paneSnap).isEmpty
+    }
+
+    /// Compact, secret-safe diagnostic snapshot of the current window/pane when mode switching fails.
+    public static func summarizeModeDiagnostics(
+        in paneSnap: AXNode,
+        hidden: Bool,
+        hasSplitGroup: Bool
+    ) -> String {
+        let detected = detectMode(in: paneSnap)?.rawValue ?? "nil"
+        let rowCount = collectMessageRows(from: paneSnap).count
+        var buttonTokens: [String] = []
+        for btn in paneSnap.descendants(where: { $0.role == "AXButton" || $0.role == "AXRadioButton" }) {
+            if let ident = btn.identifier, ident.hasPrefix("sidebar.conversation.") {
+                continue
+            }
+            let label = btn.identifier ?? btn.primaryLabel ?? ""
+            let clean = label.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            let clipped = clean.count > 28 ? String(clean.prefix(28)) + "…" : clean
+            if !buttonTokens.contains(clipped) {
+                buttonTokens.append(clipped)
+            }
+            if buttonTokens.count >= 8 { break }
+        }
+        let buttonsSummary = buttonTokens.isEmpty ? "none" : buttonTokens.joined(separator: "|")
+        return "diag: hidden=\(hidden), split=\(hasSplitGroup), rows=\(rowCount), detected_mode=\(detected), buttons=[\(buttonsSummary)]"
     }
 
     // MARK: - Model & Thinking Level
@@ -335,12 +485,60 @@ public enum GeminiSelectors {
 
     // MARK: - New Chat, Temp Chat, Composer, Send/Stop
 
-    public static func findNewChatButton(in root: AXNode) -> AXNode? {
-        root.firstDescendant { node in
-            guard node.role == "AXButton" || node.role == "AXLink" else { return false }
-            let label = (node.primaryLabel ?? "").lowercased()
-            return label == "new chat" || label == "发起新对话"
+    private static let newChatIdentifiers: Set<String> = [
+        "new_chat_button", "newchat_button", "sidebar_new_chat", "sidebar_header_new_chat", "toolbar_new_chat",
+    ]
+
+    private static let newChatLabels: Set<String> = [
+        "new chat", "发起新对话", "新建对话", "新对话", "开始新对话",
+    ]
+
+    public static func isPrimaryNewChatNode(_ node: AXNode) -> Bool {
+        guard (node.role == "AXButton" || node.role == "AXLink"), node.enabled != false else {
+            return false
         }
+        if let ident = node.identifier?.lowercased(), newChatIdentifiers.contains(ident) {
+            return true
+        }
+        for cand in node.textCandidates {
+            if newChatLabels.contains(normalizeControlLabel(cand)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isFallbackNewChatHelpNode(_ node: AXNode) -> Bool {
+        guard (node.role == "AXButton" || node.role == "AXLink"), node.enabled != false else {
+            return false
+        }
+        guard let help = node.help?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !help.isEmpty else {
+            return false
+        }
+        return help.hasPrefix("new chat") || help.hasPrefix("发起新对话") || help.hasPrefix("新建对话")
+    }
+
+    public static func findNewChatButton(in root: AXNode) -> AXNode? {
+        func search(_ node: AXNode, predicate: (AXNode) -> Bool) -> AXNode? {
+            if node.role == "AXOutline" || node.role == "AXScrollBar" {
+                return nil
+            }
+            if predicate(node) {
+                return node
+            }
+            guard let children = node.children else { return nil }
+            for child in children {
+                if let hit = search(child, predicate: predicate) {
+                    return hit
+                }
+            }
+            return nil
+        }
+        if let primary = search(root, predicate: { isPrimaryNewChatNode($0) }) {
+            return primary
+        }
+        return search(root, predicate: { isFallbackNewChatHelpNode($0) })
     }
 
     public static func findTempChatButton(in root: AXNode) -> AXNode? {
@@ -674,17 +872,29 @@ public enum GeminiSelectors {
     }
 
     /// Extracts the real failure message from `chat.failedTurnErrorView`, filtering pure icon descriptions
-    /// (`"warning"`, `"error"`, `"警告"`, `"错误"`) and falling back to sibling error text in the same `AXRow`.
-    public static func extractFailedTurnReason(from errNode: AXNode, inRow row: AXNode? = nil) -> String {
+    /// (`"warning"`, `"error"`, `"警告"`, `"错误"`, SF Symbols, or 1-char noise) and falling back to
+    /// sibling text in the same `AXRow` or adjacent trailing `AXRow`s of the latest turn.
+    public static func extractFailedTurnReason(
+        from errNode: AXNode,
+        inRow row: AXNode? = nil,
+        siblingRows: [AXNode] = [],
+        stageContext: String? = nil
+    ) -> String {
         func cleanCandidate(_ raw: String) -> String? {
             let cleaned = raw
                 .replacingOccurrences(of: "\u{FFFC}", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return nil }
+            if FailureReasonSanitizer.isVagueOrIconOnly(cleaned) {
+                return nil
+            }
             let low = cleaned.lowercased()
+            let strippedLow = stripShortcutSuffix(cleaned).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if pureErrorIconLabels.contains(low)
                 || pureUIButtonLabels.contains(low)
+                || pureUIButtonLabels.contains(strippedLow)
                 || explicitRetryButtonLabels.contains(low)
+                || explicitRetryButtonLabels.contains(strippedLow)
                 || ignoredThinkingStepLabels.contains(low)
                 || taskChromeLabels.contains(low) {
                 return nil
@@ -705,6 +915,7 @@ public enum GeminiSelectors {
         func collectTexts(from rootNode: AXNode, skipping skippedSubtree: AXNode? = nil) -> [String] {
             var explicitTexts: [String] = []
             var fallbackLabels: [String] = []
+            var helpTexts: [String] = []
 
             func walk(_ node: AXNode) {
                 if let skippedSubtree, node == skippedSubtree {
@@ -725,6 +936,9 @@ public enum GeminiSelectors {
                     for cand in [node.value, node.description, node.title].compactMap({ $0 }) {
                         appendUnique(cand, into: &explicitTexts)
                     }
+                    if let help = node.help {
+                        appendUnique(help, into: &helpTexts)
+                    }
                     return
                 }
 
@@ -737,11 +951,16 @@ public enum GeminiSelectors {
                     for cand in [node.value, node.description, node.title].compactMap({ $0 }) {
                         appendUnique(cand, into: &fallbackLabels)
                     }
+                    if let help = node.help {
+                        appendUnique(help, into: &helpTexts)
+                    }
                 }
             }
 
             walk(rootNode)
-            return !explicitTexts.isEmpty ? explicitTexts : fallbackLabels
+            if !explicitTexts.isEmpty { return explicitTexts }
+            if !fallbackLabels.isEmpty { return fallbackLabels }
+            return helpTexts
         }
 
         let fromErrNode = collectTexts(from: errNode)
@@ -756,7 +975,27 @@ public enum GeminiSelectors {
             }
         }
 
-        return "Gemini reported a failed turn."
+        if !siblingRows.isEmpty {
+            var siblingCollected: [String] = []
+            for sib in siblingRows where sib != row {
+                for line in collectTexts(from: sib, skipping: errNode) where !siblingCollected.contains(line) {
+                    siblingCollected.append(line)
+                }
+            }
+            if !siblingCollected.isEmpty {
+                return siblingCollected.joined(separator: "\n")
+            }
+        }
+
+        let ident = errNode.identifier ?? "none"
+        let role = errNode.role.isEmpty ? "unknown" : errNode.role
+        let rowRole = row.map { $0.role.isEmpty ? "unknown" : $0.role } ?? "none"
+        let childRoles = (errNode.children ?? []).map { $0.role.isEmpty ? "unknown" : $0.role }
+        let childSummary = childRoles.isEmpty ? "0" : childRoles.prefix(5).joined(separator: "+")
+        let retryScope = row.map { [$0] } ?? [errNode]
+        let retryPresent = hasRetryButton(in: retryScope)
+        let stagePart = stageContext.map { ", stage=\($0)" } ?? ""
+        return "Gemini.app failed turn error view has no readable message (桌面端错误视图无可读文案; id=\(ident), role=\(role), row_role=\(rowRole), children=\(childSummary), retry_button=\(retryPresent)\(stagePart))."
     }
 
     /// Detects whether a failed turn retry button (`"Retry"`, `"Try again"`, `"重试"`, etc.) is present
@@ -805,7 +1044,13 @@ public enum GeminiSelectors {
         guard !rows.isEmpty else {
             // Only fall back to root-level failure view when there are zero message rows.
             if let errNode = root.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) {
-                return .failed(reason: extractFailedTurnReason(from: errNode, inRow: root))
+                return .failed(
+                    reason: extractFailedTurnReason(
+                        from: errNode,
+                        inRow: root,
+                        stageContext: "root_without_rows"
+                    )
+                )
             }
             return .running(elapsed: elapsed)
         }
@@ -818,9 +1063,19 @@ public enum GeminiSelectors {
         }
 
         // Scope `chat.failedTurnErrorView` strictly to the latest turn (ignore historical failed turns).
-        for activeRow in activeRows {
+        for (idx, activeRow) in activeRows.enumerated() {
             if let errNode = activeRow.firstDescendant(where: { $0.identifier == "chat.failedTurnErrorView" }) {
-                return .failed(reason: extractFailedTurnReason(from: errNode, inRow: activeRow))
+                // Only inspect trailing sibling rows AFTER the error row so preceding partial assistant text
+                // is never misattributed as the error reason.
+                let trailingSiblings = (idx + 1 < activeRows.count) ? Array(activeRows[(idx + 1)...]) : []
+                return .failed(
+                    reason: extractFailedTurnReason(
+                        from: errNode,
+                        inRow: activeRow,
+                        siblingRows: trailingSiblings,
+                        stageContext: "latest_turn_row"
+                    )
+                )
             }
         }
 

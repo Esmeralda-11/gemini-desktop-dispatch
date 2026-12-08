@@ -204,3 +204,115 @@ public extension GeminiDriving {
         try await body()
     }
 }
+
+/// Shared sanitizer preventing bare icon/status tokens (`"warning"`, `"error"`, `"警告"`, `"错误"`, SF Symbols,
+/// or 1-char noise) from ever leaking into `TurnState.failed(reason:)` or `RunRecord.errorReason`.
+public enum FailureReasonSanitizer {
+    private static let vagueOrIconTokens: Set<String> = [
+        "warning", "warnings", "warn",
+        "error", "errors", "err",
+        "alert", "info", "caution",
+        "failed", "failure", "fail",
+        "unknown", "none", "null", "nil", "n/a",
+        "warning icon", "error icon", "alert icon", "info icon",
+        "retry", "try again", "regenerate",
+        "警告", "错误", "信息", "提示", "注意", "失败", "异常", "未知",
+        "警告图标", "错误图标", "提示图标",
+        "重试", "再试一次", "请重试", "重新生成",
+    ]
+
+    private static let sfSymbolPrefixes: [String] = [
+        "exclamationmark.",
+        "xmark.",
+        "info.circle",
+        "bolt.slash",
+        "wifi.exclamationmark",
+        "nosign",
+    ]
+
+    /// Returns `true` when `raw` carries zero actionable error substance (empty, pure symbols/punctuation,
+    /// 1-character token, SF Symbol identifier, or bare icon/chrome label such as `"warning"` / `"警告"` / `"error"`).
+    public static func isVagueOrIconOnly(_ raw: String) -> Bool {
+        var withoutObj = raw
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for marker in ["，键盘快捷键为", ", keyboard shortcut"] {
+            if let range = withoutObj.range(of: marker, options: .caseInsensitive) {
+                withoutObj = String(withoutObj[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard !withoutObj.isEmpty else { return true }
+
+        let lowerFull = withoutObj.lowercased()
+        if vagueOrIconTokens.contains(lowerFull) {
+            return true
+        }
+        if sfSymbolPrefixes.contains(where: { lowerFull == $0 || lowerFull.hasPrefix($0) }) {
+            return true
+        }
+
+        let stripSet = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters)
+            .union(.symbols)
+            .union(.controlCharacters)
+            .union(.nonBaseCharacters)
+        let core = withoutObj
+            .replacingOccurrences(of: "\u{FE0F}", with: "")
+            .replacingOccurrences(of: "\u{FE0E}", with: "")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200D}", with: "")
+            .trimmingCharacters(in: stripSet)
+        guard !core.isEmpty else { return true }
+
+        if core.count <= 1 {
+            return true
+        }
+
+        let lowerCore = core.lowercased()
+        if vagueOrIconTokens.contains(lowerCore) {
+            return true
+        }
+        if sfSymbolPrefixes.contains(where: { lowerCore == $0 || lowerCore.hasPrefix($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Normalizes a failure reason string, replacing nil/empty/icon-only values with an actionable
+    /// diagnostic fallback carrying stage and run/conversation context (never bare `"warning"` / `"error"`).
+    public static func sanitize(
+        _ raw: String?,
+        stage: String = "turn",
+        runId: String? = nil,
+        slotId: String? = nil,
+        conversationId: String? = nil,
+        extraContext: String? = nil
+    ) -> String {
+        let cleaned = raw?
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleaned.isEmpty && !isVagueOrIconOnly(cleaned) {
+            return cleaned
+        }
+
+        var fields: [String] = []
+        let cleanStage = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanStage.isEmpty {
+            fields.append("stage=\(cleanStage)")
+        }
+        if let slotId, !slotId.isEmpty, slotId != "claiming" {
+            fields.append("slot=\(slotId)")
+        }
+        if let runId, !runId.isEmpty {
+            fields.append("job=\(runId)")
+        }
+        if let conversationId, !conversationId.isEmpty {
+            fields.append("conv=\(conversationId)")
+        }
+        if let extraContext, !extraContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fields.append(extraContext.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let suffix = fields.isEmpty ? "" : "; " + fields.joined(separator: ", ")
+        return "Gemini.app reported a failure with no readable error text (桌面端错误视图无可读文案\(suffix))."
+    }
+}

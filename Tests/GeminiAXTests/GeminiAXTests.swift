@@ -1699,9 +1699,13 @@ struct GeminiAXTests {
                 == .failed(reason: "Network connection lost while streaming.\n错误代码：ERR_NETWORK_CHANGED")
         )
 
-        // 4. Icon-only error view with zero substantive text anywhere falls back cleanly (never "warning" / "警告").
+        // 4. Icon-only error view with zero substantive text anywhere falls back with rich diagnostic context (never "warning" / "警告").
         let emptyIconErr = AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "警告")
-        #expect(GeminiSelectors.extractFailedTurnReason(from: emptyIconErr, inRow: nil) == "Gemini reported a failed turn.")
+        let emptyFallback = GeminiSelectors.extractFailedTurnReason(from: emptyIconErr, inRow: nil)
+        #expect(emptyFallback.contains("桌面端错误视图无可读文案"))
+        #expect(emptyFallback.contains("id=chat.failedTurnErrorView"))
+        #expect(emptyFallback.contains("role=AXGroup"))
+        #expect(!FailureReasonSanitizer.isVagueOrIconOnly(emptyFallback))
 
         // 5. Normal completed turn (with Regenerate button in action bar) must NOT report hasRetryButton == true.
         let completedFixture = try loadFixture("response_turn")
@@ -1831,5 +1835,298 @@ struct GeminiAXTests {
             #expect(err.isRecoverableTransient == true)
             #expect(attempts.withLock { $0 } == 1)
         }
+    }
+
+    // MARK: - Defect A & B Regression Tests (Task Mode New-Chat Relay + Zero Bare "warning" Guarantee)
+
+    @Test("driveModeTransition recovers from locked existing conversation rows & delayed SwiftUI refresh, switches to Task mode, and records diagnostics on failure")
+    func driveModeTransitionDelayedRefreshAndBlankChatRecovery() async throws {
+        // 1. Simulates New Chat relay when window initially stays on an existing conversation (hasExistingMessageRows=true,
+        //    no mode button), triggers recoverBlankChat, waits for delayed SwiftUI blank composer mount, drops 1st press
+        //    during animation, and succeeds on 2nd press!
+        struct SimUI {
+            var tick: Int = 0
+            var blankChatRecovered: Int = 0
+            var pressCount: Int = 0
+            var modeSelected: GeminiMode? = nil
+        }
+        let sim = OSAllocatedUnfairLock<SimUI>(initialState: SimUI())
+
+        try await GeminiDriver.driveModeTransition(
+            targetMode: .task,
+            maxDiscoveryPolls: 12,
+            maxActivationPollsPerPress: 3,
+            maxPressAttempts: 3,
+            pollDelayNanoseconds: 1_000_000,
+            inspect: {
+                sim.withLock { s -> GeminiDriver.ModeInspectionSnapshot in
+                    s.tick += 1
+                    if s.blankChatRecovered == 0 {
+                        // Stranded on existing locked conversation: rows present, zero mode toggle buttons.
+                        return .init(
+                            detectedMode: nil,
+                            targetButtonAvailable: false,
+                            anyModeToggleAvailable: false,
+                            hasExistingMessageRows: true
+                        )
+                    }
+                    // After blank-chat recovery, SwiftUI takes 2 more polls to mount `chat-input-mode-assign`.
+                    let buttonMounted = (s.tick >= 5)
+                    return .init(
+                        detectedMode: s.modeSelected ?? (buttonMounted ? .ask : nil),
+                        targetButtonAvailable: buttonMounted,
+                        anyModeToggleAvailable: buttonMounted,
+                        hasExistingMessageRows: false
+                    )
+                }
+            },
+            recoverBlankChat: {
+                sim.withLock { $0.blankChatRecovered += 1 }
+            },
+            pressTargetButton: {
+                sim.withLock { s -> Bool in
+                    s.pressCount += 1
+                    // First click swallowed while window wakes from hidden state; second click activates Task mode!
+                    if s.pressCount >= 2 {
+                        s.modeSelected = .task
+                    }
+                    return true
+                }
+            },
+            diagnostics: {
+                "diag: hidden=false, split=true, rows=0, detected_mode=ask, buttons=[chat-input-mode-assign]"
+            }
+        )
+
+        let finalState = sim.withLock { $0 }
+        #expect(finalState.blankChatRecovered >= 1)
+        #expect(finalState.pressCount == 2)
+        #expect(finalState.modeSelected == .task)
+
+        // 2. Selector coverage: `AXRadioButton` segmented mode control, shortcut-suffixed labels, New Chat help fallback,
+        //    and already-mounted Task surface (Folder button / Task composer placeholder without toggle pills).
+        let radioTaskPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRadioGroup", children: [
+                    AXNode(role: "AXRadioButton", title: "对话 (⇧⌘A)", value: "0", enabled: true),
+                    AXNode(role: "AXRadioButton", title: "任务模式 (⇧⌘T)", value: "1", enabled: true),
+                ]),
+                AXNode(role: "AXTextArea", description: "分配任务"),
+            ]
+        )
+        #expect(GeminiSelectors.findModeButton(in: radioTaskPane, mode: .task) != nil)
+        #expect(GeminiSelectors.detectMode(in: radioTaskPane) == .task)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: radioTaskPane, for: .task) == true)
+
+        let pilllessTaskPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "文件夹", enabled: true),
+                AXNode(role: "AXTextArea", description: "分配任务"),
+            ]
+        )
+        #expect(GeminiSelectors.detectMode(in: pilllessTaskPane) == .task)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: pilllessTaskPane, for: .task) == true)
+
+        // Old Task conversation (no mode pills, has Folder button + existing message rows) MUST NOT pass as blank New Chat!
+        let oldTaskConvPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "文件夹", enabled: true),
+                AXNode(role: "AXTextArea", description: "分配任务"),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Previous slot task turn")]),
+            ]
+        )
+        #expect(GeminiSelectors.detectMode(in: oldTaskConvPane) == .task)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: oldTaskConvPane, for: .task) == false)
+
+        // driveModeTransition MUST NOT early-return on an old Task conversation with existing message rows; it must trigger blank-chat recovery!
+        let oldTaskRecovered = OSAllocatedUnfairLock<Int>(initialState: 0)
+        try await GeminiDriver.driveModeTransition(
+            targetMode: .task,
+            maxDiscoveryPolls: 8,
+            maxActivationPollsPerPress: 2,
+            maxPressAttempts: 2,
+            pollDelayNanoseconds: 1_000_000,
+            inspect: {
+                let rec = oldTaskRecovered.withLock { $0 }
+                if rec == 0 {
+                    // Stranded on old Task conversation: detectedMode == .task, but hasExistingMessageRows == true!
+                    return .init(detectedMode: .task, targetButtonAvailable: false, anyModeToggleAvailable: false, hasExistingMessageRows: true)
+                }
+                return .init(detectedMode: .task, targetButtonAvailable: true, anyModeToggleAvailable: true, hasExistingMessageRows: false)
+            },
+            recoverBlankChat: {
+                oldTaskRecovered.withLock { $0 += 1 }
+            },
+            pressTargetButton: { true },
+            diagnostics: { "diag: old_task_recovery_test" }
+        )
+        #expect(oldTaskRecovered.withLock { $0 } >= 1)
+
+        // Locked existing Ask conversation (from window_skeleton) is NOT ready for `.task` mode until New Chat clears it!
+        let skeleton = try loadFixture("window_skeleton")
+        var lockedConvPane = GeminiSelectors.findRightPane(in: skeleton)
+        var lockedChildren = lockedConvPane.children ?? []
+        lockedChildren.append(AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Old turn")]))
+        lockedConvPane.children = lockedChildren
+        #expect(GeminiSelectors.isBlankNewChatReady(in: lockedConvPane, for: .task) == false)
+        #expect(GeminiSelectors.hasActiveConversationRows(in: lockedConvPane) == true)
+
+        // Collapsed header with only "Gemini" button carrying `help: "New chat (⇧⌘O)"` resolves cleanly via fallback.
+        let collapsedHeader = AXNode(
+            role: "AXWindow",
+            children: [
+                AXNode(role: "AXButton", identifier: "sidebar_toggle", description: "Toggle Sidebar", enabled: true),
+                AXNode(role: "AXButton", description: "Gemini", enabled: true, help: "New chat (⇧⌘O)"),
+            ]
+        )
+        #expect(GeminiSelectors.findNewChatButton(in: collapsedHeader)?.description == "Gemini")
+
+        // Sidebar conversation literally titled "Task" inside AXOutline MUST NEVER be mistaken for mode toggle button!
+        let outlineWithTaskTitle = AXNode(
+            role: "AXWindow",
+            children: [
+                AXNode(role: "AXOutline", children: [
+                    AXNode(role: "AXRow", children: [
+                        AXNode(role: "AXButton", identifier: "sidebar.conversation.c_1", title: "Task", enabled: true),
+                    ]),
+                ]),
+            ]
+        )
+        #expect(GeminiSelectors.findModeButton(in: outlineWithTaskTitle, mode: .task) == nil)
+
+        let lockedConvPaneSnapshot = lockedConvPane
+        // 3. Permanent missing button embeds structured `[diag: ...]` snapshot summary in DriverError.
+        do {
+            try await GeminiDriver.driveModeTransition(
+                targetMode: .task,
+                maxDiscoveryPolls: 3,
+                maxActivationPollsPerPress: 1,
+                maxPressAttempts: 1,
+                pollDelayNanoseconds: 0,
+                inspect: {
+                    .init(detectedMode: nil, targetButtonAvailable: false, anyModeToggleAvailable: false, hasExistingMessageRows: true)
+                },
+                recoverBlankChat: {},
+                pressTargetButton: { false },
+                diagnostics: {
+                    GeminiSelectors.summarizeModeDiagnostics(in: lockedConvPaneSnapshot, hidden: false, hasSplitGroup: true)
+                }
+            )
+            Issue.record("Expected DriverError.unavailable")
+        } catch let err as DriverError {
+            let msg = err.localizedDescription
+            #expect(msg.contains("Could not find Gemini mode button for 'task'."))
+            #expect(msg.contains("diag: hidden=false, split=true"))
+            #expect(msg.contains("rows=1"))
+        }
+    }
+
+    @Test("All AX failure extraction & sanitizer paths block bare warning/error/SF-Symbol tokens and recover multi-row or diagnostic context")
+    func exhaustiveWarningTokenBlockingAndSiblingRowExtraction() {
+        let forbiddenBareOutputs: Set<String> = [
+            "", "warning", "warnings", "warn", "error", "errors", "err", "alert", "info", "caution",
+            "failed", "failure", "fail", "retry", "try again", "regenerate",
+            "警告", "错误", "信息", "提示", "注意", "失败", "异常", "未知", "重试", "再试一次",
+            "⚠️", "⚠", "!", "?",
+            "exclamationmark.triangle", "exclamationmark.triangle.fill", "xmark.circle.fill",
+        ]
+
+        let noisyInputs: [String] = [
+            "", "   ", "\u{FFFC}", "warning", "Warning!", "⚠️ warning", "[warning]", "(ERROR)", "error:",
+            "警告", "⚠️ 警告！", "【错误】", "错误：", "alert", "info", "failed", "失败", "异常",
+            "exclamationmark.triangle.fill", "xmark.octagon.fill", "info.circle", "!", "?", "×",
+            "Retry, keyboard shortcut ⌘R", "重试",
+        ]
+
+        for sample in noisyInputs {
+            // 1. Direct sanitizer check
+            let sanitized = FailureReasonSanitizer.sanitize(sample, stage: "unit_audit", runId: "job-audit1", slotId: "slot-2", conversationId: "c_audit")
+            #expect(!forbiddenBareOutputs.contains(sanitized.lowercased()), "Sanitizer leaked bare token for \(sample): \(sanitized)")
+            #expect(sanitized.contains("桌面端错误视图无可读文案"))
+            #expect(sanitized.contains("stage=unit_audit"))
+            #expect(sanitized.contains("slot=slot-2"))
+
+            // 2. AX error view carrying `sample` across description / title / value / child AXStaticText
+            let iconErrNode = AXNode(
+                role: "AXGroup",
+                identifier: "chat.failedTurnErrorView",
+                title: sample,
+                description: sample,
+                value: sample,
+                children: [
+                    AXNode(role: "AXImage", description: sample),
+                    AXNode(role: "AXStaticText", title: sample, description: sample, value: sample),
+                    AXNode(role: "AXButton", title: "重试", enabled: true),
+                ]
+            )
+            let row = AXNode(role: "AXRow", children: [iconErrNode])
+            let turnTree = AXNode(
+                role: "AXGroup",
+                children: [
+                    AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Audit prompt")]),
+                    row,
+                ]
+            )
+            let state = GeminiSelectors.extractTurnState(from: turnTree, expectedPromptPrefix: "Audit prompt", elapsed: 1.0)
+            guard case .failed(let extracted) = state else {
+                Issue.record("Expected .failed for sample '\(sample)', got \(state)")
+                continue
+            }
+            #expect(!forbiddenBareOutputs.contains(extracted.lowercased()), "extractTurnState leaked '\(extracted)' for input '\(sample)'")
+            #expect(extracted.contains("桌面端错误视图无可读文案"))
+            #expect(extracted.contains("id=chat.failedTurnErrorView"))
+            #expect(extracted.contains("retry_button=true"))
+            #expect(extracted.contains("stage=latest_turn_row"))
+        }
+
+        // 3. Multi-row latest turn: Row 1 has icon-only `chat.failedTurnErrorView` ("warning"), Row 2 has real failure prose!
+        let multiRowFailedTurn = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Run multi-row check")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "warning", children: [
+                        AXNode(role: "AXImage", description: "exclamationmark.triangle.fill"),
+                    ]),
+                ]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "会话异常结束。请重试。可从之前的消息重新开始对话。"),
+                ]),
+            ]
+        )
+        #expect(
+            GeminiSelectors.extractTurnState(from: multiRowFailedTurn, expectedPromptPrefix: "Run multi-row check", elapsed: 2.0)
+                == .failed(reason: "会话异常结束。请重试。可从之前的消息重新开始对话。")
+        )
+
+        // 4. Preceding partial assistant text row BEFORE an icon-only error row MUST NOT be misattributed as error reason!
+        let partialStreamBeforeIconError = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Stream then fail")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "这是报错前已经流式输出的一段正常回复正文，不应被误当成报错原因。"),
+                ]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "warning", children: [
+                        AXNode(role: "AXImage", description: "exclamationmark.triangle.fill"),
+                    ]),
+                ]),
+            ]
+        )
+        let streamFailState = GeminiSelectors.extractTurnState(
+            from: partialStreamBeforeIconError,
+            expectedPromptPrefix: "Stream then fail",
+            elapsed: 3.0
+        )
+        guard case .failed(let streamFailReason) = streamFailState else {
+            Issue.record("Expected .failed for partialStreamBeforeIconError, got \(streamFailState)")
+            return
+        }
+        #expect(!streamFailReason.contains("正常回复正文"))
+        #expect(streamFailReason.contains("桌面端错误视图无可读文案"))
     }
 }

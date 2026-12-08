@@ -738,6 +738,23 @@ public struct AXClient: Sendable {
         keyUp.postToPid(pid)
     }
 
+    /// Sends a PID-targeted `⇧⌘O` (`Shift+Cmd+O` = New Chat in `Gemini.app`) shortcut directly to `pid`
+    /// without activating `Gemini.app` or touching the user's clipboard/focus.
+    public func postNewChatShortcutToPid(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        let oKeyCode: CGKeyCode = 31 // kVK_ANSI_O
+        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: oKeyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: oKeyCode, keyDown: false) else {
+            return
+        }
+        let mods: CGEventFlags = [.maskCommand, .maskShift]
+        keyDown.flags = mods
+        keyUp.flags = mods
+        keyDown.postToPid(pid)
+        usleep(15_000)
+        keyUp.postToPid(pid)
+    }
+
     /// Guaranteed two-tier menu dismissal for `defer` blocks:
     /// Tier 1: semantic `AXCancel` on open popup menus.
     /// Tier 2: PID-targeted `CGEventPostToPid(pid, Escape keyDown/keyUp)` whenever a menu may still be open.

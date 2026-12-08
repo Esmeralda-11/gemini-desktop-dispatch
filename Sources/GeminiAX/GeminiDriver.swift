@@ -441,7 +441,7 @@ public struct GeminiDriver: GeminiDriving {
                     window: window
                 )
             } else {
-                result = try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window)
+                result = try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window, focusSnap: focusSnap)
             }
             await FocusGuard.restoreIfStolenAsync(
                 focusSnap,
@@ -623,9 +623,12 @@ public struct GeminiDriver: GeminiDriving {
         if !conv.isTemporary && !conv.id.hasPrefix("pending-") {
             do {
                 try await ensureConversationSelected(conv.id, in: window, pid: pid)
-            } catch DriverError.conversationNotFound where appIsHidden {
-                // Hidden SwiftUI windows cull virtualized AXOutline sidebar rows; never misclassify as deleted.
-                throw DriverError.transientWindowLost("Gemini.app sidebar unavailable while hidden.")
+            } catch DriverError.conversationNotFound(let message) {
+                if appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) {
+                    // Hidden SwiftUI windows cull virtualized AXOutline sidebar rows; never misclassify as deleted.
+                    throw DriverError.transientWindowLost("Gemini.app sidebar unavailable while hidden.")
+                }
+                throw DriverError.conversationNotFound(message)
             }
         }
 
@@ -673,12 +676,21 @@ public struct GeminiDriver: GeminiDriving {
         if case .running = turn {
             return .running(elapsed: elapsed)
         }
+        if case .failed(let rawReason) = turn {
+            return .failed(
+                reason: FailureReasonSanitizer.sanitize(
+                    rawReason,
+                    stage: "ax_read_turn",
+                    conversationId: conv.id
+                )
+            )
+        }
         // Never fabricate `.done(markdown: "(empty response)")`.
         // Re-read once after 400ms in case SwiftUI is still committing final text; if still empty, throw `.emptyResponse`.
         if case .done(let md, let steps) = turn,
            md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            steps.isEmpty {
-            if appIsHidden {
+            if appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) {
                 throw DriverError.transientWindowLost("Gemini.app message view unavailable while hidden.")
             }
             if let submittedPID = meta?.submittedPID, submittedPID != pid {
@@ -707,8 +719,14 @@ public struct GeminiDriver: GeminiDriving {
                 if case .needsApproval = retried {
                     return retried
                 }
-                if case .failed = retried {
-                    return retried
+                if case .failed(let retryReason) = retried {
+                    return .failed(
+                        reason: FailureReasonSanitizer.sanitize(
+                            retryReason,
+                            stage: "ax_read_turn_retry",
+                            conversationId: conv.id
+                        )
+                    )
                 }
             }
             throw DriverError.emptyResponse("Gemini.app completed turn with empty extracted content (refusing to fabricate success).")
@@ -768,7 +786,8 @@ public struct GeminiDriver: GeminiDriving {
         req: SubmitRequest,
         pid: pid_t,
         appEl: AXUIElement,
-        window: AXUIElement
+        window: AXUIElement,
+        focusSnap: FocusSnapshot
     ) async throws -> SubmitResult {
         // Task mode has no temporary chat in Gemini.app, so only Ask mode with keepHistory == false is temporary.
         let shouldUseTemporaryChat = (req.mode == .ask) && !req.keepHistory
@@ -779,14 +798,23 @@ public struct GeminiDriver: GeminiDriving {
             ? []
             : Set(readSidebarConversations(in: window).map(\.id))
 
-        // 1. New Chat
-        if let newChatBtn = findNewChatLiveButton(in: window) {
-            _ = ax.press(newChatBtn)
-            await settleAfterAction(pid: pid, element: window, duration: 0.35)
-        }
+        // 1. New Chat (verifies transition off any locked existing conversation onto a blank composer)
+        try await openNewChatAndAwaitBlankComposer(
+            for: req.mode,
+            in: window,
+            appEl: appEl,
+            pid: pid,
+            focusSnap: focusSnap
+        )
 
         // 2. Mode (MUST run after New Chat because New Chat resets mode to Ask)
-        try await ensureMode(req.mode, in: window, pid: pid)
+        try await ensureMode(
+            req.mode,
+            in: window,
+            appEl: appEl,
+            pid: pid,
+            focusSnap: focusSnap
+        )
 
         // 3. Model & Thinking Level (MUST run before Temp Chat; Task mode strictly skips Thinking Level)
         let (appliedModel, appliedLevel, modelNote) = try await ensureModelAndLevel(
@@ -963,49 +991,322 @@ public struct GeminiDriver: GeminiDriving {
 
     // MARK: - Control Helpers
 
-    private func ensureMode(_ mode: GeminiMode, in window: AXUIElement, pid: pid_t) async throws {
-        let initialPane = ax.findRightPaneElement(in: window) ?? window
-        let initialSnap = try await ax.snapshotTree(initialPane, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true)
-        if GeminiSelectors.detectMode(in: initialSnap) == mode {
+    /// Snapshot of mode controls observed during `driveModeTransition`.
+    internal struct ModeInspectionSnapshot: Sendable, Equatable {
+        var detectedMode: GeminiMode?
+        var targetButtonAvailable: Bool
+        var anyModeToggleAvailable: Bool
+        var hasExistingMessageRows: Bool
+
+        init(
+            detectedMode: GeminiMode?,
+            targetButtonAvailable: Bool,
+            anyModeToggleAvailable: Bool,
+            hasExistingMessageRows: Bool
+        ) {
+            self.detectedMode = detectedMode
+            self.targetButtonAvailable = targetButtonAvailable
+            self.anyModeToggleAvailable = anyModeToggleAvailable
+            self.hasExistingMessageRows = hasExistingMessageRows
+        }
+    }
+
+    /// Pure async coordinator for mode discovery, blank-chat recovery, and toggle verification.
+    /// Exposed internally so unit tests can verify delayed SwiftUI refresh, old-conversation lingering,
+    /// dropped initial presses, and diagnostic exhaustion deterministically.
+    internal static func driveModeTransition(
+        targetMode: GeminiMode,
+        maxDiscoveryPolls: Int = 24,
+        maxActivationPollsPerPress: Int = 10,
+        maxPressAttempts: Int = 3,
+        pollDelayNanoseconds: UInt64 = 75_000_000,
+        inspect: @Sendable () async throws -> ModeInspectionSnapshot,
+        recoverBlankChat: @Sendable () async throws -> Void,
+        pressTargetButton: @Sendable () async throws -> Bool,
+        diagnostics: @Sendable () async -> String
+    ) async throws {
+        var latest = try await inspect()
+        if latest.detectedMode == targetMode && !latest.hasExistingMessageRows {
+            return
+        }
+        if targetMode == .ask && !latest.anyModeToggleAvailable && !latest.hasExistingMessageRows {
             return
         }
 
-        // Toggle-less builds have neither Ask nor Task toggle buttons; Ask is the default mode.
-        if mode == .ask
-            && GeminiSelectors.findModeButton(in: initialSnap, mode: .ask) == nil
-            && GeminiSelectors.findModeButton(in: initialSnap, mode: .task) == nil {
-            return
+        var recoveryCount = 0
+        let discoveryBudget = max(1, maxDiscoveryPolls)
+        if !latest.targetButtonAvailable || latest.hasExistingMessageRows {
+            for pollIdx in 0..<discoveryBudget {
+                try Task.checkCancellation()
+                // If still stranded on an existing locked conversation (with message rows & no mode toggles)
+                // or if mode buttons have not mounted after several frames, trigger blank-chat/unhide recovery.
+                let shouldRecoverNow = (latest.hasExistingMessageRows && recoveryCount == 0 && pollIdx >= 1)
+                    || pollIdx == 6
+                    || pollIdx == 14
+                if shouldRecoverNow {
+                    recoveryCount += 1
+                    try await recoverBlankChat()
+                } else if pollDelayNanoseconds > 0 {
+                    try await Task.sleep(nanoseconds: pollDelayNanoseconds)
+                }
+                latest = try await inspect()
+                if latest.detectedMode == targetMode && !latest.hasExistingMessageRows {
+                    return
+                }
+                if latest.targetButtonAvailable && !latest.hasExistingMessageRows {
+                    break
+                }
+            }
         }
 
-        for attempt in 0..<2 {
+        if !latest.targetButtonAvailable {
+            if targetMode == .ask && !latest.anyModeToggleAvailable && !latest.hasExistingMessageRows {
+                return
+            }
+            let diag = await diagnostics()
+            throw DriverError.unavailable("Could not find Gemini mode button for '\(targetMode.rawValue)'. [\(diag)]")
+        }
+
+        let pressBudget = max(1, maxPressAttempts)
+        let verifyBudget = max(1, maxActivationPollsPerPress)
+        var anyPressDelivered = false
+        for pressAttempt in 0..<pressBudget {
             try Task.checkCancellation()
-            let paneBefore = ax.findRightPaneElement(in: window) ?? window
-            guard let modeBtn = findModeLiveButton(mode, in: paneBefore) else {
-                if mode == .ask { return }
-                throw DriverError.unavailable("Could not find Gemini mode button for '\(mode.rawValue)'.")
+            let clicked = try await pressTargetButton()
+            if !clicked {
+                try await recoverBlankChat()
+                latest = try await inspect()
+                if latest.detectedMode == targetMode && !latest.hasExistingMessageRows {
+                    return
+                }
+                continue
             }
-            _ = ax.press(modeBtn)
-            await settleAfterAction(pid: pid, element: window, duration: 0.35)
+            anyPressDelivered = true
 
-            // Re-query `rightPane` after toggling mode in case SwiftUI rebuilt its AXHostingView.
-            let refreshedPane = ax.findRightPaneElement(in: window) ?? window
-            let updatedSnap = try await ax.snapshotTree(refreshedPane, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true)
-            if GeminiSelectors.detectMode(in: updatedSnap) == mode {
-                return
+            for _ in 0..<verifyBudget {
+                try Task.checkCancellation()
+                if pollDelayNanoseconds > 0 {
+                    try await Task.sleep(nanoseconds: pollDelayNanoseconds)
+                }
+                latest = try await inspect()
+                if latest.detectedMode == targetMode && !latest.hasExistingMessageRows {
+                    return
+                }
+                if targetMode == .ask && !latest.anyModeToggleAvailable && !latest.hasExistingMessageRows {
+                    return
+                }
             }
-            if mode == .ask
-                && GeminiSelectors.findModeButton(in: updatedSnap, mode: .ask) == nil
-                && GeminiSelectors.findModeButton(in: updatedSnap, mode: .task) == nil {
-                return
-            }
-            if attempt == 0 {
-                try await Task.sleep(nanoseconds: 100_000_000)
+
+            if pressAttempt + 1 < pressBudget && latest.hasExistingMessageRows {
+                try await recoverBlankChat()
             }
         }
 
-        if mode == .task {
-            throw DriverError.unavailable("Failed to switch Gemini.app into Task mode ('chat-input-mode-assign' did not become selected).")
+        if targetMode == .task {
+            let diag = await diagnostics()
+            if !anyPressDelivered {
+                throw DriverError.unavailable("Could not find Gemini mode button for '\(targetMode.rawValue)'. [\(diag)]")
+            }
+            throw DriverError.unavailable(
+                "Failed to switch Gemini.app into Task mode ('chat-input-mode-assign' did not become selected). [\(diag)]"
+            )
         }
+    }
+
+    private func unhidePreservingFocusIfNeeded(
+        appEl: AXUIElement,
+        focusSnap: FocusSnapshot
+    ) async throws {
+        if let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
+            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            _ = app.unhide()
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+            try await Task.sleep(nanoseconds: 120_000_000)
+            // macOS window-server activation after unhide can arrive asynchronously after 20–100ms.
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+        }
+    }
+
+    private func dismissStrayPopoversAndMenus(
+        in window: AXUIElement,
+        appEl: AXUIElement
+    ) {
+        _ = ax.cancelOpenMenus(appEl: appEl, window: window)
+        let splitGroup = ax.findSplitGroupElement(in: window) ?? window
+        if let popover = findOpenPopover(in: splitGroup) {
+            _ = ax.cancel(popover)
+        }
+    }
+
+    private func triggerNewChatAction(
+        in window: AXUIElement,
+        appEl: AXUIElement,
+        pid: pid_t,
+        focusSnap: FocusSnapshot
+    ) async throws {
+        dismissStrayPopoversAndMenus(in: window, appEl: appEl)
+        try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
+
+        // If Mini Chat collapsed `AXSplitGroup` and hid both New Chat and mode controls, expand once.
+        if ax.findSplitGroupElement(in: window) == nil,
+           findNewChatLiveButton(in: window) == nil,
+           findModeLiveButton(.task, in: window) == nil,
+           let miniCollapseBtn = ax.findFirstElement(
+               in: window,
+               maxDepth: 6,
+               outlineRowLimit: 1,
+               skipMessageListRows: true,
+               matching: { $0.role == "AXButton" && $0.identifier == "collapse_button" }
+           ) {
+            _ = ax.press(miniCollapseBtn)
+            try await Task.sleep(nanoseconds: 150_000_000)
+        }
+
+        if !hasSidebarOutline(in: window) {
+            _ = try await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
+        }
+
+        if let newChatBtn = findNewChatLiveButton(in: window) {
+            _ = ax.press(newChatBtn)
+        } else if ax.runningApp()?.processIdentifier == pid {
+            ax.postNewChatShortcutToPid(pid)
+        }
+    }
+
+    /// Opens a fresh blank chat and waits until SwiftUI tears down any previously selected locked
+    /// conversation (`AXRow`s without mode toggles) and mounts the blank New Chat composer controls.
+    private func openNewChatAndAwaitBlankComposer(
+        for mode: GeminiMode,
+        in window: AXUIElement,
+        appEl: AXUIElement,
+        pid: pid_t,
+        focusSnap: FocusSnapshot
+    ) async throws {
+        try await triggerNewChatAction(in: window, appEl: appEl, pid: pid, focusSnap: focusSnap)
+
+        for pollIdx in 0..<22 {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 70_000_000)
+            let activePane = ax.findRightPaneElement(in: window) ?? window
+            let msgRoot = findMessageScrollAreaElement(in: activePane)
+            let hasRows: Bool
+            if let msgRoot {
+                hasRows = !ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 1).isEmpty
+            } else if activePane != window {
+                hasRows = !ax.findTrailingMessageRowElements(in: activePane, trailingCount: 1).isEmpty
+            } else {
+                hasRows = false
+            }
+
+            if !hasRows {
+                if mode == .task && findModeLiveButton(.task, in: window) != nil {
+                    return
+                }
+                if let snap = try? await ax.snapshotTree(
+                    activePane,
+                    maxDepth: 10,
+                    outlineRowLimit: 1,
+                    skipMessageListRows: true,
+                    maxAttempts: 1
+                ), GeminiSelectors.isBlankNewChatReady(in: snap, for: mode) {
+                    return
+                }
+            }
+            if pollIdx == 9 {
+                try await triggerNewChatAction(in: window, appEl: appEl, pid: pid, focusSnap: focusSnap)
+            }
+        }
+    }
+
+    private func inspectLiveModeState(
+        targetMode: GeminiMode,
+        in window: AXUIElement
+    ) async -> ModeInspectionSnapshot {
+        let pane = ax.findRightPaneElement(in: window) ?? window
+        let paneSnap = (try? await ax.snapshotTree(
+            pane,
+            maxDepth: 10,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            maxAttempts: 1
+        )) ?? ax.readShallowNode(pane)
+        let hasRows: Bool
+        if let msgRoot = findMessageScrollAreaElement(in: pane) {
+            hasRows = !ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 1).isEmpty
+        } else if pane != window {
+            hasRows = !ax.findTrailingMessageRowElements(in: pane, trailingCount: 1).isEmpty
+        } else {
+            hasRows = false
+        }
+
+        var detected = GeminiSelectors.detectMode(in: paneSnap)
+        if detected == nil, pane != window,
+           let winSnap = try? await ax.snapshotTree(
+               window,
+               maxDepth: 10,
+               outlineRowLimit: 1,
+               skipMessageListRows: true,
+               maxAttempts: 1
+           ) {
+            detected = GeminiSelectors.detectMode(in: winSnap)
+        }
+
+        let targetBtn = findModeLiveButton(targetMode, in: window)
+        let otherMode: GeminiMode = (targetMode == .task) ? .ask : .task
+        let anyToggle = (targetBtn != nil) || (findModeLiveButton(otherMode, in: window) != nil)
+        return ModeInspectionSnapshot(
+            detectedMode: detected,
+            targetButtonAvailable: targetBtn != nil,
+            anyModeToggleAvailable: anyToggle,
+            hasExistingMessageRows: hasRows
+        )
+    }
+
+    private func ensureMode(
+        _ mode: GeminiMode,
+        in window: AXUIElement,
+        appEl: AXUIElement,
+        pid: pid_t,
+        focusSnap: FocusSnapshot
+    ) async throws {
+        try await Self.driveModeTransition(
+            targetMode: mode,
+            inspect: {
+                await self.inspectLiveModeState(targetMode: mode, in: window)
+            },
+            recoverBlankChat: {
+                try await self.triggerNewChatAction(
+                    in: window,
+                    appEl: appEl,
+                    pid: pid,
+                    focusSnap: focusSnap
+                )
+            },
+            pressTargetButton: {
+                guard let modeBtn = self.findModeLiveButton(mode, in: window) else {
+                    return false
+                }
+                _ = self.ax.press(modeBtn)
+                return true
+            },
+            diagnostics: {
+                let hidden = FocusGuard.isAppHidden(self.ax.runningApp())
+                let hasSplit = self.ax.findSplitGroupElement(in: window) != nil
+                let pane = self.ax.findRightPaneElement(in: window) ?? window
+                let snap = (try? await self.ax.snapshotTree(
+                    pane,
+                    maxDepth: 10,
+                    outlineRowLimit: 1,
+                    skipMessageListRows: false,
+                    maxAttempts: 1
+                )) ?? self.ax.readShallowNode(pane)
+                return GeminiSelectors.summarizeModeDiagnostics(
+                    in: snap,
+                    hidden: hidden,
+                    hasSplitGroup: hasSplit
+                )
+            }
+        )
     }
 
     private func ensureModelAndLevel(
@@ -1492,29 +1793,37 @@ public struct GeminiDriver: GeminiDriving {
         ) != nil
     }
 
-    /// Expands a collapsed sidebar so `New chat` and sidebar conversation polling succeed reliably.
+    /// Expands a collapsed sidebar so `AXOutline` conversation lookup and new-chat polling succeed reliably.
+    /// Note: `New chat` remains visible in the collapsed window header even when `AXOutline` is hidden,
+    /// so expansion MUST check `hasSidebarOutline(in: window)` directly.
     @discardableResult
     private func ensureSidebarExpandedIfNeeded(in window: AXUIElement, pid: pid_t) async throws -> Bool {
-        if hasSidebarOutline(in: window) || findNewChatLiveButton(in: window) != nil {
+        if hasSidebarOutline(in: window) {
             return true
         }
         guard let toggle = ax.findFirstElement(
             in: window,
-            maxDepth: 6,
+            maxDepth: 7,
             outlineRowLimit: 1,
             skipMessageListRows: true,
             matching: { node in
                 guard node.role == "AXButton" else { return false }
                 if node.identifier == "sidebar_toggle" { return true }
-                let label = (node.primaryLabel ?? "").lowercased()
+                let label = GeminiSelectors.stripShortcutSuffix(node.primaryLabel ?? "").lowercased()
                 return label == "toggle sidebar" || label == "open/close sidebar" || label == "打开/关闭边栏"
             }
         ) else {
             return false
         }
         _ = ax.press(toggle)
-        await settleAfterAction(pid: pid, element: window, duration: 0.35)
-        return hasSidebarOutline(in: window) || findNewChatLiveButton(in: window) != nil
+        for _ in 0..<12 {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 60_000_000)
+            if hasSidebarOutline(in: window) {
+                return true
+            }
+        }
+        return hasSidebarOutline(in: window)
     }
 
     private static let newChatSidebarRowLimit: Int = 12
@@ -1619,11 +1928,25 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     private func findNewChatLiveButton(in window: AXUIElement) -> AXUIElement? {
-        ax.findFirstElement(in: window, maxDepth: 7, outlineRowLimit: 1, skipMessageListRows: true) { node in
-            guard node.role == "AXButton" || node.role == "AXLink" else { return false }
-            let label = (node.primaryLabel ?? "").lowercased()
-            return label == "new chat" || label == "发起新对话"
+        let excludedRoles: Set<String> = [kAXOutlineRole, "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
+        if let primary = ax.findFirstElement(
+            in: window,
+            maxDepth: 8,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            skipRoles: excludedRoles,
+            matching: { GeminiSelectors.isPrimaryNewChatNode($0) }
+        ) {
+            return primary
         }
+        return ax.findFirstElement(
+            in: window,
+            maxDepth: 8,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            skipRoles: excludedRoles,
+            matching: { GeminiSelectors.isFallbackNewChatHelpNode($0) }
+        )
     }
 
     private func findTempChatLiveButton(in window: AXUIElement) -> AXUIElement? {
@@ -1650,14 +1973,27 @@ public struct GeminiDriver: GeminiDriving {
         )
     }
 
-    private func findModeLiveButton(_ mode: GeminiMode, in rightPane: AXUIElement) -> AXUIElement? {
-        let targetID = mode == .task ? "chat-input-mode-assign" : "chat-input-mode-ask"
-        let fallbackNames: Set<String> = mode == .task ? ["任务", "task", "assign"] : ["对话", "ask", "chat"]
-        return ax.findFirstElement(in: rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true) { node in
-            guard node.role == "AXButton" else { return false }
-            if node.identifier == targetID { return true }
-            return fallbackNames.contains((node.primaryLabel ?? "").lowercased())
+    private func findModeLiveButton(_ mode: GeminiMode, in window: AXUIElement) -> AXUIElement? {
+        let excludedRoles: Set<String> = [kAXOutlineRole, "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
+        if let rightPane = ax.findRightPaneElement(in: window),
+           let inPane = ax.findFirstElement(
+               in: rightPane,
+               maxDepth: 10,
+               outlineRowLimit: 1,
+               skipMessageListRows: true,
+               skipRoles: excludedRoles,
+               matching: { GeminiSelectors.isModeButton($0, mode: mode) }
+           ) {
+            return inPane
         }
+        return ax.findFirstElement(
+            in: window,
+            maxDepth: 10,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            skipRoles: excludedRoles,
+            matching: { GeminiSelectors.isModeButton($0, mode: mode) }
+        )
     }
 
     private func findModelSelectorLiveButton(in splitGroup: AXUIElement) -> AXUIElement? {

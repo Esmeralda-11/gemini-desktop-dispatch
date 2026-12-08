@@ -9,6 +9,8 @@ private actor MockGeminiDriver: GeminiDriving {
     var readErrorByConvId: [String: Error] = [:]
     var readErrorsSequenceByConvId: [String: [Error]] = [:]
     var submitErrorOnce: Error? = nil
+    var submitErrorsSequence: [Error] = []
+    var doctorNotesOverride: [String] = []
     var authorizedFoldersOverride: [AuthorizedFolderEntry]? = nil
     var onSubmitWriteBeacon: (@Sendable (SubmitRequest) -> Void)? = nil
     private var nextId = 0
@@ -27,6 +29,14 @@ private actor MockGeminiDriver: GeminiDriving {
 
     func setSubmitErrorOnce(_ error: Error?) {
         submitErrorOnce = error
+    }
+
+    func setSubmitErrorsSequence(_ errors: [Error]) {
+        submitErrorsSequence = errors
+    }
+
+    func setDoctorNotes(_ notes: [String]) {
+        doctorNotesOverride = notes
     }
 
     func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]?) {
@@ -51,11 +61,15 @@ private actor MockGeminiDriver: GeminiDriving {
                 "neon": ["low", "medium", "high"],
                 "carbon": ["low", "medium", "high"],
             ] : [:],
-            authorizedFolders: includeFolders ? (authorizedFoldersOverride ?? [AuthorizedFolderEntry(path: "/tmp/slot-1", name: "slot-1")]) : []
+            authorizedFolders: includeFolders ? (authorizedFoldersOverride ?? [AuthorizedFolderEntry(path: "/tmp/slot-1", name: "slot-1")]) : [],
+            notes: doctorNotesOverride
         )
     }
 
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        if !submitErrorsSequence.isEmpty {
+            throw submitErrorsSequence.removeFirst()
+        }
         if let err = submitErrorOnce {
             submitErrorOnce = nil
             throw err
@@ -757,5 +771,289 @@ struct WorkspaceAndPipelineTests {
         let drained = await privExec.pipeline.drainQueueIfPossible()
         #expect(drained.map(\.runId) == ["job-stale-claim"])
         #expect(privExec.pipeline.ledger.getRun("job-stale-claim")?.status == .running)
+    }
+
+    @Test("Auto-resume new-window relay survives transient 'Could not find Gemini mode button for task' on sidebar loss, increments autoResumeCount, and logs diagnostics if permanently unavailable")
+    func autoResumeSidebarLostNewChatRelayRetryAndDiagnostics() async throws {
+        let root = try makeTempDir("gdd-relay-fix")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        try ProfileStore.save(.power, stateDir: stateDir)
+
+        // 1. Reproduce exact 2026-12-08 live bug: original conversation `c_...` disappears from sidebar
+        //    (`DriverError.conversationNotFound`), triggering `relayReq` (`conversation: nil, mode: .task, folder: slotPath`).
+        //    First `relayReq` submit hits transient UI refresh delay (`Could not find Gemini mode button for 'task'.`),
+        //    pipeline backs off once, retries `relayReq`, switches into `.task` mode, increments `autoResumeCount == 1`,
+        //    and finishes `.done` with preserved slot files!
+        let driver = MockGeminiDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            relayRetryDelayNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 3.0
+        )
+        let slots = try ws.initSlots(count: 2)
+        let authSlots = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        await driver.setAuthorizedFolders(authSlots)
+
+        let (launched, _) = try await pipeline.launchPlan(
+            tracks: [
+                CompiledTrack(
+                    roleLabel: "Readonly Audit",
+                    prompt: "审计源码并输出报告",
+                    strategy: .slotReadOnly,
+                    mode: .task,
+                    model: "carbon",
+                    level: nil,
+                    keepHistory: true,
+                    attachDiff: false,
+                    downgradeBlocked: false
+                )
+            ],
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        let run0 = try #require(launched.first)
+        let slotFolder = try #require(run0.folder)
+        let initialConvId = run0.conversationId
+
+        // Save staged progress file before sidebar loss.
+        let stagedFile = URL(fileURLWithPath: slotFolder, isDirectory: true).appendingPathComponent("outputs/partial-audit.md")
+        try "Phase 1 audit checkpoint\n".write(to: stagedFile, atomically: true, encoding: .utf8)
+
+        // Next AX probe throws `conversationNotFound`, and 1st `relayReq` submit throws the exact transient mode-button error.
+        await driver.setReadErrorSequence(
+            for: initialConvId,
+            errors: [DriverError.conversationNotFound("Conversation '\(initialConvId)' not found in Gemini.app sidebar.")]
+        )
+        await driver.setSubmitErrorsSequence([
+            DriverError.unavailable("Could not find Gemini mode button for 'task'. [diag: hidden=false, split=true, rows=1]")
+        ])
+        // On the 2nd (retried) `relayReq` submit, simulate the new Task conversation writing valid `STATUS.json`!
+        await driver.setSubmitHook { req in
+            guard req.conversation == nil, req.mode == .task, let folder = req.folder else { return }
+            let dir = URL(fileURLWithPath: folder, isDirectory: true)
+            let brief = (try? String(contentsOf: dir.appendingPathComponent("BRIEF.md"), encoding: .utf8)) ?? ""
+            if let r = brief.range(of: #"`([0-9a-f\-]{36})`"#, options: .regularExpression) {
+                let nonce = String(brief[r]).trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+                let done = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(nonce)","status":"done","summary":"Relayed and finished","outputs":["outputs/partial-audit.md"]}"#
+                try? done.write(to: dir.appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+            }
+        }
+
+        let waited = try await pipeline.awaitRuns(runIds: [run0.runId], waitMode: "all", waitSeconds: 15)
+        let completed = try #require(waited.runs.first)
+        #expect(completed.status == .done)
+        #expect(completed.autoResumeCount == 1)
+        #expect(completed.conversationId != initialConvId)
+        #expect(completed.note?.contains("relay_retried") == true)
+        #expect(completed.errorReason == nil)
+
+        let allReqs = await driver.allRequests()
+        #expect(allReqs.count == 2) // 1 initial + 1 successful retried relay
+        #expect(allReqs[1].conversation == nil)
+        #expect(allReqs[1].mode == .task)
+        #expect(allReqs[1].folder == slotFolder)
+
+        // 2. If BOTH initial relay AND retry fail, pipeline records full window/doctor diagnostic snapshot & saves partial snapshot.
+        let failDriver = MockGeminiDriver()
+        await failDriver.setAuthorizedFolders(authSlots)
+        await failDriver.setDoctorNotes(["Current Gemini.app selection: carbon."])
+        let failPipeline = ExecutionPipeline(
+            driver: failDriver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-fail.lock").path),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            relayRetryDelayNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 3.0
+        )
+        let (launched2, _) = try await failPipeline.launchPlan(
+            tracks: [
+                CompiledTrack(
+                    roleLabel: "Relay Exhaustion",
+                    prompt: "测试持久窗口异常留证",
+                    strategy: .slotReadOnly,
+                    mode: .task,
+                    model: "carbon",
+                    level: nil,
+                    keepHistory: true,
+                    attachDiff: false,
+                    downgradeBlocked: false
+                )
+            ],
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        let run2 = try #require(launched2.first)
+        await failDriver.setReadErrorSequence(
+            for: run2.conversationId,
+            errors: [DriverError.conversationNotFound("Conversation '\(run2.conversationId)' not found in Gemini.app sidebar.")]
+        )
+        await failDriver.setSubmitErrorsSequence([
+            DriverError.unavailable("Could not find Gemini mode button for 'task'. [diag: hidden=true, split=false, rows=2]"),
+            DriverError.unavailable("Could not find Gemini mode button for 'task'. [diag: hidden=true, split=false, rows=2]"),
+        ])
+
+        let waited2 = try await failPipeline.awaitRuns(runIds: [run2.runId], waitMode: "all", waitSeconds: 15)
+        let failedRec = try #require(waited2.runs.first)
+        #expect(failedRec.status == .failed)
+        let errReason = try #require(failedRec.errorReason)
+        #expect(errReason.contains("auto_resume_submit_failed:"))
+        #expect(errReason.contains("retried=true"))
+        #expect(errReason.contains("app_running=true"))
+        #expect(errReason.contains("doctor_notes=Current Gemini.app selection: carbon."))
+        #expect(failedRec.partialSnapshotPath != nil)
+        #expect(failedRec.note?.contains("auto_resume_relay_failed") == true)
+
+        // 3. Non-retryable relay errors (e.g. unauthorizedFolder) MUST NOT trigger retry (`retried=false`).
+        let noRetryDriver = MockGeminiDriver()
+        await noRetryDriver.setAuthorizedFolders(authSlots)
+        let noRetryPipeline = ExecutionPipeline(
+            driver: noRetryDriver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-noretry.lock").path),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            relayRetryDelayNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 3.0
+        )
+        let (launched3, _) = try await noRetryPipeline.launchPlan(
+            tracks: [
+                CompiledTrack(
+                    roleLabel: "NonRetryable Relay",
+                    prompt: "测试不可重试错误绝不盲目重试",
+                    strategy: .slotReadOnly,
+                    mode: .task,
+                    model: "carbon",
+                    level: nil,
+                    keepHistory: true,
+                    attachDiff: false,
+                    downgradeBlocked: false
+                )
+            ],
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        let run3 = try #require(launched3.first)
+        await noRetryDriver.setReadErrorSequence(
+            for: run3.conversationId,
+            errors: [DriverError.conversationNotFound("Conversation '\(run3.conversationId)' not found in Gemini.app sidebar.")]
+        )
+        await noRetryDriver.setSubmitErrorsSequence([
+            DriverError.unauthorizedFolder("Folder not authorized in Gemini.app."),
+        ])
+        let waited3 = try await noRetryPipeline.awaitRuns(runIds: [run3.runId], waitMode: "all", waitSeconds: 15)
+        let noRetryRec = try #require(waited3.runs.first)
+        #expect(noRetryRec.status == .failed)
+        let noRetryErr = try #require(noRetryRec.errorReason)
+        #expect(noRetryErr.contains("retried=false"))
+    }
+
+    @Test("Pipeline and LedgerStore never persist bare 'warning' / '警告' / 'error' across AX failed turns, File Bus beacons, driver errors, or direct writes")
+    func pipelineAndLedgerZeroBareWarningGuarantee() async throws {
+        let root = try makeTempDir("gdd-no-warn")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        try ProfileStore.save(.power, stateDir: stateDir)
+
+        let forbiddenExact: Set<String> = [
+            "", "warning", "error", "警告", "错误", "alert", "info", "failed", "失败", "!", "⚠️",
+        ]
+
+        let driver = MockGeminiDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 1.5,
+            profileStateDir: stateDir,
+            slotsRoot: slotsRoot
+        )
+
+        // 1. Ask run returning `.failed(reason: "warning")` and `.failed(reason: "⚠️ 警告！")`
+        for rawToken in ["warning", "⚠️ 警告！", "error", "错误", ""] {
+            let askLaunch = await exec.execute(name: "dispatch", arguments: .object([
+                "prompt": .string("快速检查 \(rawToken)"),
+                "intent": .string("quick"),
+                "detach": .bool(true),
+            ]))
+            let askId = try #require(askLaunch.payload["job_id"]?.stringValue)
+            let askRec = try #require(exec.pipeline.ledger.getRun(askId))
+            await driver.setResponses(for: askRec.conversationId, states: [.failed(reason: rawToken)])
+            let askWait = await exec.execute(name: "continue", arguments: .object([
+                "action": .string("wait"),
+                "job_id": .string(askId),
+            ]))
+            #expect(askWait.payload["status"]?.stringValue == "failed")
+            let persistedErr = try #require(exec.pipeline.ledger.getRun(askId)?.errorReason)
+            #expect(!forbiddenExact.contains(persistedErr.lowercased()))
+            #expect(persistedErr.contains("桌面端错误视图无可读文案"))
+            #expect(persistedErr.contains("stage=ax_turn_failed"))
+        }
+
+        // 2. Slot File Bus `STATUS.json` reporting `"status": "failed", "summary": "warning"`
+        let slotLaunch = await exec.execute(name: "dispatch", arguments: .object([
+            "prompt": .string("测试信标模糊报错拦截"),
+            "intent": .string("build"),
+            "slot_mode": .string("pack"),
+            "detach": .bool(true),
+        ]))
+        let slotJobId = try #require(slotLaunch.payload["job_id"]?.stringValue)
+        let slotRec = try #require(exec.pipeline.ledger.getRun(slotJobId))
+        let slotFolder = try #require(slotRec.folder)
+        let badBeacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(slotRec.runNonce)","status":"failed","summary":"warning"}"#
+        try badBeacon.write(to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+
+        let slotWait = await exec.execute(name: "continue", arguments: .object([
+            "action": .string("wait"),
+            "job_id": .string(slotJobId),
+        ]))
+        #expect(slotWait.payload["status"]?.stringValue == "failed")
+        let slotErr = try #require(exec.pipeline.ledger.getRun(slotJobId)?.errorReason)
+        #expect(!forbiddenExact.contains(slotErr.lowercased()))
+        #expect(slotErr.contains("桌面端错误视图无可读文案"))
+        #expect(slotErr.contains("stage=file_bus_beacon"))
+
+        // 3. Direct LedgerStore persistence gate (`upsertRun` & `mutateRun`) blocks bare "warning" / "警告" / nil on failed runs.
+        for (idx, raw) in ([Optional("warning"), Optional("警告"), Optional("!"), Optional(""), nil] as [String?]).enumerated() {
+            let rid = "job-direct-guard-\(idx)"
+            try exec.pipeline.ledger.upsertRun(RunRecord(
+                runId: rid,
+                conversationId: "c_direct_\(idx)",
+                status: .failed,
+                stage: "primary",
+                slotId: "slot-3",
+                errorReason: raw
+            ))
+            let loaded = try #require(exec.pipeline.ledger.getRun(rid))
+            let clean = try #require(loaded.errorReason)
+            #expect(!forbiddenExact.contains(clean.lowercased()))
+            #expect(clean.contains("桌面端错误视图无可读文案"))
+            #expect(clean.contains("slot=slot-3"))
+        }
+
+        // 4. Non-failed runs (.done / .running) carrying empty/whitespace `errorReason` MUST normalize to `nil` (never failure fallback!).
+        for (idx, st) in ([RunStatus.done, RunStatus.running]).enumerated() {
+            let rid = "job-healthy-empty-\(idx)"
+            try exec.pipeline.ledger.upsertRun(RunRecord(
+                runId: rid,
+                conversationId: "c_healthy_\(idx)",
+                status: st,
+                stage: "primary",
+                slotId: "slot-1",
+                errorReason: "   "
+            ))
+            let loaded = try #require(exec.pipeline.ledger.getRun(rid))
+            #expect(loaded.status == st)
+            #expect(loaded.errorReason == nil)
+        }
     }
 }

@@ -535,7 +535,30 @@ public final class LedgerStore: @unchecked Sendable {
     private static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
         var safe = record
         safe.note = safe.note.map(Security.scrubSecrets)
-        safe.errorReason = safe.errorReason.map(Security.scrubSecrets)
+        if safe.status == .failed {
+            let normalized = FailureReasonSanitizer.sanitize(
+                safe.errorReason,
+                stage: safe.stage,
+                runId: safe.runId,
+                slotId: safe.slotId,
+                conversationId: safe.conversationId
+            )
+            safe.errorReason = Security.scrubSecrets(normalized)
+        } else if let rawErr = safe.errorReason {
+            let trimmed = rawErr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                safe.errorReason = nil
+            } else {
+                let normalized = FailureReasonSanitizer.sanitize(
+                    trimmed,
+                    stage: safe.stage,
+                    runId: safe.runId,
+                    slotId: safe.slotId,
+                    conversationId: safe.conversationId
+                )
+                safe.errorReason = Security.scrubSecrets(normalized)
+            }
+        }
         safe.approvalPrompt = safe.approvalPrompt.map(Security.scrubSecrets)
         safe.markdown = safe.markdown.map(Security.scrubSecrets)
         safe.queuedSpecJSON = safe.queuedSpecJSON.map(Security.scrubSecrets)
