@@ -213,6 +213,20 @@ public enum HookEngine {
 
         // Session-scoped SQL aggregate check (avoids deserializing historical run rows).
         let attention = ledger.quickAttentionSummary(sessionId: convId)
+        var globalHint: String? = nil
+        var globalDigest = ""
+        if attention.approvalRuns.isEmpty && attention.unharvestedDoneRuns == 0 {
+            let global = ledger.globalPendingAttentionSummary(sinceEpoch: now - 86_400, limit: 5)
+            if let appr = global.approvalRuns.first {
+                globalDigest = "global-approval:\(global.approvalRuns.map(\.runId).joined(separator: ","))"
+                globalHint = "[gdd] 后台任务 \(appr.runId) 等待人工审批（按钮：\(appr.approvalButtons.joined(separator: "/"))），请先转交用户拍板再调用 continue(approve)。"
+            } else if !global.backgroundCompletedRuns.isEmpty || global.unharvestedDoneRuns > 0 {
+                let ids = global.backgroundCompletedRuns.map(\.runId)
+                let count = max(ids.count, global.unharvestedDoneRuns)
+                globalDigest = "global-done:\(ids.joined(separator: ","))"
+                globalHint = "[gdd] 离线期间后台已完成 \(count) 个槽位任务（\(ids.joined(separator: ", "))）待验收，请调用 inspect/continue 查看结果。"
+            }
+        }
 
         var hint: String? = nil
         var digestKey = ""
@@ -255,6 +269,12 @@ public enum HookEngine {
         } else if proactiveEnabled && cls.isHeavy && idleSlots > 0 {
             digestKey = "heavy:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
             hint = "[gdd] 命中重活且桌面端有 \(idleSlots)/\(totalSlots) 空闲槽位\(queueNote)（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
+        }
+
+        if let gHint = globalHint, !globalDigest.isEmpty,
+           sticky.lastDigest?.split(separator: "|").first.map(String.init) != globalDigest {
+            hint = hint.map { "\(gHint) \($0)" } ?? gHint
+            digestKey = digestKey.isEmpty ? globalDigest : "\(globalDigest)|\(digestKey)"
         }
 
         if let hint, digestKey != sticky.lastDigest {

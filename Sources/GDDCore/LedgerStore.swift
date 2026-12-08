@@ -130,6 +130,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var maxAutoResume: Int
     public var partialSnapshotPath: String?
     public var lastProgressAt: Double?
+    public var backgroundCompleted: Bool
 
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title, isTemporary: isTemporary)
@@ -184,7 +185,8 @@ public struct RunRecord: Codable, Sendable, Equatable {
         autoResumeCount: Int = 0,
         maxAutoResume: Int = 2,
         partialSnapshotPath: String? = nil,
-        lastProgressAt: Double? = nil
+        lastProgressAt: Double? = nil,
+        backgroundCompleted: Bool = false
     ) {
         self.runId = runId; self.conversationId = conversationId; self.sessionId = sessionId
         self.batchId = batchId; self.batchOutputFile = batchOutputFile
@@ -205,6 +207,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.maxAutoResume = maxAutoResume
         self.partialSnapshotPath = partialSnapshotPath
         self.lastProgressAt = lastProgressAt
+        self.backgroundCompleted = backgroundCompleted
     }
 
     enum CodingKeys: String, CodingKey {
@@ -214,7 +217,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         case workDir, outputFile, savedTo, runNonce, approvalPrompt, approvalButtons, markdown
         case steps, errorReason, note, requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON
         case harvested, notifiedStop, createdAt, updatedAt, elapsedSeconds
-        case queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt
+        case queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, backgroundCompleted
     }
 
     public init(from decoder: Decoder) throws {
@@ -268,6 +271,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.maxAutoResume = try c.decodeIfPresent(Int.self, forKey: .maxAutoResume) ?? 2
         self.partialSnapshotPath = try c.decodeIfPresent(String.self, forKey: .partialSnapshotPath)
         self.lastProgressAt = try c.decodeIfPresent(Double.self, forKey: .lastProgressAt)
+        self.backgroundCompleted = try c.decodeIfPresent(Bool.self, forKey: .backgroundCompleted) ?? false
     }
 }
 
@@ -951,6 +955,58 @@ public final class LedgerStore: @unchecked Sendable {
             if hasScope, let sid = sessionId { bindText(stmt, 2, sid) }
             return decodeRunRows(stmt)
         }) ?? []
+    }
+
+    public func activeRunningAndQueuedCounts() -> (running: Int, queued: Int) {
+        (try? withDB { handle in
+            let sql = "SELECT COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0) FROM runs WHERE status IN ('running','queued');"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return (0, 0) }
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return (0, 0) }
+            return (Int(sqlite3_column_int(stmt, 0)), Int(sqlite3_column_int(stmt, 1)))
+        }) ?? (0, 0)
+    }
+
+    public func listActiveSlotRuns(limit: Int = 24) -> [RunRecord] {
+        (try? withDB { handle in
+            let sql = "SELECT payload_json FROM runs WHERE status='running' AND strategy IN ('slot_git','slot_pack','slot_readonly') ORDER BY updated_at ASC LIMIT ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            return decodeRunRows(stmt)
+        }) ?? []
+    }
+
+    public func globalPendingAttentionSummary(
+        sinceEpoch: Double,
+        limit: Int = 5
+    ) -> (approvalRuns: [RunRecord], backgroundCompletedRuns: [RunRecord], unharvestedDoneRuns: Int) {
+        (try? withDB { handle in
+            let cap = Int32(max(1, limit))
+            var approvals: [RunRecord] = [], bgDone: [RunRecord] = [], unharvested = 0
+            var aStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "SELECT payload_json FROM runs WHERE updated_at >= ? AND status = 'needs_approval' ORDER BY updated_at DESC LIMIT ?;", -1, &aStmt, nil) == SQLITE_OK, let aStmt {
+                defer { sqlite3_finalize(aStmt) }
+                sqlite3_bind_double(aStmt, 1, sinceEpoch); sqlite3_bind_int(aStmt, 2, cap)
+                approvals = decodeRunRows(aStmt)
+            }
+            let doneSQL = "SELECT payload_json FROM runs WHERE updated_at >= ? AND status = 'done' AND notified_stop = 0 AND ((harvested = 0 AND strategy IN ('slot_git','slot_pack','slot_readonly')) OR json_extract(payload_json, '$.backgroundCompleted') = 1) ORDER BY updated_at DESC LIMIT ?;"
+            var dStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, doneSQL, -1, &dStmt, nil) == SQLITE_OK, let dStmt {
+                defer { sqlite3_finalize(dStmt) }
+                sqlite3_bind_double(dStmt, 1, sinceEpoch); sqlite3_bind_int(dStmt, 2, cap)
+                bgDone = decodeRunRows(dStmt)
+            }
+            var cStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM runs WHERE updated_at >= ? AND status = 'done' AND notified_stop = 0 AND harvested = 0 AND strategy IN ('slot_git','slot_pack','slot_readonly');", -1, &cStmt, nil) == SQLITE_OK, let cStmt {
+                defer { sqlite3_finalize(cStmt) }
+                sqlite3_bind_double(cStmt, 1, sinceEpoch)
+                if sqlite3_step(cStmt) == SQLITE_ROW { unharvested = Int(sqlite3_column_int(cStmt, 0)) }
+            }
+            return (approvals, bgDone, unharvested)
+        }) ?? ([], [], 0)
     }
 
     // MARK: - Slots (ACID Transactions)

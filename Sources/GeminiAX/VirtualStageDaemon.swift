@@ -12,6 +12,7 @@ public final class VirtualStageDaemon: Sendable {
     public let stateDir: URL?
     public let socketPath, lockPath: String
     public let manager: VirtualStageManager
+    public let queueKeeper: QueueKeeper?
 
     private struct RuntimeState {
         var lockFD: Int32 = -1, listenFD: Int32 = -1
@@ -20,11 +21,12 @@ public final class VirtualStageDaemon: Sendable {
     private let state = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
     private let ioQueue = DispatchQueue(label: "com.gdd.virtual-stage.io", qos: .userInitiated)
 
-    public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, manager: VirtualStageManager? = nil) {
+    public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, manager: VirtualStageManager? = nil, queueKeeper: QueueKeeper? = nil) {
         self.stateDir = stateDir
         self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: stateDir)
         self.manager = manager ?? VirtualStageManager(prefsStore: StageWindowPrefsStore(stateDir: stateDir), daemonPID: Darwin.getpid())
+        self.queueKeeper = queueKeeper
     }
     deinit { cleanupDescriptors() }
 
@@ -36,10 +38,12 @@ public final class VirtualStageDaemon: Sendable {
         if shouldWake { stopAppKitRunLoopOnMain() }
     }
 
-    public func runSynchronouslyOnMainThread(installSignalHandlers: Bool = true) throws {
+    public func runSynchronouslyOnMainThread(installSignalHandlers: Bool = true, queueKeeper: QueueKeeper? = nil) throws {
         precondition(Thread.isMainThread, "runSynchronouslyOnMainThread must run on the OS main thread")
         let signalSources = try prepareServer(installSignalHandlers: installSignalHandlers)
-        defer { teardownServer(signalSources) }
+        let activeKeeper = queueKeeper ?? self.queueKeeper
+        activeKeeper?.start()
+        defer { activeKeeper?.stop(); teardownServer(signalSources) }
         let serveTask = Task.detached(priority: .userInitiated) { [self] in
             await self.serveLoop()
             self.requestStop()
@@ -63,6 +67,7 @@ public final class VirtualStageDaemon: Sendable {
             }
             monitor.stop()
         }
+        activeKeeper?.stop()
         let shutdownDone = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) { [self] in
             await serveTask.value

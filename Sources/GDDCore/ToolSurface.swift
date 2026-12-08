@@ -416,6 +416,9 @@ public struct ToolExecutor: Sendable {
                 if targetIds.isEmpty {
                     targetIds = pipeline.ledger.listRuns(limit: 12, activeOnly: true).map(\.runId)
                 }
+                if targetIds.isEmpty {
+                    targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: Date().timeIntervalSince1970 - 86_400, limit: 12).backgroundCompletedRuns.map(\.runId)
+                }
                 guard !targetIds.isEmpty else {
                     return ToolCallOutcome(payload: .object([
                         "ok": .bool(true), "version": .string(Tools.version), "action": .string(action),
@@ -423,7 +426,7 @@ public struct ToolExecutor: Sendable {
                     ]))
                 }
                 let res = try await pipeline.awaitRuns(runIds: targetIds, waitMode: waitMode, waitSeconds: waitSec)
-                return formatRunsOutcome(res.runs, routing: nil, outputFile: outputFile)
+                return consumeContinueRuns(res.runs, outputFile: outputFile)
 
             case "reply":
                 guard let prompt else { return .error("Action 'reply' requires non-empty 'prompt'.") }
@@ -434,7 +437,7 @@ public struct ToolExecutor: Sendable {
                     files: files, repoDir: repoDir, diff: try parseDiff(args["diff"]),
                     outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
-                return formatRunsOutcome([rec], routing: nil, outputFile: outputFile)
+                return consumeContinueRuns([rec], outputFile: outputFile)
 
             case "approve":
                 guard let approveButton else {
@@ -444,7 +447,7 @@ public struct ToolExecutor: Sendable {
                     runId: jobId, conversationId: convId, prompt: nil, approveButton: approveButton,
                     outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
-                return formatRunsOutcome([rec], routing: nil, outputFile: outputFile)
+                return consumeContinueRuns([rec], outputFile: outputFile)
 
             case "resume":
                 guard let id = jobId ?? jobIds.first else {
@@ -457,7 +460,7 @@ public struct ToolExecutor: Sendable {
                     waitSeconds: waitSec,
                     noWait: noWait
                 )
-                return formatRunsOutcome([resumed], routing: nil, outputFile: outputFile)
+                return consumeContinueRuns([resumed], outputFile: outputFile)
 
             case "cancel":
                 guard let id = jobId ?? jobIds.first else { return .error("Action 'cancel' requires 'job_id' or 'task_id'.") }
@@ -618,6 +621,15 @@ public struct ToolExecutor: Sendable {
     }
 
     // MARK: - Formatting & Parsing Helpers
+
+    private func consumeContinueRuns(_ runs: [RunRecord], outputFile: String?) -> ToolCallOutcome {
+        var cleaned = runs
+        for i in cleaned.indices where cleaned[i].status == .done && cleaned[i].backgroundCompleted {
+            cleaned[i].backgroundCompleted = false
+            _ = try? pipeline.ledger.mutateRun(cleaned[i].runId) { $0.backgroundCompleted = false }
+        }
+        return formatRunsOutcome(cleaned, routing: nil, outputFile: outputFile)
+    }
 
     private func formatRunsOutcome(_ runs: [RunRecord], routing: JSONValue?, outputFile: String?) -> ToolCallOutcome {
         if runs.count == 1, var r = runs.first {

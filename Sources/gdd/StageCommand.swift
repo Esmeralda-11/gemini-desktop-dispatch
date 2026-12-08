@@ -9,7 +9,7 @@ private func stageCmdPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 enum StageCommand {
     private struct Options {
         var subcommand, reason, source, socketPath, lockPath: String?
-        var outputJSON = false
+        var outputJSON = false, noQueueKeeper = false
     }
     private enum Parsed { case run(Options), exited(Int32) }
 
@@ -41,7 +41,10 @@ enum StageCommand {
         case .exited(let code): return code
         case .run(let opts):
             do {
-                try makeDaemon(opts).runSynchronouslyOnMainThread(installSignalHandlers: true)
+                let useDefaultSocket = (opts.socketPath == nil || opts.socketPath == GDDPaths.defaultStageSocketFilePath)
+                    && (opts.lockPath == nil || opts.lockPath == GDDPaths.defaultStageLockFilePath)
+                let keeper: QueueKeeper? = (useDefaultSocket && !opts.noQueueKeeper) ? QueueKeeper() : nil
+                try makeDaemon(opts).runSynchronouslyOnMainThread(installSignalHandlers: true, queueKeeper: keeper)
                 return 0
             } catch { return emitError(error.localizedDescription, outputJSON: opts.outputJSON) }
         }
@@ -54,8 +57,9 @@ enum StageCommand {
         while idx < args.count {
             let arg = args[idx]
             if arg == "--json" {
-                opts.outputJSON = true
-                idx += 1
+                opts.outputJSON = true; idx += 1
+            } else if arg == "--no-queue-keeper" {
+                opts.noQueueKeeper = true; idx += 1
             } else if ["-h", "--help", "help"].contains(arg) {
                 print("Usage: gdd stage <status|on|off|park|recall|summon|release-hold|serve> [--reason R] [--source S] [--json]")
                 return .exited(0)
