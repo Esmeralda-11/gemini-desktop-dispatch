@@ -5,7 +5,7 @@ description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，�
 
 # `gemini-desktop-dispatch`（`gdd` v4.1.0）调度手册
 
-所有功能由纯原生 macOS Swift 6 单二进制 **`./bin/gdd`** 进程内执行：SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 物理槽位（`slot-1..6`）+ 动态过滤已授权目录 + 满槽 FIFO 自动排队 + 默认静默后台隐藏 + 2 次分层自动续跑与 APFS 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），File Bus 通过内核 `DispatchSource` 事件唤醒，后台等待期消耗 `0` 主控令牌。
+所有功能由纯原生 macOS Swift 6 单二进制 **`./bin/gdd`** 进程内执行：SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 物理槽位（`slot-1..6`）+ 动态过滤已授权目录 + 满槽 FIFO 自动排队 + 默认底层常驻防抢焦（`keepBehind`，可选 `GDD_BACKGROUND_HIDE=1` 隐藏）+ 2 次分层自动续跑与 APFS 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），File Bus 通过内核 `DispatchSource` 事件唤醒，后台等待期消耗 `0` 主控令牌。
 
 ---
 
@@ -23,7 +23,7 @@ description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，�
        {"action": "wait", "job_ids": ["<id1>", "<id2>"], "wait_mode": "all", "wait_seconds": 1500}
        ```
        仅在需要边等边并行做本地检查时改用终端 `gdd wait --timeout 1800`（每 60 秒向 stderr 输出进度心跳），且必须等到 `all_terminal: true` 再汇总交卷。
-     等待期间默认静默隐藏 `Gemini.app` 不抢前台焦点，遇 `needs_approval` 或全部完成即刻返回并原子落盘 `output_file`。
+     等待期间默认保持 `Gemini.app` 底层常驻不抢前台焦点（设置 `GDD_BACKGROUND_HIDE=1` 可回退自动隐藏），遇 `needs_approval` 或全部完成即刻返回并原子落盘 `output_file`。
 2. **主控限 2 步定界 → 隔离槽位池整包交付（日常切勿手传 `folder`）**：
    - **防踩坑铁律**：日常代码与文档任务**留空 `folder`**，统一传 `slot_mode: "git"` + `source_repo`（或 `slot_mode: "pack"` + `files`/`repo`）走预授权隔离槽位池 `~/gemini-slots/slot-1..6`，切勿把未在 `Gemini.app` 单独授权的项目原目录传给 `folder`！
    - 若 `slot-5`/`slot-6` 尚未在 `Gemini.app` 手动补授权，引擎会自动过滤并平稳调度已授权的 `slot-1..4`（零报错），补授权后自动解锁全部 6 槽并发。

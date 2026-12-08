@@ -553,22 +553,20 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("GeminiDriver doctor(includeModels:includeFolders:) v4.1.0 and unauthorized folder zero-UI guard")
+    @Test("GeminiDriver doctor(includeModels:includeFolders:) v4.1.0 zero-popover passive capability report and unauthorized folder zero-UI guard")
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
         ]
-        // Inject deterministic capability probe so headless tests never open live Gemini.app popovers.
-        let driver = GeminiDriver(
+        let overrideDriver = GeminiDriver(
             folderProvider: { mockFolders },
             capabilityProbeOverride: { _ in
                 (
-                    models: ["auto", "hydrogen", "neon", "carbon"],
+                    models: ["auto", "hydrogen", "carbon"],
                     levelsByModel: [
                         "auto": [],
                         "hydrogen": ["low", "medium", "high"],
-                        "neon": ["low", "medium", "high"],
-                        "carbon": ["low", "medium", "high"],
+                        "carbon": ["low", "high"],
                     ]
                 )
             }
@@ -576,20 +574,38 @@ struct GeminiAXTests {
 
         #expect(GeminiDriver.driverVersion == "4.1.0")
 
-        let reportWithFolders = await driver.doctor(includeModels: true, includeFolders: true)
-        #expect(reportWithFolders.version == "4.1.0")
-        #expect(reportWithFolders.focusPreserved == true)
-        #expect(reportWithFolders.availableModels == ["auto", "hydrogen", "neon", "carbon"])
-        #expect(reportWithFolders.authorizedFolders == mockFolders)
+        let reportWithOverride = await overrideDriver.doctor(includeModels: true, includeFolders: true)
+        #expect(reportWithOverride.version == "4.1.0")
+        #expect(reportWithOverride.focusPreserved == true)
+        #expect(reportWithOverride.availableModels == ["auto", "hydrogen", "carbon"])
+        #expect(reportWithOverride.authorizedFolders == mockFolders)
 
-        let reportWithoutFolders = await driver.doctor(includeModels: false, includeFolders: false)
+        // Default zero-popover doctor(includeModels: true): on cold cache, never actively pops open
+        // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
+        let passiveDriver = GeminiDriver(folderProvider: { mockFolders })
+        let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
+        #expect(passiveReport.version == "4.1.0")
+        #expect(passiveReport.focusPreserved == true)
+        #expect(passiveReport.availableModels.contains("auto"))
+        #expect(passiveReport.availableModels.contains("hydrogen"))
+        #expect(passiveReport.availableModels.contains("neon"))
+        #expect(passiveReport.availableModels.contains("carbon"))
+        #expect(passiveReport.availableLevelsByModel["auto"] == [])
+        #expect(passiveReport.availableLevelsByModel["carbon"] == ["low", "medium", "high"])
+        #expect(passiveReport.authorizedFolders == mockFolders)
+        if let runningPID = AXClient().runningApp()?.processIdentifier {
+            // Cold passive doctor must NOT write synthetic static entries into the live PID capability cache.
+            #expect(await passiveDriver.cachedCapabilities(for: runningPID) == nil)
+        }
+
+        let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
         #expect(reportWithoutFolders.version == "4.1.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
         // Submitting Task mode with unauthorized path throws immediately BEFORE touching UI or AX!
         do {
-            _ = try await driver.submit(
+            _ = try await passiveDriver.submit(
                 SubmitRequest(
                     prompt: "hello",
                     mode: .task,
@@ -1330,52 +1346,100 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("FocusGuard defaults auto-hide ON, honors explicit disable, spectator guard, third-app silent hide, and layer-0 window filtering")
+    @Test("FocusGuard defaults keepBehind (auto-hide OFF), detects Z-order layer-0 elevation, honors explicit auto-hide, spectator guard, and third-app guard")
     func focusGuardRestorationDecisions() {
         let prevSnap = FocusSnapshot(
             previousAppPID: 1234,
             previousBundleIdentifier: "com.google.antigravity",
             previousWindow: nil,
-            geminiWasHidden: false
+            geminiWasHidden: true
         )
 
-        // 1. Default auto-hide ON: Gemini stole focus even when previously visible -> hide + restore + raise.
-        let stoleAutoHide = FocusGuard.restorationPlan(
+        // 1. Default keepBehind mode (autoHideEnabled == false): user stayed in previousApp AND Gemini stayed
+        //    behind user's window (geminiAbovePreviousWindow == false) -> ZERO operations (false, false, false),
+        //    even if geminiWasHidden was true (severing the hide -> unhide -> hide loop!).
+        let quietBehind = FocusGuard.restorationPlan(
             snapshot: prevSnap,
-            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
-            currentFrontmostPID: 9999,
-            rehideIfWasHidden: true,
-            autoHideEnabled: true
-        )
-        #expect(stoleAutoHide.shouldRestoreFrontmost == true)
-        #expect(stoleAutoHide.shouldRaisePreviousWindow == true)
-        #expect(stoleAutoHide.shouldHideGemini == true)
-
-        // 2. Explicit auto-hide disabled (0/false/no) when Gemini was NOT previously hidden -> restore focus without hiding.
-        let stoleNoHide = FocusGuard.restorationPlan(
-            snapshot: prevSnap,
-            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
-            currentFrontmostPID: 9999,
+            currentFrontmostBundleID: "com.google.antigravity",
+            currentFrontmostPID: 1234,
+            geminiPID: 9999,
+            geminiAbovePreviousWindow: false,
             rehideIfWasHidden: true,
             autoHideEnabled: false
         )
-        #expect(stoleNoHide.shouldRestoreFrontmost == true)
-        #expect(stoleNoHide.shouldRaisePreviousWindow == true)
-        #expect(stoleNoHide.shouldHideGemini == false)
+        #expect(quietBehind.shouldRestoreFrontmost == false)
+        #expect(quietBehind.shouldRaisePreviousWindow == false)
+        #expect(quietBehind.shouldHideGemini == false)
 
-        // 3. Third-app silent hide: user switched to Brave Browser mid-dispatch -> silently hide Gemini, NEVER pull back!
-        let switchedThird = FocusGuard.restorationPlan(
+        // 2. Z-order elevation without focus steal: user still holds AX focus in previousApp, but Gemini's
+        //    layer-0 window floated above previousApp -> raise previousWindow ONLY, without hiding or re-activating.
+        let floatedAbove = FocusGuard.restorationPlan(
             snapshot: prevSnap,
-            currentFrontmostBundleID: "com.brave.Browser",
-            currentFrontmostPID: 5678,
+            currentFrontmostBundleID: "com.google.antigravity",
+            currentFrontmostPID: 1234,
+            geminiPID: 9999,
+            geminiAbovePreviousWindow: true,
+            rehideIfWasHidden: true,
+            autoHideEnabled: false
+        )
+        #expect(floatedAbove.shouldRestoreFrontmost == false)
+        #expect(floatedAbove.shouldRaisePreviousWindow == true)
+        #expect(floatedAbove.shouldHideGemini == false)
+
+        // 3. Default keepBehind mode when Gemini stole focus -> restore frontmost + raise window, NO hide.
+        let stoleKeepBehind = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            currentFrontmostPID: 9999,
+            geminiPID: 9999,
+            geminiAbovePreviousWindow: true,
+            rehideIfWasHidden: true,
+            autoHideEnabled: false
+        )
+        #expect(stoleKeepBehind.shouldRestoreFrontmost == true)
+        #expect(stoleKeepBehind.shouldRaisePreviousWindow == true)
+        #expect(stoleKeepBehind.shouldHideGemini == false)
+
+        // 4. Explicit auto-hide ON (GDD_BACKGROUND_HIDE=1): Gemini stole focus -> restore + raise + hide.
+        let stoleExplicitAutoHide = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            currentFrontmostPID: 9999,
+            geminiPID: 9999,
             rehideIfWasHidden: true,
             autoHideEnabled: true
         )
-        #expect(switchedThird.shouldRestoreFrontmost == false)
-        #expect(switchedThird.shouldRaisePreviousWindow == false)
-        #expect(switchedThird.shouldHideGemini == true)
+        #expect(stoleExplicitAutoHide.shouldRestoreFrontmost == true)
+        #expect(stoleExplicitAutoHide.shouldRaisePreviousWindow == true)
+        #expect(stoleExplicitAutoHide.shouldHideGemini == true)
 
-        // 4. Spectator guard: user was already operating Gemini.app prior to dispatch (previousAppPID == nil) -> touch nothing!
+        // 5. Third-app guard: user switched to Brave Browser mid-dispatch -> NEVER pull focus or Z-order back!
+        let switchedThirdKeepBehind = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: "com.brave.Browser",
+            currentFrontmostPID: 5678,
+            geminiPID: 9999,
+            geminiAbovePreviousWindow: true,
+            rehideIfWasHidden: true,
+            autoHideEnabled: false
+        )
+        #expect(switchedThirdKeepBehind.shouldRestoreFrontmost == false)
+        #expect(switchedThirdKeepBehind.shouldRaisePreviousWindow == false)
+        #expect(switchedThirdKeepBehind.shouldHideGemini == false)
+
+        let switchedThirdAutoHide = FocusGuard.restorationPlan(
+            snapshot: prevSnap,
+            currentFrontmostBundleID: "com.brave.Browser",
+            currentFrontmostPID: 5678,
+            geminiPID: 9999,
+            rehideIfWasHidden: true,
+            autoHideEnabled: true
+        )
+        #expect(switchedThirdAutoHide.shouldRestoreFrontmost == false)
+        #expect(switchedThirdAutoHide.shouldRaisePreviousWindow == false)
+        #expect(switchedThirdAutoHide.shouldHideGemini == true)
+
+        // 6. Spectator guard: user was already operating Gemini.app prior to dispatch (previousAppPID == nil) -> touch nothing!
         let alreadyInGemini = FocusSnapshot(
             previousAppPID: nil,
             previousBundleIdentifier: nil,
@@ -1393,12 +1457,19 @@ struct GeminiAXTests {
         #expect(noop.shouldRaisePreviousWindow == false)
         #expect(noop.shouldHideGemini == false)
 
-        // 5. Environment flag parsing: default true; only explicit 0 / false / no disables.
-        #expect(FocusGuard.isAutoHideEnabled(environment: [:]) == true)
-        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": ""]) == true)
+        // 7. Environment flag parsing: default is keepBehind (false); only explicit 1 / true / yes enables autoHide.
+        #expect(FocusGuard.backgroundWindowStrategy(environment: [:]) == .keepBehind)
+        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_BACKGROUND_HIDE": ""]) == .keepBehind)
+        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_BACKGROUND_HIDE": "1"]) == .autoHide)
+        #expect(FocusGuard.isAutoHideEnabled(environment: [:]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": ""]) == false)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "   "]) == false)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "1"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "TRUE"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "yes"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "1"]) == true)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "true"]) == true)
-        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "yes"]) == true)
+        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "YES"]) == true)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "0"]) == false)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "false"]) == false)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "NO"]) == false)
@@ -1406,7 +1477,7 @@ struct GeminiAXTests {
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "FALSE"]) == false)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_AUTO_HIDE": "no"]) == false)
 
-        // 6. CGWindowList layer-0 filter skips non-zero layers, transparent overlays, and tiny <= 10x10 windows.
+        // 8. CGWindowList layer-0 filter & isGeminiAbovePreviousWindow pure Z-order helper.
         let mockWindowStack: [[String: Any]] = [
             [
                 kCGWindowLayer as String: 101, // popup menu layer (ignored for layer-0 scan)
@@ -1439,19 +1510,27 @@ struct GeminiAXTests {
                 kCGWindowOwnerPID as String: 9999,
             ],
         ]
-        #expect(FocusGuard.extractLayerZeroWindowPIDs(from: mockWindowStack) == [4242, 9999])
+        let layer0 = FocusGuard.extractLayerZeroWindowPIDs(from: mockWindowStack)
+        #expect(layer0 == [4242, 9999])
+        #expect(FocusGuard.isGeminiAbovePreviousWindow(layerZeroPIDs: [4242, 9999], previousPID: 4242, geminiPID: 9999) == false)
+        #expect(FocusGuard.isGeminiAbovePreviousWindow(layerZeroPIDs: [9999, 4242], previousPID: 4242, geminiPID: 9999) == true)
+        #expect(FocusGuard.isGeminiAbovePreviousWindow(layerZeroPIDs: [7777, 9999, 4242], previousPID: 4242, geminiPID: 9999) == true)
+        #expect(FocusGuard.isGeminiAbovePreviousWindow(layerZeroPIDs: [9999], previousPID: 4242, geminiPID: 9999) == false)
+        #expect(FocusGuard.isGeminiAbovePreviousWindow(layerZeroPIDs: [4242], previousPID: 4242, geminiPID: 9999) == false)
 
-        // 7. Read-only live query smoke check (CGWindowListCopyWindowInfo -> AX -> NSWorkspace fallback).
+        // 9. Read-only live query smoke check (CGWindowListCopyWindowInfo -> AX -> NSWorkspace fallback).
         if let liveFront = FocusGuard.liveFrontmostApp() {
             #expect(liveFront.processIdentifier > 0)
         }
     }
 
-    @Test("FocusGuard reentrant batch scope reuses initial previousAppPID across multi-slot ignition and catches delayed bounces")
+    @Test("FocusGuard runtime keepBehind zero-raise, Z-order pushback, batch scope reuse, and explicit autoHide anti-bounce")
     func focusGuardBatchScopeAndAntiBounceRuntime() async {
         struct SimState {
             var frontmost: FocusGuard.AppIdentity?
             var geminiHidden: Bool
+            var autoHideEnabled: Bool = false
+            var layerZeroPIDs: [pid_t] = [4242, 9999]
             var hideCount: Int = 0
             var restoredFrontmostPIDs: [pid_t] = []
             var raisedPIDs: [pid_t] = []
@@ -1480,6 +1559,7 @@ struct GeminiAXTests {
                         // Simulate AppKit NSMenu close animation bouncing Gemini back onto screen ~20ms later.
                         s.geminiHidden = false
                         s.frontmost = gemini
+                        s.layerZeroPIDs = [9999, 4242]
                     }
                 }
             },
@@ -1487,20 +1567,59 @@ struct GeminiAXTests {
                 sim.withLock { s in
                     if shouldRestoreFront {
                         s.restoredFrontmostPIDs.append(pid)
-                        // Only set frontmost back to pid if the first-hide bounce didn't just steal it,
-                        // or on the second anti-bounce pass.
                         if !(s.simulateBounceOnFirstHide && s.hideCount == 1) {
                             s.frontmost = FocusGuard.AppIdentity(pid: pid, bundleIdentifier: "com.google.antigravity")
                         }
                     }
                     if shouldRaise {
                         s.raisedPIDs.append(pid)
+                        if !(s.simulateBounceOnFirstHide && s.hideCount == 1) {
+                            s.layerZeroPIDs = [pid, 9999]
+                        }
                     }
                 }
-            }
+            },
+            autoHideEnabled: { sim.withLock { $0.autoHideEnabled } },
+            layerZeroWindowPIDs: { sim.withLock { $0.layerZeroPIDs } },
+            geminiPIDOverride: { 9999 }
         )
 
-        // 1. Batch focus reuse across consecutive submit() calls + reentrant nested begin/endBatchScope.
+        // 0. Default keepBehind mode: Gemini stayed behind user window & did NOT steal focus -> ZERO raises, ZERO hides!
+        await FocusGuard.$testHooks.withValue(hooks) {
+            let snap = FocusGuard.capture(geminiApp: nil)
+            #expect(snap.previousAppPID == 4242)
+            await FocusGuard.restoreIfStolenAsync(
+                snap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 5_000_000
+            )
+            let quietState = sim.withLock { $0 }
+            #expect(quietState.hideCount == 0)
+            #expect(quietState.restoredFrontmostPIDs.isEmpty)
+            #expect(quietState.raisedPIDs.isEmpty)
+
+            // Now simulate Gemini's layer-0 window floating above user window WITHOUT stealing keyboard focus ->
+            // FocusGuard raises previousWindow once and does NOT hide Gemini.
+            sim.withLock { $0.layerZeroPIDs = [9999, 4242] }
+            await FocusGuard.restoreIfStolenAsync(
+                snap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 5_000_000
+            )
+            let pushedBack = sim.withLock { $0 }
+            #expect(pushedBack.hideCount == 0)
+            #expect(pushedBack.restoredFrontmostPIDs.isEmpty)
+            #expect(pushedBack.raisedPIDs == [4242])
+            #expect(pushedBack.layerZeroPIDs == [4242, 9999])
+        }
+
+        // 1. Default keepBehind batch scope: reuses initial previousAppPID across multi-slot ignition, restores focus
+        //    without hiding Gemini at batch exit.
+        sim.withLock {
+            $0 = SimState(frontmost: antigravity, geminiHidden: false, autoHideEnabled: false, layerZeroPIDs: [4242, 9999])
+        }
         await FocusGuard.$testHooks.withValue(hooks) {
             #expect(FocusGuard.isBatchScopeActive == false)
 
@@ -1510,9 +1629,12 @@ struct GeminiAXTests {
                 // Slot 1 captures initial user app (4242) and transiently pulls Gemini (9999) to front.
                 let slot1Snap = FocusGuard.capture(geminiApp: nil)
                 #expect(slot1Snap.previousAppPID == 4242)
-                sim.withLock { $0.frontmost = gemini }
+                sim.withLock {
+                    $0.frontmost = gemini
+                    $0.layerZeroPIDs = [9999, 4242]
+                }
 
-                // Inner restoreIfStolenAsync mid-batch restores focus without hiding Gemini prematurely.
+                // Inner restoreIfStolenAsync mid-batch restores focus immediately without sleeping or hiding.
                 await FocusGuard.restoreIfStolenAsync(
                     slot1Snap,
                     geminiApp: nil,
@@ -1522,7 +1644,10 @@ struct GeminiAXTests {
                 #expect(sim.withLock { $0.hideCount } == 0)
 
                 // Even if Gemini flashes to front right before Slot 2 starts, Slot 2 MUST reuse PID 4242!
-                sim.withLock { $0.frontmost = gemini }
+                sim.withLock {
+                    $0.frontmost = gemini
+                    $0.layerZeroPIDs = [9999, 4242]
+                }
                 let slot2Snap = FocusGuard.capture(geminiApp: nil)
                 #expect(slot2Snap.previousAppPID == 4242)
                 #expect(slot2Snap.previousBundleIdentifier == "com.google.antigravity")
@@ -1537,15 +1662,15 @@ struct GeminiAXTests {
 
             #expect(FocusGuard.isBatchScopeActive == false)
             let afterBatch = sim.withLock { $0 }
-            #expect(afterBatch.geminiHidden == true)
-            #expect(afterBatch.hideCount == 1)
+            #expect(afterBatch.geminiHidden == false)
+            #expect(afterBatch.hideCount == 0)
             #expect(afterBatch.frontmost == antigravity)
             #expect(afterBatch.restoredFrontmostPIDs.contains(4242))
         }
 
         // 2. Spectator protection: user was watching Gemini.app prior to dispatch -> zero hides, zero focus changes.
         sim.withLock {
-            $0 = SimState(frontmost: gemini, geminiHidden: false)
+            $0 = SimState(frontmost: gemini, geminiHidden: false, autoHideEnabled: true)
         }
         await FocusGuard.$testHooks.withValue(hooks) {
             let spectatorSnap = FocusGuard.capture(geminiApp: nil)
@@ -1563,14 +1688,18 @@ struct GeminiAXTests {
             #expect(state.frontmost == gemini)
         }
 
-        // 3. Third-app protection: user switched to Safari mid-dispatch -> silently hides Gemini, stays in Safari!
+        // 3. Third-app protection with explicit autoHideEnabled=true: user switched to Safari mid-dispatch ->
+        //    silently hides Gemini, stays in Safari!
         sim.withLock {
-            $0 = SimState(frontmost: antigravity, geminiHidden: false)
+            $0 = SimState(frontmost: antigravity, geminiHidden: false, autoHideEnabled: true)
         }
         await FocusGuard.$testHooks.withValue(hooks) {
             let snap = FocusGuard.capture(geminiApp: nil)
             #expect(snap.previousAppPID == 4242)
-            sim.withLock { $0.frontmost = safari }
+            sim.withLock {
+                $0.frontmost = safari
+                $0.layerZeroPIDs = [7777, 9999, 4242]
+            }
 
             await FocusGuard.restoreIfStolenAsync(
                 snap,
@@ -1586,9 +1715,16 @@ struct GeminiAXTests {
             #expect(state.frontmost == safari)
         }
 
-        // 4. Delayed menu/popover close animation bounce (~80ms re-check) is caught and re-hidden + restored.
+        // 4. Explicit autoHideEnabled=true delayed menu/popover close animation bounce (~80ms re-check)
+        //    is caught and re-hidden + restored.
         sim.withLock {
-            $0 = SimState(frontmost: antigravity, geminiHidden: false, simulateBounceOnFirstHide: true)
+            $0 = SimState(
+                frontmost: antigravity,
+                geminiHidden: false,
+                autoHideEnabled: true,
+                layerZeroPIDs: [9999, 4242],
+                simulateBounceOnFirstHide: true
+            )
         }
         await FocusGuard.$testHooks.withValue(hooks) {
             let snap = FocusGuard.capture(geminiApp: nil)
@@ -2128,5 +2264,14 @@ struct GeminiAXTests {
         }
         #expect(!streamFailReason.contains("正常回复正文"))
         #expect(streamFailReason.contains("桌面端错误视图无可读文案"))
+
+        // 5. Lazy-unhide submit retry predicate: strictly retries pre-write lookup/window loss while hidden;
+        //    never replays post-send .submissionFailed, security errors, or visible state.
+        #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.conversationNotFound("missing"), isHidden: true) == true)
+        #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.unavailable("no button"), isHidden: true) == true)
+        #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.transientWindowLost("lost"), isHidden: true) == true)
+        #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.submissionFailed("send verify"), isHidden: true) == false)
+        #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.unauthorizedFolder("blocked"), isHidden: true) == false)
+        #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.conversationNotFound("missing"), isHidden: false) == false)
     }
 }

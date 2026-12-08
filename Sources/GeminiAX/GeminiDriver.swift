@@ -8,10 +8,9 @@ import GDDCore
 /// Concurrency contract:
 /// - `ToolExecutor` already acquires `UILock` around `submit` and `read`, so `GeminiDriver`
 ///   never acquires `UILock` itself (preventing deadlocks).
-/// - `doctor(includeModels: false, includeFolders: ...)` is strictly read-only and zero-UI (reads
-///   folders via CoreFoundation bookmarks; never opens popovers/menus).
-/// - `doctor(includeModels: true, ...)` checks the PID-scoped capability cache (600s TTL,
-///   automatically invalidated on PID change) before ever opening the model selector popover.
+/// - `doctor(includeModels: ..., includeFolders: ...)` is strictly read-only and zero-popover (reads
+///   folders via CoreFoundation bookmarks, reuses warm PID capability cache or static preset capabilities
+///   plus passive button label reading, and NEVER actively pops open `NSPopover` / `NSMenu`).
 /// - `read(_:)` runs a fast shallow probe before traversing the 25-deep message tree and retries
 ///   transient window/AX loss 3× (`150ms`, `300ms`, `500ms`) without stealing focus before throwing
 ///   `DriverError.transientWindowLost`.
@@ -273,23 +272,30 @@ public struct GeminiDriver: GeminiDriving {
         let models: [String]
         let levels: [String: [String]]
         if includeModels {
+            let probeOverride = capabilityProbeOverride
             if let running, trusted {
                 let pid = running.processIdentifier
-                let isHidden = FocusGuard.isAppHidden(running)
                 let capturedWindow = windowHandle
-                let probeOverride = capabilityProbeOverride
                 let resolved = await resolveModelCapabilities(for: pid) {
                     if let probeOverride {
                         return await probeOverride(pid)
                     }
-                    guard let capturedWindow, !isHidden else { return nil }
-                    return await self.probeLiveModelCapabilities(
-                        windowHandle: capturedWindow,
-                        pid: pid
-                    )
+                    // Zero-popover doctor check: never open NSPopover/NSMenu during doctor;
+                    // returning nil keeps the 600s live PID cache clean for real popover runs.
+                    return nil
                 }
-                models = resolved.models
-                levels = resolved.levelsByModel
+                if !resolved.fromCache,
+                   probeOverride == nil,
+                   let passive = capturedWindow.flatMap({ self.probePassiveModelCapabilities(windowHandle: $0) }) {
+                    models = passive.models
+                    levels = passive.levelsByModel
+                } else {
+                    models = resolved.models
+                    levels = resolved.levelsByModel
+                }
+            } else if let probeOverride, let overridden = await probeOverride(running?.processIdentifier ?? 0), !overridden.models.isEmpty {
+                models = overridden.models
+                levels = overridden.levelsByModel
             } else {
                 models = Self.supportedModels
                 levels = Self.supportedLevelsByModel
@@ -314,89 +320,29 @@ public struct GeminiDriver: GeminiDriving {
         )
     }
 
-    private func probeLiveModelCapabilities(
-        windowHandle: AXElementHandle,
-        pid: pid_t
-    ) async -> (models: [String], levelsByModel: [String: [String]])? {
+    /// Passively inspects `tab_stop_model_selector` label without pressing any button or opening
+    /// any `NSPopover` / `NSMenu`, returning `nil` so `resolveModelCapabilities` falls back cleanly
+    /// to `Presets`-aligned static capabilities without poisoning the live PID cache.
+    private func probePassiveModelCapabilities(
+        windowHandle: AXElementHandle
+    ) -> (models: [String], levelsByModel: [String: [String]])? {
         let window = windowHandle.element
         let splitGroup = ax.findSplitGroupElement(in: window) ?? window
         guard let msBtn = findModelSelectorLiveButton(in: splitGroup) else {
             return nil
         }
-
-        var shouldCleanupPopover = true
-        defer {
-            if shouldCleanupPopover {
-                dismissModelPopoverSync(msBtn: msBtn, in: splitGroup)
-            }
+        let desc = readButtonLabel(msBtn)
+        let parsed = GeminiSelectors.parseModelSelectorDescription(desc)
+        if let activeModel = parsed.model, !Self.supportedModels.contains(activeModel) {
+            var mergedModels = Self.supportedModels
+            mergedModels.append(activeModel)
+            var mergedLevels = Self.supportedLevelsByModel
+            mergedLevels[activeModel] = (activeModel == "auto") ? [] : ["low", "medium", "high"]
+            return (mergedModels, mergedLevels)
         }
-
-        guard let popover = try? await openModelPopover(
-            msBtn: msBtn,
-            in: splitGroup,
-            pid: pid,
-            allowUnhide: false
-        ) else {
-            shouldCleanupPopover = false
-            return nil
-        }
-
-        guard let popSnap = try? await ax.snapshotTree(
-            popover,
-            maxDepth: 5,
-            outlineRowLimit: 1,
-            skipMessageListRows: true,
-            maxAttempts: 1
-        ) else {
-            await closeModelPopoverIfOpen(msBtn: msBtn, in: splitGroup)
-            shouldCleanupPopover = false
-            return nil
-        }
-
-        let options = GeminiSelectors.extractModelOptions(from: popSnap)
-        var probedLevels: [String]? = nil
-        if let tlBtnEl = ax.findFirstElement(in: popover, maxDepth: 5, matching: { node in
-            guard node.role == "AXButton" else { return false }
-            let label = (node.description ?? node.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return label == "thinking level" || label == "思考等级"
-        }) {
-            _ = ax.press(tlBtnEl)
-            if let nestedPop = try? await waitForNestedPopover(inside: tlBtnEl, timeout: 0.8),
-               let nestedSnap = try? await ax.snapshotTree(
-                   nestedPop,
-                   maxDepth: 4,
-                   outlineRowLimit: 1,
-                   skipMessageListRows: true,
-                   maxAttempts: 1
-               ) {
-                let lvls = GeminiSelectors.extractThinkingLevelOptions(from: nestedSnap).map(\.canonical)
-                if !lvls.isEmpty {
-                    probedLevels = lvls
-                }
-                _ = ax.cancel(nestedPop)
-            }
-        }
-
-        await closeModelPopoverIfOpen(msBtn: msBtn, in: splitGroup)
-        shouldCleanupPopover = false
-
-        var models: [String] = []
-        var seen: Set<String> = []
-        for opt in options where seen.insert(opt.canonical).inserted {
-            models.append(opt.canonical)
-        }
-        guard !models.isEmpty else { return nil }
-
-        let defaultLevels = probedLevels ?? ["low", "medium", "high"]
-        var levelsByModel: [String: [String]] = [:]
-        for model in models {
-            if model == "auto" {
-                levelsByModel[model] = []
-            } else {
-                levelsByModel[model] = probedLevels ?? Self.supportedLevelsByModel[model] ?? defaultLevels
-            }
-        }
-        return (models, levelsByModel)
+        // Return nil so default supportedModels / supportedLevelsByModel are reported without
+        // overwriting future opportunistic popover cache entries.
+        return nil
     }
 
     public func submit(_ req: SubmitRequest) async throws -> SubmitResult {
@@ -424,24 +370,40 @@ public struct GeminiDriver: GeminiDriving {
             await state.setCachedWindow(AXElementHandle(window), pid: pid)
 
             let result: SubmitResult
-            if let approvalBtnLabel = req.approvalButton {
-                result = try await submitApproval(
-                    approvalBtnLabel,
-                    req: req,
-                    pid: pid,
-                    appEl: appEl,
-                    window: window
-                )
-            } else if let existingConv = req.conversation {
-                result = try await submitFollowUp(
-                    existingConv,
-                    req: req,
-                    pid: pid,
-                    appEl: appEl,
-                    window: window
-                )
-            } else {
-                result = try await submitNewChat(req: req, pid: pid, appEl: appEl, window: window, focusSnap: focusSnap)
+            let runSubmission: (AXUIElement) async throws -> SubmitResult = { activeWindow in
+                if let approvalBtnLabel = req.approvalButton {
+                    return try await self.submitApproval(
+                        approvalBtnLabel,
+                        req: req,
+                        pid: pid,
+                        appEl: appEl,
+                        window: activeWindow
+                    )
+                } else if let existingConv = req.conversation {
+                    return try await self.submitFollowUp(
+                        existingConv,
+                        req: req,
+                        pid: pid,
+                        appEl: appEl,
+                        window: activeWindow
+                    )
+                } else {
+                    return try await self.submitNewChat(req: req, pid: pid, appEl: appEl, window: activeWindow, focusSnap: focusSnap)
+                }
+            }
+
+            do {
+                result = try await runSubmission(window)
+            } catch let err as DriverError where Self.shouldLazyUnhideRetryOnHiddenSubmitError(
+                err,
+                isHidden: FocusGuard.isAppHidden(ax.runningApp())
+            ) {
+                // Lazy-unhide recovery when `ensureRunningInBackground()` skipped upfront `unhide()`
+                // and SwiftUI culled sidebar/approval/composer controls while hidden.
+                try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
+                let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
+                await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
+                result = try await runSubmission(refreshedWindow)
             }
             await FocusGuard.restoreIfStolenAsync(
                 focusSnap,
@@ -459,6 +421,23 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
+    /// Pure helper deciding whether a `submit` failure while `Gemini.app` is still hidden
+    /// should trigger a single focus-preserving lazy `unhide()` retry.
+    /// Restricts retries strictly to pre-write window/control lookup failures; never retries
+    /// `.submissionFailed` (which can fire after a write/click already landed) or security errors.
+    internal static func shouldLazyUnhideRetryOnHiddenSubmitError(
+        _ error: DriverError,
+        isHidden: Bool
+    ) -> Bool {
+        guard isHidden else { return false }
+        switch error {
+        case .conversationNotFound, .unavailable, .transientWindowLost:
+            return true
+        case .submissionFailed, .unauthorizedFolder, .notImplemented, .emptyResponse:
+            return false
+        }
+    }
+
     public func withBatchFocusScope<T: Sendable>(
         _ body: @Sendable () async throws -> T
     ) async throws -> T {
@@ -473,7 +452,7 @@ public struct GeminiDriver: GeminiDriving {
         }
 
         let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: true) }
+        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
 
         return try await Self.executeReadWithTransientReconnect(
             backoffNanoseconds: Self.transientReadBackoffNanoseconds,
@@ -1016,9 +995,9 @@ public struct GeminiDriver: GeminiDriving {
     /// dropped initial presses, and diagnostic exhaustion deterministically.
     internal static func driveModeTransition(
         targetMode: GeminiMode,
-        maxDiscoveryPolls: Int = 24,
-        maxActivationPollsPerPress: Int = 10,
-        maxPressAttempts: Int = 3,
+        maxDiscoveryPolls: Int = 12,
+        maxActivationPollsPerPress: Int = 8,
+        maxPressAttempts: Int = 2,
         pollDelayNanoseconds: UInt64 = 75_000_000,
         inspect: @Sendable () async throws -> ModeInspectionSnapshot,
         recoverBlankChat: @Sendable () async throws -> Void,
@@ -1042,7 +1021,6 @@ public struct GeminiDriver: GeminiDriving {
                 // or if mode buttons have not mounted after several frames, trigger blank-chat/unhide recovery.
                 let shouldRecoverNow = (latest.hasExistingMessageRows && recoveryCount == 0 && pollIdx >= 1)
                     || pollIdx == 6
-                    || pollIdx == 14
                 if shouldRecoverNow {
                     recoveryCount += 1
                     try await recoverBlankChat()
@@ -1115,16 +1093,33 @@ public struct GeminiDriver: GeminiDriving {
 
     private func unhidePreservingFocusIfNeeded(
         appEl: AXUIElement,
-        focusSnap: FocusSnapshot
+        focusSnap: FocusSnapshot?,
+        delayNanoseconds: UInt64 = 120_000_000
     ) async throws {
         if let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
             _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
             _ = app.unhide()
-            FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
-            try await Task.sleep(nanoseconds: 120_000_000)
+            if let focusSnap {
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+            }
+            if delayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: delayNanoseconds)
+            }
             // macOS window-server activation after unhide can arrive asynchronously after 20–100ms.
-            FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+            if let focusSnap {
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+            }
         }
+    }
+
+    private func hasActiveMessageRows(in pane: AXUIElement, window: AXUIElement) -> Bool {
+        if let msgRoot = findMessageScrollAreaElement(in: pane) {
+            return !ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 1).isEmpty
+        }
+        if pane != window {
+            return !ax.findTrailingMessageRowElements(in: pane, trailingCount: 1).isEmpty
+        }
+        return false
     }
 
     private func dismissStrayPopoversAndMenus(
@@ -1142,10 +1137,13 @@ public struct GeminiDriver: GeminiDriving {
         in window: AXUIElement,
         appEl: AXUIElement,
         pid: pid_t,
-        focusSnap: FocusSnapshot
+        focusSnap: FocusSnapshot,
+        allowUnhide: Bool = false
     ) async throws {
         dismissStrayPopoversAndMenus(in: window, appEl: appEl)
-        try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
+        if allowUnhide {
+            try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
+        }
 
         // If Mini Chat collapsed `AXSplitGroup` and hid both New Chat and mode controls, expand once.
         if ax.findSplitGroupElement(in: window) == nil,
@@ -1182,23 +1180,13 @@ public struct GeminiDriver: GeminiDriving {
         pid: pid_t,
         focusSnap: FocusSnapshot
     ) async throws {
-        try await triggerNewChatAction(in: window, appEl: appEl, pid: pid, focusSnap: focusSnap)
+        try await triggerNewChatAction(in: window, appEl: appEl, pid: pid, focusSnap: focusSnap, allowUnhide: false)
 
-        for pollIdx in 0..<22 {
+        for pollIdx in 0..<12 {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 70_000_000)
             let activePane = ax.findRightPaneElement(in: window) ?? window
-            let msgRoot = findMessageScrollAreaElement(in: activePane)
-            let hasRows: Bool
-            if let msgRoot {
-                hasRows = !ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 1).isEmpty
-            } else if activePane != window {
-                hasRows = !ax.findTrailingMessageRowElements(in: activePane, trailingCount: 1).isEmpty
-            } else {
-                hasRows = false
-            }
-
-            if !hasRows {
+            if !hasActiveMessageRows(in: activePane, window: window) {
                 if mode == .task && findModeLiveButton(.task, in: window) != nil {
                     return
                 }
@@ -1212,8 +1200,14 @@ public struct GeminiDriver: GeminiDriving {
                     return
                 }
             }
-            if pollIdx == 9 {
-                try await triggerNewChatAction(in: window, appEl: appEl, pid: pid, focusSnap: focusSnap)
+            if pollIdx == 5 {
+                try await triggerNewChatAction(
+                    in: window,
+                    appEl: appEl,
+                    pid: pid,
+                    focusSnap: focusSnap,
+                    allowUnhide: true
+                )
             }
         }
     }
@@ -1230,17 +1224,15 @@ public struct GeminiDriver: GeminiDriving {
             skipMessageListRows: true,
             maxAttempts: 1
         )) ?? ax.readShallowNode(pane)
-        let hasRows: Bool
-        if let msgRoot = findMessageScrollAreaElement(in: pane) {
-            hasRows = !ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 1).isEmpty
-        } else if pane != window {
-            hasRows = !ax.findTrailingMessageRowElements(in: pane, trailingCount: 1).isEmpty
-        } else {
-            hasRows = false
-        }
+        let hasRows = hasActiveMessageRows(in: pane, window: window)
 
+        let otherMode: GeminiMode = (targetMode == .task) ? .ask : .task
         var detected = GeminiSelectors.detectMode(in: paneSnap)
-        if detected == nil, pane != window,
+        var targetBtnFound = GeminiSelectors.findModeButton(in: paneSnap, mode: targetMode) != nil
+        var otherBtnFound = GeminiSelectors.findModeButton(in: paneSnap, mode: otherMode) != nil
+
+        // Walk the wider window snapshot if mode state is unknown OR we still need to find the target mode toggle outside rightPane.
+        if (detected == nil || (detected != targetMode && !targetBtnFound)), pane != window,
            let winSnap = try? await ax.snapshotTree(
                window,
                maxDepth: 10,
@@ -1248,16 +1240,15 @@ public struct GeminiDriver: GeminiDriving {
                skipMessageListRows: true,
                maxAttempts: 1
            ) {
-            detected = GeminiSelectors.detectMode(in: winSnap)
+            detected = detected ?? GeminiSelectors.detectMode(in: winSnap)
+            targetBtnFound = targetBtnFound || (GeminiSelectors.findModeButton(in: winSnap, mode: targetMode) != nil)
+            otherBtnFound = otherBtnFound || (GeminiSelectors.findModeButton(in: winSnap, mode: otherMode) != nil)
         }
 
-        let targetBtn = findModeLiveButton(targetMode, in: window)
-        let otherMode: GeminiMode = (targetMode == .task) ? .ask : .task
-        let anyToggle = (targetBtn != nil) || (findModeLiveButton(otherMode, in: window) != nil)
         return ModeInspectionSnapshot(
             detectedMode: detected,
-            targetButtonAvailable: targetBtn != nil,
-            anyModeToggleAvailable: anyToggle,
+            targetButtonAvailable: targetBtnFound,
+            anyModeToggleAvailable: targetBtnFound || otherBtnFound,
             hasExistingMessageRows: hasRows
         )
     }
@@ -1279,7 +1270,8 @@ public struct GeminiDriver: GeminiDriving {
                     in: window,
                     appEl: appEl,
                     pid: pid,
-                    focusSnap: focusSnap
+                    focusSnap: focusSnap,
+                    allowUnhide: true
                 )
             },
             pressTargetButton: {
@@ -1618,10 +1610,7 @@ public struct GeminiDriver: GeminiDriving {
         // AppKit NSMenu tracking requires the owning application to be unhidden right before opening.
         var activeFolderBtn = folderBtn
         if let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
-            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
-            _ = app.unhide()
-            FocusGuard.restoreIfStolen(menuFocusSnap, geminiApp: app, rehideIfWasHidden: false)
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: menuFocusSnap, delayNanoseconds: 100_000_000)
             let refreshedPane = ax.findRightPaneElement(in: window) ?? window
             if let refreshedBtn = ax.findFirstElement(in: refreshedPane, maxDepth: 6, skipMessageListRows: true, matching: {
                 $0.role == "AXButton" && ["folder", "folders", "文件夹"].contains(($0.primaryLabel ?? "").lowercased())
@@ -1927,14 +1916,15 @@ public struct GeminiDriver: GeminiDriving {
         return node.description ?? node.title ?? ""
     }
 
+    private static let nonControlRoles: Set<String> = [kAXOutlineRole, "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
+
     private func findNewChatLiveButton(in window: AXUIElement) -> AXUIElement? {
-        let excludedRoles: Set<String> = [kAXOutlineRole, "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
         if let primary = ax.findFirstElement(
             in: window,
             maxDepth: 8,
             outlineRowLimit: 1,
             skipMessageListRows: true,
-            skipRoles: excludedRoles,
+            skipRoles: Self.nonControlRoles,
             matching: { GeminiSelectors.isPrimaryNewChatNode($0) }
         ) {
             return primary
@@ -1944,7 +1934,7 @@ public struct GeminiDriver: GeminiDriving {
             maxDepth: 8,
             outlineRowLimit: 1,
             skipMessageListRows: true,
-            skipRoles: excludedRoles,
+            skipRoles: Self.nonControlRoles,
             matching: { GeminiSelectors.isFallbackNewChatHelpNode($0) }
         )
     }
@@ -1974,14 +1964,13 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     private func findModeLiveButton(_ mode: GeminiMode, in window: AXUIElement) -> AXUIElement? {
-        let excludedRoles: Set<String> = [kAXOutlineRole, "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
         if let rightPane = ax.findRightPaneElement(in: window),
            let inPane = ax.findFirstElement(
                in: rightPane,
                maxDepth: 10,
                outlineRowLimit: 1,
                skipMessageListRows: true,
-               skipRoles: excludedRoles,
+               skipRoles: Self.nonControlRoles,
                matching: { GeminiSelectors.isModeButton($0, mode: mode) }
            ) {
             return inPane
@@ -1991,7 +1980,7 @@ public struct GeminiDriver: GeminiDriving {
             maxDepth: 10,
             outlineRowLimit: 1,
             skipMessageListRows: true,
-            skipRoles: excludedRoles,
+            skipRoles: Self.nonControlRoles,
             matching: { GeminiSelectors.isModeButton($0, mode: mode) }
         )
     }
@@ -2066,12 +2055,7 @@ public struct GeminiDriver: GeminiDriving {
         // AppKit skips NSPopover creation while hidden: transiently unhide only when needed and restore focus immediately.
         if allowUnhide, let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
             let appEl = ax.appElement(for: app.processIdentifier)
-            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
-            _ = app.unhide()
-            if let focusSnap {
-                FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
-            }
-            try await Task.sleep(nanoseconds: 120_000_000)
+            try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
         }
         _ = ax.press(msBtn)
         // Wait once via AXObserver (max 1 thread), then poll briefly with short intervals.

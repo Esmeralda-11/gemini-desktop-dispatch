@@ -37,6 +37,15 @@ public struct BatchScopeToken: Sendable, Equatable {
     }
 }
 
+/// Background window management strategy after a `Gemini.app` Accessibility interaction completes.
+public enum BackgroundWindowStrategy: String, Sendable, Equatable {
+    /// Default on macOS 27+: keep `Gemini.app` resident behind the user's active window without
+    /// calling `hide()`, eliminating `hide() -> unhide() -> hide()` window-jump cycles.
+    case keepBehind = "keep_behind"
+    /// Legacy opt-in (`GDD_BACKGROUND_HIDE=1` / `GDD_AUTO_HIDE=1`): hide `Gemini.app` after dispatch.
+    case autoHide = "auto_hide"
+}
+
 /// WindowServer-level Accessibility focus preservation guard for background `Gemini.app` automation.
 ///
 /// Long-running headless daemons (`gdd mcp`) do not run an `NSApplication` main `CFRunLoop`, causing
@@ -61,6 +70,9 @@ public enum FocusGuard {
         var isGeminiHidden: @Sendable (NSRunningApplication?) -> Bool
         var hideGemini: @Sendable (NSRunningApplication?) -> Void
         var restorePreviousApp: @Sendable (pid_t, AXElementHandle?, Bool, Bool) -> Void
+        var autoHideEnabled: (@Sendable () -> Bool)? = nil
+        var layerZeroWindowPIDs: (@Sendable () -> [pid_t])? = nil
+        var geminiPIDOverride: (@Sendable () -> pid_t?)? = nil
     }
 
     @TaskLocal internal static var testHooks: RuntimeHooks?
@@ -72,21 +84,34 @@ public enum FocusGuard {
 
     private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
 
-    /// Auto-hide is enabled by default (`true`) so background dispatches never leave `Gemini.app`
-    /// covering the user's workspace. Set `GDD_BACKGROUND_HIDE=0` / `false` / `no` (or `GDD_AUTO_HIDE`)
-    /// to explicitly opt out.
-    public static func isAutoHideEnabled(
+    /// Resolves the active background window strategy from environment variables.
+    /// Defaults to `.keepBehind` (`autoHide == false`) so `Gemini.app` stays quietly occluded behind
+    /// the user's windows without triggering `hide() -> unhide() -> hide()` bounce cycles.
+    /// Set `GDD_BACKGROUND_HIDE=1/true/yes` or `GDD_AUTO_HIDE=1/true/yes` to explicitly opt into `.autoHide`.
+    public static func backgroundWindowStrategy(
         environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
+    ) -> BackgroundWindowStrategy {
         for key in ["GDD_BACKGROUND_HIDE", "GDD_AUTO_HIDE"] {
             if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !raw.isEmpty {
+                if raw == "1" || raw == "true" || raw == "yes" {
+                    return .autoHide
+                }
                 if raw == "0" || raw == "false" || raw == "no" {
-                    return false
+                    return .keepBehind
                 }
             }
         }
-        return true
+        return .keepBehind
+    }
+
+    /// Auto-hide is disabled by default (`false`, i.e. `keepBehind` mode) so background dispatches
+    /// keep `Gemini.app` resident behind user windows without `hide() -> unhide() -> hide()` flashes.
+    /// Set `GDD_BACKGROUND_HIDE=1` / `true` / `yes` (or `GDD_AUTO_HIDE`) to explicitly enable auto-hide.
+    public static func isAutoHideEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        backgroundWindowStrategy(environment: environment) == .autoHide
     }
 
     /// Returns `true` while inside an active `beginBatchScope` / `withBatchScope` context.
@@ -208,6 +233,10 @@ public enum FocusGuard {
     ///    (catches modal `NSMenu` / `NSPopover` focus at non-zero window layers and windowless active apps).
     /// 3. Falls back to `NSWorkspace.shared.frontmostApplication` only when both live queries are unavailable.
     public static func liveFrontmostApp() -> NSRunningApplication? {
+        liveFrontmostWithLayerZeroPIDs().app
+    }
+
+    private static func liveFrontmostWithLayerZeroPIDs() -> (app: NSRunningApplication?, layerZeroPIDs: [pid_t]) {
         let windowInfoList = (CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -239,24 +268,33 @@ public enum FocusGuard {
                 // Modal menu/popover on Gemini.app sits above layer 0 while taking AX keyboard focus.
                 if axApp.bundleIdentifier == AXClient.geminiBundleIdentifier
                     && isApplicationAXFrontmost(axApp.processIdentifier) {
-                    return axApp
+                    return (axApp, layerZeroPIDs)
                 }
                 // User focused an app with zero on-screen layer-0 windows (e.g. Finder on Desktop).
                 if axApp.activationPolicy == .regular
                     && !layerZeroPIDs.contains(axApp.processIdentifier)
                     && isApplicationAXFrontmost(axApp.processIdentifier)
                     && !isApplicationAXFrontmost(cgApp.processIdentifier) {
-                    return axApp
+                    return (axApp, layerZeroPIDs)
                 }
             }
-            return cgApp
+            return (cgApp, layerZeroPIDs)
         }
 
         if let axApp {
-            return axApp
+            return (axApp, layerZeroPIDs)
         }
 
-        return NSWorkspace.shared.frontmostApplication
+        return (NSWorkspace.shared.frontmostApplication, layerZeroPIDs)
+    }
+
+    private static func currentFrontmostAndLayerZeroPIDs() -> (frontmost: AppIdentity?, layerZeroPIDs: [pid_t]) {
+        if let hooks = testHooks {
+            return (hooks.frontmostApp(), hooks.layerZeroWindowPIDs?() ?? [])
+        }
+        let live = liveFrontmostWithLayerZeroPIDs()
+        let identity = live.app.map { AppIdentity(pid: $0.processIdentifier, bundleIdentifier: $0.bundleIdentifier) }
+        return (identity, live.layerZeroPIDs)
     }
 
     private static func currentFrontmostIdentity() -> AppIdentity? {
@@ -443,20 +481,60 @@ public enum FocusGuard {
 
     // MARK: - Focus & Hide Decision Engine
 
+    /// Pure Z-order helper: returns `true` iff a normal-layer (`kCGWindowLayer == 0`) window belonging
+    /// to `geminiPID` currently sits above `previousPID` in the front-to-back window list.
+    ///
+    /// Note (public-API scope): compares the frontmost layer-0 window index per PID (`firstIndex(of:)`),
+    /// since mapping an arbitrary `AXUIElement` to a specific `CGWindowID` requires private APIs.
+    /// Under the default `keepBehind` strategy, `rehideIfWasHidden` is ignored unless `autoHide` is
+    /// explicitly enabled via `GDD_BACKGROUND_HIDE=1` / `GDD_AUTO_HIDE=1`.
+    internal static func isGeminiAbovePreviousWindow(
+        layerZeroPIDs: [pid_t],
+        previousPID: pid_t?,
+        geminiPID: pid_t?
+    ) -> Bool {
+        guard let prevPID = previousPID,
+              let gemPID = geminiPID,
+              prevPID > 0,
+              gemPID > 0,
+              prevPID != gemPID else {
+            return false
+        }
+        guard let gemIdx = layerZeroPIDs.firstIndex(of: gemPID) else {
+            return false
+        }
+        if let prevIdx = layerZeroPIDs.firstIndex(of: prevPID) {
+            return gemIdx < prevIdx
+        }
+        return false
+    }
+
+    private static func currentAutoHideEnabled() -> Bool {
+        if let hooked = testHooks?.autoHideEnabled {
+            return hooked()
+        }
+        return isAutoHideEnabled()
+    }
+
     /// Pure decision helper exposed internally for deterministic unit testing.
     ///
     /// Rules:
     /// 1. Spectator guard (`snapshot.previousAppPID == nil`): user was operating `Gemini.app` prior to
     ///    dispatch -> never hide `Gemini.app` and never touch focus `(false, false, false)`.
-    /// 2. `Gemini.app` stole focus -> restore frontmost to `previousAppPID`, raise previous window,
-    ///    and hide `Gemini.app` when `rehideIfWasHidden && (geminiWasHidden || autoHideEnabled)`.
-    /// 3. Third-app guard (current frontmost is neither `Gemini.app` nor `previousApp`): never pull
+    /// 2. `Gemini.app` stole focus -> restore frontmost to `previousAppPID` and raise previous window.
+    /// 3. User is still in `previousApp` AND `Gemini.app` did not steal focus: raise `previousWindow`
+    ///    ONLY when `geminiAbovePreviousWindow == true` (never redundantly call `kAXRaiseAction` when
+    ///    `Gemini.app` stayed occluded behind the user's window!).
+    /// 4. Auto-hide (`shouldHideGemini`): enabled ONLY when `rehideIfWasHidden && autoHideEnabled`
+    ///    (default `keepBehind` mode has `autoHideEnabled == false`, severing the `hide -> unhide -> hide` loop).
+    /// 5. Third-app guard (current frontmost is neither `Gemini.app` nor `previousApp`): never pull
     ///    the user back to `previousApp`; only silently hide `Gemini.app` if `shouldHide`.
     internal static func restorationPlan(
         snapshot: FocusSnapshot,
         currentFrontmostBundleID: String?,
         currentFrontmostPID: pid_t? = nil,
         geminiPID: pid_t? = nil,
+        geminiAbovePreviousWindow: Bool = false,
         rehideIfWasHidden: Bool,
         autoHideEnabled: Bool
     ) -> (shouldRestoreFrontmost: Bool, shouldRaisePreviousWindow: Bool, shouldHideGemini: Bool) {
@@ -475,17 +553,17 @@ public enum FocusGuard {
             stillInPreviousApp = false
         }
 
-        let shouldHide = rehideIfWasHidden && (snapshot.geminiWasHidden || autoHideEnabled)
+        let shouldHide = rehideIfWasHidden && autoHideEnabled
         return (
             shouldRestoreFrontmost: geminiStoleFocus,
-            shouldRaisePreviousWindow: geminiStoleFocus || stillInPreviousApp,
+            shouldRaisePreviousWindow: geminiStoleFocus || (stillInPreviousApp && geminiAbovePreviousWindow),
             shouldHideGemini: shouldHide
         )
     }
 
     /// Immediately hands focus and window order back to `snapshot.previousAppPID` if `Gemini.app`
-    /// stole focus, and hides `Gemini.app` when appropriate (suppressing mid-batch hiding until
-    /// the outermost batch scope exits).
+    /// stole focus or floated above the user's window, and hides `Gemini.app` only when explicit
+    /// auto-hide is enabled (suppressing mid-batch hiding until the outermost batch scope exits).
     public static func restoreIfStolen(
         _ snapshot: FocusSnapshot,
         geminiApp: NSRunningApplication?,
@@ -500,10 +578,10 @@ public enum FocusGuard {
         )
     }
 
-    /// Restores focus + hides `Gemini.app` immediately, then re-checks the live window stack after
-    /// ~80ms (`verifyDelayNanoseconds`). If `Gemini.app` bounced back to the foreground due to
-    /// `NSMenu` / `NSPopover` dismissal animation (and the user did not switch to a third app),
-    /// immediately hides `Gemini.app` and restores focus a second time.
+    /// Restores focus/Z-order (+ hides `Gemini.app` if explicit auto-hide is enabled) immediately,
+    /// then re-checks the live window stack after ~80ms (`verifyDelayNanoseconds`). If `Gemini.app`
+    /// bounced back to the foreground or above the user's window due to `NSMenu` / `NSPopover`
+    /// dismissal animation (and the user did not switch to a third app), immediately restores again.
     ///
     /// When called inside an active batch scope (`withBatchScope` / `beginBatchScope`), restores
     /// focus without hiding or sleeping mid-batch so unified final restoration runs once at batch end.
@@ -596,21 +674,39 @@ public enum FocusGuard {
         rehideIfWasHidden: Bool,
         isVerificationBounceCheck: Bool
     ) {
-        let currentFront = currentFrontmostIdentity()
+        // Single WindowServer snapshot yields BOTH frontmost identity and layer-0 Z-order (50% less IPC).
+        let (currentFront, layerZeroPIDs) = currentFrontmostAndLayerZeroPIDs()
+        let effectiveGeminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
+        let geminiAbovePrevious: Bool
+        if let prevPID = snapshot.previousAppPID, let gemPID = effectiveGeminiPID {
+            geminiAbovePrevious = isGeminiAbovePreviousWindow(
+                layerZeroPIDs: layerZeroPIDs,
+                previousPID: prevPID,
+                geminiPID: gemPID
+            )
+        } else {
+            geminiAbovePrevious = false
+        }
+
         let plan = restorationPlan(
             snapshot: snapshot,
             currentFrontmostBundleID: currentFront?.bundleIdentifier,
             currentFrontmostPID: currentFront?.pid,
-            geminiPID: geminiApp?.processIdentifier,
+            geminiPID: effectiveGeminiPID,
+            geminiAbovePreviousWindow: geminiAbovePrevious,
             rehideIfWasHidden: rehideIfWasHidden,
-            autoHideEnabled: isAutoHideEnabled()
+            autoHideEnabled: currentAutoHideEnabled()
         )
 
         let geminiCurrentlyHidden = isAppHidden(geminiApp)
         let needsHideAction = plan.shouldHideGemini && (!geminiCurrentlyHidden || plan.shouldRestoreFrontmost)
 
-        // On the +80ms anti-bounce check, avoid redundant AX calls if Gemini stayed hidden and didn't bounce.
-        if isVerificationBounceCheck && !plan.shouldRestoreFrontmost && !needsHideAction {
+        // On the +80ms anti-bounce check, return with zero AX overhead when neither focus restore,
+        // Z-order window raise, nor hiding is needed.
+        if isVerificationBounceCheck
+            && !plan.shouldRestoreFrontmost
+            && !plan.shouldRaisePreviousWindow
+            && !needsHideAction {
             return
         }
 
@@ -629,7 +725,7 @@ public enum FocusGuard {
             return
         }
 
-        // If user switched to a third app, both flags are false -> never hijack focus back to previousApp!
+        // If user switched to a third app (or Gemini stayed quietly behind), both flags are false -> zero AX raise/activate!
         guard plan.shouldRestoreFrontmost || plan.shouldRaisePreviousWindow else {
             return
         }
@@ -658,12 +754,28 @@ public enum FocusGuard {
         }
 
         if plan.shouldRaisePreviousWindow {
+            var raisedWindow = false
             if let prevWin = snapshot.previousWindow {
                 AXUIElementSetMessagingTimeout(prevWin.element, 0.5)
-                _ = AXUIElementPerformAction(prevWin.element, kAXRaiseAction as CFString)
-            } else if let fallbackWin = copyFocusedOrMainWindow(for: prevPID) {
+                raisedWindow = (AXUIElementPerformAction(prevWin.element, kAXRaiseAction as CFString) == .success)
+            }
+            if !raisedWindow, let fallbackWin = copyFocusedOrMainWindow(for: prevPID) {
                 AXUIElementSetMessagingTimeout(fallbackWin.element, 0.5)
-                _ = AXUIElementPerformAction(fallbackWin.element, kAXRaiseAction as CFString)
+                raisedWindow = (AXUIElementPerformAction(fallbackWin.element, kAXRaiseAction as CFString) == .success)
+            }
+            // Fallback when neither captured nor queried AX window is available (e.g. custom/Electron windows):
+            // re-check live frontmost first so we never pull the user back if they switched to a third app
+            // while AX raise timed out.
+            if !raisedWindow && !plan.shouldRestoreFrontmost {
+                let recheckFront = currentFrontmostIdentity()
+                let safeToActivatePrev = recheckFront == nil
+                    || recheckFront?.pid == prevPID
+                    || recheckFront?.bundleIdentifier == AXClient.geminiBundleIdentifier
+                    || (effectiveGeminiPID != nil && recheckFront?.pid == effectiveGeminiPID)
+                if safeToActivatePrev {
+                    _ = AXUIElementSetAttributeValue(prevEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    _ = prevApp.activate()
+                }
             }
         }
     }

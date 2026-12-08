@@ -106,39 +106,39 @@ public struct AXClient: Sendable {
     }
 
     /// Ensures `Gemini.app` is running with a usable, non-minimized window in the background.
-    /// When `Gemini.app` is hidden (`isHidden == true`), SwiftUI culls virtualized controls (sidebar
-    /// rows & mode buttons) even while `kAXWindowsAttribute` still reports a window handle; briefly
-    /// unhides without stealing focus so `submit()` can interact reliably, leaving re-hide to `FocusGuard`.
+    /// Uses lazy wakeup: when an accessible window already exists (even if `Gemini.app` is hidden or
+    /// occluded behind user windows), returns `pid` immediately with zero `unhide()` calls or sleeps.
+    /// Only unminimizes, unhides, or reopens in the background when no usable window is available.
     public func ensureRunningInBackground() async throws -> pid_t {
         try Task.checkCancellation()
 
         if let existing = runningApp() {
             let pid = existing.processIdentifier
             let appEl = appElement(for: pid)
-            let isHidden = FocusGuard.isAppHidden(existing)
 
-            if !isHidden && hasUsableWindow(appEl: appEl) {
+            if hasUsableWindow(appEl: appEl) {
                 return pid
             }
 
             let focusSnap = FocusGuard.capture(geminiApp: existing)
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false) }
 
-            if isHidden {
+            // Unhide BEFORE unminimizing so a hidden+minimized window does not stall 2.0s waiting while hidden.
+            var didMutateWindowState = false
+            if FocusGuard.isAppHidden(existing) {
+                didMutateWindowState = true
                 _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
                 _ = existing.unhide()
                 FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
-                // Allow SwiftUI a short frame to remount virtualized sidebar & mode toggle views.
                 try await Task.sleep(nanoseconds: 100_000_000)
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
                 if hasUsableWindow(appEl: appEl) {
-                    return pid
-                }
-                if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
                     return pid
                 }
             }
 
             if unminimizePrimaryWindowIfNeeded(appEl: appEl) {
+                didMutateWindowState = true
                 FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
                 if try await waitForAccessibleWindow(appEl: appEl, timeout: 2.0) {
                     return pid
@@ -146,6 +146,11 @@ public struct AXClient: Sendable {
             }
 
             if hasUsableWindow(appEl: appEl) {
+                return pid
+            }
+            // Only wait for window reconstruction if we actually unhid or unminimized above;
+            // visible zero-window state (e.g. Cmd+W) proceeds directly to background reopen.
+            if didMutateWindowState, try await waitForAccessibleWindow(appEl: appEl, timeout: 1.5) {
                 return pid
             }
 

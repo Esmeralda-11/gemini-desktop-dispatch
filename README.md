@@ -2,7 +2,7 @@
 
 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单二进制工具与 MCP 插件（`./bin/gdd`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端 `Gemini.app` 并发与自动排队执行。
 
-零 Python、零 Node、零外部运行时依赖。通过 3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、跨客户端共享的 SQLite WAL 账本与 FIFO 自动排队队列、原生生命周期钩子（`hooks.json`）、默认静默隐藏与批量焦点守卫（`FocusGuard` / `withBatchFocusScope`）、6 个隔离工作槽位（`~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + APFS 半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
+零 Python、零 Node、零外部运行时依赖。通过 3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、跨客户端共享的 SQLite WAL 账本与 FIFO 自动排队队列、原生生命周期钩子（`hooks.json`）、默认底层常驻防抢焦与批量焦点守卫（`FocusGuard` 默认 `keepBehind` 策略 + `withBatchFocusScope`，可选 `GDD_BACKGROUND_HIDE=1` 切回自动隐藏）、6 个隔离工作槽位（`~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + APFS 半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
 
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
@@ -22,7 +22,7 @@ Antigravity / Codex / Claude Desktop / Cursor
 ## 设计要点
 
 - **6 物理槽位 + 动态授权过滤 + SQLite WAL 满槽自动排队**：物理槽位默认升级至 `slot-1..6`（`power` 档默认并发 `6`，单次 `tasks` / `@g compare` 上限 `12`）。引擎自动按 `Gemini.app` 书签过滤已授权槽位——若尚未补授权 `slot-5`/`slot-6`，平稳调度 `slot-1..4` 绝不报错，补授权后立即解锁 6 槽并发。所需槽位超过空闲槽位时，前 K 个立即入槽执行，超出任务以 `status: "queued"` 原子写入 SQLite WAL，任一槽位释放时按 FIFO 自动弹出顶上。
-- **默认静默后台隐藏与零令牌等待**：整批点火在 `withBatchFocusScope` 批量焦点作用域内串行完成后默认静默隐藏，尽量不打断当前前台输入；长任务传 `detach: true` 后，由后台命令 `gdd wait --job-ids ...` 监听内核文件事件并自动推进排队队列、原子落盘 `output_file`，等待期消耗 `0` 主控令牌。
+- **默认底层常驻防抢焦与零令牌等待**：整批点火在 `withBatchFocusScope` 批量焦点作用域内串行完成后默认保持 `Gemini.app` 常驻于用户窗口之后（`keepBehind` 策略，避免反复隐藏/唤醒造成的闪屏，如需旧版自动隐藏可设置环境变量 `GDD_BACKGROUND_HIDE=1`）；长任务传 `detach: true` 后，由后台命令 `gdd wait --job-ids ...` 监听内核文件事件并自动推进排队队列、原子落盘 `output_file`，等待期消耗 `0` 主控令牌。
 - **中途停止预防 + 2 次分层自动续跑 + APFS 半成品快照保底**：
   - **预防**：`BRIEF.md` 内置 20 分钟阶段落盘契约；`inspect summary` 与 `continue(tick)` 自动巡检并归档超过 1 小时失联的非槽位 `Ask` 僵尸单。
   - **分层自动续跑（最多 2 次）**：槽位遇非限流中断（`TurnState.failed` / `conversationNotFound` / `emptyResponse`）时保留原槽位文件不清空，先通过 APFS `/bin/cp -cR` 留存 `partial-attempt-<n>` 快照并轮换 `run_nonce`，优先在原对话断点续跑，若原对话丢失则新开挂接同一槽位目录的 Task 对话接力；遇限流/额度告警则写入 `tierCooldowns` 冷却并保存快照后立即释槽，不死磕重试；遇 `needs_approval` 严守人工审批硬停红线，绝不自动点击、绝不释槽。
@@ -172,7 +172,7 @@ tool_timeout_sec = 1800
 - **凭据隔离与脱敏**：拦截 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥与真实 `.env*` 文件（仅放行 `.env.example` / `.env.sample` / `.env.template`）；出站补丁与本地 `0600` 状态日志自动脱敏密钥为 `[REDACTED]`。
 - **宿主机校验边界说明**：闭集验证拒绝自定义命令与可执行路径，执行前会剥离宿主机密钥环境变量并检查构建/依赖清单是否被篡改；注意 `build` / `test` 仍在宿主机用户态运行（非系统沙盒），若处理完全不可信的第三方仓库，建议先人工审阅补丁后再执行宿主机测试。
 - **主分支只读隔离**：代码槽位通过独立 `git clone` 在 `~/gemini-slots/slot-1..6` 的 `gemini/slot-<n>-<slug>` 分支工作，不直接改动源仓库当前工作区或主分支。
-- **批量焦点守卫与默认静默隐藏（`FocusGuard` / `withBatchFocusScope`）**：多路派单共用单次焦点守卫作用域，菜单交互关闭后立即归还原先的前台应用与窗口层级，并在后台静默隐藏运行。
+- **批量焦点守卫与底层常驻策略（`FocusGuard` / `withBatchFocusScope`）**：多路派单共用单次焦点守卫作用域，默认采用 `keepBehind` 底层常驻策略（不反复 `hide()` / `unhide()`），仅在检测到抢占焦点或 `Gemini.app` 主窗层级浮出用户窗口上方时无感压回；如需旧版自动隐藏回退，可显式设置 `GDD_BACKGROUND_HIDE=1`。
 
 ---
 

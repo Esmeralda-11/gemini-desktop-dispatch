@@ -230,6 +230,12 @@ public enum FailureReasonSanitizer {
         "nosign",
     ]
 
+    private static let vagueStripCharacterSet: CharacterSet = CharacterSet.whitespacesAndNewlines
+        .union(.punctuationCharacters)
+        .union(.symbols)
+        .union(.controlCharacters)
+        .union(.nonBaseCharacters)
+
     /// Returns `true` when `raw` carries zero actionable error substance (empty, pure symbols/punctuation,
     /// 1-character token, SF Symbol identifier, or bare icon/chrome label such as `"warning"` / `"警告"` / `"error"`).
     public static func isVagueOrIconOnly(_ raw: String) -> Bool {
@@ -251,17 +257,12 @@ public enum FailureReasonSanitizer {
             return true
         }
 
-        let stripSet = CharacterSet.whitespacesAndNewlines
-            .union(.punctuationCharacters)
-            .union(.symbols)
-            .union(.controlCharacters)
-            .union(.nonBaseCharacters)
         let core = withoutObj
             .replacingOccurrences(of: "\u{FE0F}", with: "")
             .replacingOccurrences(of: "\u{FE0E}", with: "")
             .replacingOccurrences(of: "\u{200B}", with: "")
             .replacingOccurrences(of: "\u{200D}", with: "")
-            .trimmingCharacters(in: stripSet)
+            .trimmingCharacters(in: Self.vagueStripCharacterSet)
         guard !core.isEmpty else { return true }
 
         if core.count <= 1 {
