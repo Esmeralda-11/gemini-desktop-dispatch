@@ -32,6 +32,7 @@ public struct ExecutionPipeline: Sendable {
     public let relayRetryDelayNanoseconds: UInt64
     public let deadlineOverrideSeconds: TimeInterval?
     public let progressHeartbeatSeconds: TimeInterval?
+    public let staleFinalizingSeconds: TimeInterval
 
     public init(
         driver: any GeminiDriving,
@@ -42,7 +43,8 @@ public struct ExecutionPipeline: Sendable {
         pollIntervalNanoseconds: UInt64 = 400_000_000,
         relayRetryDelayNanoseconds: UInt64 = 350_000_000,
         deadlineOverrideSeconds: TimeInterval? = nil,
-        progressHeartbeatSeconds: TimeInterval? = nil
+        progressHeartbeatSeconds: TimeInterval? = nil,
+        staleFinalizingSeconds: TimeInterval = 900
     ) {
         self.driver = driver
         self.uiLock = uiLock
@@ -53,6 +55,7 @@ public struct ExecutionPipeline: Sendable {
         self.relayRetryDelayNanoseconds = relayRetryDelayNanoseconds
         self.deadlineOverrideSeconds = deadlineOverrideSeconds
         self.progressHeartbeatSeconds = progressHeartbeatSeconds
+        self.staleFinalizingSeconds = max(1, staleFinalizingSeconds)
     }
 
     public func currentAuthorizedFolders() async -> [AuthorizedFolderEntry] {
@@ -172,31 +175,68 @@ public struct ExecutionPipeline: Sendable {
     public static func hasRecentSlotDiskActivity(slotPath: String, withinSeconds: TimeInterval = 600, now: Double = Date().timeIntervalSince1970) -> Bool {
         let cutoff = now - max(1, withinSeconds), root = URL(fileURLWithPath: slotPath, isDirectory: true)
         let skip: Set<String> = [".git", ".build", ".swiftpm", "node_modules"]
+        func statNonSymlink(_ path: String) -> (fmt: mode_t, mtime: Double)? {
+            var st = Darwin.stat()
+            guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return nil }
+            return (st.st_mode & S_IFMT, Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+        }
+        for gitMeta in ["workspace/.git/index", "workspace/.git/logs/HEAD"] {
+            if let info = statNonSymlink(root.appendingPathComponent(gitMeta).path), info.fmt == S_IFREG, info.mtime >= cutoff {
+                return true
+            }
+        }
         func scan(_ dir: URL, _ depth: Int) -> Bool {
-            guard depth <= 3, let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return false }
+            guard depth <= 10, let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return false }
             for item in items where !skip.contains(item.lastPathComponent) {
-                var st = Darwin.stat()
-                guard Darwin.lstat(item.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { continue }
-                let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-                if (st.st_mode & S_IFMT) == S_IFREG && mtime >= cutoff { return true }
-                if (st.st_mode & S_IFMT) == S_IFDIR && scan(item, depth + 1) { return true }
+                guard let info = statNonSymlink(item.path) else { continue }
+                if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
+                if info.fmt == S_IFDIR && scan(item, depth + 1) { return true }
             }
             return false
         }
         return scan(root.appendingPathComponent("outputs", isDirectory: true), 1) || scan(root.appendingPathComponent("workspace", isDirectory: true), 1)
     }
 
-    public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
-        let counts = ledger.activeRunningAndQueuedCounts()
-        if counts.running == 0 && counts.queued == 0 { return BackgroundKeeperTickReport(shortCircuited: true) }
-        var report = BackgroundKeeperTickReport(), activeSlots = ledger.listActiveSlotRuns(limit: 24)
-        for i in activeSlots.indices where activeSlots[i].status == .running && activeSlots[i].stage == "finalizing" && (now - activeSlots[i].updatedAt) > 180 {
-            if let h = try? ledger.mutateRun(activeSlots[i].runId, { if $0.status == .running && $0.stage == "finalizing" { $0.stage = "primary" } }), h.stage == "primary" {
-                activeSlots[i] = h; report.unstuckFinalizingIds.append(h.runId)
+    private func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
+        for slot in ledger.loadAllSlots() where slot.status == "leased" {
+            guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now,
+                  let run = ledger.getRun(rid), run.status == .running,
+                  run.slotId == slot.slotId, (run.leaseId == nil || run.leaseId == slot.leaseId) else {
+                continue
+            }
+            let slotPath = run.folder ?? slot.path
+            if now <= exp + 600 || Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now) {
+                workspace.renewSlotLease(slotId: slot.slotId, now: now)
             }
         }
-        let slotsById = Dictionary(uniqueKeysWithValues: ledger.loadAllSlots().map { ($0.slotId, $0) })
-        for run in activeSlots where run.status == .running && run.stage != "finalizing" {
+    }
+
+    public func tickBackgroundKeeper(
+        now: Double = Date().timeIntervalSince1970,
+        staleFinalizingSeconds: TimeInterval? = nil
+    ) async -> BackgroundKeeperTickReport {
+        if Task.isCancelled { return BackgroundKeeperTickReport(shortCircuited: true) }
+        let counts = ledger.activeRunningAndQueuedCounts()
+        if counts.running == 0 && counts.queued == 0 { return BackgroundKeeperTickReport(shortCircuited: true) }
+        let staleThreshold = max(1, staleFinalizingSeconds ?? self.staleFinalizingSeconds)
+        var report = BackgroundKeeperTickReport()
+        let activeSlots = ledger.listActiveSlotRuns(limit: 24)
+        for run in activeSlots {
+            guard !Task.isCancelled else { break }
+            guard run.status == .running else { continue }
+            if run.stage == "finalizing" {
+                if (now - run.updatedAt) > staleThreshold {
+                    let targetStage = run.reviewGate ? "build" : "primary"
+                    if let h = try? ledger.mutateRun(run.runId, {
+                        if $0.status == .running && $0.stage == "finalizing" {
+                            $0.stage = $0.reviewGate ? "build" : "primary"
+                        }
+                    }), h.stage == targetStage {
+                        report.unstuckFinalizingIds.append(h.runId)
+                    }
+                }
+                continue
+            }
             if let slotPath = run.folder, let beacon = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: run.runNonce),
                let st = beacon.status?.lowercased(), ["done", "failed", "needs_approval", "blocked"].contains(st) {
                 if let u = try? await Self.$isBackgroundKeeperHarvest.withValue(true, operation: { try await pollSingleRunOnce(run, verifyProfile: .none, checkAXNow: false, autoDrain: false) }) {
@@ -206,25 +246,74 @@ public struct ExecutionPipeline: Sendable {
                 }
                 continue
             }
-            guard let sid = run.slotId, let slot = slotsById[sid] else { continue }
-            if slot.runId != run.runId {
-                if let c = try? ledger.mutateRun(run.runId, { if $0.status == .running && $0.stage != "finalizing" { $0.status = .cancelled; $0.errorReason = "Reaped orphaned slot run (slot reassigned)." } }), c.status == .cancelled {
+            guard let sid = run.slotId,
+                  let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }) else { continue }
+            if slot.runId != run.runId || (run.leaseId != nil && slot.leaseId != run.leaseId) {
+                if let c = try? ledger.mutateRun(run.runId, {
+                    guard $0.status == .running, $0.stage != "finalizing", $0.slotId == sid, $0.leaseId == run.leaseId else { return }
+                    $0.status = .cancelled
+                    $0.errorReason = "Reaped orphaned slot run (slot reassigned)."
+                }), c.status == .cancelled {
                     report.reapedOrphanIds.append(run.runId)
                 }
                 continue
             }
-            if now > (slot.expiresAt ?? 0) + 600 {
-                let slotPath = run.folder ?? slot.path
-                guard !Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now) else { continue }
-                let snap = Self.slotOutputsContainAnyFile(slotPath: slotPath) ? ((try? await workspace.snapshotPartial(slotPath: slotPath, runId: run.runId, tag: "orphan")) ?? run.partialSnapshotPath) : run.partialSnapshotPath
-                _ = try? workspace.releaseSlot(slot.leaseId ?? sid, force: true)
-                if let c = try? ledger.mutateRun(run.runId, { if $0.status == .running && $0.stage != "finalizing" { $0.status = .cancelled; $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath; $0.errorReason = "Reaped orphaned slot run (lease expired & inactive)." } }), c.status == .cancelled {
+            guard let expiresAt = slot.expiresAt else { continue }
+            let slotPath = run.folder ?? slot.path
+            if now <= expiresAt + 600 || Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now) {
+                if expiresAt - now < 300 {
+                    workspace.renewSlotLease(slotId: sid, now: now)
+                }
+                continue
+            }
+            guard let prevStage = claimSlotTransition(
+                runId: run.runId,
+                expectedSlotId: sid,
+                expectedLeaseId: run.leaseId,
+                now: now
+            ) else { continue }
+            guard let latestSlot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+                  latestSlot.runId == run.runId,
+                  (run.leaseId == nil || latestSlot.leaseId == run.leaseId) else {
+                if let c = try? ledger.mutateRun(run.runId, {
+                    guard $0.status == .running, $0.slotId == sid, $0.leaseId == run.leaseId else { return }
+                    $0.stage = prevStage
+                    $0.status = .cancelled
+                    $0.errorReason = "Reaped orphaned slot run (slot reassigned)."
+                }), c.status == .cancelled {
                     report.reapedOrphanIds.append(run.runId)
                 }
+                continue
+            }
+            let wsExists = FileManager.default.fileExists(
+                atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("workspace", isDirectory: true).path
+            )
+            let shouldSnap = (run.strategy == .slotGit && wsExists) || Self.slotOutputsContainAnyFile(slotPath: slotPath)
+            let snap = shouldSnap
+                ? ((try? await workspace.snapshotPartial(slotPath: slotPath, runId: run.runId, tag: "orphan")) ?? run.partialSnapshotPath)
+                : run.partialSnapshotPath
+            if let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+               rechecked.runId == run.runId,
+               (run.leaseId == nil || rechecked.leaseId == run.leaseId),
+               let releaseKey = rechecked.leaseId ?? run.leaseId {
+                _ = try? workspace.releaseSlot(releaseKey, force: true)
+            }
+            if let c = try? ledger.mutateRun(run.runId, {
+                guard $0.status == .running, $0.slotId == sid, $0.leaseId == run.leaseId else { return }
+                $0.stage = prevStage
+                $0.status = .cancelled
+                $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
+                $0.errorReason = "Reaped orphaned slot run (lease expired & inactive)."
+            }), c.status == .cancelled {
+                report.reapedOrphanIds.append(run.runId)
             }
         }
-        report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 1800, now: now).map(\.runId))
-        if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() { report.dequeuedIds = (await drainQueueIfPossible()).map(\.runId) }
+        if !Task.isCancelled {
+            report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
+            if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() {
+                report.dequeuedIds = (await drainQueueIfPossible()).map(\.runId)
+            }
+        }
         return report
     }
 
@@ -286,6 +375,7 @@ public struct ExecutionPipeline: Sendable {
 
         await parkStageUnlessApprovalPending()
         return try await driver.withBatchFocusScope {
+            refreshGraceProtectedLeases()
             // Drain older FIFO queued runs first if idle authorized slots exist.
             _ = await drainQueueCore(authorizedFolders: authFolders)
 
@@ -529,6 +619,7 @@ public struct ExecutionPipeline: Sendable {
                     lastRunId: last.runId,
                     lastSlotId: last.slotId ?? prev?.lastSlotId,
                     lastDigest: prev?.lastDigest,
+                    lastGlobalDigest: prev?.lastGlobalDigest,
                     lastStopDigest: prev?.lastStopDigest,
                     phase: prev?.phase ?? "build",
                     midTurnKey: prev?.midTurnKey,
@@ -548,6 +639,7 @@ public struct ExecutionPipeline: Sendable {
         // Zero-I/O fast-path FIRST: if every physical slot is busy AND no leased slot wrote a terminal
         // STATUS.json beacon, exit immediately without touching bookmarks or AX foreground probes.
         let now = Date().timeIntervalSince1970
+        refreshGraceProtectedLeases(now: now)
         let allSlots = workspace.slotStatus()
         let hasAnyPhysicalIdle = allSlots.contains { $0.status == "idle" || $0.isExpired(at: now) }
         var readyToHarvest: [RunRecord] = []
@@ -844,7 +936,22 @@ public struct ExecutionPipeline: Sendable {
             }
         }
 
-        let ordered = runIds.compactMap { ledger.getRun($0) ?? states[$0] }
+        var ordered: [RunRecord] = []
+        for id in runIds {
+            guard var rec = ledger.getRun(id) ?? states[id] else { continue }
+            if rec.status == .done && (rec.backgroundCompleted || !rec.notifiedStop) {
+                if let cleared = try? ledger.mutateRun(rec.runId, {
+                    $0.backgroundCompleted = false
+                    $0.notifiedStop = true
+                }) {
+                    rec = cleared
+                } else {
+                    rec.backgroundCompleted = false
+                    rec.notifiedStop = true
+                }
+            }
+            ordered.append(rec)
+        }
         return BatchWaitResult(
             runs: ordered,
             completedIds: ordered.filter { $0.status == .done }.map(\.runId),
@@ -1140,12 +1247,29 @@ public struct ExecutionPipeline: Sendable {
 
     /// Atomically claims exclusive ownership of a running slot's harvest/interruption transition in SQLite WAL
     /// so concurrent `gdd wait` and `gdd mcp` processes can never double-harvest or release a newly-dequeued slot.
-    private func claimSlotTransition(runId: String, requireUnharvested: Bool = false) -> String? {
+    private func claimSlotTransition(
+        runId: String,
+        requireUnharvested: Bool = false,
+        expectedSlotId: String? = nil,
+        expectedLeaseId: String? = nil,
+        now: Double = Date().timeIntervalSince1970
+    ) -> String? {
+        let staleThreshold = max(1, staleFinalizingSeconds)
         var previousStage: String? = nil
         _ = try? ledger.mutateRun(runId) { rec in
-            guard (rec.status == .running || rec.status == .needsApproval), rec.stage != "finalizing" else { return }
-            if requireUnharvested && rec.harvested { return }
-            previousStage = rec.stage
+            guard rec.status == .running || rec.status == .needsApproval else { return }
+            if let expectedSlotId, rec.slotId != expectedSlotId { return }
+            if let expectedLeaseId, rec.leaseId != expectedLeaseId { return }
+            if rec.stage == "finalizing" {
+                guard (now - rec.updatedAt) > staleThreshold else { return }
+                previousStage = rec.reviewGate ? "build" : "primary"
+            } else {
+                previousStage = rec.stage
+            }
+            if requireUnharvested && rec.harvested {
+                previousStage = nil
+                return
+            }
             rec.status = .running
             rec.approvalPrompt = nil
             rec.approvalButtons = []
@@ -1449,13 +1573,30 @@ public struct ExecutionPipeline: Sendable {
             }
 
             let verifyWorkDir = snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
-            let verifyOut = await VerifyGate.run(
-                profile: effVerify,
-                workDir: verifyWorkDir,
-                outputFile: current.outputFile,
-                inlineMarkdown: primaryMd,
-                changedFiles: harvest.changedFiles
-            )
+            let heartbeatLedger = self.ledger
+            let heartbeatRunId = current.runId
+            let verifyHeartbeat: Task<Void, Never>? = (effVerify != .none) ? Task.detached {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    _ = try? heartbeatLedger.mutateRun(heartbeatRunId) { rec in
+                        if rec.status == .running && rec.stage == "finalizing" {
+                            rec.lastProgressAt = Date().timeIntervalSince1970
+                        }
+                    }
+                }
+            } : nil
+            let verifyOut: VerifyOutcome
+            do {
+                defer { verifyHeartbeat?.cancel() }
+                verifyOut = await VerifyGate.run(
+                    profile: effVerify,
+                    workDir: verifyWorkDir,
+                    outputFile: current.outputFile,
+                    inlineMarkdown: primaryMd,
+                    changedFiles: harvest.changedFiles
+                )
+            }
 
             // If VerifyGate failed & rework budget remains -> 1-round surgical rework in the SAME hot slot before spending Neon!
             if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
@@ -1526,7 +1667,28 @@ public struct ExecutionPipeline: Sendable {
                 }
             }
 
-            // Release slot IMMEDIATELY after snapshot + harvest (Stage-Level Slot Leasing -> 0 deadlock!), then drain FIFO queue!
+            var savedTo = current.savedTo
+            if let out = current.outputFile, !out.isEmpty, savedTo == nil {
+                savedTo = try Security.writeExplicitOutput(to: out, content: primaryMd)
+            }
+
+            // Persist terminal `.done` state BEFORE releasing the slot so a transient SQLite lock or output error
+            // can never leave a harvested run with a cleared slot lease (`slot.runId == nil`) and trigger false cancellation.
+            var committed = try ledger.mutateRun(current.runId) {
+                $0.stage = previousStage
+                $0.status = .done
+                $0.markdown = primaryMd
+                $0.savedTo = savedTo
+                $0.harvested = true
+                $0.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
+                $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
+                $0.elapsedSeconds = wallElapsed
+                $0.lastProgressAt = Date().timeIntervalSince1970
+                $0.approvalPrompt = nil; $0.approvalButtons = []
+                if Self.isBackgroundKeeperHarvest { $0.backgroundCompleted = true; $0.notifiedStop = false }
+            } ?? current
+
+            // Release slot IMMEDIATELY after snapshot + harvest + ledger commit (Stage-Level Slot Leasing -> 0 deadlock!), then drain FIFO queue!
             if let lease = current.leaseId ?? current.slotId {
                 _ = try? workspace.releaseSlot(lease, force: true)
             }
@@ -1536,7 +1698,6 @@ public struct ExecutionPipeline: Sendable {
             }
 
             // Stage 2: Optional independent blind review dispatch (Neon High, fallback to Carbon if Neon cooling down).
-            var reviewSummaryJSON: String? = current.reviewJSON
             if current.reviewGate && previousStage == "build" && verifyOut.passed {
                 let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
                 let patchText: String = {
@@ -1555,6 +1716,7 @@ public struct ExecutionPipeline: Sendable {
                 \(patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText)
                 ```
                 """
+                let reviewSummaryJSON: String?
                 do {
                     let sub = try await uiLock.withLock {
                         try await driver.submit(SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high", keepHistory: false))
@@ -1580,27 +1742,13 @@ public struct ExecutionPipeline: Sendable {
                         "error": .string(Security.scrubSecrets(error.localizedDescription)),
                     ]).prettyPrintedJSONString()
                 }
+                if let reviewSummaryJSON,
+                   let updatedWithReview = try? ledger.mutateRun(current.runId, { $0.reviewJSON = reviewSummaryJSON }) {
+                    committed = updatedWithReview
+                }
             }
 
-            var savedTo = current.savedTo
-            if let out = current.outputFile, !out.isEmpty, savedTo == nil {
-                savedTo = try Security.writeExplicitOutput(to: out, content: primaryMd)
-            }
-
-            return try ledger.mutateRun(current.runId) {
-                $0.stage = previousStage
-                $0.status = .done
-                $0.markdown = primaryMd
-                $0.savedTo = savedTo
-                $0.harvested = true
-                $0.harvestJSON = harvest.toJSON().prettyPrintedJSONString()
-                $0.verifyJSON = verifyOut.toJSON().prettyPrintedJSONString()
-                $0.reviewJSON = reviewSummaryJSON
-                $0.elapsedSeconds = wallElapsed
-                $0.lastProgressAt = Date().timeIntervalSince1970
-                $0.approvalPrompt = nil; $0.approvalButtons = []
-                if Self.isBackgroundKeeperHarvest { $0.backgroundCompleted = true; $0.notifiedStop = false }
-            } ?? current
+            return committed
         } catch {
             // Release finalizing claim cleanly if harvest/output writing threw unexpectedly.
             _ = try? ledger.mutateRun(current.runId) { rec in

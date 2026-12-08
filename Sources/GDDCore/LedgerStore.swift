@@ -317,6 +317,7 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
     public var lastRunId: String?
     public var lastSlotId: String?
     public var lastDigest: String?
+    public var lastGlobalDigest: String?
     public var lastStopDigest: String?
     public var phase: String? // explore | build | finalize
     public var midTurnKey: String?
@@ -328,6 +329,7 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
         lastRunId: String?,
         lastSlotId: String?,
         lastDigest: String?,
+        lastGlobalDigest: String? = nil,
         lastStopDigest: String?,
         phase: String? = nil,
         midTurnKey: String? = nil,
@@ -338,6 +340,7 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
         self.lastRunId = lastRunId
         self.lastSlotId = lastSlotId
         self.lastDigest = lastDigest
+        self.lastGlobalDigest = lastGlobalDigest
         self.lastStopDigest = lastStopDigest
         self.phase = phase
         self.midTurnKey = midTurnKey
@@ -351,6 +354,7 @@ public struct LedgerSummary: Sendable, Equatable {
     public var runningRuns: Int
     public var needsApprovalRuns: Int
     public var unharvestedDoneRuns: Int
+    public var backgroundCompletedRuns: Int
     public var recentRuns: [RunRecord]
     public var approvalRuns: [RunRecord]
 
@@ -360,6 +364,7 @@ public struct LedgerSummary: Sendable, Equatable {
         runningRuns: Int,
         needsApprovalRuns: Int,
         unharvestedDoneRuns: Int,
+        backgroundCompletedRuns: Int = 0,
         recentRuns: [RunRecord],
         approvalRuns: [RunRecord]
     ) {
@@ -368,6 +373,7 @@ public struct LedgerSummary: Sendable, Equatable {
         self.runningRuns = runningRuns
         self.needsApprovalRuns = needsApprovalRuns
         self.unharvestedDoneRuns = unharvestedDoneRuns
+        self.backgroundCompletedRuns = backgroundCompletedRuns
         self.recentRuns = recentRuns
         self.approvalRuns = approvalRuns
     }
@@ -382,7 +388,7 @@ public struct QuickAttentionSummary: Sendable, Equatable {
 /// Zero-dependency macOS SQLite3 WAL single source of truth (`0600`) shared atomically
 /// across MCP server processes, CLI commands, and lifecycle hooks.
 public final class LedgerStore: @unchecked Sendable {
-    private static let currentSchemaVersion: Int32 = 2
+    private static let currentSchemaVersion: Int32 = 3
     public let databaseURL: URL
     private let lock = NSLock()
     private var db: OpaquePointer?
@@ -492,6 +498,7 @@ public final class LedgerStore: @unchecked Sendable {
             last_run_id TEXT,
             last_slot_id TEXT,
             last_digest TEXT,
+            last_global_digest TEXT,
             last_stop_digest TEXT,
             phase TEXT,
             mid_turn_key TEXT,
@@ -504,9 +511,10 @@ public final class LedgerStore: @unchecked Sendable {
         );
         """
         try execUnlocked(handle, sql: sql)
-        // Idempotent upgrades for pre-v4.1 databases (runs ONCE until user_version == 2).
+        // Idempotent upgrades for legacy databases (runs ONCE until user_version == currentSchemaVersion).
         try? execUnlocked(handle, sql: "ALTER TABLE runs ADD COLUMN batch_id TEXT;")
         try? execUnlocked(handle, sql: "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC);")
+        try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT;")
         try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN phase TEXT;")
         try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT;")
         try execUnlocked(handle, sql: "PRAGMA user_version = \(Self.currentSchemaVersion);")
@@ -837,11 +845,12 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func summary(limit: Int = 20) -> LedgerSummary {
         let recent = listRuns(limit: limit, activeOnly: false)
-        let stats: (total: Int, queued: Int, running: Int, unharvested: Int, approvals: [RunRecord]) = (try? withDB { handle in
+        let stats: (total: Int, queued: Int, running: Int, unharvested: Int, bgCompleted: Int, approvals: [RunRecord]) = (try? withDB { handle in
             let total = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs;"))
             let queued = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'queued';"))
             let running = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'running';"))
             let unharvested = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0;"))
+            let bgCompleted = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND json_extract(payload_json, '$.backgroundCompleted') = 1;"))
             var approvals: [RunRecord] = []
             let sql = "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20;"
             var stmt: OpaquePointer?
@@ -849,14 +858,15 @@ public final class LedgerStore: @unchecked Sendable {
                 defer { sqlite3_finalize(stmt) }
                 approvals = decodeRunRows(stmt)
             }
-            return (total, queued, running, unharvested, approvals)
-        }) ?? (recent.count, 0, 0, 0, [])
+            return (total, queued, running, unharvested, bgCompleted, approvals)
+        }) ?? (recent.count, 0, 0, 0, 0, [])
         return LedgerSummary(
             totalRuns: stats.total,
             queuedRuns: stats.queued,
             runningRuns: stats.running,
             needsApprovalRuns: stats.approvals.count,
             unharvestedDoneRuns: stats.unharvested,
+            backgroundCompletedRuns: stats.bgCompleted,
             recentRuns: recent,
             approvalRuns: stats.approvals
         )
@@ -877,7 +887,7 @@ public final class LedgerStore: @unchecked Sendable {
                 approvals = decodeRunRows(stmt)
             }
 
-            let unhSQL = "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0\(scopeClause);"
+            let unhSQL = "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND (harvested = 0 OR json_extract(payload_json, '$.backgroundCompleted') = 1)\(scopeClause);"
             var unharvested = 0
             var cStmt: OpaquePointer?
             if sqlite3_prepare_v2(handle, unhSQL, -1, &cStmt, nil) == SQLITE_OK, let cStmt {
@@ -945,7 +955,7 @@ public final class LedgerStore: @unchecked Sendable {
             SELECT payload_json FROM runs
             WHERE updated_at >= ?
               AND notified_stop = 0
-              AND (status = 'needs_approval' OR (status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0))\(scopeClause)
+              AND (status = 'needs_approval' OR (status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND (harvested = 0 OR json_extract(payload_json, '$.backgroundCompleted') = 1)))\(scopeClause)
             ORDER BY updated_at DESC LIMIT 10;
             """
             var stmt: OpaquePointer?
@@ -987,7 +997,7 @@ public final class LedgerStore: @unchecked Sendable {
             let cap = Int32(max(1, limit))
             var approvals: [RunRecord] = [], bgDone: [RunRecord] = [], unharvested = 0
             var aStmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, "SELECT payload_json FROM runs WHERE updated_at >= ? AND status = 'needs_approval' ORDER BY updated_at DESC LIMIT ?;", -1, &aStmt, nil) == SQLITE_OK, let aStmt {
+            if sqlite3_prepare_v2(handle, "SELECT payload_json FROM runs WHERE updated_at >= ? AND status = 'needs_approval' AND notified_stop = 0 ORDER BY updated_at DESC LIMIT ?;", -1, &aStmt, nil) == SQLITE_OK, let aStmt {
                 defer { sqlite3_finalize(aStmt) }
                 sqlite3_bind_double(aStmt, 1, sinceEpoch); sqlite3_bind_int(aStmt, 2, cap)
                 approvals = decodeRunRows(aStmt)
@@ -1188,11 +1198,19 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? nil
     }
 
+    private func ensureStickyGlobalDigestColumnUnlocked(_ handle: OpaquePointer) {
+        try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT;")
+    }
+
     public func getStickySession(_ conversationId: String) -> SessionStickyRecord? {
         (try? withDB { handle in
-            let sql = "SELECT conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_stop_digest, phase, mid_turn_key, updated_at FROM session_sticky WHERE conversation_id = ? LIMIT 1;"
+            let sql = "SELECT conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at FROM session_sticky WHERE conversation_id = ? LIMIT 1;"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) != SQLITE_OK {
+                ensureStickyGlobalDigestColumnUnlocked(handle)
+                _ = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
+            }
+            guard let stmt else { return nil }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, conversationId)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
@@ -1202,10 +1220,11 @@ public final class LedgerStore: @unchecked Sendable {
                 lastRunId: colText(stmt, 2),
                 lastSlotId: colText(stmt, 3),
                 lastDigest: colText(stmt, 4),
-                lastStopDigest: colText(stmt, 5),
-                phase: colText(stmt, 6),
-                midTurnKey: colText(stmt, 7),
-                updatedAt: sqlite3_column_double(stmt, 8)
+                lastGlobalDigest: colText(stmt, 5),
+                lastStopDigest: colText(stmt, 6),
+                phase: colText(stmt, 7),
+                midTurnKey: colText(stmt, 8),
+                updatedAt: sqlite3_column_double(stmt, 9)
             )
         }) ?? nil
     }
@@ -1213,16 +1232,23 @@ public final class LedgerStore: @unchecked Sendable {
     public func upsertStickySession(_ rec: SessionStickyRecord) throws {
         try withDB { handle in
             let sql = """
-            INSERT INTO session_sticky(conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_stop_digest, phase, mid_turn_key, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO session_sticky(conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(conversation_id) DO UPDATE SET
               sticky_active=excluded.sticky_active, last_run_id=excluded.last_run_id,
               last_slot_id=excluded.last_slot_id, last_digest=excluded.last_digest,
+              last_global_digest=excluded.last_global_digest,
               last_stop_digest=excluded.last_stop_digest, phase=excluded.phase,
               mid_turn_key=excluded.mid_turn_key, updated_at=excluded.updated_at;
             """
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) != SQLITE_OK {
+                ensureStickyGlobalDigestColumnUnlocked(handle)
+                guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
+                }
+            }
+            guard let stmt else {
                 throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
             }
             defer { sqlite3_finalize(stmt) }
@@ -1231,10 +1257,11 @@ public final class LedgerStore: @unchecked Sendable {
             bindOptionalText(stmt, 3, rec.lastRunId)
             bindOptionalText(stmt, 4, rec.lastSlotId)
             bindOptionalText(stmt, 5, rec.lastDigest)
-            bindOptionalText(stmt, 6, rec.lastStopDigest)
-            bindOptionalText(stmt, 7, rec.phase)
-            bindOptionalText(stmt, 8, rec.midTurnKey)
-            sqlite3_bind_double(stmt, 9, rec.updatedAt)
+            bindOptionalText(stmt, 6, rec.lastGlobalDigest)
+            bindOptionalText(stmt, 7, rec.lastStopDigest)
+            bindOptionalText(stmt, 8, rec.phase)
+            bindOptionalText(stmt, 9, rec.midTurnKey)
+            sqlite3_bind_double(stmt, 10, rec.updatedAt)
             let rc = sqlite3_step(stmt)
             guard rc == SQLITE_DONE else {
                 throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])

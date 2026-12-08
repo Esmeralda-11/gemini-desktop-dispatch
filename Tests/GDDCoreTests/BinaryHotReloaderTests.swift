@@ -214,4 +214,91 @@ struct BinaryHotReloaderTests {
         #expect(lines.contains { $0.contains(#""id":1"#) })
         #expect(lines.contains { $0.contains(#""id":2"#) })
     }
+
+    @Test("Relative executable path resolution, root bootUID + 0o022 write-bit guard, high FD >=1024 scan & FD_CLOEXEC rollback, and POLLNVAL safety")
+    func relativePathRootBootUIDHighFDRollbackAndPollNvalSafety() throws {
+        // 1. Relative executable path containing `/` resolves against `currentDirectory` while preserving lexical symlinks.
+        let resolvedRel = BinaryHotReloader.resolveExecutablePath(
+            nsExecPathProvider: { "./bin/../bin/gdd" },
+            fallbackArg0: nil,
+            currentDirectory: "/opt/gdd-suite"
+        )
+        #expect(resolvedRel == "/opt/gdd-suite/bin/gdd")
+        let resolvedFallbackRel = BinaryHotReloader.resolveExecutablePath(
+            nsExecPathProvider: { nil },
+            fallbackArg0: "dist/bin/gdd",
+            currentDirectory: "/Users/dev/workspace"
+        )
+        #expect(resolvedFallbackRel == "/Users/dev/workspace/dist/bin/gdd")
+        #expect(BinaryHotReloader.resolveExecutablePath(nsExecPathProvider: { "gdd" }, fallbackArg0: "gdd") == nil)
+
+        // 2. Root-owned `bootUID: 0` allowed when running under non-root `expectedUID: 501`, while `0o022` writable modes are rejected!
+        let bootRootStat = makeStat(ino: 100, mode: mode_t(S_IFREG) | 0o755, uid: 0, mtimeSec: 1_000)
+        let currentProbe = OSAllocatedUnfairLock<StatProbeResult>(initialState: .stat(bootRootStat))
+        let rootReloader = BinaryHotReloader(
+            execPath: "/usr/local/bin/gdd",
+            bootFingerprint: BinaryFingerprint(stat: bootRootStat),
+            startUptimeNs: 1_000_000_000,
+            expectedUID: 501,
+            bootUID: 0,
+            nowUptimeNs: { 5_000_000_000 },
+            nowEpochNs: { 1_010_000_000_000 },
+            statProvider: { _ in currentProbe.withLock { $0 } },
+            execHandler: { _, _ in ENOENT }
+        )
+        let upgradedRootOK = makeStat(ino: 101, mode: mode_t(S_IFREG) | 0o755, uid: 0, mtimeSec: 1_002)
+        currentProbe.withLock { $0 = .stat(upgradedRootOK) }
+        #expect(rootReloader.evaluate(inFlightCount: 0, bufferIsEmpty: true) == .readyToReload(BinaryFingerprint(stat: upgradedRootOK)))
+
+        // Group-writable (0o775) and world-writable (0o757) MUST be rejected even when owned by expectedUID or bootUID!
+        currentProbe.withLock { $0 = .stat(makeStat(ino: 102, mode: mode_t(S_IFREG) | 0o775, uid: 501, mtimeSec: 1_002)) }
+        #expect(rootReloader.evaluate(inFlightCount: 0, bufferIsEmpty: true) == .rejectedSecurity)
+        currentProbe.withLock { $0 = .stat(makeStat(ino: 103, mode: mode_t(S_IFREG) | 0o757, uid: 0, mtimeSec: 1_002)) }
+        #expect(rootReloader.evaluate(inFlightCount: 0, bufferIsEmpty: true) == .rejectedSecurity)
+        currentProbe.withLock { $0 = .stat(makeStat(ino: 104, mode: mode_t(S_IFREG) | 0o755, uid: 999, mtimeSec: 1_002)) }
+        #expect(rootReloader.evaluate(inFlightCount: 0, bufferIsEmpty: true) == .rejectedSecurity)
+
+        // 3. High FD (>= 1024) discovery via `/dev/fd` AND full `FD_CLOEXEC` rollback on `execv` failure.
+        let scratchPipe = Pipe()
+        let srcFD = scratchPipe.fileHandleForReading.fileDescriptor
+        var targetHighFD: Int32 = -1
+        for candidate in Int32(1040)...Int32(1200) where Darwin.fcntl(candidate, F_GETFD) == -1 && errno == EBADF {
+            if Darwin.dup2(srcFD, candidate) == candidate {
+                targetHighFD = candidate
+                break
+            }
+        }
+        #expect(targetHighFD >= 1040)
+        if targetHighFD >= 1040 {
+            defer { _ = Darwin.close(targetHighFD) }
+            // Explicitly clear FD_CLOEXEC on `targetHighFD` prior to failed `liveExec`.
+            _ = Darwin.fcntl(targetHighFD, F_SETFD, 0)
+            #expect((Darwin.fcntl(targetHighFD, F_GETFD) & FD_CLOEXEC) == 0)
+            #expect(BinaryHotReloader.openHighFileDescriptors().contains(targetHighFD))
+
+            let err = BinaryHotReloader.liveExec(
+                execPath: "/nonexistent/gdd-missing-\(UUID().uuidString)",
+                arguments: ["./bin/gdd", "mcp"]
+            )
+            #expect(err == ENOENT)
+            // After failed `execv`, original `FD_CLOEXEC == 0` MUST be restored cleanly!
+            #expect((Darwin.fcntl(targetHighFD, F_GETFD) & FD_CLOEXEC) == 0)
+        }
+
+        // 4. `MCPServer.hasPendingInputOrEOF` treats negative or closed/invalid FD (`POLLNVAL`) as true so `execv` never fires on dead stdio.
+        #expect(MCPServer.hasPendingInputOrEOF(fd: -1) == true)
+        let probePipe = Pipe()
+        let readFD = probePipe.fileHandleForReading.fileDescriptor
+        #expect(MCPServer.hasPendingInputOrEOF(fd: readFD) == false)
+
+        // Duplicate and close the duplicated FD -> `POLLNVAL` on closed FD MUST return `true`!
+        let closedFD = Darwin.dup(readFD)
+        #expect(closedFD >= 0)
+        _ = Darwin.close(closedFD)
+        #expect(MCPServer.hasPendingInputOrEOF(fd: closedFD) == true)
+
+        // Writing 1 byte makes `readFD` report pending input (`true`).
+        try probePipe.fileHandleForWriting.write(contentsOf: Data([0x0A]))
+        #expect(MCPServer.hasPendingInputOrEOF(fd: readFD) == true)
+    }
 }

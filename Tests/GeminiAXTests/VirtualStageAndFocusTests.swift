@@ -8,6 +8,9 @@ import GDDCore
 import os
 import Testing
 
+@_silgen_name("flock")
+private func testPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 // MARK: - Deterministic Test Doubles for SystemDisplayControlling & GeminiWindowPositioning
 
 private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPositioning, Sendable {
@@ -44,6 +47,8 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
         var setOriginCallCount: Int = 0
         var setSizeCallCount: Int = 0
         var revealAndRaiseCallCount: Int = 0
+        var failNextReconfigure: Bool = false
+        var failNextConfigureOrigins: Bool = false
         var eventLog: [String] = []
     }
 
@@ -111,6 +116,11 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
 
     func reconfigureVirtualDisplay(token: UUID, width: Int, height: Int, refreshRate: Double, hiDPI: Bool) throws {
         try state.withLock { s in
+            if s.failNextReconfigure {
+                s.failNextReconfigure = false
+                s.eventLog.append("reconfigureVirtualDisplayFailed")
+                throw VirtualStageError.virtualDisplayReconfigureFailed("simulated reconfigure failure")
+            }
             guard let id = s.activeTokens[token],
                   let idx = s.displays.firstIndex(where: { $0.id == id }) else {
                 throw VirtualStageError.virtualDisplayReconfigureFailed("unknown token")
@@ -133,7 +143,12 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
     }
 
     func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws {
-        state.withLock { s in
+        try state.withLock { s in
+            if s.failNextConfigureOrigins {
+                s.failNextConfigureOrigins = false
+                s.eventLog.append("configureDisplayOriginsFailed")
+                throw VirtualStageError.virtualDisplayReconfigureFailed("simulated origin configuration failure")
+            }
             for item in origins {
                 if let idx = s.displays.firstIndex(where: { $0.id == item.displayID }) {
                     s.displays[idx].frame.x = item.origin.x
@@ -1685,5 +1700,242 @@ struct VirtualStageAndFocusTests {
         let ladderSummoned = await manager.statusSnapshot()
         #expect(ladderSummoned.isGeminiParked == false)
         #expect(ladderSummoned.windowState == .foregroundMain)
+    }
+
+    @Test("Wave 1 & Daemon P0/P1 regressions: background screen-name cache, rescue-before-destroy on reconfigure/reconcile error, placeholder rollback, frontmost-on-stage state, concurrent IPC non-blocking, QueueKeeper.stopAndWait, and StageClient stop verification")
+    @MainActor
+    func wave1ScreenNameCacheRescueBeforeDestroyPlaceholderRollbackConcurrentIPCAndStopVerify() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-wave1-reg-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. [P0] Background thread `LiveSystemDisplayController.currentScreenNamesByID()` reads main-thread cached names,
+        //    preventing vendor-0 third-party virtual screens ("BetterDisplay Virtual") from losing their name and being misclassified as headless placeholders.
+        LiveSystemDisplayController.seedCachedScreenNamesForTesting([777: "BetterDisplay Virtual"])
+        let bgNames = await Task.detached { LiveSystemDisplayController.currentScreenNamesByID() }.value
+        #expect(bgNames[777] == "BetterDisplay Virtual")
+        let vendorZeroNamed = DisplayInfo(
+            id: 777,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0,
+            modelNumber: 0,
+            name: bgNames[777]
+        )
+        #expect(StageTopologyPlanner.isHeadlessPlaceholderDisplay(vendorZeroNamed) == false)
+        #expect(StageTopologyPlanner.isReusableVirtualStageDisplay(vendorZeroNamed) == true)
+
+        // 2. [P0] `ensureStage` reconfigure failure & `reconcileTopologyAfterSystemEvent` relocation failure
+        //    MUST rescue parked window onto surviving main display BEFORE `destroyVirtualDisplay`!
+        let mainDisp = makePrimaryMacBookDisplay()
+        let rescueHarness = MockStageHarness(
+            displays: [mainDisp],
+            mainID: 1,
+            windowFrame: StageRect(x: 120, y: 90, width: 1200, height: 780)
+        )
+        let rescueMgr = VirtualStageManager(
+            displayController: rescueHarness,
+            windowPositioner: rescueHarness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 6161
+        )
+        let parked1 = await rescueMgr.parkGeminiWindow()
+        #expect(parked1.ok == true && parked1.status?.isGeminiParked == true)
+        let stageID1 = try #require(parked1.status?.stageDisplay?.id)
+
+        // Trigger reconfigure failure while window is parked on stageID1 (and disable fallback creation to verify degrade) -> rescues to main BEFORE destroy!
+        rescueHarness.state.withLock {
+            $0.eventLog.removeAll()
+            $0.failNextReconfigure = true
+            $0.virtualDisplayAvailable = false
+        }
+        let reconfigFail = await rescueMgr.ensureStage(requestedWindowSize: StageSize(width: 1700, height: 960))
+        #expect(reconfigFail.ok == false)
+        #expect(reconfigFail.status?.activeMode == .keepBehind)
+        let log1 = rescueHarness.state.withLock { $0.eventLog }
+        let rescueMoveIdx1 = try #require(log1.firstIndex(where: { $0.hasPrefix("setWindowOrigin(") }))
+        let destroyIdx1 = try #require(log1.firstIndex(of: "destroyVirtualDisplay(\(stageID1))"))
+        #expect(rescueMoveIdx1 < destroyIdx1)
+        #expect(mainDisp.frame.contains(try #require(rescueHarness.readGeminiWindowFrame()).center) == true)
+
+        // Re-enable virtual display creation, re-park on fresh owned stage, then trigger `reconcileTopologyAfterSystemEvent` relocation failure -> rescues BEFORE destroy!
+        rescueHarness.state.withLock { $0.virtualDisplayAvailable = true }
+        let parked2 = await rescueMgr.parkGeminiWindow()
+        #expect(parked2.ok == true && parked2.status?.isGeminiParked == true)
+        let stageID2 = try #require(parked2.status?.stageDisplay?.id)
+        let overlappingMonitor = DisplayInfo(
+            id: 88,
+            frame: StageRect(x: 1920, y: 900, width: 2560, height: 1440),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            name: "DELL Overlap"
+        )
+        rescueHarness.state.withLock {
+            $0.displays.append(overlappingMonitor)
+            $0.eventLog.removeAll()
+            $0.failNextConfigureOrigins = true
+        }
+        let reconcileResp = await rescueMgr.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
+        #expect(reconcileResp.ok == true)
+        #expect(reconcileResp.message?.contains("destroyed_unrelocatable_stage") == true)
+        #expect(reconcileResp.status?.activeMode == .keepBehind)
+        #expect(reconcileResp.status?.degradedReason == StageFallbackReason.displayConfigurationFailed.rawValue)
+        let log2 = rescueHarness.state.withLock { $0.eventLog }
+        let rescueMoveIdx2 = try #require(log2.firstIndex(where: { $0.hasPrefix("setWindowOrigin(") }))
+        let destroyIdx2 = try #require(log2.firstIndex(of: "destroyVirtualDisplay(\(stageID2))"))
+        #expect(rescueMoveIdx2 < destroyIdx2)
+        #expect(mainDisp.frame.contains(try #require(rescueHarness.readGeminiWindowFrame()).center) == true)
+
+        // 3. [P1] Headless placeholder origin rollback on `createAndActivateDisplays` persistent usurpation
+        //    + `parkGeminiWindow` frontmost-on-stage preserving `.cloakedOnStage`.
+        let dummyPlaceholder = DisplayInfo(
+            id: 90,
+            frame: StageRect(x: 320, y: 240, width: 1024, height: 768),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0,
+            modelNumber: 0,
+            name: nil
+        )
+        let placeholderHarness = MockStageHarness(
+            displays: [dummyPlaceholder],
+            mainID: 90,
+            windowFrame: StageRect(x: 340, y: 260, width: 900, height: 640),
+            usurpation: .persistentUsurpation
+        )
+        let placeholderMgr = VirtualStageManager(
+            displayController: placeholderHarness,
+            windowPositioner: placeholderHarness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            maxMainDisplayCorrections: 1
+        )
+        let rbResp = await placeholderMgr.ensureStage()
+        #expect(rbResp.ok == false)
+        let restoredPlaceholder = try #require(placeholderHarness.onlineDisplays().first { $0.id == 90 })
+        #expect(restoredPlaceholder.frame.origin == StagePoint(x: 320, y: 240))
+
+        // Frontmost skip while window is STILL parked on stage keeps `.cloakedOnStage` (not `.foregroundMain`).
+        rescueHarness.state.withLock { $0.displays.removeAll { $0.id == 88 } }
+        let parked3 = await rescueMgr.parkGeminiWindow()
+        #expect(parked3.status?.windowState == .cloakedOnStage)
+        rescueHarness.state.withLock { $0.isFrontmost = true }
+        let frontmostOnStage = await rescueMgr.parkGeminiWindow(respectRecallHold: true)
+        #expect(frontmostOnStage.status?.windowState == .cloakedOnStage)
+        rescueHarness.state.withLock { $0.isFrontmost = false }
+
+        // 4. [P1] `StageEventMonitor` `deinit` without `stop()` cleans up safely without crashing or leaking.
+        do {
+            let ephemeralMonitor = StageEventMonitor(
+                manager: rescueMgr,
+                automationGate: StageAutomationGate(stateDir: tempDir),
+                displayController: rescueHarness,
+                windowPositioner: rescueHarness
+            )
+            ephemeralMonitor.start()
+        }
+
+        // 5. [P1] `VirtualStageDaemon` concurrent client connections: a stalled half-open socket (300ms timeout)
+        //    MUST NOT head-of-line block a concurrent `.status` IPC request!
+        let daemon = VirtualStageDaemon(stateDir: tempDir, manager: rescueMgr)
+        var stalledPair: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &stalledPair) == 0)
+        defer { _ = Darwin.close(stalledPair[0]) }
+        let stalledServerFD = stalledPair[1]
+        let slowConnTask = Task.detached { await daemon.handleClientConnection(clientFD: stalledServerFD) }
+        try await Task.sleep(nanoseconds: 15_000_000)
+
+        let fastStartNs = DispatchTime.now().uptimeNanoseconds
+        let fastStatus = try await sendOverUnixSocketPair(.status, to: daemon)
+        let fastElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - fastStartNs) / 1_000_000.0
+        #expect(fastStatus.ok == true)
+        #expect(fastElapsedMs < 200.0)
+        await slowConnTask.value
+
+        // 6. [P0-4] `QueueKeeper.stopAndWait` awaits in-flight tick completion before returning.
+        let tickState = OSAllocatedUnfairLock<(started: Bool, finished: Bool)>(initialState: (false, false))
+        let keeper = QueueKeeper(pollIntervalSeconds: 10.0) {
+            tickState.withLock { $0.started = true }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            tickState.withLock { $0.finished = true }
+        }
+        keeper.start()
+        for _ in 0..<40 {
+            if tickState.withLock({ $0.started }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await keeper.stopAndWait(timeoutSeconds: 2.0)
+        #expect(tickState.withLock { $0.finished } == true)
+
+        // 7. [P0/P1] `StageClient.derivedStateDir`, `waitUntilReady` early exit, and `stopAndAwaitRelease` verification.
+        #expect(StageClient.derivedStateDir(socketPath: "/tmp/isolated-stage/stage.sock", lockPath: nil)?.path == "/tmp/isolated-stage")
+        #expect(StageClient.derivedStateDir(socketPath: nil, lockPath: "/tmp/isolated-lock/stage.lock")?.path == "/tmp/isolated-lock")
+
+        let client = StageClient(stateDir: tempDir)
+        let readinessProbes = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let isReady = await client.waitUntilReady(maxAttempts: 40, intervalNanoseconds: 1_000_000) {
+            let attempt = readinessProbes.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt < 2 { return .unavailable("starting") }
+            return .response(StageIPCResponse(ok: true, status: nil))
+        }
+        #expect(isReady == true)
+        #expect(readinessProbes.withLock { $0 } == 2)
+
+        // Symlink lock path -> immediate fast security error (no 5.5s spin!).
+        let realLockTarget = tempDir.appendingPathComponent("target.lock")
+        let symlinkLock = tempDir.appendingPathComponent("symlink.lock")
+        try Data().write(to: realLockTarget)
+        try FileManager.default.createSymbolicLink(at: symlinkLock, withDestinationURL: realLockTarget)
+        let symlinkClient = StageClient(stateDir: tempDir, lockPath: symlinkLock.path)
+        let symStartNs = DispatchTime.now().uptimeNanoseconds
+        let symOutcome = await symlinkClient.stopAndAwaitRelease(
+            timeoutNanoseconds: 2_000_000_000,
+            pollNanoseconds: 10_000_000,
+            stopProbe: { .unavailable }
+        )
+        if case .error = symOutcome {} else {
+            Issue.record("Expected .error on symlink lock path, got \(symOutcome)")
+        }
+        #expect((DispatchTime.now().uptimeNanoseconds - symStartNs) < 500_000_000)
+
+        // Actively held `flock(LOCK_EX)` past timeout -> explicit `.error` outcome (never lies `ok: true`!).
+        let heldLockPath = tempDir.appendingPathComponent("held.lock").path
+        let heldFD = Darwin.open(heldLockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(heldFD >= 0)
+        defer {
+            _ = testPosixFlock(heldFD, LOCK_UN)
+            _ = Darwin.close(heldFD)
+        }
+        #expect(testPosixFlock(heldFD, LOCK_EX | LOCK_NB) == 0)
+        let heldClient = StageClient(stateDir: tempDir, lockPath: heldLockPath)
+        let heldOutcome = await heldClient.stopAndAwaitRelease(
+            timeoutNanoseconds: 80_000_000,
+            pollNanoseconds: 20_000_000,
+            stopProbe: { .response(StageIPCResponse(ok: true, status: nil)) }
+        )
+        if case .error(let msg) = heldOutcome {
+            #expect(msg.contains("Timed out"))
+        } else {
+            Issue.record("Expected .error when stage lock stays held, got \(heldOutcome)")
+        }
+
+        // Once lock is released and socket does not exist -> `stopAndAwaitRelease` succeeds cleanly!
+        _ = testPosixFlock(heldFD, LOCK_UN)
+        let cleanOutcome = await heldClient.stopAndAwaitRelease(
+            timeoutNanoseconds: 200_000_000,
+            pollNanoseconds: 10_000_000,
+            stopProbe: { .response(StageIPCResponse(ok: true, status: nil, message: "Stopped")) }
+        )
+        if case .stopped(let stoppedResp) = cleanOutcome {
+            #expect(stoppedResp.ok == true)
+        } else {
+            Issue.record("Expected .stopped on clean lock/socket release, got \(cleanOutcome)")
+        }
     }
 }

@@ -88,7 +88,15 @@ public actor VirtualStageManager {
                     await sleepIfNeeded(topologySettleDelayNanoseconds)
                     activateStageState(stageID: activeID, mainID: expectedMainDisplayID, reused: false)
                     return okResp("Reconfigured virtual stage to \(Int(requiredSize.width))x\(Int(requiredSize.height)).")
-                } catch { destroyOwnedDisplays() }
+                } catch {
+                    if let winFrame = windowPositioner.readGeminiWindowFrame(), existing.frame.contains(winFrame.center),
+                       let survivingMain = selectRecallTargetDisplay(from: displays, excludingOwnedForTeardown: true) {
+                        _ = await rescueWindowToMain(winFrame: winFrame, targetMain: survivingMain)
+                    }
+                    destroyOwnedDisplays()
+                    resetStageState()
+                    await sleepIfNeeded(topologySettleDelayNanoseconds)
+                }
             }
         } else if ownedStageAllocation != nil || ownedPrimaryAllocation != nil {
             destroyOwnedDisplays()
@@ -116,7 +124,9 @@ public actor VirtualStageManager {
                 return okResp("Skipped automatic park while primary-display recall hold is active (\(hold)).")
             }
             if windowPositioner.isGeminiFrontmost() {
-                windowState = .foregroundMain
+                let alreadyParked = activeStageDisplayID.flatMap { id in displayController.onlineDisplays().first(where: { $0.id == id }) }
+                    .map { disp in initialFrame.map { disp.frame.contains($0.center) } ?? false } ?? false
+                windowState = alreadyParked ? .cloakedOnStage : .foregroundMain
                 return okResp("Skipped automatic park because Gemini.app is currently frontmost.")
             }
             if let ratio = visibleAreaRatio, ratio >= Self.sideBySideVisibleRatioThreshold, let current = initialFrame {
@@ -245,13 +255,11 @@ public actor VirtualStageManager {
                                 windowState = .cloakedOnStage
                             }
                         } else {
-                            destroyOwnedDisplays()
-                            resetStageState(degraded: StageFallbackReason.usurpedMainDisplayRollback.rawValue)
+                            await teardownOwnedStageWithRescue(wasParked: wasParked, fallbackWin: winBefore, candidates: others, reason: .usurpedMainDisplayRollback)
                             actions.append("destroyed_usurping_stage")
                         }
                     } else {
-                        destroyOwnedDisplays()
-                        resetStageState(degraded: StageFallbackReason.displayConfigurationFailed.rawValue)
+                        await teardownOwnedStageWithRescue(wasParked: wasParked, fallbackWin: winBefore, candidates: others, reason: .displayConfigurationFailed)
                         actions.append("destroyed_unrelocatable_stage")
                     }
                     displays = displayController.onlineDisplays()
@@ -324,30 +332,48 @@ public actor VirtualStageManager {
         }
         return await body(self)
     }
-    private func createAndActivateDisplays(existingMain: DisplayInfo?, primarySize: StageSize?, stageSize: StageSize, stageOrigin: StagePoint) async -> StageIPCResponse {
-        let placeholderIDs: Set<UInt32> = (existingMain == nil) ? Set(displayController.onlineDisplays().filter(StageTopologyPlanner.isHeadlessPlaceholderDisplay).map(\.id)) : []
-        var primaryAlloc: VirtualDisplayAllocation?, stageAlloc: VirtualDisplayAllocation?
-        func rollback(_ reason: StageFallbackReason, _ detail: String) -> StageIPCResponse {
-            if let s = stageAlloc { displayController.destroyVirtualDisplay(token: s.token) }
-            if let p = primaryAlloc { displayController.destroyVirtualDisplay(token: p.token) }
-            resetStageState(degraded: reason.rawValue)
-            return errResp(detail, code: reason.rawValue)
+    private func teardownOwnedStageWithRescue(wasParked: Bool, fallbackWin: StageRect?, candidates: [DisplayInfo], reason: StageFallbackReason) async {
+        if wasParked, let liveWin = windowPositioner.readGeminiWindowFrame() ?? fallbackWin,
+           let survivingMain = selectRecallTargetDisplay(from: candidates, excludingOwnedForTeardown: true) {
+            _ = await rescueWindowToMain(winFrame: liveWin, targetMain: survivingMain)
         }
+        destroyOwnedDisplays()
+        resetStageState(degraded: reason.rawValue)
+        await sleepIfNeeded(topologySettleDelayNanoseconds)
+    }
+    private func rollbackDisplayCreation(stageAlloc: VirtualDisplayAllocation?, primaryAlloc: VirtualDisplayAllocation?, originalPlaceholders: [DisplayInfo], reason: StageFallbackReason, detail: String) async -> StageIPCResponse {
+        if let s = stageAlloc { displayController.destroyVirtualDisplay(token: s.token) }
+        if let p = primaryAlloc { displayController.destroyVirtualDisplay(token: p.token) }
+        if !originalPlaceholders.isEmpty {
+            try? displayController.configureDisplayOrigins(originalPlaceholders.map { ($0.id, $0.frame.origin) })
+        }
+        await sleepIfNeeded(topologySettleDelayNanoseconds)
+        resetStageState(degraded: reason.rawValue)
+        return errResp(detail, code: reason.rawValue)
+    }
+    private func createAndActivateDisplays(existingMain: DisplayInfo?, primarySize: StageSize?, stageSize: StageSize, stageOrigin: StagePoint) async -> StageIPCResponse {
+        let originalPlaceholders = (existingMain == nil) ? displayController.onlineDisplays().filter(StageTopologyPlanner.isHeadlessPlaceholderDisplay) : []
+        let placeholderIDs = Set(originalPlaceholders.map(\.id))
+        var primaryAlloc: VirtualDisplayAllocation?, stageAlloc: VirtualDisplayAllocation?
         do {
             if let primarySize {
                 primaryAlloc = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.primaryDisplayName, width: Int(primarySize.width), height: Int(primarySize.height), productID: StageDisplayConstants.gddPrimaryProductID, vendorID: StageDisplayConstants.gddVendorID, serialNumber: StageDisplayConstants.gddPrimarySerialNumber))
             }
             stageAlloc = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width), height: Int(stageSize.height)))
-        } catch { return rollback(.displayConfigurationFailed, "Virtual display creation failed: \(error.localizedDescription)") }
+        } catch {
+            return await rollbackDisplayCreation(stageAlloc: stageAlloc, primaryAlloc: primaryAlloc, originalPlaceholders: originalPlaceholders, reason: .displayConfigurationFailed, detail: "Virtual display creation failed: \(error.localizedDescription)")
+        }
         let mainID = existingMain?.id ?? primaryAlloc!.displayID, mainOrigin = existingMain?.frame.origin ?? StagePoint(x: 0, y: 0), createdStage = stageAlloc!
         var origins: [(displayID: UInt32, origin: StagePoint)] = [(mainID, mainOrigin), (createdStage.displayID, stageOrigin)]
         for (idx, ph) in displayController.onlineDisplays().filter({ placeholderIDs.contains($0.id) && $0.id != mainID && $0.id != createdStage.displayID }).enumerated() {
             origins.append((ph.id, StagePoint(x: -(ph.frame.width > 0 ? ph.frame.width : 1920) * Double(idx + 1), y: 0)))
         }
-        do { try displayController.configureDisplayOrigins(origins) } catch { return rollback(.displayConfigurationFailed, "Display origin configuration failed: \(error.localizedDescription)") }
+        do { try displayController.configureDisplayOrigins(origins) } catch {
+            return await rollbackDisplayCreation(stageAlloc: stageAlloc, primaryAlloc: primaryAlloc, originalPlaceholders: originalPlaceholders, reason: .displayConfigurationFailed, detail: "Display origin configuration failed: \(error.localizedDescription)")
+        }
         await sleepIfNeeded(topologySettleDelayNanoseconds)
         guard await verifyAndProtectMainDisplay(expectedMainID: mainID, expectedMainOrigin: mainOrigin, stageID: createdStage.displayID, stageOrigin: stageOrigin) else {
-            return rollback(.usurpedMainDisplayRollback, "Virtual stage usurped main display; rolled back immediately.")
+            return await rollbackDisplayCreation(stageAlloc: stageAlloc, primaryAlloc: primaryAlloc, originalPlaceholders: originalPlaceholders, reason: .usurpedMainDisplayRollback, detail: "Virtual stage usurped main display; rolled back immediately.")
         }
         (ownedPrimaryAllocation, ownedStageAllocation) = (primaryAlloc, createdStage)
         activateStageState(stageID: createdStage.displayID, mainID: mainID, reused: false)

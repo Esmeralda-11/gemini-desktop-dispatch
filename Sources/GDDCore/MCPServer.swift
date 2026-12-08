@@ -83,11 +83,15 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     internal static func hasPendingInputOrEOF(fd: Int32) -> Bool {
+        guard fd >= 0 else { return true }
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while true {
             let rc = Darwin.poll(&pfd, 1, 0)
-            if rc < 0 && errno == EINTR { continue }
-            return rc > 0 && (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return true
+            }
+            return rc > 0 && (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0
         }
     }
 

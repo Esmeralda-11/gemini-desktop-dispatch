@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 
+@_silgen_name("flock")
+private func stageClientPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 public enum StageClientResult: Sendable, Equatable {
     case response(StageIPCResponse)
     case unavailable(String)
@@ -10,14 +13,24 @@ public enum StageClientResult: Sendable, Equatable {
     public var ipcResponse: StageIPCResponse? { if case .response(let r) = self { return r } else { return nil } }
 }
 
+public enum StageShutdownOutcome: Sendable, Equatable {
+    case stopped(StageIPCResponse)
+    case error(String)
+}
+
 public struct StageClient: Sendable {
     public static let maxPayloadBytes = 256 * 1024
     public let socketPath, lockPath: String
     public let timeoutMilliseconds: Int32
 
+    public static func derivedStateDir(socketPath: String?, lockPath: String?) -> URL? {
+        (socketPath ?? lockPath).map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+    }
+
     public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, timeoutMilliseconds: Int32 = 400) {
-        self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: stateDir)
-        self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: stateDir)
+        let effectiveDir = stateDir ?? Self.derivedStateDir(socketPath: socketPath, lockPath: lockPath)
+        self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: effectiveDir)
+        self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: effectiveDir)
         self.timeoutMilliseconds = max(25, timeoutMilliseconds)
     }
 
@@ -28,6 +41,109 @@ public struct StageClient: Sendable {
     public func releaseHold(reason: String? = nil) -> StageClientResult { send(.releaseHold(reason: reason), timeoutOverrideMs: max(timeoutMilliseconds, 1_500)) }
     public func summon(source: String? = nil) -> StageClientResult { send(.summon(source: source), timeoutOverrideMs: max(timeoutMilliseconds, 3_000)) }
     public func stop() -> StageClientResult { send(.stop, timeoutOverrideMs: max(timeoutMilliseconds, 4_000)) }
+
+    public func waitUntilReady(
+        maxAttempts: Int = 40,
+        intervalNanoseconds: UInt64 = 50_000_000,
+        statusProbe: (@Sendable () -> StageClientResult)? = nil
+    ) async -> Bool {
+        let probe = statusProbe ?? { self.status() }
+        for _ in 0..<max(1, maxAttempts) {
+            if !probe().isUnavailable { return true }
+            try? await Task.sleep(nanoseconds: intervalNanoseconds)
+        }
+        return !probe().isUnavailable
+    }
+
+    public static func isSocketAbsent(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        return Darwin.lstat(path, &st) != 0 && errno == ENOENT
+    }
+
+    private enum LockProbeState {
+        case released
+        case held
+        case invalid(Int32)
+    }
+
+    private static func probeLockReleaseState(at lockPath: String) -> LockProbeState {
+        while true {
+            let fd = Darwin.open(lockPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            if fd < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                return (err == ENOENT) ? .released : .invalid(err)
+            }
+            var rc: Int32
+            var err: Int32
+            repeat {
+                rc = stageClientPosixFlock(fd, LOCK_EX | LOCK_NB)
+                err = (rc == 0) ? 0 : errno
+            } while rc != 0 && err == EINTR
+            if rc == 0 { _ = stageClientPosixFlock(fd, LOCK_UN) }
+            _ = Darwin.close(fd)
+            if rc == 0 { return .released }
+            if err == EWOULDBLOCK || err == EAGAIN { return .held }
+            return .invalid(err)
+        }
+    }
+
+    public func stopAndAwaitRelease(
+        timeoutNanoseconds: UInt64 = 5_500_000_000,
+        pollNanoseconds: UInt64 = 50_000_000,
+        stopProbe: (@Sendable () -> StageClientResult)? = nil
+    ) async -> StageShutdownOutcome {
+        let resp: StageIPCResponse
+        switch (stopProbe ?? { self.stop() })() {
+        case .response(let r):
+            resp = r
+        case .unavailable(let detail):
+            var sockSt = Darwin.stat()
+            if Darwin.lstat(socketPath, &sockSt) == 0 {
+                if (sockSt.st_mode & S_IFMT) != S_IFSOCK || sockSt.st_uid != Darwin.geteuid() {
+                    return .error("Failed to stop virtual stage daemon (\(detail)).")
+                }
+            } else if errno != ENOENT {
+                return .error("Unable to inspect stage socket at '\(socketPath)' (errno=\(errno)).")
+            }
+            switch Self.probeLockReleaseState(at: lockPath) {
+            case .released:
+                return .stopped(StageIPCResponse(ok: true, message: "Virtual stage daemon is already stopped."))
+            case .held:
+                return .error("Failed to stop active virtual stage daemon (\(detail)).")
+            case .invalid(let err):
+                return .error("Unable to verify stage lock at '\(lockPath)' (errno=\(err)).")
+            }
+        }
+
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        while DispatchTime.now().uptimeNanoseconds < deadlineNs {
+            var st = Darwin.stat()
+            if Darwin.lstat(socketPath, &st) != 0 {
+                let err = errno
+                if err == ENOENT { break }
+                return .error("Unable to verify stage socket cleanup at '\(socketPath)' (errno=\(err)).")
+            }
+            try? await Task.sleep(nanoseconds: pollNanoseconds)
+        }
+        var lockReleased = false
+        while true {
+            switch Self.probeLockReleaseState(at: lockPath) {
+            case .released:
+                lockReleased = true
+            case .invalid(let err):
+                return .error("Unable to verify stage lock release at '\(lockPath)' (errno=\(err)).")
+            case .held:
+                break
+            }
+            if lockReleased || DispatchTime.now().uptimeNanoseconds >= deadlineNs { break }
+            try? await Task.sleep(nanoseconds: pollNanoseconds)
+        }
+        guard Self.isSocketAbsent(socketPath), lockReleased else {
+            return .error("Timed out waiting for VirtualStageDaemon to release socket/lock.")
+        }
+        return .stopped(resp)
+    }
 
     public func send(_ request: StageIPCRequest, timeoutOverrideMs: Int32? = nil) -> StageClientResult {
         var st = Darwin.stat()

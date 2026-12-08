@@ -84,12 +84,27 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
         init(rawHandle: GDDVirtualDisplayRef) { self.rawHandle = rawHandle }
         deinit { gdd_vd_destroy(rawHandle) }
     }
+    private static let cachedScreenNames = OSAllocatedUnfairLock<[CGDirectDisplayID: String]>(initialState: [:])
     private let handles = OSAllocatedUnfairLock<[UUID: HandleBox]>(initialState: [:])
     public init() {}
     deinit { handles.withLock { $0.removeAll() } }
 
     public var isVirtualDisplayAvailable: Bool { gdd_vd_is_available() }
     public func mainDisplayID() -> UInt32 { CGMainDisplayID() }
+
+    @MainActor public static func refreshCachedScreenNamesOnMainThread() {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        let map: [CGDirectDisplayID: String] = NSScreen.screens.reduce(into: [:]) { acc, screen in
+            if let num = screen.deviceDescription[key] as? NSNumber {
+                acc[CGDirectDisplayID(num.uint32Value)] = screen.localizedName
+            }
+        }
+        cachedScreenNames.withLock { $0 = map }
+    }
+
+    internal static func seedCachedScreenNamesForTesting(_ names: [CGDirectDisplayID: String]) {
+        cachedScreenNames.withLock { $0 = names }
+    }
 
     public func onlineDisplays() -> [DisplayInfo] {
         var displayIDs = [CGDirectDisplayID](repeating: 0, count: 32), count: UInt32 = 0
@@ -109,6 +124,7 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
         var createdID: CGDirectDisplayID = kCGNullDirectDisplay, rawErr: UnsafePointer<CChar>? = nil
         let handle = spec.name.withCString { gdd_vd_create($0, UInt32(max(320, spec.width)), UInt32(max(240, spec.height)), spec.refreshRate, spec.hiDPI, spec.productID, spec.vendorID, spec.serialNumber, &createdID, &rawErr) }
         guard let handle, createdID != kCGNullDirectDisplay else {
+            if let handle { gdd_vd_destroy(handle) }
             throw VirtualStageError.virtualDisplayCreateFailed(rawErr.map { String(cString: $0) } ?? "Unknown CGVirtualDisplay creation failure")
         }
         let token = UUID(), box = HandleBox(rawHandle: handle)
@@ -141,12 +157,11 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
         guard completeErr == .success else { throw VirtualStageError.displayConfigurationFailed("CGCompleteDisplayConfiguration failed (CGError \(completeErr.rawValue)).") }
     }
 
-    private static func currentScreenNamesByID() -> [CGDirectDisplayID: String] {
-        guard Thread.isMainThread else { return [:] }
-        let key = NSDeviceDescriptionKey("NSScreenNumber")
-        return NSScreen.screens.reduce(into: [:]) { map, screen in
-            if let num = screen.deviceDescription[key] as? NSNumber { map[CGDirectDisplayID(num.uint32Value)] = screen.localizedName }
+    internal static func currentScreenNamesByID() -> [CGDirectDisplayID: String] {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { refreshCachedScreenNamesOnMainThread() }
         }
+        return cachedScreenNames.withLock { $0 }
     }
 }
 
@@ -219,7 +234,8 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
             _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
         }
         _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        return targetWindow != nil || running.activate()
+        let activated = running.activate()
+        return targetWindow != nil || activated
     }
 
     private func makeAppElement(_ app: NSRunningApplication, timeout: Float) -> AXUIElement {

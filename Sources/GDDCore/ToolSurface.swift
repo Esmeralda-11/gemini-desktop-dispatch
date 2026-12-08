@@ -413,10 +413,14 @@ public struct ToolExecutor: Sendable {
                 if targetIds.isEmpty, let convId, let found = pipeline.ledger.findRun(byConversationId: convId) {
                     targetIds = [found.runId]
                 }
+                let preferBackgroundCompleted = (action == "harvest" || trim(args["action"]) == nil)
+                if targetIds.isEmpty && preferBackgroundCompleted {
+                    targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: Date().timeIntervalSince1970 - 86_400, limit: 12).backgroundCompletedRuns.map(\.runId)
+                }
                 if targetIds.isEmpty {
                     targetIds = pipeline.ledger.listRuns(limit: 12, activeOnly: true).map(\.runId)
                 }
-                if targetIds.isEmpty {
+                if targetIds.isEmpty && !preferBackgroundCompleted {
                     targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: Date().timeIntervalSince1970 - 86_400, limit: 12).backgroundCompletedRuns.map(\.runId)
                 }
                 guard !targetIds.isEmpty else {
@@ -516,6 +520,7 @@ public struct ToolExecutor: Sendable {
                     "running": .int(sum.runningRuns),
                     "needs_approval": .int(sum.needsApprovalRuns),
                     "unharvested_done": .int(sum.unharvestedDoneRuns),
+                    "background_completed": .int(sum.backgroundCompletedRuns),
                 ]),
                 "slots": .object([
                     "total": .int(slots.count),
@@ -624,9 +629,15 @@ public struct ToolExecutor: Sendable {
 
     private func consumeContinueRuns(_ runs: [RunRecord], outputFile: String?) -> ToolCallOutcome {
         var cleaned = runs
-        for i in cleaned.indices where cleaned[i].status == .done && cleaned[i].backgroundCompleted {
+        for i in cleaned.indices where cleaned[i].status == .done && (cleaned[i].backgroundCompleted || !cleaned[i].notifiedStop) {
             cleaned[i].backgroundCompleted = false
-            _ = try? pipeline.ledger.mutateRun(cleaned[i].runId) { $0.backgroundCompleted = false }
+            cleaned[i].notifiedStop = true
+            _ = try? pipeline.ledger.mutateRun(cleaned[i].runId) {
+                if $0.status == .done {
+                    $0.backgroundCompleted = false
+                    $0.notifiedStop = true
+                }
+            }
         }
         return formatRunsOutcome(cleaned, routing: nil, outputFile: outputFile)
     }
@@ -714,6 +725,7 @@ public struct ToolExecutor: Sendable {
             "elapsed_seconds": .double((r.elapsedSeconds * 10).rounded() / 10),
             "temporary_chat": .bool(r.isTemporary),
             "has_markdown": .bool(hasMarkdown),
+            "background_completed": .bool(r.backgroundCompleted),
             "footer": .string(Presets.formatFooter(model: r.model, level: r.level, elapsedSeconds: r.elapsedSeconds, isTemporary: r.isTemporary, mode: r.mode)),
         ]
         if let l = r.level { obj["level"] = .string(l) }
@@ -751,6 +763,7 @@ public struct ToolExecutor: Sendable {
             "model": .string(r.model),
             "elapsed_seconds": .double((r.elapsedSeconds * 10).rounded() / 10),
             "temporary_chat": .bool(r.isTemporary),
+            "background_completed": .bool(r.backgroundCompleted),
             "footer": .string(Presets.formatFooter(model: r.model, level: r.level, elapsedSeconds: r.elapsedSeconds, isTemporary: r.isTemporary, mode: r.mode)),
         ]
         if let l = r.level { obj["level"] = .string(l) }

@@ -217,19 +217,27 @@ public enum HookEngine {
         var globalDigest = ""
         if attention.approvalRuns.isEmpty && attention.unharvestedDoneRuns == 0 {
             let global = ledger.globalPendingAttentionSummary(sinceEpoch: now - 86_400, limit: 5)
+            var globalParts: [String] = []
+            var digestParts: [String] = []
             if let appr = global.approvalRuns.first {
-                globalDigest = "global-approval:\(global.approvalRuns.map(\.runId).joined(separator: ","))"
-                globalHint = "[gdd] 后台任务 \(appr.runId) 等待人工审批（按钮：\(appr.approvalButtons.joined(separator: "/"))），请先转交用户拍板再调用 continue(approve)。"
-            } else if !global.backgroundCompletedRuns.isEmpty || global.unharvestedDoneRuns > 0 {
+                digestParts.append("global-approval:\(global.approvalRuns.map(\.runId).joined(separator: ","))")
+                globalParts.append("[gdd] 后台任务 \(appr.runId) 等待人工审批（按钮：\(appr.approvalButtons.joined(separator: "/"))），请先转交用户拍板再调用 continue(approve)。")
+            }
+            if !global.backgroundCompletedRuns.isEmpty || global.unharvestedDoneRuns > 0 {
                 let ids = global.backgroundCompletedRuns.map(\.runId)
                 let count = max(ids.count, global.unharvestedDoneRuns)
-                globalDigest = "global-done:\(ids.joined(separator: ","))"
-                globalHint = "[gdd] 离线期间后台已完成 \(count) 个槽位任务（\(ids.joined(separator: ", "))）待验收，请调用 inspect/continue 查看结果。"
+                digestParts.append("global-done:\(ids.joined(separator: ","))")
+                globalParts.append("[gdd] 离线期间后台已完成 \(count) 个槽位任务（\(ids.joined(separator: ", "))）待验收，请调用 inspect/continue 查看结果。")
+            }
+            if !globalParts.isEmpty {
+                globalDigest = digestParts.joined(separator: "+")
+                globalHint = globalParts.joined(separator: " ")
             }
         }
 
         var hint: String? = nil
         var digestKey = ""
+        var stickyDirty = cls.hasAtG
 
         if let appr = attention.approvalRuns.first {
             digestKey = "approval:\(appr.runId)"
@@ -255,11 +263,11 @@ public enum HookEngine {
             if cls.isFinalize && !cls.isHeavy {
                 sticky.phase = "finalize"
                 sticky.updatedAt = now
-                try? ledger.upsertStickySession(sticky)
-                return encodeJSON(.object([:]))
+                stickyDirty = true
             } else if cls.isHeavy {
                 sticky.phase = "build"
                 sticky.updatedAt = now
+                stickyDirty = true
                 digestKey = "sticky-heavy:\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
                 hint = "[gdd] 本会话已启用桌面端协同且命中重活（空闲槽位 \(idleSlots)/\(totalSlots)\(queueNote)，\(profile.rawValue) 档）。请限 2 步定界后直调 dispatch 整包派发桌面端，勿私自降档。"
             } else if sticky.phase != "finalize" && !cls.isQuickExempt {
@@ -271,20 +279,29 @@ public enum HookEngine {
             hint = "[gdd] 命中重活且桌面端有 \(idleSlots)/\(totalSlots) 空闲槽位\(queueNote)（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
         }
 
-        if let gHint = globalHint, !globalDigest.isEmpty,
-           sticky.lastDigest?.split(separator: "|").first.map(String.init) != globalDigest {
-            hint = hint.map { "\(gHint) \($0)" } ?? gHint
-            digestKey = digestKey.isEmpty ? globalDigest : "\(globalDigest)|\(digestKey)"
+        let shouldEmitGlobal = (globalHint != nil && !globalDigest.isEmpty && sticky.lastGlobalDigest != globalDigest)
+        let shouldEmitLocal = (hint != nil && !digestKey.isEmpty && sticky.lastDigest != digestKey)
+        var emittedParts: [String] = []
+        if shouldEmitGlobal, let gHint = globalHint {
+            emittedParts.append(gHint)
+            sticky.lastGlobalDigest = globalDigest
+            if hint == nil {
+                sticky.lastDigest = globalDigest
+            }
+            stickyDirty = true
         }
-
-        if let hint, digestKey != sticky.lastDigest {
+        if shouldEmitLocal, let lHint = hint {
+            emittedParts.append(lHint)
             sticky.lastDigest = digestKey
+            stickyDirty = true
+        }
+        if stickyDirty {
             sticky.updatedAt = now
             try? ledger.upsertStickySession(sticky)
-            return injectSystemMessage(hint)
         }
-
-        if cls.hasAtG { try? ledger.upsertStickySession(sticky) }
+        if !emittedParts.isEmpty {
+            return injectSystemMessage(emittedParts.joined(separator: " "))
+        }
         return encodeJSON(.object([:]))
     }
 
@@ -330,7 +347,7 @@ public enum HookEngine {
         // Peek live STATUS.json (<0.2ms) for running slot tasks belonging to this Codex session.
         var virtualCompletedIds: Set<String> = []
         var attentionRecord: RunRecord? = recent.first {
-            !$0.notifiedStop && ($0.status == .needsApproval || ($0.status == .done && $0.strategy.usesSlot && !$0.harvested))
+            !$0.notifiedStop && ($0.status == .needsApproval || ($0.status == .done && $0.strategy.usesSlot && (!$0.harvested || $0.backgroundCompleted)))
         }
 
         if attentionRecord == nil {

@@ -677,8 +677,7 @@ public struct WorkspaceEngine: Sendable {
         return try await snapshotSlot(slotPath: slotPath, runId: runId, subdir: dirName)
     }
 
-    public func renewSlotLease(slotId: String, ttlSec: Double = defaultTTLSeconds) {
-        let now = Date().timeIntervalSince1970
+    public func renewSlotLease(slotId: String, ttlSec: Double = defaultTTLSeconds, now: Double = Date().timeIntervalSince1970) {
         try? ledger.withSlotTransaction { map in
             if var rec = map[slotId], rec.status != "idle" {
                 rec.expiresAt = now + max(300, ttlSec)

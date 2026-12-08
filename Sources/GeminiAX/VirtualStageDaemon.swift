@@ -9,6 +9,9 @@ import os
 private func stagePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 public final class VirtualStageDaemon: Sendable {
+    public static let maxConcurrentClientConnections = 8
+    public static let clientRequestReadTimeoutNanoseconds: UInt64 = 300_000_000
+
     public let stateDir: URL?
     public let socketPath, lockPath: String
     public let manager: VirtualStageManager
@@ -17,9 +20,10 @@ public final class VirtualStageDaemon: Sendable {
     private struct RuntimeState {
         var lockFD: Int32 = -1, listenFD: Int32 = -1
         var stopRequested = false, shutdownCompleted = false, appKitRunLoopActive = false
+        var activeKeeper: QueueKeeper?
     }
     private let state = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
-    private let ioQueue = DispatchQueue(label: "com.gdd.virtual-stage.io", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.gdd.virtual-stage.io", qos: .userInitiated, attributes: .concurrent)
 
     public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, manager: VirtualStageManager? = nil, queueKeeper: QueueKeeper? = nil) {
         self.stateDir = stateDir
@@ -42,8 +46,13 @@ public final class VirtualStageDaemon: Sendable {
         precondition(Thread.isMainThread, "runSynchronouslyOnMainThread must run on the OS main thread")
         let signalSources = try prepareServer(installSignalHandlers: installSignalHandlers)
         let activeKeeper = queueKeeper ?? self.queueKeeper
+        state.withLock { $0.activeKeeper = activeKeeper }
         activeKeeper?.start()
-        defer { activeKeeper?.stop(); teardownServer(signalSources) }
+        defer {
+            activeKeeper?.stop()
+            state.withLock { $0.activeKeeper = nil }
+            teardownServer(signalSources)
+        }
         let serveTask = Task.detached(priority: .userInitiated) { [self] in
             await self.serveLoop()
             self.requestStop()
@@ -53,6 +62,7 @@ public final class VirtualStageDaemon: Sendable {
             let app = NSApplication.shared
             _ = app.setActivationPolicy(.prohibited)
             LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+            LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
             let monitor = StageEventMonitor(manager: mgr, automationGate: gate)
             monitor.start()
             DispatchQueue.main.async { [self] in if self.state.withLock({ $0.stopRequested }) { self.stopAppKitRunLoopOnMain() } }
@@ -67,22 +77,53 @@ public final class VirtualStageDaemon: Sendable {
             }
             monitor.stop()
         }
-        activeKeeper?.stop()
+        requestStop()
         let shutdownDone = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) { [self] in
             await serveTask.value
+            await activeKeeper?.stopAndWait(timeoutSeconds: 3.0)
             _ = await self.performSafeShutdownOnce(reason: "daemon_exit")
             shutdownDone.signal()
         }
-        _ = shutdownDone.wait(timeout: .now() + .seconds(5))
+        _ = shutdownDone.wait(timeout: .now() + .seconds(10))
+    }
+
+    private static func refreshMainThreadCachesIfCurrentThreadIsMain() {
+        guard Thread.isMainThread else { return }
+        MainActor.assumeIsolated {
+            LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+            LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
+        }
     }
 
     public func run(installSignalHandlers: Bool = true, useAppKitRunLoop: Bool = false) async throws {
+        Self.refreshMainThreadCachesIfCurrentThreadIsMain()
         let signalSources = try prepareServer(installSignalHandlers: installSignalHandlers)
-        defer { teardownServer(signalSources) }
-        _ = useAppKitRunLoop
+        let activeKeeper = self.queueKeeper
+        state.withLock { $0.activeKeeper = activeKeeper }
+        activeKeeper?.start()
+        var monitor: StageEventMonitor?
+        if useAppKitRunLoop {
+            let (gate, mgr) = (StageAutomationGate(stateDir: stateDir), manager)
+            monitor = await MainActor.run {
+                LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+                LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
+                let mon = StageEventMonitor(manager: mgr, automationGate: gate)
+                mon.start()
+                return mon
+            }
+        }
+        defer {
+            activeKeeper?.stop()
+            state.withLock { $0.activeKeeper = nil }
+            teardownServer(signalSources)
+        }
         await withTaskCancellationHandler { await serveLoop() } onCancel: { self.requestStop() }
-        _ = await Task { await self.performSafeShutdownOnce(reason: "daemon_exit") }.value
+        if let monitor { await MainActor.run { monitor.stop() } }
+        await Task { [self] in
+            await activeKeeper?.stopAndWait(timeoutSeconds: 3.0)
+            _ = await self.performSafeShutdownOnce(reason: "daemon_exit")
+        }.value
     }
 
     private func prepareServer(installSignalHandlers: Bool) throws -> [any DispatchSourceSignal] {
@@ -172,30 +213,50 @@ public final class VirtualStageDaemon: Sendable {
     }
 
     private func serveLoop() async {
-        while !Task.isCancelled {
-            let snap = state.withLock { (stop: $0.stopRequested, fd: $0.listenFD) }
-            if snap.stop || snap.fd < 0 { break }
-            let clientFD = await runOnIOQueue { () -> Int32 in
-                var pfd = pollfd(fd: snap.fd, events: Int16(POLLIN), revents: 0)
-                guard Darwin.poll(&pfd, 1, 100) > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return -1 }
-                var storage = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
-                let accepted = withUnsafeMutablePointer(to: &storage) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(snap.fd, $0, &len) } }
-                if accepted >= 0 { _ = Darwin.fcntl(accepted, F_SETFD, FD_CLOEXEC) }
-                return accepted
+        await withTaskGroup(of: Void.self) { group in
+            var activeConnections = 0
+            while !Task.isCancelled {
+                while activeConnections >= Self.maxConcurrentClientConnections {
+                    guard await group.next() != nil else { break }
+                    activeConnections -= 1
+                }
+                let snap = state.withLock { (stop: $0.stopRequested, fd: $0.listenFD) }
+                if snap.stop || snap.fd < 0 { break }
+                let clientFD = await runOnIOQueue { () -> Int32 in
+                    var pfd = pollfd(fd: snap.fd, events: Int16(POLLIN), revents: 0)
+                    guard Darwin.poll(&pfd, 1, 100) > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return -1 }
+                    var storage = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                    let accepted = withUnsafeMutablePointer(to: &storage) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(snap.fd, $0, &len) } }
+                    if accepted >= 0 { _ = Darwin.fcntl(accepted, F_SETFD, FD_CLOEXEC) }
+                    return accepted
+                }
+                if clientFD >= 0 {
+                    activeConnections += 1
+                    group.addTask { [self] in
+                        await self.handleClientConnection(clientFD: clientFD)
+                    }
+                }
             }
-            if clientFD >= 0 { await handleClientConnection(clientFD: clientFD) }
+            await group.waitForAll()
         }
     }
 
     internal func handleClientConnection(clientFD: Int32) async {
         defer { _ = Darwin.close(clientFD) }
         Self.setNonBlocking(clientFD)
-        let lineSlice = await runOnIOQueue { StageClient.readLineFrame(from: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_500_000_000) ?? Data() }
+        let readTimeoutNs = Self.clientRequestReadTimeoutNanoseconds
+        let lineSlice = await runOnIOQueue { StageClient.readLineFrame(from: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + readTimeoutNs) ?? Data() }
         var shouldStop = false
         let response: StageIPCResponse
         if let request = try? JSONDecoder().decode(StageIPCRequest.self, from: lineSlice) {
             shouldStop = (request.action == .stop)
-            response = shouldStop ? await performSafeShutdownOnce(reason: request.reason ?? "ipc_stop") : await manager.handle(request)
+            if shouldStop {
+                let keeper = state.withLock { $0.activeKeeper } ?? queueKeeper
+                await keeper?.stopAndWait(timeoutSeconds: 3.0)
+                response = await performSafeShutdownOnce(reason: request.reason ?? "ipc_stop")
+            } else {
+                response = await manager.handle(request)
+            }
         } else {
             response = StageIPCResponse(ok: false, status: await manager.statusSnapshot(daemonRunning: true), message: "Malformed StageIPCRequest JSON.", errorCode: "INVALID_IPC_REQUEST")
         }

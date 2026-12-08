@@ -3,9 +3,6 @@ import Foundation
 import GDDCore
 import GeminiAX
 
-@_silgen_name("flock")
-private func stageCmdPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 enum StageCommand {
     private struct Options {
         var subcommand, reason, source, socketPath, lockPath: String?
@@ -13,25 +10,31 @@ enum StageCommand {
     }
     private enum Parsed { case run(Options), exited(Int32) }
 
+    private static func derivedStateDir(_ opts: Options) -> URL? {
+        StageClient.derivedStateDir(socketPath: opts.socketPath, lockPath: opts.lockPath)
+    }
+
     static func run(args: [String]) async -> Int32 {
         let opts: Options
         switch parseOrExit(args: args, allowSubcommand: true) {
         case .exited(let code): return code
         case .run(let parsed): opts = parsed
         }
-        let action = opts.subcommand ?? "status", client = StageClient(socketPath: opts.socketPath, lockPath: opts.lockPath)
+        let stateDir = derivedStateDir(opts)
+        let action = opts.subcommand ?? "status"
+        let client = StageClient(stateDir: stateDir, socketPath: opts.socketPath, lockPath: opts.lockPath)
         switch action {
         case "serve":
             do {
                 try await makeDaemon(opts).run(installSignalHandlers: true, useAppKitRunLoop: false)
                 return 0
             } catch { return emitError(error.localizedDescription, outputJSON: opts.outputJSON) }
-        case "status": return await emitOrFallback(client.status(), outputJSON: opts.outputJSON) { StageIPCResponse(ok: true, status: await offlineManager().statusSnapshot(daemonRunning: false), message: "Virtual stage daemon is not running (passive display snapshot).") }
+        case "status": return await emitOrFallback(client.status(), outputJSON: opts.outputJSON) { StageIPCResponse(ok: true, status: await offlineManager(stateDir: stateDir).statusSnapshot(daemonRunning: false), message: "Virtual stage daemon is not running (passive display snapshot).") }
         case "on": return await runOn(client: client, opts: opts)
         case "off": return await runOff(client: client, outputJSON: opts.outputJSON)
         case "park": return emitOrRequireDaemon(client.park(), suffix: " Run `gdd stage on` first.", outputJSON: opts.outputJSON)
-        case "recall": return await emitOrFallback(client.recall(reason: opts.reason), outputJSON: opts.outputJSON) { await offlineManager().recallGeminiWindow(reason: opts.reason ?? "offline_recall") }
-        case "summon": return await emitOrFallback(client.summon(source: opts.source ?? opts.reason ?? "cli_summon"), outputJSON: opts.outputJSON) { await offlineManager().summonToMainDisplay(source: opts.source ?? opts.reason ?? "cli_summon") }
+        case "recall": return await emitOrFallback(client.recall(reason: opts.reason), outputJSON: opts.outputJSON) { await offlineManager(stateDir: stateDir).recallGeminiWindow(reason: opts.reason ?? "offline_recall") }
+        case "summon": return await emitOrFallback(client.summon(source: opts.source ?? opts.reason ?? "cli_summon"), outputJSON: opts.outputJSON) { await offlineManager(stateDir: stateDir).summonToMainDisplay(source: opts.source ?? opts.reason ?? "cli_summon") }
         case "release-hold", "release_hold": return emitOrRequireDaemon(client.releaseHold(reason: opts.reason), suffix: "", outputJSON: opts.outputJSON)
         default: return emitError("Unknown stage subcommand '\(action)'. Expected serve, status, on, off, park, recall, summon, or release-hold.", outputJSON: opts.outputJSON)
         }
@@ -41,10 +44,7 @@ enum StageCommand {
         case .exited(let code): return code
         case .run(let opts):
             do {
-                let useDefaultSocket = (opts.socketPath == nil || opts.socketPath == GDDPaths.defaultStageSocketFilePath)
-                    && (opts.lockPath == nil || opts.lockPath == GDDPaths.defaultStageLockFilePath)
-                let keeper: QueueKeeper? = (useDefaultSocket && !opts.noQueueKeeper) ? QueueKeeper() : nil
-                try makeDaemon(opts).runSynchronouslyOnMainThread(installSignalHandlers: true, queueKeeper: keeper)
+                try makeDaemon(opts).runSynchronouslyOnMainThread(installSignalHandlers: true)
                 return 0
             } catch { return emitError(error.localizedDescription, outputJSON: opts.outputJSON) }
         }
@@ -79,10 +79,23 @@ enum StageCommand {
         }
         return .run(opts)
     }
-    private static func makeDaemon(_ opts: Options) -> VirtualStageDaemon {
-        VirtualStageDaemon(stateDir: (opts.socketPath ?? opts.lockPath).map { URL(fileURLWithPath: $0).deletingLastPathComponent() }, socketPath: opts.socketPath, lockPath: opts.lockPath)
+    private static func makeQueueKeeper(_ opts: Options) -> QueueKeeper? {
+        let useDefaultSocket = (opts.socketPath == nil || opts.socketPath == GDDPaths.defaultStageSocketFilePath)
+            && (opts.lockPath == nil || opts.lockPath == GDDPaths.defaultStageLockFilePath)
+        return (useDefaultSocket && !opts.noQueueKeeper) ? QueueKeeper() : nil
     }
-    private static func offlineManager() -> VirtualStageManager { VirtualStageManager(prefsStore: StageWindowPrefsStore(), daemonPID: nil) }
+    private static func makeDaemon(_ opts: Options) -> VirtualStageDaemon {
+        let stateDir = derivedStateDir(opts)
+        return VirtualStageDaemon(
+            stateDir: stateDir,
+            socketPath: opts.socketPath,
+            lockPath: opts.lockPath,
+            queueKeeper: makeQueueKeeper(opts)
+        )
+    }
+    private static func offlineManager(stateDir: URL?) -> VirtualStageManager {
+        VirtualStageManager(prefsStore: StageWindowPrefsStore(stateDir: stateDir), daemonPID: nil)
+    }
     private static func emitOrFallback(_ result: StageClientResult, outputJSON: Bool, fallback: () async -> StageIPCResponse) async -> Int32 {
         let resp: StageIPCResponse = if case .response(let r) = result { r } else { await fallback() }
         emitResponse(resp, outputJSON: outputJSON)
@@ -101,7 +114,10 @@ enum StageCommand {
             do { try spawnBackgroundDaemon(socketPath: opts.socketPath, lockPath: opts.lockPath) } catch {
                 return emitError("Failed to launch background stage daemon: \(error.localizedDescription)", outputJSON: opts.outputJSON)
             }
-            for _ in 0..<40 where client.status().isUnavailable { try? await Task.sleep(nanoseconds: 50_000_000) }
+            for _ in 0..<40 {
+                if !client.status().isUnavailable { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
             if client.status().isUnavailable { return emitError("Timed out waiting for VirtualStageDaemon socket at '\(client.socketPath)'.", outputJSON: opts.outputJSON) }
         }
         let winSize = LiveGeminiWindowPositioner().readGeminiWindowFrame()?.size
@@ -111,27 +127,13 @@ enum StageCommand {
         return ensureResp.ok ? 0 : 1
     }
     private static func runOff(client: StageClient, outputJSON: Bool) async -> Int32 {
-        guard case .response(let resp) = client.stop() else {
-            emitResponse(StageIPCResponse(ok: true, message: "Virtual stage daemon is already stopped."), outputJSON: outputJSON)
-            return 0
+        switch await client.stopAndAwaitRelease() {
+        case .stopped(let resp):
+            emitResponse(resp, outputJSON: outputJSON)
+            return resp.ok ? 0 : 1
+        case .error(let msg):
+            return emitError(msg, outputJSON: outputJSON)
         }
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds + 2_500_000_000
-        while FileManager.default.fileExists(atPath: client.socketPath), DispatchTime.now().uptimeNanoseconds < deadlineNs {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        while DispatchTime.now().uptimeNanoseconds < deadlineNs {
-            let fd = Darwin.open(client.lockPath, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
-            if fd < 0, errno == ENOENT { break }
-            if fd >= 0 {
-                let locked = stageCmdPosixFlock(fd, LOCK_EX | LOCK_NB) == 0
-                if locked { _ = stageCmdPosixFlock(fd, LOCK_UN) }
-                _ = Darwin.close(fd)
-                if locked { break }
-            }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        emitResponse(resp, outputJSON: outputJSON)
-        return resp.ok ? 0 : 1
     }
     private static func spawnBackgroundDaemon(socketPath: String?, lockPath: String?) throws {
         let proc = Process()
