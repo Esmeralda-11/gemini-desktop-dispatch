@@ -8,8 +8,10 @@ private actor AffinityAndRecallMockDriver: GeminiDriving {
     var turnStatesByConvId: [String: [TurnState]] = [:]
     var authorizedFoldersOverride: [AuthorizedFolderEntry] = []
     var attachedFolderHintOverride: String? = nil
+    var foregroundActiveOverride: Bool = false
     var parkCallCount: Int = 0
     var recallReasons: [String] = []
+    var releasedHoldReasons: [String?] = []
     var rescueCallCount: Int = 0
     private var nextId: Int = 0
 
@@ -19,6 +21,10 @@ private actor AffinityAndRecallMockDriver: GeminiDriving {
 
     func setAttachedFolderHint(_ hint: String?) {
         attachedFolderHintOverride = hint
+    }
+
+    func setForegroundActive(_ active: Bool) {
+        foregroundActiveOverride = active
     }
 
     func setTurnStates(for convId: String, states: [TurnState]) {
@@ -81,8 +87,16 @@ private actor AffinityAndRecallMockDriver: GeminiDriving {
         attachedFolderHintOverride
     }
 
+    func isUserActivelyUsingGeminiForeground() async -> Bool {
+        foregroundActiveOverride
+    }
+
     func recallWindowToMainDisplay(reason: String) async {
         recallReasons.append(reason)
+    }
+
+    func releaseRecallHold(reason: String?) async {
+        releasedHoldReasons.append(reason)
     }
 
     func parkWindowOnStageIfEnabled() async {
@@ -94,6 +108,7 @@ private actor AffinityAndRecallMockDriver: GeminiDriving {
     }
 
     func getRecallReasons() -> [String] { recallReasons }
+    func getReleasedHoldReasons() -> [String?] { releasedHoldReasons }
     func getParkCallCount() -> Int { parkCallCount }
     func getSubmittedCount() -> Int { submittedRequests.count }
 }
@@ -538,5 +553,174 @@ struct SlotAffinityAndRecallTests {
         #expect(await driver.parkCallCount == parksBeforeApprovalWait)
         _ = try await pipeline.launchPlan(tracks: [makePackTrack("Sibling while approval pending")], detach: true)
         #expect(await driver.parkCallCount == parksBeforeApprovalWait)
+    }
+
+    @Test("drainQueueIfPossible yields gracefully (0 submit, 0 park, task stays .queued) while user is actively using Gemini.app in foreground, and drains immediately once user switches away")
+    func queueDrainYieldsWhileUserActivelyUsingGeminiForeground() async throws {
+        let root = try makeTempDir("gdd-fg-yield")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = root.appendingPathComponent("runs", isDirectory: true)
+
+        let driver = AffinityAndRecallMockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000
+        )
+
+        let slots = try ws.initSlots(count: 1)
+        let authOne = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        await driver.setAuthorizedFolders(authOne)
+
+        // Occupy slot-1 and enqueue task #2.
+        let (initial, _) = try await pipeline.launchPlan(
+            tracks: [makePackTrack("Active Task 1"), makePackTrack("Queued Task 2")],
+            detach: true
+        )
+        #expect(initial.count == 2)
+        let runningId = initial[0].runId
+        let queuedId = initial[1].runId
+        #expect(initial[1].status == .queued)
+
+        // Free slot-1 without auto-draining, then mark user actively typing in Gemini.app foreground.
+        _ = try pipeline.cancelRun(runningId)
+        #expect(ws.idleSlotCount(authorizedFolders: authOne) == 1)
+
+        let submitsBeforeDrain = await driver.getSubmittedCount()
+        let parksBeforeDrain = await driver.getParkCallCount()
+        await driver.setForegroundActive(true)
+
+        let yieldedDrain = await pipeline.drainQueueIfPossible()
+        #expect(yieldedDrain.isEmpty)
+        #expect(await driver.getSubmittedCount() == submitsBeforeDrain)
+        #expect(await driver.getParkCallCount() == parksBeforeDrain)
+        let stillQueued = try #require(ledger.getRun(queuedId))
+        #expect(stillQueued.status == .queued)
+        #expect(stillQueued.slotId == nil)
+        #expect(ws.idleSlotCount(authorizedFolders: authOne) == 1)
+
+        // User switches focus away from Gemini.app -> next drainQueueIfPossible immediately starts the queued task!
+        await driver.setForegroundActive(false)
+        let resumedDrain = await pipeline.drainQueueIfPossible()
+        #expect(resumedDrain.map(\.runId) == [queuedId])
+        #expect(resumedDrain.first?.status == .running)
+        #expect(resumedDrain.first?.slotId == "slot-1")
+        #expect(await driver.getSubmittedCount() == submitsBeforeDrain + 1)
+        #expect(await driver.getParkCallCount() == parksBeforeDrain + 1)
+    }
+
+    @Test("Approval auto-release loop invokes releaseRecallHold(reason: 'needs_approval') once last pending .needsApproval clears via followup or polling")
+    func approvalHoldAutoReleasedAfterFollowupOrPollingClearsLastPendingApproval() async throws {
+        let root = try makeTempDir("gdd-approval-autorelease")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = root.appendingPathComponent("runs", isDirectory: true)
+
+        let driver = AffinityAndRecallMockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 0.4
+        )
+
+        let slots = try ws.initSlots(count: 2)
+        await driver.setAuthorizedFolders(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+
+        // Put two concurrent runs into .needsApproval (Run 1 via AX approval card, Run 2 via File Bus STATUS.json).
+        let (launched, _) = try await pipeline.launchPlan(
+            tracks: [makePackTrack("Approval Run 1"), makePackTrack("Approval Run 2")],
+            detach: true
+        )
+        let run1 = launched[0]
+        let run2 = launched[1]
+
+        await driver.setTurnStates(
+            for: run1.conversationId,
+            states: [.needsApproval(prompt: "Allow shell command?", buttons: ["Allow", "Deny"])]
+        )
+        let slot2Dir = try #require(run2.folder)
+        try """
+        {
+          "schema": "gdd-slot-pack/v1",
+          "run_nonce": "\(run2.runNonce)",
+          "status": "needs_approval",
+          "summary": "Confirm migration"
+        }
+        """.write(
+            to: URL(fileURLWithPath: slot2Dir).appendingPathComponent("STATUS.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let waitBoth = try await pipeline.awaitRuns(runIds: [run1.runId, run2.runId], waitMode: "all", waitSeconds: 15)
+        #expect(waitBoth.approvalRuns.count == 2)
+        #expect(await driver.getReleasedHoldReasons().isEmpty)
+
+        // 1. Human approves Run 1 via `followup(..., approveButton: "Allow", noWait: true)`,
+        //    but Run 2 is STILL `.needsApproval` -> hold MUST remain active!
+        let approvedRun1 = try await pipeline.followup(
+            runId: run1.runId,
+            conversationId: nil,
+            prompt: nil,
+            approveButton: "Allow",
+            noWait: true
+        )
+        #expect(approvedRun1.status == .running)
+        #expect(await driver.getReleasedHoldReasons().isEmpty)
+
+        // 2. Run 2 completes in Gemini.app and writes `STATUS.json` = "done" -> polling clears last `.needsApproval`
+        //    and automatically calls `releaseRecallHold(reason: "needs_approval")`!
+        try "Hello output".write(
+            to: URL(fileURLWithPath: slot2Dir).appendingPathComponent("outputs/result.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try """
+        {
+          "schema": "gdd-slot-pack/v1",
+          "run_nonce": "\(run2.runNonce)",
+          "status": "done",
+          "summary": "Migration completed",
+          "outputs": ["outputs/result.md"]
+        }
+        """.write(
+            to: URL(fileURLWithPath: slot2Dir).appendingPathComponent("STATUS.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let waitRun2Done = try await pipeline.awaitRuns(runIds: [run2.runId], waitMode: "all", waitSeconds: 15)
+        #expect(waitRun2Done.runs.first?.status == .done)
+        #expect(await driver.getReleasedHoldReasons() == ["needs_approval"])
+
+        // 3. Single-run `followup` approval immediately releases hold when no other `.needsApproval` remains!
+        await driver.setTurnStates(
+            for: run1.conversationId,
+            states: [.needsApproval(prompt: "Second confirmation?", buttons: ["Allow"])]
+        )
+        let waitRun1Again = try await pipeline.awaitRuns(runIds: [run1.runId], waitMode: "all", waitSeconds: 15)
+        #expect(waitRun1Again.runs.first?.status == .needsApproval)
+
+        let approvedSingle = try await pipeline.followup(
+            runId: run1.runId,
+            conversationId: nil,
+            prompt: nil,
+            approveButton: "Allow",
+            noWait: true
+        )
+        #expect(approvedSingle.status == .running)
+        #expect(await driver.getReleasedHoldReasons() == ["needs_approval", "needs_approval"])
     }
 }

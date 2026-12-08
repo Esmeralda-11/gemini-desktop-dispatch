@@ -186,7 +186,9 @@ public protocol GeminiDriving: Sendable {
     func read(_ conv: ConversationRef) async throws -> TurnState
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
     func currentAttachedFolderHint() async -> String?
+    func isUserActivelyUsingGeminiForeground() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
+    func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
     func rescueWindowIfOffscreen() async
 }
@@ -213,8 +215,17 @@ public extension GeminiDriving {
         nil
     }
 
+    /// Returns `true` when the user is actively interacting with `Gemini.app` in the foreground
+    /// (recent HID input or unsent draft text in the visible composer), signaling background tasks to yield.
+    func isUserActivelyUsingGeminiForeground() async -> Bool {
+        false
+    }
+
     /// Recalls Gemini.app's primary window back onto the user's main display when human attention is required.
     func recallWindowToMainDisplay(reason: String) async {}
+
+    /// Releases an active primary-display recall hold when its trigger clears (e.g. `"needs_approval"`).
+    func releaseRecallHold(reason: String?) async {}
 
     /// Parks Gemini.app's primary window onto the active virtual stage display if enabled and online.
     func parkWindowOnStageIfEnabled() async {}

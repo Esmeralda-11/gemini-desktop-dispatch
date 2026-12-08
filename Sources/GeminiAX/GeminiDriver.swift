@@ -1,5 +1,6 @@
 @preconcurrency import AppKit
 @preconcurrency import ApplicationServices
+import CoreGraphics
 import Foundation
 import GDDCore
 
@@ -165,6 +166,28 @@ public struct GeminiDriver: GeminiDriving {
         500_000_000,
     ]
 
+    /// Maximum seconds since last user HID keyboard/mouse event considered active foreground usage.
+    public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
+
+    private static let trackedHIDEventTypes: [CGEventType] = [
+        .keyDown, .keyUp, .flagsChanged,
+        .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+        .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+        .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+        .mouseMoved, .scrollWheel,
+    ]
+
+    internal static func liveHIDIdleSeconds() -> Double {
+        var shortest = Double.greatestFiniteMagnitude
+        for eventType in trackedHIDEventTypes {
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
+            if age.isFinite && age >= 0.0 && age < shortest {
+                shortest = age
+            }
+        }
+        return shortest
+    }
+
     internal typealias StageClientHook = @Sendable (_ request: StageIPCRequest, _ timeoutMs: Int32) -> StageClientResult
 
     private let ax: AXClient
@@ -178,6 +201,10 @@ public struct GeminiDriver: GeminiDriving {
     private let runningPIDOverride: (@Sendable () -> pid_t?)?
     private let passiveAttachedChipProbeOverride: (@Sendable () -> String?)?
     private let stageMoveVerifyDelayNanoseconds: UInt64
+    private let automationGate: StageAutomationGate
+    private let hidIdleSecondsProvider: (@Sendable () -> Double)?
+    private let composerHasDraftOverride: (@Sendable () -> Bool)?
+    private let visibleAreaRatioOverride: (@Sendable () -> Double?)?
 
     public init(
         ax: AXClient = AXClient(),
@@ -195,6 +222,10 @@ public struct GeminiDriver: GeminiDriving {
         self.runningPIDOverride = nil
         self.passiveAttachedChipProbeOverride = nil
         self.stageMoveVerifyDelayNanoseconds = 30_000_000
+        self.automationGate = StageAutomationGate()
+        self.hidIdleSecondsProvider = nil
+        self.composerHasDraftOverride = nil
+        self.visibleAreaRatioOverride = nil
     }
 
     internal init(
@@ -211,7 +242,11 @@ public struct GeminiDriver: GeminiDriving {
         },
         runningPIDOverride: (@Sendable () -> pid_t?)? = nil,
         passiveAttachedChipProbeOverride: (@Sendable () -> String?)? = nil,
-        stageMoveVerifyDelayNanoseconds: UInt64 = 30_000_000
+        stageMoveVerifyDelayNanoseconds: UInt64 = 30_000_000,
+        automationGate: StageAutomationGate = StageAutomationGate(),
+        hidIdleSecondsProvider: (@Sendable () -> Double)? = nil,
+        composerHasDraftOverride: (@Sendable () -> Bool)? = nil,
+        visibleAreaRatioOverride: (@Sendable () -> Double?)? = nil
     ) {
         self.ax = ax
         self.folderProvider = folderProvider
@@ -223,6 +258,10 @@ public struct GeminiDriver: GeminiDriving {
         self.runningPIDOverride = runningPIDOverride
         self.passiveAttachedChipProbeOverride = passiveAttachedChipProbeOverride
         self.stageMoveVerifyDelayNanoseconds = stageMoveVerifyDelayNanoseconds
+        self.automationGate = automationGate
+        self.hidIdleSecondsProvider = hidIdleSecondsProvider
+        self.composerHasDraftOverride = composerHasDraftOverride
+        self.visibleAreaRatioOverride = visibleAreaRatioOverride
     }
 
     /// Pure state-machine rule enforcing the Ask vs Task model/thinking-level boundary:
@@ -432,79 +471,103 @@ public struct GeminiDriver: GeminiDriving {
             )
         }
 
-        // Capture user's live active app & Gemini hidden state BEFORE any AX/unhide/popover/menu touch,
-        // and guarantee anti-bounce focus restoration + silent auto-hide when submission completes or fails.
-        let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-        do {
-            let pid = try await ax.ensureRunningInBackground()
-            let appEl = ax.appElement(for: pid)
-            let window: AXUIElement
-            do {
-                window = try await ax.findMainWindow(appEl: appEl)
-            } catch let err as DriverError where err.isRecoverableTransient {
-                await rescueWindowIfOffscreen()
-                window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 2)
-            }
-            await state.setCachedWindow(AXElementHandle(window), pid: pid)
-
-            let result: SubmitResult
-            let runSubmission: (AXUIElement) async throws -> SubmitResult = { activeWindow in
-                if let approvalBtnLabel = req.approvalButton {
-                    return try await self.submitApproval(
-                        approvalBtnLabel,
-                        req: req,
-                        pid: pid,
-                        appEl: appEl,
-                        window: activeWindow
-                    )
-                } else if let existingConv = req.conversation {
-                    return try await self.submitFollowUp(
-                        existingConv,
-                        req: req,
-                        pid: pid,
-                        appEl: appEl,
-                        window: activeWindow
-                    )
-                } else {
-                    return try await self.submitNewChat(req: req, pid: pid, appEl: appEl, window: activeWindow, focusSnap: focusSnap)
-                }
-            }
-
-            do {
-                result = try await runSubmission(window)
-            } catch let err as DriverError {
-                let isHidden = FocusGuard.isAppHidden(ax.runningApp())
-                if Self.shouldLazyUnhideRetryOnHiddenSubmitError(err, isHidden: isHidden) {
-                    // Lazy-unhide recovery when `ensureRunningInBackground()` skipped upfront `unhide()`
-                    // and SwiftUI culled sidebar/approval/composer controls while hidden.
-                    try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
-                    await rescueWindowIfOffscreen()
-                    let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
-                    await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
-                    result = try await runSubmission(refreshedWindow)
-                } else if case .transientWindowLost = err {
-                    await rescueWindowIfOffscreen()
-                    let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
-                    await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
-                    result = try await runSubmission(refreshedWindow)
-                } else {
-                    throw err
-                }
-            }
-            await FocusGuard.restoreIfStolenAsync(
-                focusSnap,
-                geminiApp: ax.runningApp(),
-                rehideIfWasHidden: true
-            )
-            return result
-        } catch {
-            await FocusGuard.restoreIfStolenAsync(
-                focusSnap,
-                geminiApp: ax.runningApp(),
-                rehideIfWasHidden: true
-            )
-            throw error
+        let opLabel: String
+        if req.approvalButton != nil {
+            opLabel = "submit_approval"
+        } else if req.conversation != nil {
+            opLabel = "submit_followup"
+        } else {
+            opLabel = "submit_\(req.mode.rawValue)"
         }
+
+        return try await withAutomationCriticalSection(op: opLabel) {
+            // Capture user's live active app & Gemini hidden state BEFORE any AX/unhide/popover/menu touch,
+            // and guarantee anti-bounce focus restoration + silent auto-hide when submission completes or fails.
+            let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
+            do {
+                let pid = try await ax.ensureRunningInBackground()
+                let appEl = ax.appElement(for: pid)
+                let window: AXUIElement
+                do {
+                    window = try await ax.findMainWindow(appEl: appEl)
+                } catch let err as DriverError where err.isRecoverableTransient {
+                    await rescueWindowIfOffscreen()
+                    window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 2)
+                }
+                await state.setCachedWindow(AXElementHandle(window), pid: pid)
+
+                let result: SubmitResult
+                let runSubmission: (AXUIElement) async throws -> SubmitResult = { activeWindow in
+                    if let approvalBtnLabel = req.approvalButton {
+                        return try await self.submitApproval(
+                            approvalBtnLabel,
+                            req: req,
+                            pid: pid,
+                            appEl: appEl,
+                            window: activeWindow
+                        )
+                    } else if let existingConv = req.conversation {
+                        return try await self.submitFollowUp(
+                            existingConv,
+                            req: req,
+                            pid: pid,
+                            appEl: appEl,
+                            window: activeWindow
+                        )
+                    } else {
+                        return try await self.submitNewChat(req: req, pid: pid, appEl: appEl, window: activeWindow, focusSnap: focusSnap)
+                    }
+                }
+
+                do {
+                    result = try await runSubmission(window)
+                } catch let err as DriverError {
+                    let isHidden = FocusGuard.isAppHidden(ax.runningApp())
+                    if Self.shouldLazyUnhideRetryOnHiddenSubmitError(err, isHidden: isHidden) {
+                        // Lazy-unhide recovery when `ensureRunningInBackground()` skipped upfront `unhide()`
+                        // and SwiftUI culled sidebar/approval/composer controls while hidden.
+                        try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: focusSnap)
+                        await rescueWindowIfOffscreen()
+                        let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
+                        await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
+                        result = try await runSubmission(refreshedWindow)
+                    } else if case .transientWindowLost = err {
+                        await rescueWindowIfOffscreen()
+                        let refreshedWindow = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
+                        await state.setCachedWindow(AXElementHandle(refreshedWindow), pid: pid)
+                        result = try await runSubmission(refreshedWindow)
+                    } else {
+                        throw err
+                    }
+                }
+                await FocusGuard.restoreIfStolenAsync(
+                    focusSnap,
+                    geminiApp: ax.runningApp(),
+                    rehideIfWasHidden: true
+                )
+                return result
+            } catch {
+                await FocusGuard.restoreIfStolenAsync(
+                    focusSnap,
+                    geminiApp: ax.runningApp(),
+                    rehideIfWasHidden: true
+                )
+                throw error
+            }
+        }
+    }
+
+    internal func withAutomationCriticalSection<T>(
+        op: String,
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        let lease = automationGate.beginAutomation(op: op)
+        defer {
+            if let lease {
+                automationGate.endAutomation(lease)
+            }
+        }
+        return try await body()
     }
 
     /// Pure helper deciding whether a `submit` failure while `Gemini.app` is still hidden
@@ -656,7 +719,101 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
+    public func isUserActivelyUsingGeminiForeground() async -> Bool {
+        guard windowPositioner.isGeminiFrontmost() else {
+            return false
+        }
+        let idleSeconds = hidIdleSecondsProvider?() ?? Self.liveHIDIdleSeconds()
+        if idleSeconds.isFinite && idleSeconds >= 0.0 && idleSeconds < Self.foregroundActiveHIDIdleThresholdSeconds {
+            return true
+        }
+        if let composerHasDraftOverride {
+            return composerHasDraftOverride()
+        }
+        return await probeLiveComposerHasDraft()
+    }
+
+    private func probeLiveComposerHasDraft() async -> Bool {
+        guard windowPositioner is LiveGeminiWindowPositioner,
+              ax.isAXTrusted(),
+              let running = ax.runningApp(),
+              !FocusGuard.isAppHidden(running) else {
+            return false
+        }
+        let pid = running.processIdentifier
+        let window: AXUIElement?
+        if let cachedWin = await state.cachedWindow(for: pid), ax.isWindowElementAlive(cachedWin.element) {
+            window = cachedWin.element
+        } else {
+            let appEl = ax.appElement(for: pid)
+            if let found = try? await ax.findMainWindow(appEl: appEl, maxAttempts: 1) {
+                await state.setCachedWindow(AXElementHandle(found), pid: pid)
+                window = found
+            } else {
+                window = nil
+            }
+        }
+        guard let window else { return false }
+        let rightPane = ax.findRightPaneElement(in: window) ?? window
+        guard let composer = findComposerLiveElement(in: rightPane) ?? findComposerLiveElement(in: window) else {
+            return false
+        }
+        return GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(composer))
+    }
+
+    public func releaseRecallHold(reason: String?) async {
+        let ipcResult = await sendStageIPCAsync(.releaseHold(reason: reason), timeoutMilliseconds: 1_500)
+        if case .response(let resp) = ipcResult {
+            if let snap = resp.status {
+                FocusGuard.updateVirtualStageActiveCache(snap.daemonRunning && snap.activeMode == .virtualStage)
+            }
+        } else {
+            FocusGuard.updateVirtualStageActiveCache(false)
+        }
+    }
+
+    private func computeMainDisplayVisibleAreaRatioIfApplicable(statusSnapshot: StageStatusSnapshot) -> Double? {
+        let displays = displayController.onlineDisplays()
+        guard let mainDisp = displays.first(where: \.isMain) ?? displays.first ?? statusSnapshot.mainDisplay,
+              mainDisp.frame.width > 0,
+              mainDisp.frame.height > 0 else {
+            return nil
+        }
+        if let winFrame = windowPositioner.readGeminiWindowFrame() ?? statusSnapshot.geminiWindowFrame {
+            guard mainDisp.frame.contains(winFrame.center) else {
+                return nil
+            }
+        }
+        if let override = visibleAreaRatioOverride?() {
+            return override
+        }
+        let isHookedOrLive = (FocusGuard.testHooks != nil)
+            || (runningPIDOverride != nil)
+            || (windowPositioner is LiveGeminiWindowPositioner)
+        guard isHookedOrLive else {
+            return nil
+        }
+        let targetPID = runningPIDOverride?()
+            ?? FocusGuard.currentGeminiPIDFromHooks()
+            ?? ax.runningApp()?.processIdentifier
+        guard let pid = targetPID, pid > 0 else {
+            return nil
+        }
+        let entries = FocusGuard.currentLayerZeroWindowEntries()
+        guard !entries.isEmpty else {
+            return nil
+        }
+        return FocusGuard.visibleAreaRatioOnMainDisplay(
+            forPID: pid,
+            in: entries,
+            mainFrame: mainDisp.frame.cgRect
+        )
+    }
+
     public func parkWindowOnStageIfEnabled() async {
+        if await isUserActivelyUsingGeminiForeground() {
+            return
+        }
         let statusRes = await sendStageIPCAsync(.status, timeoutMilliseconds: 150)
         guard let snap = statusRes.ipcResponse?.status, snap.daemonRunning else {
             FocusGuard.updateVirtualStageActiveCache(false)
@@ -678,7 +835,11 @@ public struct GeminiDriver: GeminiDriving {
             return
         }
 
-        if let parkSnap = await sendStageIPCAsync(.park(respectRecallHold: true), timeoutMilliseconds: 1_500).ipcResponse?.status {
+        let visibleRatio = computeMainDisplayVisibleAreaRatioIfApplicable(statusSnapshot: snap)
+        if let parkSnap = await sendStageIPCAsync(
+            .park(respectRecallHold: true, visibleAreaRatio: visibleRatio),
+            timeoutMilliseconds: 1_500
+        ).ipcResponse?.status {
             FocusGuard.updateVirtualStageActiveCache(parkSnap.daemonRunning && parkSnap.activeMode == .virtualStage)
         }
     }

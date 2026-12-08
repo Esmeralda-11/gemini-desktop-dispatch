@@ -588,6 +588,25 @@ public enum GeminiSelectors {
         return inputs.first
     }
 
+    /// Returns `true` when `composerNode` contains non-empty user-typed draft text rather than a placeholder label.
+    public static func hasUnsentComposerDraft(_ composerNode: AXNode) -> Bool {
+        let raw = (composerNode.value ?? "")
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return false }
+        let lower = raw.lowercased()
+        if composerPreferredNames.contains(lower) {
+            return false
+        }
+        if let desc = composerNode.description?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !desc.isEmpty,
+           desc.caseInsensitiveCompare(raw) == .orderedSame,
+           composerPreferredNames.contains(where: { desc.lowercased().contains($0) }) {
+            return false
+        }
+        return true
+    }
+
     public static func findSendButton(in rightPane: AXNode) -> AXNode? {
         rightPane.firstDescendant { node in
             if node.identifier == "send_button" { return true }

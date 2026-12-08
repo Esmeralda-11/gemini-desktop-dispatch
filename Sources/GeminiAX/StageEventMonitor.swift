@@ -16,6 +16,7 @@ public enum StageActivationDecision: Sendable, Equatable {
 public enum StageActivationClassifier {
     public static let defaultClickRecencyThresholdSeconds: Double = 0.30
     public static let defaultDeferredRecheckMilliseconds: Int = 150
+    public static let defaultDeferredRecheckScheduleMilliseconds: [Int] = [150, 300, 500]
 
     public static func classify(
         gateState: AutomationGateState,
@@ -69,6 +70,7 @@ public final class StageEventMonitor {
     private let displayController: any SystemDisplayControlling
     private let windowPositioner: any GeminiWindowPositioning
     private let axClient: AXClient
+    private let deferredRecheckScheduleMilliseconds: [Int]
 
     private var workspaceTokens: [NSObjectProtocol] = []
     private var appCenterTokens: [NSObjectProtocol] = []
@@ -87,13 +89,15 @@ public final class StageEventMonitor {
         automationGate: StageAutomationGate = StageAutomationGate(),
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
         windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
-        axClient: AXClient = AXClient()
+        axClient: AXClient = AXClient(),
+        deferredRecheckScheduleMilliseconds: [Int] = StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds
     ) {
         self.manager = manager
         self.automationGate = automationGate
         self.displayController = displayController
         self.windowPositioner = windowPositioner
         self.axClient = axClient
+        self.deferredRecheckScheduleMilliseconds = deferredRecheckScheduleMilliseconds
     }
 
     public func start() {
@@ -172,13 +176,16 @@ public final class StageEventMonitor {
         })
     }
 
-    private func evaluateGeminiActivation() {
+    internal func evaluateGeminiActivation(
+        secondsSinceLastLeftClickOverride: Double? = nil,
+        cursorLocationOverride: StagePoint? = nil
+    ) {
         let gateState = automationGate.probeState()
-        let clickAge = min(
+        let clickAge = secondsSinceLastLeftClickOverride ?? min(
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp)
         )
-        let cursor = CGEvent(source: nil).map { StagePoint($0.location) }
+        let cursor = cursorLocationOverride ?? CGEvent(source: nil).map { StagePoint($0.location) }
         let displays = displayController.onlineDisplays()
         let mainFrame = (displays.first(where: \.isMain) ?? displays.first)?.frame
         let decision = StageActivationClassifier.classify(
@@ -197,27 +204,69 @@ public final class StageEventMonitor {
             Task { _ = await mgr.summonToMainDisplay(source: source) }
         case .ignoreAndScheduleRecheck(let delayMs):
             deferredRecheckTask?.cancel()
+            let configured = deferredRecheckScheduleMilliseconds
+            var ladder = configured.isEmpty ? [max(1, delayMs)] : Array(configured.prefix(3))
+            if configured == StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds {
+                ladder[0] = max(1, delayMs)
+            }
             let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
             deferredRecheckTask = Task {
-                try? await Task.sleep(nanoseconds: UInt64(max(1, delayMs)) * 1_000_000)
-                guard !Task.isCancelled else { return }
-                let snap = await mgr.statusSnapshot()
-                if StageActivationClassifier.shouldSummonOnDeferredRecheck(
-                    gateState: gate.probeState(),
-                    isGeminiFrontmost: positioner.isGeminiFrontmost(),
-                    isGeminiParkedOnStage: snap.isGeminiParked
-                ) {
-                    _ = await mgr.summonToMainDisplay(source: "deferred_cmd_tab")
+                for stepMs in ladder {
+                    try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
+                    guard !Task.isCancelled else { return }
+                    guard positioner.isGeminiFrontmost() else { return }
+                    let currentGate = gate.probeState()
+                    if currentGate == .idle {
+                        let snap = await mgr.statusSnapshot()
+                        guard !Task.isCancelled else { return }
+                        if StageActivationClassifier.shouldSummonOnDeferredRecheck(
+                            gateState: .idle,
+                            isGeminiFrontmost: positioner.isGeminiFrontmost(),
+                            isGeminiParkedOnStage: snap.isGeminiParked
+                        ) {
+                            _ = await mgr.summonToMainDisplay(source: "deferred_cmd_tab")
+                        }
+                        return
+                    }
                 }
             }
         }
     }
 
-    private func handleAXNotification(_ notification: String) {
+    internal func handleAXNotification(_ notification: String) {
         if notification == kAXWindowDeminiaturizedNotification {
             if automationGate.probeState() == .idle {
                 let mgr = manager
                 Task { _ = await mgr.summonToMainDisplay(source: "window_deminiaturized") }
+            }
+        } else if notification == kAXWindowCreatedNotification || notification == kAXMainWindowChangedNotification {
+            if automationGate.probeState() == .idle && windowPositioner.isGeminiFrontmost() {
+                let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
+                Task { [weak self] in
+                    let snap = await mgr.statusSnapshot()
+                    guard gate.probeState() == .idle, positioner.isGeminiFrontmost() else {
+                        self?.scheduleDebouncedFrameRecord()
+                        return
+                    }
+                    let landedOnStage: Bool
+                    if snap.isGeminiParked {
+                        landedOnStage = true
+                    } else if let stageFrame = snap.stageDisplay?.frame,
+                              let winFrame = snap.geminiWindowFrame ?? positioner.readGeminiWindowFrame() {
+                        landedOnStage = stageFrame.contains(winFrame.center)
+                    } else {
+                        landedOnStage = false
+                    }
+                    if landedOnStage {
+                        self?.frameDebounceTask?.cancel()
+                        self?.frameDebounceTask = nil
+                        _ = await mgr.summonToMainDisplay(source: "window_created_on_stage")
+                    } else {
+                        self?.scheduleDebouncedFrameRecord()
+                    }
+                }
+            } else {
+                scheduleDebouncedFrameRecord()
             }
         } else if Self.watchedAXNotifications.contains(notification) {
             scheduleDebouncedFrameRecord()

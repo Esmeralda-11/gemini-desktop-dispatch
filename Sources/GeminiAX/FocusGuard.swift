@@ -15,6 +15,7 @@ public struct FocusSnapshot: Sendable, Equatable {
     public let geminiWasHidden: Bool
     public let previousWindowFrame: CGRect?
     public let previousWindowDisplayID: CGDirectDisplayID?
+    public let capturedAtMs: Int64
 
     public init(
         previousAppPID: pid_t?,
@@ -22,7 +23,8 @@ public struct FocusSnapshot: Sendable, Equatable {
         previousWindow: AXElementHandle?,
         geminiWasHidden: Bool,
         previousWindowFrame: CGRect? = nil,
-        previousWindowDisplayID: CGDirectDisplayID? = nil
+        previousWindowDisplayID: CGDirectDisplayID? = nil,
+        capturedAtMs: Int64 = StageAutomationGate.currentEpochMs()
     ) {
         self.previousAppPID = previousAppPID
         self.previousBundleIdentifier = previousBundleIdentifier
@@ -30,6 +32,7 @@ public struct FocusSnapshot: Sendable, Equatable {
         self.geminiWasHidden = geminiWasHidden
         self.previousWindowFrame = previousWindowFrame
         self.previousWindowDisplayID = previousWindowDisplayID
+        self.capturedAtMs = capturedAtMs
     }
 }
 
@@ -103,6 +106,7 @@ public enum FocusGuard {
         var layerZeroWindowEntries: (@Sendable () -> [LayerZeroWindowEntry])? = nil
         var captureFocusedWindowFrame: (@Sendable (pid_t) -> (frame: CGRect?, displayID: CGDirectDisplayID?))? = nil
         var geminiPIDOverride: (@Sendable () -> pid_t?)? = nil
+        var latestHumanSummonMs: (@Sendable () -> Int64?)? = nil
     }
 
     @TaskLocal internal static var testHooks: RuntimeHooks?
@@ -490,6 +494,28 @@ public enum FocusGuard {
         return AppIdentity(pid: app.processIdentifier, bundleIdentifier: app.bundleIdentifier)
     }
 
+    private static func currentLatestHumanSummonMs() -> Int64? {
+        if let hooks = testHooks {
+            return hooks.latestHumanSummonMs?()
+        }
+        return StageAutomationGate().latestHumanSummonMs()
+    }
+
+    internal static func currentLayerZeroWindowEntries() -> [LayerZeroWindowEntry] {
+        if let hooks = testHooks {
+            return hooks.layerZeroWindowEntries?() ?? []
+        }
+        let windowInfoList = (CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]]) ?? []
+        return extractLayerZeroWindowEntries(from: windowInfoList)
+    }
+
+    internal static func currentGeminiPIDFromHooks() -> pid_t? {
+        testHooks?.geminiPIDOverride?()
+    }
+
     // MARK: - Capture & Batch Scope
 
     private static func captureFreshSnapshot(geminiApp: NSRunningApplication?) -> FocusSnapshot {
@@ -532,7 +558,8 @@ public enum FocusGuard {
             previousWindow: prevWinHandle,
             geminiWasHidden: isAppHidden(geminiApp),
             previousWindowFrame: prevWinFrame,
-            previousWindowDisplayID: prevWinDisplayID
+            previousWindowDisplayID: prevWinDisplayID,
+            capturedAtMs: StageAutomationGate.currentEpochMs()
         )
     }
 
@@ -784,6 +811,35 @@ public enum FocusGuard {
         return false
     }
 
+    /// Computes the unoccluded visible fraction (`0.0...1.0`) of `targetPID`'s primary window on `mainFrame`
+    /// by delegating directly to `StageTopologyPlanner.computeVisibleAreaRatio(target:occludersAbove:within:)`.
+    public static func visibleAreaRatioOnMainDisplay(
+        forPID targetPID: pid_t,
+        in entries: [LayerZeroWindowEntry],
+        mainFrame: CGRect
+    ) -> Double {
+        guard targetPID > 0, mainFrame.width > 0, mainFrame.height > 0 else {
+            return 0.0
+        }
+        let mainRect = StageRect(mainFrame)
+        let matchingIndices = entries.indices.filter { idx in
+            entries[idx].pid == targetPID && StageRect(entries[idx].frame).intersects(mainRect)
+        }
+        guard let targetIdx = matchingIndices.first(where: {
+            entries[$0].frame.width >= 300 && entries[$0].frame.height >= 200
+        }) ?? matchingIndices.first else {
+            return 0.0
+        }
+        let occluders = entries[0..<targetIdx]
+            .filter { $0.pid != targetPID }
+            .map { StageRect($0.frame) }
+        return StageTopologyPlanner.computeVisibleAreaRatio(
+            target: StageRect(entries[targetIdx].frame),
+            occludersAbove: occluders,
+            within: mainRect
+        )
+    }
+
     private static func currentBackgroundWindowStrategy() -> BackgroundWindowStrategy {
         if let hookedAutoHide = testHooks?.autoHideEnabled {
             if hookedAutoHide() {
@@ -943,6 +999,11 @@ public enum FocusGuard {
         rehideIfWasHidden: Bool,
         isVerificationBounceCheck: Bool
     ) {
+        if snapshot.capturedAtMs > 0,
+           let summonMs = currentLatestHumanSummonMs(),
+           summonMs >= snapshot.capturedAtMs {
+            return
+        }
         let activeStrategy = currentBackgroundWindowStrategy()
         let (currentFront, layerZeroPIDs, layerZeroEntries) = currentFrontmostAndLayerZeroState()
         let effectiveGeminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()

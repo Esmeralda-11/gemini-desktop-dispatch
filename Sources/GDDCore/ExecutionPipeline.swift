@@ -90,6 +90,11 @@ public struct ExecutionPipeline: Sendable {
         ledger.listRuns(limit: 50, activeOnly: true).contains { $0.status == .needsApproval }
     }
 
+    private func releaseApprovalHoldIfCleared(wasNeedsApproval: Bool) async {
+        guard wasNeedsApproval, !hasPendingApprovalRuns() else { return }
+        await driver.releaseRecallHold(reason: "needs_approval")
+    }
+
     private func parkStageUnlessApprovalPending() async {
         guard !hasPendingApprovalRuns() else { return }
         await driver.parkWindowOnStageIfEnabled()
@@ -452,6 +457,9 @@ public struct ExecutionPipeline: Sendable {
     @discardableResult
     public func drainQueueIfPossible() async -> [RunRecord] {
         guard ledger.queuedRunCount() > 0 else { return [] }
+        if await driver.isUserActivelyUsingGeminiForeground() {
+            return []
+        }
 
         // Zero-I/O fast-path: if every physical slot is busy AND no leased slot wrote a terminal
         // STATUS.json beacon, exit immediately without touching bookmarks/AX `doctor`.
@@ -764,6 +772,31 @@ public struct ExecutionPipeline: Sendable {
         checkAXNow: Bool,
         autoDrain: Bool = true
     ) async throws -> RunRecord {
+        let wasNeedsApproval = (current.status == .needsApproval)
+        let updated = try await pollSingleRunOnceCore(
+            current,
+            verifyProfile: verifyProfile,
+            checkAXNow: checkAXNow,
+            autoDrain: autoDrain
+        )
+        if wasNeedsApproval && updated.status != .needsApproval {
+            let handledBeforeAutoDrain = current.strategy.usesSlot
+                && current.folder != nil
+                && current.slotId != nil
+                && (updated.status == .failed || (updated.status == .done && updated.harvested))
+            if !handledBeforeAutoDrain {
+                await releaseApprovalHoldIfCleared(wasNeedsApproval: true)
+            }
+        }
+        return updated
+    }
+
+    private func pollSingleRunOnceCore(
+        _ current: RunRecord,
+        verifyProfile: VerifyProfile,
+        checkAXNow: Bool,
+        autoDrain: Bool = true
+    ) async throws -> RunRecord {
         let now = Date().timeIntervalSince1970
         let wallElapsed = max(0, now - current.createdAt)
 
@@ -1025,9 +1058,12 @@ public struct ExecutionPipeline: Sendable {
     private func claimSlotTransition(runId: String, requireUnharvested: Bool = false) -> String? {
         var previousStage: String? = nil
         _ = try? ledger.mutateRun(runId) { rec in
-            guard rec.status == .running, rec.stage != "finalizing" else { return }
+            guard (rec.status == .running || rec.status == .needsApproval), rec.stage != "finalizing" else { return }
             if requireUnharvested && rec.harvested { return }
             previousStage = rec.stage
+            rec.status = .running
+            rec.approvalPrompt = nil
+            rec.approvalButtons = []
             rec.stage = "finalizing"
         }
         return previousStage
@@ -1053,6 +1089,7 @@ public struct ExecutionPipeline: Sendable {
         if let lease = current.leaseId ?? current.slotId {
             _ = try? workspace.releaseSlot(lease, force: true)
         }
+        await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
         if autoDrain {
             _ = await drainQueueIfPossible()
         }
@@ -1407,6 +1444,7 @@ public struct ExecutionPipeline: Sendable {
             if let lease = current.leaseId ?? current.slotId {
                 _ = try? workspace.releaseSlot(lease, force: true)
             }
+            await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
             if autoDrain {
                 _ = await drainQueueIfPossible()
             }
@@ -1685,6 +1723,7 @@ public struct ExecutionPipeline: Sendable {
             keepHistory: existing?.keepHistory ?? !convRef.isTemporary,
             folder: nil, conversation: convRef, approvalButton: approveButton
         )
+        let wasNeedsApproval = (existing?.status == .needsApproval) || (approveButton != nil)
         let sub = try await uiLock.withLock { try await driver.submit(req) }
 
         let target: RunRecord
@@ -1724,6 +1763,8 @@ public struct ExecutionPipeline: Sendable {
             target = fresh
         }
 
+        await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
+
         if noWait { return target }
         let res = try await awaitRuns(runIds: [target.runId], waitMode: "all", waitSeconds: waitSeconds)
         return res.runs.first ?? target
@@ -1743,7 +1784,10 @@ public struct ExecutionPipeline: Sendable {
     }
 
     public func cancelRunAndDrain(_ runId: String) async throws -> RunRecord {
-        let cancelled = try cancelRun(runId)
+        let valid = try Security.validateJobId(runId)
+        let wasNeedsApproval = (ledger.getRun(valid)?.status == .needsApproval)
+        let cancelled = try cancelRun(valid)
+        await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
         _ = await drainQueueIfPossible()
         return cancelled
     }
