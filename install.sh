@@ -113,17 +113,6 @@ if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   cp "${BUILD_BIN}" "${SCRIPT_DIR}/bin/gdd"
   chmod +x "${SCRIPT_DIR}/bin/gdd"
   echo "✓ 已生成原生单二进制: ${SCRIPT_DIR}/bin/gdd"
-
-  # Stable local code-signing (if user has a matching Apple Development cert) so LaunchAgent TCC trust survives rebuilds
-  SIGN_ID="${GDD_CODESIGN_IDENTITY:-}"
-  if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -i "Apple Development:.*$(whoami)" | head -n 1 | awk '{print $2}' || true)"
-  fi
-  if [[ -n "${SIGN_ID}" ]] && command -v codesign >/dev/null 2>&1; then
-    if codesign --force --sign "${SIGN_ID}" -i "com.gdd.cli" "${SCRIPT_DIR}/bin/gdd" >/dev/null 2>&1; then
-      echo "✓ 已使用本机开发者证书稳定签名 (identifier=com.gdd.cli)，后续重编免重授辅助功能权限"
-    fi
-  fi
 else
   echo ""
   echo "✓ 直接复用发布包内预编译单二进制: ${SCRIPT_DIR}/bin/gdd"
@@ -141,28 +130,20 @@ if [[ -e "${TARGET_DIR}" ]]; then
   RESOLVED_TARGET="$(cd -P "${TARGET_DIR}" && pwd)"
 fi
 
-if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
-  STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
-  BACKUP_DIR=""
-  cleanup_deploy() {
-    rm -rf "${STAGE_DIR}"
-    if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" && ! -e "${TARGET_DIR}" ]]; then
-      mv "${BACKUP_DIR}" "${TARGET_DIR}" 2>/dev/null || true
-    fi
-  }
-  trap cleanup_deploy EXIT
-
-  mkdir -p "${STAGE_DIR}/bin"
-  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
-
-  # Package minimal LSUIElement .app bundle (`gdd.app`) so macOS TCC Accessibility
-  # reliably grants permission to a LaunchAgent-hosted virtual stage daemon (bare Mach-O binaries
-  # without Info.plist/CFBundleIdentifier are frequently ignored by macOS 15+ tccd under launchd).
-  STAGE_APP="${STAGE_DIR}/gdd.app"
-  mkdir -p "${STAGE_APP}/Contents/MacOS"
-  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_APP}/Contents/MacOS/gdd"
-  chmod +x "${STAGE_APP}/Contents/MacOS/gdd"
-  cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
+# Package ONE canonical signed LSUIElement app bundle at ~/Applications/gdd.app
+# so LaunchAgent, MCP, and CLI all share a single binary (zero duplicate copies) and
+# macOS TCC Accessibility trust stays permanently bound to `com.gdd.cli` across rebuilds.
+USER_APPS_DIR="${HOME}/Applications"
+CANONICAL_APP="${USER_APPS_DIR}/gdd.app"
+CANONICAL_BIN="${CANONICAL_APP}/Contents/MacOS/gdd"
+mkdir -p "${USER_APPS_DIR}"
+APP_STAGE="${USER_APPS_DIR}/.gdd.app.stage.$$"
+APP_PREV="${USER_APPS_DIR}/.gdd.app.prev.$$"
+rm -rf "${APP_STAGE}" "${APP_PREV}"
+mkdir -p "${APP_STAGE}/Contents/MacOS"
+cp "${SCRIPT_DIR}/bin/gdd" "${APP_STAGE}/Contents/MacOS/gdd"
+chmod +x "${APP_STAGE}/Contents/MacOS/gdd"
+cat > "${APP_STAGE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -192,12 +173,39 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
 </dict>
 </plist>
 EOF
-  if [[ -n "${SIGN_ID:-}" ]] && command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign "${SIGN_ID}" "${STAGE_APP}" >/dev/null 2>&1 || true
-  elif command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - "${STAGE_APP}" >/dev/null 2>&1 || true
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "${APP_STAGE}" 2>/dev/null || true
+fi
+SIGN_ID="${GDD_CODESIGN_IDENTITY:-}"
+if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -i "Apple Development:.*$(whoami)" | head -n 1 | awk '{print $2}' || true)"
+fi
+if [[ -n "${SIGN_ID}" ]] && command -v codesign >/dev/null 2>&1; then
+  if codesign --force --sign "${SIGN_ID}" "${APP_STAGE}" >/dev/null 2>&1; then
+    echo "✓ 已使用本机开发者证书稳定签名 gdd.app (identifier=com.gdd.cli)，后续重编免重授权限"
   fi
+elif command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
+fi
+if [[ -e "${CANONICAL_APP}" ]]; then
+  mv "${CANONICAL_APP}" "${APP_PREV}"
+fi
+mv "${APP_STAGE}" "${CANONICAL_APP}"
+rm -rf "${APP_PREV}"
 
+if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
+  STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
+  BACKUP_DIR=""
+  cleanup_deploy() {
+    rm -rf "${STAGE_DIR}"
+    if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" && ! -e "${TARGET_DIR}" ]]; then
+      mv "${BACKUP_DIR}" "${TARGET_DIR}" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_deploy EXIT
+
+  mkdir -p "${STAGE_DIR}/bin"
+  ln -s "${CANONICAL_BIN}" "${STAGE_DIR}/bin/gdd"
   cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
@@ -227,25 +235,11 @@ EOF
   trap - EXIT
 fi
 
-chmod +x "${TARGET_DIR}/bin/gdd"
-
-# Mirror signed `gdd.app` into ~/Applications/gdd.app (visible non-hidden path for System Settings -> Accessibility)
-if [[ -d "${TARGET_DIR}/gdd.app" ]]; then
-  USER_APPS_DIR="${HOME}/Applications"
-  mkdir -p "${USER_APPS_DIR}"
-  USER_APP_STAGE="${USER_APPS_DIR}/.gdd.app.stage.$$"
-  USER_APP_PREV="${USER_APPS_DIR}/.gdd.app.prev.$$"
-  rm -rf "${USER_APP_STAGE}" "${USER_APP_PREV}"
-  cp -R "${TARGET_DIR}/gdd.app" "${USER_APP_STAGE}"
-  if [[ -e "${USER_APPS_DIR}/gdd.app" ]]; then
-    mv "${USER_APPS_DIR}/gdd.app" "${USER_APP_PREV}"
-  fi
-  mv "${USER_APP_STAGE}" "${USER_APPS_DIR}/gdd.app"
-  rm -rf "${USER_APP_PREV}"
-fi
+chmod +x "${CANONICAL_BIN}"
 
 echo "✓ 插件已安装至: ${TARGET_DIR}"
-echo "  - 纯原生单二进制: ${TARGET_DIR}/bin/gdd"
+echo "  - 唯一原生应用包: ${CANONICAL_APP}"
+echo "  - 命令入口软链:   ${TARGET_DIR}/bin/gdd -> ${CANONICAL_BIN}"
 echo "  - 生命周期钩子:   ${TARGET_DIR}/hooks.json"
 echo "  - 沙盒技能与指南: ${TARGET_DIR}/assets/gemini-app-skills/"
 
