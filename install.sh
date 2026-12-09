@@ -154,6 +154,48 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
 
   mkdir -p "${STAGE_DIR}/bin"
   cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
+
+  # Package minimal LSUIElement .app bundle (`GDDStage.app`) so macOS TCC Accessibility
+  # reliably grants permission to a LaunchAgent-hosted virtual stage daemon (bare Mach-O binaries
+  # without Info.plist/CFBundleIdentifier are frequently ignored by macOS 15+ tccd under launchd).
+  STAGE_APP="${STAGE_DIR}/GDDStage.app"
+  mkdir -p "${STAGE_APP}/Contents/MacOS"
+  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_APP}/Contents/MacOS/GDDStage"
+  chmod +x "${STAGE_APP}/Contents/MacOS/GDDStage"
+  cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>GDDStage</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.gdd.stage</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>GDDStage</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  if [[ -n "${SIGN_ID:-}" ]] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign "${SIGN_ID}" "${STAGE_APP}" >/dev/null 2>&1 || true
+  elif command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "${STAGE_APP}" >/dev/null 2>&1 || true
+  fi
+
   cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
