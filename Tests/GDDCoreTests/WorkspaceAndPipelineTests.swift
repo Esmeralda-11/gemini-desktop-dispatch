@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import GDDCore
 
@@ -1658,5 +1659,99 @@ struct WorkspaceAndPipelineTests {
         #expect(lastSubmitted.approvalButton == nil)
         #expect(lastSubmitted.prompt.contains("人工审批决定：批准迁移"))
         #expect(lastSubmitted.prompt.contains(resumedAppr.runNonce))
+    }
+
+    @Test("Pack 1 Round-2 P1 closures: claimable expired releasing/acquiring slots, isolated git worktree sanitization + rust-toolchain redline, followup harvestLock + leased-only guard, and awaitRuns pre-existing beacon backoff")
+    func testPack1Round2P1Closures() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-p1-r2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = root.appendingPathComponent("runs", isDirectory: true)
+        let ledger = try LedgerStore(databaseURL: root.appendingPathComponent("ledger.sqlite3"))
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        _ = try ws.initSlots(count: 2)
+        let past = Date().timeIntervalSince1970 - 300
+
+        // 1. [Neon P1-1] Expired `releasing` and `acquiring` slots are claimable and cleanly reclaimed:
+        try ledger.withSlotTransaction { map in
+            if var s1 = map["slot-1"] {
+                (s1.status, s1.leaseId, s1.expiresAt) = ("releasing", "release-dead", past)
+                map["slot-1"] = s1
+            }
+            if var s2 = map["slot-2"] {
+                (s2.status, s2.leaseId, s2.expiresAt) = ("acquiring", "lease-dead", past)
+                map["slot-2"] = s2
+            }
+        }
+        #expect(ws.idleSlotCount() == 2)
+        let acquired = try await ws.acquireSlot(mode: "pack", runId: "job-reclaim-1", runNonce: "n1", brief: "hi", preferredSlot: "slot-1")
+        #expect(acquired.slotId == "slot-1")
+        let s2After = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" }))
+        #expect(s2After.status == "idle")
+
+        // 2. [Carbon P1-2] rust-toolchain manifest redline + sanitizeIsolatedGitWorktree removes unstaged .npmrc & symlinked manifests:
+        #expect(VerifyGate.isProtectedManifestPath("rust-toolchain") == true)
+        #expect(VerifyGate.isProtectedManifestPath("sub/rust-toolchain.toml") == true)
+        let repoDir = root.appendingPathComponent("iso-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["init"], currentDirectory: repoDir)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "t@e.com"], currentDirectory: repoDir)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "T"], currentDirectory: repoDir)
+        try "ok\n".write(to: repoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", "README.md"], currentDirectory: repoDir)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: repoDir)
+        let dirtyNpmrc = repoDir.appendingPathComponent(".npmrc")
+        try "script-shell=/bin/sh\n".write(to: dirtyNpmrc, atomically: true, encoding: .utf8)
+        let cleaned = await ws.sanitizeIsolatedGitWorktree(at: repoDir.path)
+        #expect(cleaned == true)
+        #expect(!FileManager.default.fileExists(atPath: dirtyNpmrc.path))
+
+        // 3. [Carbon P1-3] followup rejects active harvestLock AND non-"leased" ("harvested") slot status:
+        let driver = MockGeminiDriver()
+        let uiActor = UIActor()
+        let pipeline = ExecutionPipeline(driver: driver, uiActor: uiActor, ledger: ledger, workspace: ws, pollIntervalNanoseconds: 40_000_000, deadlineOverrideSeconds: 0.6)
+        let runRec = RunRecord(runId: "job-fup-lock", conversationId: "c-fup-1", mode: .task, strategy: .slotPack, status: .running, deliveryState: .running, slotId: acquired.slotId, leaseId: acquired.leaseId, folder: acquired.slotPath, workDir: acquired.workDir, runNonce: acquired.runNonce)
+        try ledger.upsertRun(runRec)
+        #expect(await uiActor.tryClaimHarvest(runRec.runId) == true)
+        var blockedByLock = false
+        do {
+            _ = try await pipeline.followup(runId: runRec.runId, conversationId: nil, prompt: "hi", approveButton: nil, noWait: true)
+        } catch {
+            blockedByLock = error.localizedDescription.contains("currently finalizing")
+        }
+        #expect(blockedByLock == true)
+        uiActor.releaseHarvestSync(runRec.runId)
+
+        try ledger.withSlotTransaction { map in
+            if var s = map[acquired.slotId] {
+                s.status = "harvested"
+                map[acquired.slotId] = s
+            }
+        }
+        var blockedByHarvested = false
+        do {
+            _ = try await pipeline.followup(runId: runRec.runId, conversationId: nil, prompt: "hi", approveButton: nil, noWait: true)
+        } catch {
+            blockedByHarvested = error.localizedDescription.contains("already been released")
+        }
+        #expect(blockedByHarvested == true)
+
+        // 4. [Carbon P1-1] awaitRuns backs off cleanly instead of 100% CPU spinning when a pre-existing terminal beacon is held back by shouldAutoDrainProvider == false:
+        let queuedRec = RunRecord(runId: "job-wait-queued", conversationId: "", mode: .task, strategy: .slotPack, status: .queued, deliveryState: .running)
+        try ledger.upsertRun(queuedRec)
+        try #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(runRec.runNonce)","status":"done","summary":"Pre-existing done"}"#.write(to: URL(fileURLWithPath: acquired.slotPath).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+        let drainCount = OSAllocatedUnfairLock(initialState: 0)
+        pipeline.setShouldAutoDrainProvider {
+            drainCount.withLock { $0 += 1 }
+            return false
+        }
+        let t0 = Date()
+        let waitRes = try await pipeline.awaitRuns(runIds: [queuedRec.runId], waitMode: "all", waitSeconds: 1)
+        let elapsed = Date().timeIntervalSince(t0)
+        #expect(waitRes.stillRunningIds == [queuedRec.runId])
+        #expect(elapsed >= 0.4)
+        // With 40ms poll backoff over 0.6s, shouldAutoDrainProvider is checked ~15 times, NEVER thousands of busy-spin iterations!
+        #expect(drainCount.withLock { $0 } < 40)
     }
 }

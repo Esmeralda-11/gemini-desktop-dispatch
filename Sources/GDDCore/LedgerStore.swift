@@ -78,6 +78,7 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
         (self.convId, self.sourceRepo, self.baseRef, self.baseCommit, self.branch, self.workDir, self.acquiredAt, self.expiresAt) = (convId, sourceRepo, baseRef, baseCommit, branch, workDir, acquiredAt, expiresAt)
     }
     public func isExpired(at now: Double = Date().timeIntervalSince1970) -> Bool { status != "idle" && expiresAt.map { $0 <= now } ?? false }
+    public func isClaimable(at now: Double = Date().timeIntervalSince1970) -> Bool { status == "idle" || isExpired(at: now) }
     public func effectiveState(at now: Double = Date().timeIntervalSince1970) -> String { status == "idle" ? "idle" : (isExpired(at: now) ? "expired" : "busy") }
 }
 public struct TurnIntentRecord: Codable, Sendable, Equatable {

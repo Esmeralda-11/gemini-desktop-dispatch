@@ -118,7 +118,7 @@ public struct ExecutionPipeline: Sendable {
         do { return try await acquire(preferred) } catch where WorkspaceEngine.isAllSlotsBusyError(error) { return nil }
     }
     private func resolvePreferredSlotId(sessionId: String?, authorizedFolders: [AuthorizedFolderEntry]) async -> String? {
-        let now = Date().timeIntervalSince1970, idleIds = Set(workspace.slotStatus(authorizedFolders: authorizedFolders).filter { $0.status == "idle" || $0.isExpired(at: now) }.map(\.slotId))
+        let now = Date().timeIntervalSince1970, idleIds = Set(workspace.slotStatus(authorizedFolders: authorizedFolders).filter { $0.isClaimable(at: now) }.map(\.slotId))
         guard !idleIds.isEmpty else { return nil }
         if let hint = await driver.currentAttachedFolderHint(), let hot = workspace.slotId(matchingFolderHint: hint, authorizedFolders: authorizedFolders), idleIds.contains(hot) { return hot }
         if let sessionId, !sessionId.isEmpty, let sticky = ledger.getStickySession(sessionId)?.lastSlotId, idleIds.contains(sticky),
@@ -265,8 +265,10 @@ public struct ExecutionPipeline: Sendable {
             guard verifyOwned(ledger.loadAllSlots().first(where: { $0.slotId == sid })) else { continue }
             let wsExists = FileManager.default.fileExists(atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("workspace", isDirectory: true).path)
             let snap = ((run.strategy == .slotGit && wsExists) || Self.slotOutputsContainAnyFile(slotPath: slotPath)) ? ((try? await workspace.snapshotPartial(slotPath: slotPath, runId: run.runId, tag: "orphan")) ?? run.partialSnapshotPath) : run.partialSnapshotPath
-            if let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }), Self.slotOwnsRun(rechecked, run), let releaseKey = rechecked.leaseId ?? run.leaseId { _ = try? workspace.releaseSlot(releaseKey, force: true) }
-            if let c = try? ledger.mutateRun(run.runId, { if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId { ($0.status, $0.partialSnapshotPath, $0.errorReason) = (.cancelled, snap ?? $0.partialSnapshotPath, "Reaped orphaned slot run (lease expired & inactive).") } }), c.status == .cancelled { report.reapedOrphanIds.append(run.runId) }
+            if let c = try? ledger.mutateRun(run.runId, { if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId { ($0.status, $0.partialSnapshotPath, $0.errorReason) = (.cancelled, snap ?? $0.partialSnapshotPath, "Reaped orphaned slot run (lease expired & inactive).") } }), c.status == .cancelled {
+                if let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }), Self.slotOwnsRun(rechecked, run), let releaseKey = rechecked.leaseId ?? run.leaseId { _ = try? workspace.releaseSlot(releaseKey, force: true) }
+                report.reapedOrphanIds.append(run.runId)
+            }
         }
         if !Task.isCancelled {
             report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
@@ -389,7 +391,7 @@ public struct ExecutionPipeline: Sendable {
         let now = Date().timeIntervalSince1970
         refreshGraceProtectedLeases(now: now)
         let authFolders = await currentAuthorizedFolders(), eligibleSlots = workspace.slotStatus(authorizedFolders: authFolders)
-        if !eligibleSlots.contains(where: { $0.status == "idle" || $0.isExpired(at: now) }) {
+        if !eligibleSlots.contains(where: { $0.isClaimable(at: now) }) {
             let ready = eligibleSlots.compactMap { slot -> RunRecord? in
                 guard slot.status == "leased", let rid = slot.runId, let rec = ledger.getRun(rid), rec.status == .running, let folder = rec.folder,
                       let st = workspace.readValidBeacon(slotPath: folder, expectedNonce: rec.runNonce)?.status?.lowercased(), ["done", "failed", "needs_approval", "blocked"].contains(st) else { return nil }
@@ -507,9 +509,10 @@ public struct ExecutionPipeline: Sendable {
                 slotTargets = ledger.listRuns(limit: 12, activeOnly: true).compactMap { ($0.status == .running && $0.strategy.usesSlot && $0.folder != nil) ? ($0.folder!, $0.runNonce) : nil }
             }
             if !slotTargets.isEmpty {
-                let watchStarted = Date()
+                let hasTerminalBeacon: () -> Bool = { slotTargets.contains(where: { workspace.readValidBeacon(slotPath: $0.slotPath, expectedNonce: $0.expectedNonce)?.status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) } == true }) }
+                let hadTerminalBefore = hasTerminalBeacon(), watchStarted = Date()
                 await workspace.waitForAnyBeaconEvent(slots: slotTargets, maxWait: min(remaining, min(5.0, baseSec * Double(min(12, polls)))))
-                if !didProgress && Date().timeIntervalSince(watchStarted) < 0.01 && !Task.isCancelled && !slotTargets.contains(where: { workspace.readValidBeacon(slotPath: $0.slotPath, expectedNonce: $0.expectedNonce)?.status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) } == true }) {
+                if !didProgress && !(!hadTerminalBefore && hasTerminalBeacon()) && Date().timeIntervalSince(watchStarted) < 0.01 && !Task.isCancelled {
                     let backoff = min(max(0.0, deadline.timeIntervalSinceNow), baseSec)
                     if backoff > 0 { try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000)) }
                 }
@@ -529,9 +532,11 @@ public struct ExecutionPipeline: Sendable {
         return BatchWaitResult(runs: ordered, completedIds: ordered.filter { $0.status == .done }.map(\.runId), stillRunningIds: ordered.filter { $0.status == .running || $0.status == .queued }.map(\.runId), approvalRuns: ordered.filter { $0.status == .needsApproval })
     }
     private func transitionToNeedsApproval(_ current: RunRecord, prompt: String, buttons: [String], wallElapsed: Double, now: Double) async throws -> RunRecord {
+        let scrubbed = Security.scrubSecrets(prompt)
+        if current.status == .needsApproval && current.approvalPrompt == scrubbed && current.approvalButtons == buttons && (now - (current.lastProgressAt ?? 0)) < 60 { return current }
         if current.strategy.usesSlot, let sid = current.slotId { workspace.renewSlotLease(slotId: sid) }
         if current.status != .needsApproval { await driver.recallWindowToMainDisplay(reason: "needs_approval") }
-        return try ledger.mutateRun(current.runId) { ($0.status, $0.deliveryState, $0.elapsedSeconds, $0.lastProgressAt, $0.ignoredDomDoneCount, $0.approvalPrompt, $0.approvalButtons) = (.needsApproval, .running, wallElapsed, now, 0, Security.scrubSecrets(prompt), buttons) } ?? current
+        return try ledger.mutateRun(current.runId) { ($0.status, $0.deliveryState, $0.elapsedSeconds, $0.lastProgressAt, $0.ignoredDomDoneCount, $0.approvalPrompt, $0.approvalButtons) = (.needsApproval, .running, wallElapsed, now, 0, scrubbed, buttons) } ?? current
     }
     private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) throws -> RunRecord {
         try ledger.mutateRun(run.runId) { ($0.status, $0.errorReason, $0.elapsedSeconds) = (.failed, reason, wallElapsed) } ?? run
@@ -775,7 +780,13 @@ public struct ExecutionPipeline: Sendable {
                 let primaryMd = harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId).", snapshotDir = try? await workspace.snapshotStage(slotPath: slotPath, runId: current.runId, stage: previousStage)
                 let storedVerify = current.requestedVerifyProfile.flatMap(VerifyProfile.init(rawValue:)) ?? current.verifyJSON?.data(using: .utf8).flatMap { (try? JSONDecoder().decode(JSONValue.self, from: $0))?["requested"]?.stringValue }.flatMap(VerifyProfile.init(rawValue:))
                 let effVerify: VerifyProfile = verifyProfile != .none ? verifyProfile : (storedVerify ?? ((current.reviewGate && current.strategy == .slotGit) ? .auto : .none))
-                let verifyOut = await VerifyGate.run(profile: effVerify, workDir: snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir, outputFile: current.outputFile, inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: current.strategy == .slotGit)
+                let verifyDir = snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
+                var allowHostExec = false
+                if current.strategy == .slotGit {
+                    if effVerify == .none { allowHostExec = true }
+                    else if snapshotDir != nil, let vd = verifyDir { allowHostExec = await workspace.sanitizeIsolatedGitWorktree(at: vd) }
+                }
+                let verifyOut = await VerifyGate.run(profile: effVerify, workDir: verifyDir, outputFile: current.outputFile, inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: allowHostExec)
                 let harvestStr = harvest.toJSON().prettyPrintedJSONString(), verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
                 if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
                     let nextRound = current.reworkCount + 1, newNonce = UUID().uuidString.lowercased()
@@ -842,7 +853,7 @@ public struct ExecutionPipeline: Sendable {
                     let now = Date().timeIntervalSince1970
                     return try ledger.mutateRun(existing.runId) { rec in
                         Self.activateSlotRun(&rec, acq: acq, sub: sub, nonce: newNonce, startedAt: now, note: "manual_resume restored into \(acq.slotId)")
-                        (rec.autoResumeCount, rec.savedTo) = (0, nil)
+                        (rec.autoResumeCount, rec.reworkCount, rec.savedTo) = (0, 0, nil)
                         if let validatedOut { rec.outputFile = validatedOut }
                     } ?? existing
                 }
@@ -853,19 +864,29 @@ public struct ExecutionPipeline: Sendable {
         let specJSON = try Self.encodeSpec(spec), now = Date().timeIntervalSince1970
         let queued = try ledger.mutateRun(existing.runId) { rec in
             (rec.status, rec.deliveryState, rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (.queued, .running, nil, nil, nil, nil)
-            (rec.autoResumeCount, rec.errorReason, rec.queuedSpecJSON, rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds, rec.note, rec.savedTo) = (0, nil, specJSON, now, now, 0, "manual_resume_queued (waiting for idle slot)", nil)
+            (rec.autoResumeCount, rec.reworkCount, rec.errorReason, rec.queuedSpecJSON, rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds, rec.note, rec.savedTo) = (0, 0, nil, specJSON, now, now, 0, "manual_resume_queued (waiting for idle slot)", nil)
             if let validatedOut { rec.outputFile = validatedOut }
         } ?? existing
         return try await finishOrAwait(queued, noWait: noWait, waitSeconds: waitSeconds)
     }
     public func followup(runId: String?, conversationId: String?, prompt: String?, approveButton: String?, files: [ContextFileSpec] = [], repoDir: String? = nil, diff: String? = nil, outputFile: String? = nil, waitSeconds: Int = 100, noWait: Bool = false) async throws -> RunRecord {
         let validatedOut = try Self.validateOptionalOutputFile(outputFile)
-        let existing: RunRecord? = if let runId, !runId.isEmpty {
+        let initialExisting: RunRecord? = if let runId, !runId.isEmpty {
             if let found = ledger.getRun(try Security.validateJobId(runId)) { found } else { throw SecurityError.invalidPath("Job '\(runId)' not found.") }
         } else if let conversationId, !conversationId.isEmpty { ledger.findRun(byConversationId: conversationId) }
         else { throw SecurityError.invalidPath("Requires 'job_id' or 'conversation_id'.") }
+        let claimedRunId: String? = (initialExisting?.strategy.usesSlot == true) ? initialExisting?.runId : nil
+        var holdsClaim = false
+        if let cid = claimedRunId {
+            guard await uiActor.tryClaimHarvest(cid) else { throw SecurityError.invalidPath("Job '\(cid)' is currently finalizing or verifying; wait for completion before sending a follow-up.") }
+            holdsClaim = true
+        }
+        defer { if holdsClaim, let cid = claimedRunId { uiActor.releaseHarvestSync(cid) } }
+        let existing = claimedRunId.flatMap { ledger.getRun($0) } ?? initialExisting
         if let ex = existing, ex.status == .queued { throw SecurityError.invalidPath("Job '\(ex.runId)' is currently queued waiting for a slot; wait for it to start or cancel it before sending a follow-up.") }
-        let slotDisowned: Bool = if let ex = existing, ex.strategy.usesSlot { ex.slotId.flatMap { sid in ledger.loadAllSlots().first(where: { $0.slotId == sid }) }.map { $0.status == "idle" || !Self.slotOwnsRun($0, ex) } ?? (ex.folder == nil) } else { false }
+        let slotDisowned: Bool = if let ex = existing, ex.strategy.usesSlot {
+            ex.slotId.flatMap { sid in ledger.loadAllSlots().first(where: { $0.slotId == sid }) }.map { $0.status != "leased" || !Self.slotOwnsRun($0, ex) } ?? true
+        } else { false }
         let detachReleasedSlot = existing.map { $0.strategy.usesSlot && ($0.deliveryState != .running || $0.status.isTerminal || slotDisowned) } ?? false
         if detachReleasedSlot, let ex = existing {
             let hint = (ex.partialSnapshotPath != nil && (ex.status == .failed || ex.status == .cancelled)) ? "Call continue(action: \"resume\", job_id: \"\(ex.runId)\") to restore from partial snapshot, or start a new conversation." : "Start a new conversation instead of sending a task follow-up to a released physical slot."
@@ -915,6 +936,10 @@ public struct ExecutionPipeline: Sendable {
             target = try upsertAndReturn(RunRecord(conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ephemeralAsk, model: sub.appliedModel, level: sub.appliedLevel, status: .running, deliveryState: .running, keepHistory: !sub.conversation.isTemporary, isTemporary: sub.conversation.isTemporary, outputFile: validatedOut, lastProgressAt: now))
         }
         await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
+        if holdsClaim, let cid = claimedRunId {
+            uiActor.releaseHarvestSync(cid)
+            holdsClaim = false
+        }
         return try await finishOrAwait(target, noWait: noWait, waitSeconds: waitSeconds)
     }
     public func cancelRun(_ runId: String) throws -> RunRecord {
@@ -925,18 +950,20 @@ public struct ExecutionPipeline: Sendable {
         defer { uiActor.releaseHarvestSync(valid) }
         guard let existing = ledger.getRun(valid) else { throw SecurityError.invalidPath("Run '\(valid)' not found.") }
         if existing.status.isTerminal { return existing }
-        var snap = existing.partialSnapshotPath
+        var snap = existing.partialSnapshotPath, releaseKey: String? = nil
         if existing.strategy.usesSlot, let sid = existing.slotId, sid != "claiming",
            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }), slot.status != "idle", Self.slotOwnsRun(slot, existing) {
             let slotPath = existing.folder ?? slot.path
             let hasWS = FileManager.default.fileExists(atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("workspace", isDirectory: true).path)
             if hasWS || Self.slotOutputsContainAnyFile(slotPath: slotPath) { snap = (try? workspace.snapshotPartialSync(slotPath: slotPath, runId: existing.runId, tag: "cancelled")) ?? snap }
-            if let releaseKey = slot.leaseId ?? existing.leaseId { _ = try? workspace.releaseSlot(releaseKey, force: true) }
+            releaseKey = slot.leaseId ?? existing.leaseId
         }
-        return try ledger.mutateRun(valid) {
+        let cancelled = try ledger.mutateRun(valid) {
             guard !$0.status.isTerminal else { return }
             ($0.status, $0.partialSnapshotPath, $0.errorReason, $0.queuedSpecJSON, $0.approvalPrompt, $0.approvalButtons) = (.cancelled, snap ?? $0.partialSnapshotPath, "Cancelled by user.", nil, nil, [])
         } ?? existing
+        if cancelled.status == .cancelled, let releaseKey { _ = try? workspace.releaseSlot(releaseKey, force: true) }
+        return cancelled
     }
     public func cancelRunAndDrain(_ runId: String) async throws -> RunRecord {
         let valid = try Security.validateJobId(runId)

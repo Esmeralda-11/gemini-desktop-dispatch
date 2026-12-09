@@ -38,7 +38,7 @@ public enum VerifyGate {
         let raw = ProcessInfo.processInfo.environment["GDD_PREVIEW_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (raw?.isEmpty == false) ? raw : nil
     }
-    private static let manifestFileNames: Set<String> = ["package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "build.rs"]
+    private static let manifestFileNames: Set<String> = ["package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "build.rs", "rust-toolchain", "rust-toolchain.toml"]
     private static let fileURLAttrRegex = try! NSRegularExpression(pattern: #"(?:href|src|action|data)\s*=\s*['"]?\s*file://|url\(\s*['"]?\s*file://"#, options: [.caseInsensitive])
     private static let htmlCommentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?-->"#)
     internal static func isProtectedManifestPath(_ rawPath: String) -> Bool {
@@ -255,7 +255,7 @@ public struct WorkspaceEngine: Sendable {
     }
     public func idleSlotCount(authorizedFolders: [AuthorizedFolderEntry]? = nil) -> Int {
         let now = Date().timeIntervalSince1970
-        return slotStatus(authorizedFolders: authorizedFolders).filter { $0.status == "idle" || $0.isExpired(at: now) }.count
+        return slotStatus(authorizedFolders: authorizedFolders).filter { $0.isClaimable(at: now) }.count
     }
     private func mutateSlot(_ slotId: String, _ body: (inout SlotLeaseRecord) -> Void) {
         try? ledger.withSlotTransaction { map in if var rec = map[slotId] { body(&rec)
@@ -274,13 +274,13 @@ public struct WorkspaceEngine: Sendable {
             let eligible = (matchedAuth?.isEmpty == false) ? matchedAuth! : Set(map.keys)
             func isClaimable(_ sid: String) -> Bool {
                 guard eligible.contains(sid), let rec = map[sid] else { return false }
-                return rec.status == "idle" || (rec.status != "releasing" && rec.status != "acquiring" && rec.isExpired(at: now))
+                return rec.isClaimable(at: now)
             }
             guard let targetId = (preferredSlot.flatMap { isClaimable($0) ? $0 : nil }) ?? map.keys.sorted().first(where: { eligible.contains($0) && map[$0]?.status == "idle" }) ?? map.keys.sorted().first(where: { isClaimable($0) }) else {
                 throw SecurityError.invalidPath("All \(eligible.count) slots are busy; wait for a slot or release one.")
             }
             if let prev = map[targetId], prev.isExpired(at: now), let rid = prev.runId { expiredRuns.append(rid) }
-            for (k, rec) in map where k != targetId && rec.status != "releasing" && rec.status != "acquiring" && rec.isExpired(at: now) {
+            for (k, rec) in map where k != targetId && rec.isExpired(at: now) {
                 let rLease = "reclaim-\(UUID().uuidString.prefix(8).lowercased())"
                 otherExpired.append((k, rLease, URL(fileURLWithPath: rec.path, isDirectory: true)))
                 if let rid = rec.runId { expiredRuns.append(rid) }
@@ -291,8 +291,7 @@ public struct WorkspaceEngine: Sendable {
             map[targetId] = SlotLeaseRecord(slotId: targetId, path: dir.path, inode: Self.inode(of: dir.path), status: "acquiring", leaseId: leaseId, mode: mode, owner: "gdd-v4", runId: runId, convId: nil, sourceRepo: sourceRepo, baseRef: baseRef, baseCommit: nil, branch: br, workDir: dir.path, acquiredAt: now, expiresAt: now + max(300, ttlSec))
             return (targetId, dir, br)
         }
-        for item in otherExpired {
-            _ = try? Self.cleanChildrenPreservingRoot(item.dir)
+        for item in otherExpired where (try? Self.cleanChildrenPreservingRoot(item.dir)) != nil {
             try? ledger.withSlotTransaction { map in
                 if map[item.slotId]?.status == "releasing" && map[item.slotId]?.leaseId == item.reclaimLeaseId {
                     map[item.slotId] = SlotLeaseRecord(slotId: item.slotId, path: item.dir.path, inode: Self.inode(of: item.dir.path), status: "idle")
@@ -437,20 +436,30 @@ public struct WorkspaceEngine: Sendable {
             $0.expiresAt = now + max(300, ttlSec)
         }
     }
+    public func sanitizeIsolatedGitWorktree(at dir: String) async -> Bool {
+        let url = URL(fileURLWithPath: dir, isDirectory: true), gitPath = url.appendingPathComponent(".git").path
+        guard FileManager.default.fileExists(atPath: gitPath), !Security.isSymlink(gitPath) else { return false }
+        let rs = try? await Self.runGitAsync(cwd: url, args: ["reset", "--hard", "HEAD"], timeout: 30)
+        let cl = try? await Self.runGitAsync(cwd: url, args: ["clean", "-fdx"], timeout: 30)
+        return rs?.exitCode == 0 && cl?.exitCode == 0
+    }
     public func releaseSlot(_ slotOrLease: String, force: Bool = true) throws -> SlotLeaseRecord {
-        let isLease = slotOrLease.hasPrefix("lease-")
+        let isLease = slotOrLease.hasPrefix("lease-"), now = Date().timeIntervalSince1970, relLease = "release-\(UUID().uuidString.prefix(8).lowercased())"
         let target = try ledger.withSlotTransaction { map -> (key: String, dir: URL) in
             guard let key = map.keys.first(where: { isLease ? map[$0]?.leaseId == slotOrLease : ($0 == slotOrLease || map[$0]?.leaseId == slotOrLease) }), var rec = map[key] else { throw SecurityError.invalidPath("Slot or lease '\(slotOrLease)' not found.") }
             if !force && rec.status == "leased" { throw SecurityError.invalidPath("Slot '\(key)' has not been harvested; pass force=true or harvest first.") }
-            rec.status = "releasing"
+            (rec.status, rec.leaseId, rec.expiresAt) = ("releasing", relLease, now + 120)
             map[key] = rec
             return (key, URL(fileURLWithPath: rec.path, isDirectory: true))
         }
         _ = try Self.cleanChildrenPreservingRoot(target.dir)
         return try ledger.withSlotTransaction { map in
-            let idle = SlotLeaseRecord(slotId: target.key, path: target.dir.path, inode: Self.inode(of: target.dir.path), status: "idle")
-            map[target.key] = idle
-            return idle
+            if map[target.key]?.status == "releasing" && map[target.key]?.leaseId == relLease {
+                let idle = SlotLeaseRecord(slotId: target.key, path: target.dir.path, inode: Self.inode(of: target.dir.path), status: "idle")
+                map[target.key] = idle
+                return idle
+            }
+            return map[target.key] ?? SlotLeaseRecord(slotId: target.key, path: target.dir.path, inode: Self.inode(of: target.dir.path), status: "idle")
         }
     }
     public func readValidBeacon(slotPath: String, expectedNonce: String) -> StatusBeacon? {
@@ -635,7 +644,7 @@ public struct WorkspaceEngine: Sendable {
         return "# GDD v4.1 Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
     }
     private static func runGitAsync(cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024) async throws -> SubprocessResult {
-        try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", "-c", "core.quotepath=false"] + args, currentDirectory: cwd, environment: ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
+        try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", "-c", "core.quotepath=false"] + args, currentDirectory: cwd, environment: ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
     }
     private func parsePorcelainPaths(_ data: Data) -> [String] {
         var out: [String] = [], i = 0, tokens = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }

@@ -62,7 +62,7 @@ public enum HookEngine {
         let envP = ProcessInfo.processInfo.environment["GDD_PROACTIVE_HOOK"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let proactive = (envP == "1" || envP == "true") || (envP != "0" && envP != "false" && profile == .power)
         let (cls, slots, queuedCount) = (classifyUserPrompt(userInput), ledger?.loadAllSlots() ?? [], ledger?.queuedRunCount() ?? 0)
-        let totalSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : max(1, slots.count), idleSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : slots.filter { $0.status == "idle" || $0.isExpired(at: now) }.count, queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
+        let totalSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : max(1, slots.count), idleSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : slots.filter { $0.isClaimable(at: now) }.count, queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
         var sticky = loadMergedSticky(convId: convId, ledger: ledger, stateDir: stateDir, now: now)
         if sticky.stickyActive && (now - sticky.updatedAt) > 1800 && !cls.hasAtG { (sticky.stickyActive, sticky.phase) = (false, "explore") }
         if invNum == 4 {
@@ -134,7 +134,7 @@ public enum HookEngine {
             (v.status, v.deliveryState) = (.done, .pendingDelivery)
             return (v, true)
         }
-        (v.status, v.approvalButtons) = (.needsApproval, beacon.blockingIssues ?? [])
+        (v.status, v.approvalButtons) = (.needsApproval, (beacon.blockingIssues ?? []).map(Security.scrubSecrets))
         return (v, false)
     }
     private static func claimStopDigest(_ convId: String, digest: String, ledger: LedgerStore, stateDir: URL?, now: Double) -> Bool {
