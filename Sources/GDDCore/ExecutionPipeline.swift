@@ -229,8 +229,8 @@ public struct ExecutionPipeline: Sendable {
     }
     private func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
         for slot in ledger.loadAllSlots() where slot.status == "leased" {
-            guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now, let run = ledger.getRun(rid), run.status == .running, run.slotId == slot.slotId, Self.slotOwnsRun(slot, run) else { continue }
-            if now <= exp + 600 || Self.hasRecentSlotDiskActivity(slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now) { workspace.renewSlotLease(slotId: slot.slotId, now: now) }
+            guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now, let run = ledger.getRun(rid), (run.status == .running || run.status == .needsApproval), run.slotId == slot.slotId, Self.slotOwnsRun(slot, run) else { continue }
+            if run.status == .needsApproval || now <= exp + 600 || Self.hasRecentSlotDiskActivity(slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now) { workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now) }
         }
     }
     public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
@@ -257,7 +257,7 @@ public struct ExecutionPipeline: Sendable {
             guard verifyOwned(slot), let expiresAt = slot.expiresAt else { continue }
             let slotPath = run.folder ?? slot.path
             if now <= expiresAt + 600 || Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now) {
-                if expiresAt - now < 300 { workspace.renewSlotLease(slotId: sid, now: now) }
+                if expiresAt - now < 300 { workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, now: now) }
                 continue
             }
             guard await uiActor.tryClaimHarvest(run.runId) else { continue }
@@ -532,11 +532,11 @@ public struct ExecutionPipeline: Sendable {
         return BatchWaitResult(runs: ordered, completedIds: ordered.filter { $0.status == .done }.map(\.runId), stillRunningIds: ordered.filter { $0.status == .running || $0.status == .queued }.map(\.runId), approvalRuns: ordered.filter { $0.status == .needsApproval })
     }
     private func transitionToNeedsApproval(_ current: RunRecord, prompt: String, buttons: [String], wallElapsed: Double, now: Double) async throws -> RunRecord {
-        let scrubbed = Security.scrubSecrets(prompt)
-        if current.status == .needsApproval && current.approvalPrompt == scrubbed && current.approvalButtons == buttons && (now - (current.lastProgressAt ?? 0)) < 60 { return current }
-        if current.strategy.usesSlot, let sid = current.slotId { workspace.renewSlotLease(slotId: sid) }
+        let scrubbed = Security.scrubSecrets(prompt), scrubbedButtons = buttons.map(Security.scrubSecrets)
+        if current.status == .needsApproval && current.approvalPrompt == scrubbed && current.approvalButtons == scrubbedButtons && (now - (current.lastProgressAt ?? 0)) < 60 { return current }
+        if current.strategy.usesSlot, let sid = current.slotId { workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId) }
         if current.status != .needsApproval { await driver.recallWindowToMainDisplay(reason: "needs_approval") }
-        return try ledger.mutateRun(current.runId) { ($0.status, $0.deliveryState, $0.elapsedSeconds, $0.lastProgressAt, $0.ignoredDomDoneCount, $0.approvalPrompt, $0.approvalButtons) = (.needsApproval, .running, wallElapsed, now, 0, scrubbed, buttons) } ?? current
+        return try ledger.mutateRun(current.runId) { ($0.status, $0.deliveryState, $0.elapsedSeconds, $0.lastProgressAt, $0.ignoredDomDoneCount, $0.approvalPrompt, $0.approvalButtons) = (.needsApproval, .running, wallElapsed, now, 0, scrubbed, scrubbedButtons) } ?? current
     }
     private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) throws -> RunRecord {
         try ledger.mutateRun(run.runId) { ($0.status, $0.errorReason, $0.elapsedSeconds) = (.failed, reason, wallElapsed) } ?? run
@@ -734,9 +734,9 @@ public struct ExecutionPipeline: Sendable {
         ((try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("outputs", isDirectory: true).path)) ?? []).contains { !$0.hasPrefix(".") }
     }
     internal static func slotGitHasAnyChanges(slotPath: String, baseCommit: String?) async -> Bool {
-        let ws = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("workspace", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: ws.appendingPathComponent(".git").path) else { return false }
-        let gitEnv = ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"], baseArgs = ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false"]
+        let slotURL = URL(fileURLWithPath: slotPath, isDirectory: true), ws = slotURL.appendingPathComponent("workspace", isDirectory: true)
+        guard WorkspaceEngine.isValidIsolatedGitWorktreeRoot(ws, expectedParent: slotURL) else { return false }
+        let gitEnv = ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"], baseArgs = ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
         if let base = baseCommit?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty,
            let headRes = try? await SubprocessRunner.run(executable: "/usr/bin/git", arguments: baseArgs + ["rev-parse", "HEAD"], currentDirectory: ws, environment: gitEnv, timeoutSeconds: 10), headRes.exitCode == 0 {
             let head = headRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -781,12 +781,17 @@ public struct ExecutionPipeline: Sendable {
                 let storedVerify = current.requestedVerifyProfile.flatMap(VerifyProfile.init(rawValue:)) ?? current.verifyJSON?.data(using: .utf8).flatMap { (try? JSONDecoder().decode(JSONValue.self, from: $0))?["requested"]?.stringValue }.flatMap(VerifyProfile.init(rawValue:))
                 let effVerify: VerifyProfile = verifyProfile != .none ? verifyProfile : (storedVerify ?? ((current.reviewGate && current.strategy == .slotGit) ? .auto : .none))
                 let verifyDir = snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
-                var allowHostExec = false
-                if current.strategy == .slotGit {
-                    if effVerify == .none { allowHostExec = true }
-                    else if snapshotDir != nil, let vd = verifyDir { allowHostExec = await workspace.sanitizeIsolatedGitWorktree(at: vd) }
+                let verifyOut: VerifyOutcome
+                if current.strategy == .slotGit && effVerify != .none && effVerify != .htmlCheck {
+                    let sanitized: Bool = if let snap = snapshotDir, let vd = verifyDir { await workspace.sanitizeIsolatedGitWorktree(at: vd, expectedParent: snap) } else { false }
+                    if sanitized {
+                        verifyOut = await VerifyGate.run(profile: effVerify, workDir: verifyDir, outputFile: current.outputFile, inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: true)
+                    } else {
+                        verifyOut = VerifyOutcome(profile: effVerify.rawValue, passed: false, summary: "Security redline: failed to snapshot or sanitize isolated git worktree before host verification.", command: nil, exitCode: nil, outputTail: nil, issues: ["Failed to snapshot or sanitize isolated git worktree."], nonReworkable: true, durationSec: 0)
+                    }
+                } else {
+                    verifyOut = await VerifyGate.run(profile: effVerify, workDir: verifyDir, outputFile: current.outputFile, inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: false)
                 }
-                let verifyOut = await VerifyGate.run(profile: effVerify, workDir: verifyDir, outputFile: current.outputFile, inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: allowHostExec)
                 let harvestStr = harvest.toJSON().prettyPrintedJSONString(), verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
                 if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
                     let nextRound = current.reworkCount + 1, newNonce = UUID().uuidString.lowercased()
@@ -796,7 +801,7 @@ public struct ExecutionPipeline: Sendable {
                     let req = SubmitRequest(prompt: reworkMsg, mode: .task, model: current.model, level: nil, keepHistory: true, folder: slotPath, conversation: current.conversationRef)
                     do {
                         let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
-                        workspace.renewSlotLease(slotId: slotId, restoreLeased: true)
+                        workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
                         return try ledger.mutateRun(current.runId) {
                             ($0.stage, $0.status, $0.deliveryState, $0.reworkCount, $0.runNonce, $0.conversationId, $0.savedTo) = (previousStage, .running, .running, nextRound, newNonce, sub.conversation.id, nil)
                             ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) = (effVerify.rawValue, verifyStr, "auto_rework_verify round \(nextRound)/\(current.maxRework)", wallElapsed, Date().timeIntervalSince1970)
@@ -911,6 +916,7 @@ public struct ExecutionPipeline: Sendable {
             workspace.updateBriefNonce(slotPath: slotPath, oldNonce: ex.runNonce, newNonce: newNonce)
             if !finalPrompt.isEmpty { finalPrompt += "\n\n（追问完成契约：更新产物后，请务必在槽位根目录重写 `STATUS.json` 并使用最新运行校验令牌 `run_nonce`: `\(newNonce)`，将 `status` 设为 `\"done\"`。）" }
         }
+        if let ex = existing, ex.strategy.usesSlot, let sid = ex.slotId { workspace.renewSlotLease(slotId: sid, expectedLeaseId: ex.leaseId) }
         let req = SubmitRequest(prompt: finalPrompt, mode: mode, model: model, level: level, keepHistory: existing?.keepHistory ?? !convRef.isTemporary, folder: nil, conversation: convRef, approvalButton: isFileBusApproval ? nil : cleanApproveBtn)
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
         let sub: SubmitResult
@@ -924,8 +930,9 @@ public struct ExecutionPipeline: Sendable {
         }
         let now = Date().timeIntervalSince1970, target: RunRecord
         if let ex = existing {
-            if ex.strategy.usesSlot, let sid = ex.slotId { workspace.renewSlotLease(slotId: sid, restoreLeased: true) }
+            if ex.strategy.usesSlot, let sid = ex.slotId { workspace.renewSlotLease(slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId) }
             target = try ledger.mutateRun(ex.runId) {
+                guard !$0.status.isTerminal else { return }
                 ($0.status, $0.deliveryState, $0.model, $0.level, $0.approvalPrompt, $0.approvalButtons, $0.errorReason, $0.lastProgressAt) = (.running, .running, sub.appliedModel, mode == .task ? nil : sub.appliedLevel, nil, [], nil, now)
                 if cleanApproveBtn == nil { ($0.elapsedSeconds, $0.createdAt) = (0, now) }
                 if ex.strategy.usesSlot { $0.savedTo = nil }

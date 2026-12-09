@@ -1754,4 +1754,111 @@ struct WorkspaceAndPipelineTests {
         // With 40ms poll backoff over 0.6s, shouldAutoDrainProvider is checked ~15 times, NEVER thousands of busy-spin iterations!
         #expect(drainCount.withLock { $0 } < 40)
     }
+
+    @Test("Pack 1 Round-3 closures: symlink/gitfile isolated worktree integrity guard, slot_git VerifyProfile.auto fail-closed on sanitize failure, and expectedLeaseId guard")
+    func testPack1Round3SecurityAndGateClosures() async throws {
+        let root = try makeTempDir("gdd-p1-r3")
+        var lockedDirsToRestore: [URL] = []
+        defer {
+            for d in lockedDirsToRestore { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: d.path) }
+            try? FileManager.default.removeItem(at: root)
+        }
+        let ledger = try LedgerStore(databaseURL: root.appendingPathComponent("ledger.sqlite3"))
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true), runsRoot: root.appendingPathComponent("runs", isDirectory: true))
+        _ = try ws.initSlots(count: 2)
+
+        // Create an external host git repo with dirty uncommitted file + ignored .env to prove zero cross-boundary damage.
+        let extRepo = root.appendingPathComponent("external-host-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: extRepo, withIntermediateDirectories: true)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["init"], currentDirectory: extRepo)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "t@e.com"], currentDirectory: extRepo)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "T"], currentDirectory: extRepo)
+        try ".env\nignored_ro/\n".write(to: extRepo.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "v1\n".write(to: extRepo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", ".gitignore", "README.md"], currentDirectory: extRepo)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: extRepo)
+        let extBase = (try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["rev-parse", "HEAD"], currentDirectory: extRepo)).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extEnv = extRepo.appendingPathComponent(".env")
+        let extDirty = extRepo.appendingPathComponent("README.md")
+        try "SECRET=keep-me\n".write(to: extEnv, atomically: true, encoding: .utf8)
+        try "uncommitted-user-work\n".write(to: extDirty, atomically: true, encoding: .utf8)
+
+        // 1. [Carbon R3 P1-2] Symlinked slot/workspace -> external host repo MUST be rejected everywhere without touching external repo:
+        let fakeSlot = root.appendingPathComponent("fake-slot-symlink", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeSlot, withIntermediateDirectories: true)
+        let symlinkWS = fakeSlot.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createSymbolicLink(atPath: symlinkWS.path, withDestinationPath: extRepo.path)
+        #expect(WorkspaceEngine.isValidIsolatedGitWorktreeRoot(symlinkWS, expectedParent: fakeSlot) == false)
+        #expect(await ws.sanitizeIsolatedGitWorktree(at: symlinkWS.path, expectedParent: fakeSlot.path) == false)
+        #expect(await ExecutionPipeline.slotGitHasAnyChanges(slotPath: fakeSlot.path, baseCommit: extBase) == false)
+        var harvestRejectedSymlink = false
+        do {
+            _ = try await ws.harvest(slotPath: fakeSlot.path, slotId: "slot-1", mode: "git", sourceRepo: extRepo.path, baseCommit: extBase, branch: "gemini/slot-1-sym", runId: "job-sym-1", expectedNonce: "n-sym")
+        } catch SecurityError.symlinkRejected {
+            harvestRejectedSymlink = true
+        }
+        #expect(harvestRejectedSymlink == true)
+        #expect(FileManager.default.fileExists(atPath: extEnv.path))
+        #expect((try String(contentsOf: extDirty, encoding: .utf8)) == "uncommitted-user-work\n")
+
+        // 2. [Carbon R3 P1-2 + Neon R3 P2-1] Plain-text `gitdir:` file at workspace/.git MUST be rejected:
+        let gitfileSlot = root.appendingPathComponent("fake-slot-gitfile", isDirectory: true)
+        let gitfileWS = gitfileSlot.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: gitfileWS, withIntermediateDirectories: true)
+        try "gitdir: \(extRepo.appendingPathComponent(".git").path)\n".write(to: gitfileWS.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+        #expect(WorkspaceEngine.isValidIsolatedGitWorktreeRoot(gitfileWS, expectedParent: gitfileSlot) == false)
+        #expect(await ws.sanitizeIsolatedGitWorktree(at: gitfileWS.path, expectedParent: gitfileSlot.path) == false)
+        var harvestRejectedGitfile = false
+        do {
+            _ = try await ws.harvest(slotPath: gitfileSlot.path, slotId: "slot-1", mode: "git", sourceRepo: extRepo.path, baseCommit: extBase, branch: "gemini/slot-1-gf", runId: "job-gf-1", expectedNonce: "n-gf")
+        } catch SecurityError.symlinkRejected {
+            harvestRejectedGitfile = true
+        }
+        #expect(harvestRejectedGitfile == true)
+
+        // 3. [Carbon R3 P1-1] slot_git + VerifyProfile.auto MUST fail closed (NOT fall back to html_check passed) when isolated worktree sanitization fails:
+        let cleanSrc = root.appendingPathComponent("clean-src-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanSrc, withIntermediateDirectories: true)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["init"], currentDirectory: cleanSrc)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "t@e.com"], currentDirectory: cleanSrc)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "T"], currentDirectory: cleanSrc)
+        try "ignored_ro/\n".write(to: cleanSrc.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "base\n".write(to: cleanSrc.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", ".gitignore", "main.txt"], currentDirectory: cleanSrc)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: cleanSrc)
+
+        let driver = MockGeminiDriver()
+        let pipeline = ExecutionPipeline(driver: driver, ledger: ledger, workspace: ws, pollIntervalNanoseconds: 10_000_000, deadlineOverrideSeconds: 2.0)
+        let acquired = try await ws.acquireSlot(mode: "git", runId: "job-auto-failclosed", runNonce: "n-auto-fc", brief: "edit", sourceRepo: cleanSrc.path, preferredSlot: "slot-1")
+        let wsURL = URL(fileURLWithPath: acquired.workDir, isDirectory: true)
+        try "updated\n".write(to: wsURL.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+        // Create a read-only ignored directory so `harvest` succeeds (clean git status), `snapshotStage` copies it, and `git clean -fdx` fails!
+        let roDir = wsURL.appendingPathComponent("ignored_ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        try "locked\n".write(to: roDir.appendingPathComponent("trap.txt"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
+        lockedDirsToRestore.append(roDir)
+        let snapRoDir = root.appendingPathComponent("runs/job-auto-failclosed/primary/workspace/ignored_ro", isDirectory: true)
+        lockedDirsToRestore.append(snapRoDir)
+        let finalSnapRoDir = root.appendingPathComponent("runs/job-auto-failclosed/partial-final/workspace/ignored_ro", isDirectory: true)
+        lockedDirsToRestore.append(finalSnapRoDir)
+
+        let autoRun = RunRecord(runId: "job-auto-failclosed", conversationId: "c-auto-fc", mode: .task, strategy: .slotGit, status: .running, deliveryState: .running, slotId: acquired.slotId, leaseId: acquired.leaseId, branch: acquired.branch, baseCommit: acquired.baseCommit, folder: acquired.slotPath, sourceRepo: acquired.sourceRepo, workDir: acquired.workDir, runNonce: acquired.runNonce, requestedVerifyProfile: "auto")
+        try ledger.upsertRun(autoRun)
+        try #"{"schema":"gdd-slot-pack/v1","run_nonce":"n-auto-fc","status":"done","summary":"done"}"#.write(to: URL(fileURLWithPath: acquired.slotPath).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+        let waitAuto = try await pipeline.awaitRuns(runIds: [autoRun.runId], waitMode: "all", waitSeconds: 15, verifyProfile: .auto)
+        let finalAuto = try #require(waitAuto.runs.first)
+        #expect(finalAuto.status == .failed)
+        #expect(finalAuto.errorReason?.contains("failed to snapshot or sanitize isolated git worktree") == true)
+
+        // 4. [Carbon R3 P2-1] renewSlotLease ignores mismatched expectedLeaseId:
+        let s2 = try await ws.acquireSlot(mode: "pack", runId: "job-lease-cas", runNonce: "n-cas", brief: "hi", preferredSlot: "slot-2")
+        let beforeExp = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" })?.expiresAt)
+        ws.renewSlotLease(slotId: "slot-2", expectedLeaseId: "lease-wrong", ttlSec: 9999)
+        let afterWrongExp = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" })?.expiresAt)
+        #expect(afterWrongExp == beforeExp)
+        ws.renewSlotLease(slotId: "slot-2", expectedLeaseId: s2.leaseId, ttlSec: 9999)
+        let afterRightExp = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" })?.expiresAt)
+        #expect(afterRightExp > beforeExp + 1000)
+    }
 }

@@ -429,16 +429,22 @@ public struct WorkspaceEngine: Sendable {
         return dest.path
     }
     public func snapshotPartial(slotPath: String, runId: String, tag: String) async throws -> String { try await snapshotStage(slotPath: slotPath, runId: runId, stage: Self.partialSubdir(tag)) }
-    public func renewSlotLease(slotId: String, restoreLeased: Bool = false, ttlSec: Double = defaultTTLSeconds, now: Double = Date().timeIntervalSince1970) {
+    public func renewSlotLease(slotId: String, restoreLeased: Bool = false, expectedLeaseId: String? = nil, ttlSec: Double = defaultTTLSeconds, now: Double = Date().timeIntervalSince1970) {
         mutateSlot(slotId) {
-            guard $0.status != "idle", $0.status != "releasing" else { return }
+            guard $0.status != "idle", $0.status != "releasing", expectedLeaseId == nil || $0.leaseId == expectedLeaseId else { return }
             if restoreLeased { $0.status = "leased" }
             $0.expiresAt = now + max(300, ttlSec)
         }
     }
-    public func sanitizeIsolatedGitWorktree(at dir: String) async -> Bool {
-        let url = URL(fileURLWithPath: dir, isDirectory: true), gitPath = url.appendingPathComponent(".git").path
-        guard FileManager.default.fileExists(atPath: gitPath), !Security.isSymlink(gitPath) else { return false }
+    public static func isValidIsolatedGitWorktreeRoot(_ wsURL: URL, expectedParent: URL) -> Bool {
+        guard inode(of: expectedParent.path) != nil, inode(of: wsURL.path) != nil else { return false }
+        let canonParent = Security.canonicalizePath(expectedParent.path), canonWS = Security.canonicalizePath(wsURL.path)
+        guard canonWS.hasPrefix(canonParent.hasSuffix("/") ? canonParent : canonParent + "/") else { return false }
+        return inode(of: wsURL.appendingPathComponent(".git").path) != nil
+    }
+    public func sanitizeIsolatedGitWorktree(at dir: String, expectedParent: String? = nil) async -> Bool {
+        let url = URL(fileURLWithPath: dir, isDirectory: true), parent = expectedParent.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? url.deletingLastPathComponent()
+        guard Self.isValidIsolatedGitWorktreeRoot(url, expectedParent: parent) else { return false }
         let rs = try? await Self.runGitAsync(cwd: url, args: ["reset", "--hard", "HEAD"], timeout: 30)
         let cl = try? await Self.runGitAsync(cwd: url, args: ["clean", "-fdx"], timeout: 30)
         return rs?.exitCode == 0 && cl?.exitCode == 0
@@ -516,7 +522,8 @@ public struct WorkspaceEngine: Sendable {
             Self.harvestDirectorySafely(rootOutDir: outDir, currentRelDir: "", copiedRoot: copiedOut, outputFiles: &outputFiles, primaryMarkdown: &primaryMarkdown, warnings: &warnings)
         }
         if mode == "git", let srcRepo = sourceRepo, let base = baseCommit, let br = branch {
-            let ws = URL(fileURLWithPath: slotPath).appendingPathComponent("workspace", isDirectory: true)
+            let slotURL = URL(fileURLWithPath: slotPath, isDirectory: true), ws = slotURL.appendingPathComponent("workspace", isDirectory: true)
+            guard Self.isValidIsolatedGitWorktreeRoot(ws, expectedParent: slotURL) else { throw SecurityError.symlinkRejected("Slot git workspace '\(ws.path)' failed isolated real-directory integrity check.") }
             let st = try await Self.runGitAsync(cwd: ws, args: ["status", "--porcelain=v1", "-z", "-uall"])
             if st.exitCode == 0 {
                 var safePaths: [String] = [], blockedStagingPaths: [String] = []
@@ -644,7 +651,7 @@ public struct WorkspaceEngine: Sendable {
         return "# GDD v4.1 Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
     }
     private static func runGitAsync(cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024) async throws -> SubprocessResult {
-        try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", "-c", "core.quotepath=false"] + args, currentDirectory: cwd, environment: ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
+        try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=always", "-c", "core.quotepath=false"] + args, currentDirectory: cwd, environment: ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
     }
     private func parsePorcelainPaths(_ data: Data) -> [String] {
         var out: [String] = [], i = 0, tokens = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
