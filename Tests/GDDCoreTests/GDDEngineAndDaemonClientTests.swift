@@ -1192,4 +1192,71 @@ struct GDDEngineAndDaemonClientTests {
         #expect(cancelledBodyRan.withLock { $0 } == false)
         _ = try await holder.value
     }
+
+    @Test("M3 P2-2 & P2-4: UnixSocketIO.writeLineFrameAsync uses DispatchSourceWrite under EAGAIN backpressure and GDDEngine wires draining autoDrain gate")
+    func testM3AsyncWriteDispatchSourceAndEngineDrainingAutoDrainGate() async throws {
+        // 1. [P2-2] Fill a non-blocking AF_UNIX socketpair send buffer to force EAGAIN, then verify writeLineFrameAsync
+        //    resumes asynchronously via DispatchSourceWrite once the peer drains, and times out cleanly when peer stalls.
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let writeFD = fds[0]
+        let readFD = fds[1]
+        defer {
+            _ = Darwin.close(writeFD)
+            _ = Darwin.close(readFD)
+        }
+        UnixSocketIO.setNonBlocking(writeFD)
+        UnixSocketIO.setNonBlocking(readFD)
+        var smallBuf: Int32 = 4_096
+        _ = Darwin.setsockopt(writeFD, SOL_SOCKET, SO_SNDBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(readFD, SOL_SOCKET, SO_RCVBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+        let q = DispatchQueue(label: "test.m3.async-write")
+        let bigPayload = Data(repeating: 0x41, count: 65_536) // exceeds small SNDBUF/RCVBUF -> forces EAGAIN + DispatchSourceWrite
+        let writerTask = Task {
+            await UnixSocketIO.writeLineFrameAsync(
+                bigPayload,
+                to: writeFD,
+                deadlineNs: DispatchTime.now().uptimeNanoseconds + 3_000_000_000,
+                queue: q
+            )
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let readOutcome = await UnixSocketIO.readLineFrameAsync(from: readFD, maxBytes: 128_000, timeoutMilliseconds: 3_000, queue: q)
+        let writeOK = await writerTask.value
+        #expect(writeOK == true)
+        if case .frame(let received) = readOutcome {
+            #expect(received.count == bigPayload.count)
+        } else {
+            Issue.record("Expected full async-written frame, got \(readOutcome)")
+        }
+
+        // Stall peer so send buffer stays full and confirm writeLineFrameAsync times out cleanly without blocking forever:
+        var fillChunk = [UInt8](repeating: 0x42, count: 8_192)
+        for _ in 0..<64 {
+            let n = Darwin.write(writeFD, &fillChunk, fillChunk.count)
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { break }
+        }
+        let timedOutWrite = await UnixSocketIO.writeLineFrameAsync(
+            Data(repeating: 0x43, count: 32_768),
+            to: writeFD,
+            deadlineNs: DispatchTime.now().uptimeNanoseconds + 80_000_000,
+            queue: q
+        )
+        #expect(timedOutWrite == false)
+
+        // 2. [P2-4] GDDEngine.init wires ExecutionPipeline.shouldAutoDrainProvider to `lifecycleState == .running`:
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-m3-p2-4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let driver = V5MockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: tmpDir)
+        let engine = try GDDEngine(driver: driver, ledger: ledger, profileStateDir: tmpDir)
+        #expect(engine.executor.pipeline.shouldAutoDrainProvider() == true)
+        engine.beginDraining(forUpgrade: false)
+        #expect(engine.executor.pipeline.shouldAutoDrainProvider() == false)
+        engine.beginDraining(forUpgrade: true)
+        #expect(engine.executor.pipeline.shouldAutoDrainProvider() == false)
+        engine.markStopped()
+        #expect(engine.executor.pipeline.shouldAutoDrainProvider() == false)
+    }
 }

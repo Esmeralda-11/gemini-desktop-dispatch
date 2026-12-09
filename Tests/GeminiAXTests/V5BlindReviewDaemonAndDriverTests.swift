@@ -459,5 +459,39 @@ struct V5BlindReviewDaemonAndDriverTests {
             registeredConfirmedIDs: []
         )
         #expect(freshInstall?.id == "c_first")
+
+        // 6. [M3 P2-1] 64-bit monotonic connection generation (`kevent64_s.udata`) prevents stale EV_EOF
+        //    on a rapidly reused FD from cancelling the newer connection's rpcTask, while matching udata cancels cleanly:
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-m3-p2-1-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let daemon = try GDDDaemon(
+            stateDir: tmpDir,
+            manager: manager,
+            enableBackgroundKeeper: false,
+            autoEnsureOnStart: false,
+            recoverOnStart: false
+        )
+        let reusedFD: Int32 = 4242
+        let oldTask = Task<(Data, Bool), Never> {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            return (Data(), false)
+        }
+        let gen1 = daemon.registerDisconnectWatch(clientFD: reusedFD, rpcTask: oldTask, installKevent: false)
+        let newTask = Task<(Data, Bool), Never> {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            return (Data(), false)
+        }
+        let gen2 = daemon.registerDisconnectWatch(clientFD: reusedFD, rpcTask: newTask, installKevent: false)
+        #expect(gen1 > 0 && gen2 == gen1 + 1)
+        // Stale EV_EOF from gen1 must NOT cancel gen2's task!
+        daemon.cancelDisconnectTaskIfMatching(fd: reusedFD, generation: gen1)
+        #expect(newTask.isCancelled == false)
+        // Matching EV_EOF from gen2 MUST cancel gen2's task!
+        daemon.cancelDisconnectTaskIfMatching(fd: reusedFD, generation: gen2)
+        #expect(newTask.isCancelled == true)
+        oldTask.cancel()
+        _ = await oldTask.value
+        _ = await newTask.value
     }
 }

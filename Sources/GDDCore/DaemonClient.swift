@@ -35,62 +35,83 @@ public enum UnixSocketIO {
             if rc == 0 || errno != EINTR { return false }
         }
     }
-    public static func waitForReadableAsync(fd: Int32, deadlineNs: UInt64, queue: DispatchQueue) async -> (ready: Bool, cancelled: Bool) {
+    private static func waitForIOAsync<S: DispatchSourceProtocol & Sendable>(makeSource: @escaping @Sendable () -> S, deadlineNs: UInt64, queue: DispatchQueue) async -> (ready: Bool, cancelled: Bool) {
         let now = DispatchTime.now().uptimeNanoseconds
         guard now < deadlineNs else { return (false, false) }
         let remainMs = Int(min(UInt64(Int32.max), max(1, (deadlineNs - now) / 1_000_000)))
-        typealias WaitBox = (rs: (any DispatchSourceRead)?, tm: (any DispatchSourceTimer)?, ready: Bool, cancelled: Bool)
-        let box = OSAllocatedUnfairLock<WaitBox>(initialState: (nil, nil, false, false))
+        let box = OSAllocatedUnfairLock<(cancel: (@Sendable () -> Void)?, ready: Bool, cancelled: Bool)>(initialState: (nil, false, false))
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 queue.async {
-                    let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue), tm = DispatchSource.makeTimerSource(queue: queue)
+                    let src = makeSource(), tm = DispatchSource.makeTimerSource(queue: queue)
                     let finish: @Sendable (Bool) -> Void = { ready in
                         if ready { box.withLock { $0.ready = true } }
                         tm.cancel()
-                        rs.cancel()
+                        src.cancel()
                     }
-                    rs.setEventHandler { finish(true) }
+                    src.setEventHandler { finish(true) }
                     tm.schedule(deadline: .now() + .milliseconds(remainMs))
                     tm.setEventHandler { finish(false) }
-                    rs.setCancelHandler {
-                        cont.resume(returning: box.withLock { s -> (Bool, Bool) in
-                            (s.rs, s.tm) = (nil, nil)
+                    src.setCancelHandler {
+                        let out = box.withLock { s -> (Bool, Bool) in
+                            s.cancel = nil
                             return (s.ready, s.cancelled)
-                        })
+                        }
+                        cont.resume(returning: out)
                     }
-                    rs.resume()
+                    src.resume()
                     tm.resume()
-                    if box.withLock({ s -> Bool in
-                        (s.rs, s.tm) = (rs, tm)
+                    let alreadyCancelled = box.withLock { s -> Bool in
+                        s.cancel = { finish(false) }
                         return s.cancelled
-                    }) { finish(false) }
+                    }
+                    if alreadyCancelled { finish(false) }
                 }
             }
         } onCancel: {
-            let (rs, tm) = box.withLock { s -> ((any DispatchSourceRead)?, (any DispatchSourceTimer)?) in
+            let cancelFn = box.withLock { s -> (@Sendable () -> Void)? in
                 s.cancelled = true
-                return (s.rs, s.tm)
+                return s.cancel
             }
-            tm?.cancel()
-            rs?.cancel()
+            cancelFn?()
         }
     }
-    @discardableResult
-    public static func writeLineFrame(_ data: Data, to fd: Int32, deadlineNs: UInt64) -> Bool {
-        var payload = data, offset = 0
-        if payload.last != 0x0A { payload.append(0x0A) }
+    public static func waitForReadableAsync(fd: Int32, deadlineNs: UInt64, queue: DispatchQueue) async -> (ready: Bool, cancelled: Bool) { await waitForIOAsync(makeSource: { DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue) }, deadlineNs: deadlineNs, queue: queue) }
+    public static func waitForWritableAsync(fd: Int32, deadlineNs: UInt64, queue: DispatchQueue) async -> (ready: Bool, cancelled: Bool) { await waitForIOAsync(makeSource: { DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue) }, deadlineNs: deadlineNs, queue: queue) }
+    private static func writeNextChunk(_ payload: Data, offset: inout Int, to fd: Int32) -> Int32 {
         while offset < payload.count {
-            let n = payload.withUnsafeBytes { raw -> Int in
-                raw.baseAddress.map { Darwin.write(fd, $0.assumingMemoryBound(to: UInt8.self).advanced(by: offset), raw.count - offset) } ?? -1
-            }
+            let n = payload.withUnsafeBytes { raw -> Int in raw.baseAddress.map { Darwin.write(fd, $0.assumingMemoryBound(to: UInt8.self).advanced(by: offset), raw.count - offset) } ?? -1 }
             if n > 0 { offset += n }
             else if n < 0 && errno == EINTR { continue }
-            else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                guard waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else { return false }
-            } else { return false }
+            else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return EAGAIN }
+            else { return max(1, errno) }
+        }
+        return 0
+    }
+    private static func writeLineFrameSyncOrAsyncPrefix(_ data: Data) -> Data { data.last == 0x0A ? data : (data + Data([0x0A])) }
+    @discardableResult
+    public static func writeLineFrame(_ data: Data, to fd: Int32, deadlineNs: UInt64) -> Bool {
+        let payload = writeLineFrameSyncOrAsyncPrefix(data)
+        var offset = 0
+        while offset < payload.count {
+            let rc = writeNextChunk(payload, offset: &offset, to: fd)
+            if rc == 0 { return true }
+            guard rc == EAGAIN, waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else { return false }
         }
         return true
+    }
+    @discardableResult
+    public static func writeLineFrameAsync(_ data: Data, to fd: Int32, deadlineNs: UInt64, queue: DispatchQueue) async -> Bool {
+        let payload = writeLineFrameSyncOrAsyncPrefix(data)
+        var offset = 0
+        while offset < payload.count && !Task.isCancelled {
+            let rc = writeNextChunk(payload, offset: &offset, to: fd)
+            if rc == 0 { return true }
+            guard rc == EAGAIN else { return false }
+            let w = await waitForWritableAsync(fd: fd, deadlineNs: deadlineNs, queue: queue)
+            guard !w.cancelled && !Task.isCancelled && w.ready else { return false }
+        }
+        return offset >= payload.count && !Task.isCancelled
     }
     private static func drainAvailableBytes(from fd: Int32, into buffer: inout Data, chunk: inout [UInt8], maxBytes: Int) -> FrameReadOutcome? {
         while buffer.count <= maxBytes {
@@ -135,11 +156,8 @@ public enum UnixSocketIO {
 public enum DaemonTransportError: Error, Sendable, Equatable, LocalizedError {
     case socketAbsent(String), connectionRefused(Int32), transientDisconnect(String), drainingForUpgrade(String)
     case securityViolation(String), timeout(String), bootstrapFailed(String), invalidResponse(String)
-    public var isBootstrapEligible: Bool {
-        if case .socketAbsent = self { return true }
-        if case .connectionRefused = self { return true }
-        return false
-    }
+    public var isBootstrapEligible: Bool { if case .socketAbsent = self { return true } else if case .connectionRefused = self { return true } else { return false } }
+    public var isTimeout: Bool { if case .timeout = self { return true } else { return false } }
     public var isTransientReconnectable: Bool {
         switch self {
         case .socketAbsent, .connectionRefused, .transientDisconnect, .drainingForUpgrade: return true
@@ -223,7 +241,6 @@ public struct DaemonClient: Sendable {
         return nil
     }
     public static func resolveEffectiveTimeoutMilliseconds(method: DaemonRPCMethod, toolName: String, arguments: JSONValue, baseTimeoutMs: Int32) -> Int32 {
-        _ = toolName
         let obj = arguments.objectValue ?? [:]
         if let sec = parseRequestedWaitSeconds(from: arguments) { return Int32(min(2_100_000, max(Int(baseTimeoutMs), (sec + 60) * 1_000))) }
         let longMs = Int32(min(2_100_000, max(Int(baseTimeoutMs), (defaultLongWaitSeconds + 60) * 1_000))), noWait = (obj["detach"]?.boolValue == true) || (obj["no_wait"]?.boolValue == true)
@@ -233,10 +250,7 @@ public struct DaemonClient: Sendable {
         default: return Int32(max(50, Int(baseTimeoutMs)))
         }
     }
-    public static func classifyToolMethod(name: String, arguments: JSONValue) -> DaemonRPCMethod {
-        _ = arguments
-        return name == "dispatch" ? .dispatch : (name == "continue" ? .continueTool : .inspect)
-    }
+    public static func classifyToolMethod(name: String, arguments: JSONValue) -> DaemonRPCMethod { name == "dispatch" ? .dispatch : (name == "continue" ? .continueTool : .inspect) }
     public func executeTool(name: String, arguments: JSONValue, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
         let method = Self.classifyToolMethod(name: name, arguments: arguments)
         let req = DaemonRPCRequest(method: method, identity: identity, toolName: name, arguments: arguments)
@@ -246,9 +260,7 @@ public struct DaemonClient: Sendable {
             if let payload = resp.toolPayload { return ToolCallOutcome(payload: payload, isError: resp.toolIsError ?? !resp.ok) }
             return .error(resp.errorMessage ?? "Empty tool payload.", errorCode: resp.errorCode ?? "daemon_rpc_failed", recoverable: resp.errorCode == GDDEngine.drainingErrorCode)
         } catch let err as DaemonTransportError {
-            var isTimeout = false
-            if case .timeout = err { isTimeout = true }
-            return .error("Daemon error: \(err.localizedDescription)", errorCode: isTimeout ? "daemon_timeout" : "daemon_unavailable", recoverable: err.isTransientReconnectable)
+            return .error("Daemon error: \(err.localizedDescription)", errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable", recoverable: err.isTransientReconnectable)
         } catch { return .error("Daemon error: \(error.localizedDescription)", errorCode: "daemon_unavailable", recoverable: false) }
     }
     public func call(_ request: DaemonRPCRequest, timeoutOverrideMs: Int32? = nil) async throws -> DaemonRPCResponse {
@@ -262,12 +274,7 @@ public struct DaemonClient: Sendable {
                 try await Task.sleep(nanoseconds: max(1_000_000, min(sleepNs, dl > now ? dl - now : bootstrapIntervalNanoseconds)))
             }
             let raw = transportOverride != nil ? await transportOverride!(request, effMs) : await Self.sendOverFilesystemSocketAsync(request, socketPath: socketPath, timeoutMilliseconds: effMs)
-            let res: Result<DaemonRPCResponse, DaemonTransportError> = {
-                if case .success(let r) = raw, r.lifecycleState == .drainingForUpgrade, r.errorCode == GDDEngine.drainingErrorCode {
-                    return .failure(.drainingForUpgrade(r.errorMessage ?? "Daemon draining."))
-                }
-                return raw
-            }()
+            let res = raw.flatMap { r in (r.lifecycleState == .drainingForUpgrade && r.errorCode == GDDEngine.drainingErrorCode) ? .failure(.drainingForUpgrade(r.errorMessage ?? "Daemon draining.")) : .success(r) }
             switch res {
             case .success(let resp): return resp
             case .failure(let err):
@@ -291,7 +298,7 @@ public struct DaemonClient: Sendable {
         }
         throw DaemonTransportError.timeout("Daemon call retry budget exhausted.")
     }
-    private static func openAndConnect(_ socketPath: String, timeoutMilliseconds: Int32, cancelBox: OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>? = nil) -> Result<Int32, DaemonTransportError> {
+    private static func startConnect(_ socketPath: String, cancelBox: OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>? = nil) -> Result<(fd: Int32, inProgress: Bool), DaemonTransportError> {
         var st = Darwin.stat()
         guard Darwin.lstat(socketPath, &st) == 0 else { return errno == ENOENT ? .failure(.socketAbsent("Socket absent at '\(socketPath)'.")) : .failure(.securityViolation("lstat failed on '\(socketPath)'.")) }
         guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == Darwin.geteuid(), (st.st_mode & 0o077) == 0, var addr = UnixSocketIO.makeSockAddr(path: socketPath) else {
@@ -309,31 +316,34 @@ public struct DaemonClient: Sendable {
             _ = Darwin.close(fd)
             return .failure(.transientDisconnect("Cancelled."))
         }
-        func closeAndFail(_ err: DaemonTransportError) -> Result<Int32, DaemonTransportError> {
+        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        if rc == 0 { return .success((fd, false)) }
+        let err = errno
+        if err == EINPROGRESS { return .success((fd, true)) }
+        cancelBox?.withLock { $0.fd = -1 }
+        _ = Darwin.close(fd)
+        return .failure(err == ENOENT ? .socketAbsent("Socket absent.") : (err == ECONNREFUSED ? .connectionRefused(err) : .transientDisconnect("Connect error \(err).")))
+    }
+    private static func finishConnect(fd: Int32, socketPath: String, inProgress: Bool, ready: Bool, cancelBox: OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>? = nil) -> Result<Int32, DaemonTransportError> {
+        func fail(_ err: DaemonTransportError) -> Result<Int32, DaemonTransportError> {
             cancelBox?.withLock { $0.fd = -1 }
             _ = Darwin.close(fd)
             return .failure(err)
         }
-        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        if rc != 0 {
-            let err = errno
-            guard err == EINPROGRESS else { return closeAndFail(err == ENOENT ? .socketAbsent("Socket absent.") : (err == ECONNREFUSED ? .connectionRefused(err) : .transientDisconnect("Connect error \(err)."))) }
-            let connDl = DispatchTime.now().uptimeNanoseconds + UInt64(min(max(50, timeoutMilliseconds), 1_500)) * 1_000_000
-            let isCancelled: () -> Bool = { cancelBox?.withLock { $0.cancelled } ?? false }
-            guard !isCancelled(), UnixSocketIO.waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: connDl), !isCancelled() else {
-                return closeAndFail(isCancelled() ? .transientDisconnect("Cancelled.") : .timeout("Connect timeout."))
-            }
+        let cancelled = cancelBox?.withLock { $0.cancelled } ?? false
+        if inProgress {
+            guard !cancelled, ready else { return fail(cancelled ? .transientDisconnect("Cancelled.") : .timeout("Connect timeout.")) }
             var soErr: Int32 = 0, len = socklen_t(MemoryLayout<Int32>.size)
             guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0, soErr == 0 else {
-                return closeAndFail(soErr == ECONNREFUSED ? .connectionRefused(soErr) : .transientDisconnect("Connect error \(soErr)."))
+                return fail(soErr == ECONNREFUSED ? .connectionRefused(soErr) : .transientDisconnect("Connect error \(soErr)."))
             }
         }
-        return UnixSocketIO.verifyPeerUID(fd, expectedUID: Darwin.geteuid()) ? .success(fd) : closeAndFail(.securityViolation("Daemon socket peer UID mismatch on '\(socketPath)'."))
+        return UnixSocketIO.verifyPeerUID(fd, expectedUID: Darwin.geteuid()) ? .success(fd) : fail(.securityViolation("Daemon socket peer UID mismatch on '\(socketPath)'."))
     }
-    private static func writeRequestFrame(_ request: DaemonRPCRequest, to fd: Int32, deadlineNs: UInt64, isCancelled: () -> Bool = { false }) -> DaemonTransportError? {
+    private static func writeRequestFrame(_ request: DaemonRPCRequest, to fd: Int32, deadlineNs: UInt64) -> DaemonTransportError? {
         guard let payload = try? JSONEncoder().encode(request) else { return .invalidResponse("Encode failed.") }
-        guard !isCancelled(), UnixSocketIO.writeLineFrame(payload, to: fd, deadlineNs: deadlineNs) else {
-            return isCancelled() ? .transientDisconnect("Cancelled.") : (DispatchTime.now().uptimeNanoseconds >= deadlineNs ? .timeout("Write timeout.") : .transientDisconnect("Write failed."))
+        guard UnixSocketIO.writeLineFrame(payload, to: fd, deadlineNs: deadlineNs) else {
+            return DispatchTime.now().uptimeNanoseconds >= deadlineNs ? .timeout("Write timeout.") : .transientDisconnect("Write failed.")
         }
         _ = Darwin.shutdown(fd, SHUT_WR)
         return nil
@@ -352,17 +362,27 @@ public struct DaemonClient: Sendable {
         if Darwin.lstat(socketPath, &preSt) != 0 && errno == ENOENT { return .failure(.socketAbsent("Socket absent at '\(socketPath)'.")) }
         let box = OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>(initialState: (-1, false))
         return await withTaskCancellationHandler {
-            switch openAndConnect(socketPath, timeoutMilliseconds: timeoutMilliseconds, cancelBox: box) {
-            case .failure(let err): return .failure(err)
-            case .success(let fd):
-                defer {
-                    box.withLock { $0.fd = -1 }
-                    _ = Darwin.close(fd)
-                }
-                let effMs = max(50, timeoutMilliseconds), writeDl = DispatchTime.now().uptimeNanoseconds + UInt64(min(effMs, 5_000)) * 1_000_000
-                if let err = writeRequestFrame(request, to: fd, deadlineNs: writeDl, isCancelled: { box.withLock { $0.cancelled } }) { return .failure(err) }
-                return decodeOutcome(await UnixSocketIO.readLineFrameAsync(from: fd, maxBytes: maxPayloadBytes, timeoutMilliseconds: effMs, queue: eventQueue))
+            let started = startConnect(socketPath, cancelBox: box)
+            let connRes: Result<Int32, DaemonTransportError>
+            switch started {
+            case .failure(let err): connRes = .failure(err)
+            case .success(let pair):
+                let dl = DispatchTime.now().uptimeNanoseconds + UInt64(min(max(50, timeoutMilliseconds), 1_500)) * 1_000_000
+                let w: (ready: Bool, cancelled: Bool) = pair.inProgress ? await UnixSocketIO.waitForWritableAsync(fd: pair.fd, deadlineNs: dl, queue: eventQueue) : (true, false)
+                connRes = finishConnect(fd: pair.fd, socketPath: socketPath, inProgress: pair.inProgress, ready: w.ready && !w.cancelled, cancelBox: box)
             }
+            guard case .success(let fd) = connRes else { return connRes.map { _ in DaemonRPCResponse(ok: false, lifecycleState: .stopped) } }
+            defer {
+                box.withLock { $0.fd = -1 }
+                _ = Darwin.close(fd)
+            }
+            guard let payload = try? JSONEncoder().encode(request) else { return .failure(.invalidResponse("Encode failed.")) }
+            let effMs = max(50, timeoutMilliseconds), writeDl = DispatchTime.now().uptimeNanoseconds + UInt64(min(effMs, 5_000)) * 1_000_000
+            guard !box.withLock({ $0.cancelled }), await UnixSocketIO.writeLineFrameAsync(payload, to: fd, deadlineNs: writeDl, queue: eventQueue) else {
+                return .failure(box.withLock { $0.cancelled } ? .transientDisconnect("Cancelled.") : (DispatchTime.now().uptimeNanoseconds >= writeDl ? .timeout("Write timeout.") : .transientDisconnect("Write failed.")))
+            }
+            _ = Darwin.shutdown(fd, SHUT_WR)
+            return decodeOutcome(await UnixSocketIO.readLineFrameAsync(from: fd, maxBytes: maxPayloadBytes, timeoutMilliseconds: effMs, queue: eventQueue))
         } onCancel: {
             box.withLock { s in
                 s.cancelled = true
@@ -371,9 +391,11 @@ public struct DaemonClient: Sendable {
         }
     }
     public static func sendOverFilesystemSocket(_ request: DaemonRPCRequest, socketPath: String, timeoutMilliseconds: Int32) -> Result<DaemonRPCResponse, DaemonTransportError> {
-        switch openAndConnect(socketPath, timeoutMilliseconds: timeoutMilliseconds) {
-        case .failure(let err): return .failure(err)
-        case .success(let fd):
+        let dl = DispatchTime.now().uptimeNanoseconds + UInt64(min(max(50, timeoutMilliseconds), 1_500)) * 1_000_000
+        let connRes = startConnect(socketPath).flatMap { pair in
+            finishConnect(fd: pair.fd, socketPath: socketPath, inProgress: pair.inProgress, ready: !pair.inProgress || UnixSocketIO.waitForReady(fd: pair.fd, events: Int16(POLLOUT), deadlineNs: dl))
+        }
+        return connRes.flatMap { fd in
             defer { _ = Darwin.close(fd) }
             return exchange(request, overConnectedFD: fd, timeoutMilliseconds: timeoutMilliseconds)
         }

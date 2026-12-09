@@ -240,6 +240,7 @@ public final class GDDEngine: Sendable {
     public init(executor: ToolExecutor, stageController: (any StageControlling)? = nil, upgradeWatcher: DaemonUpgradeWatcher? = nil, daemonPID: Int32 = Darwin.getpid()) {
         (self.executor, self.stageController, self.upgradeWatcher, self.daemonPID) = (executor, stageController, upgradeWatcher, daemonPID)
         executor.pipeline.uiActor.installAtomicWriteHooks(begin: { [weak self] in self?.adjustInFlight(1) }, end: { [weak self] in self?.adjustInFlight(-1) })
+        executor.pipeline.setShouldAutoDrainProvider { [weak self] in self?.lifecycleState == .running }
     }
     public convenience init(driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil, stageController: (any StageControlling)? = nil, uiActor: UIActor = UIActor(), apiClient: ApiMediaClient = ApiMediaClient(), upgradeWatcher: DaemonUpgradeWatcher? = nil, pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000, profileStateDir: URL? = nil, slotsRoot: URL? = nil, daemonPID: Int32 = Darwin.getpid(), environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment }) throws {
         let exec = try ToolExecutor(driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace, apiClient: apiClient, pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds, unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, profileStateDir: profileStateDir, slotsRoot: slotsRoot, environmentProvider: environmentProvider)
@@ -264,7 +265,6 @@ public final class GDDEngine: Sendable {
         if triggerContinuation && recovered > 0 && lifecycleState == .running { _ = await tickBackgroundKeeper() }
         return recovered
     }
-
     @discardableResult
     public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
         guard beginOperation(allowDuringDrain: false) else { return BackgroundKeeperTickReport(shortCircuited: true) }
@@ -273,20 +273,17 @@ public final class GDDEngine: Sendable {
         await executor.pipeline.flushPendingUnreadDotsIfIdle()
         return report
     }
-
     @discardableResult
     public func evaluateBinaryUpgrade() -> BinaryFingerprint? {
         guard let upgraded = upgradeWatcher?.probeUpgradedBinary() else { return nil }
         beginDraining(forUpgrade: true, detectedFingerprint: upgraded)
         return upgraded
     }
-
     public func beginDraining(forUpgrade: Bool, detectedFingerprint: BinaryFingerprint? = nil) {
         transitionToNonRunning(target: forUpgrade ? .drainingForUpgrade : .draining, fingerprint: detectedFingerprint, forceStop: false)
     }
     public func beginDrainingForUpgrade(detectedFingerprint: BinaryFingerprint? = nil) { beginDraining(forUpgrade: true, detectedFingerprint: detectedFingerprint) }
     public func markStopped() { transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true) }
-
     private func transitionToNonRunning(target: DaemonEngineLifecycleState, fingerprint: BinaryFingerprint?, forceStop: Bool) {
         state.withLock { s -> [Task<ToolCallOutcome, Never>] in
             if forceStop || s.lifecycle == .running || (target == .drainingForUpgrade && s.lifecycle == .draining) { s.lifecycle = target }
@@ -295,7 +292,6 @@ public final class GDDEngine: Sendable {
             return Array(s.waiterTasks.values)
         }.forEach { $0.cancel() }
     }
-
     public func waitForInFlightDrain(timeoutNanoseconds: UInt64 = 15_000_000_000) async -> Bool {
         let deadline = DispatchTime.now().uptimeNanoseconds + max(1_000_000, timeoutNanoseconds)
         while state.withLock({ $0.atomicWriteInFlight > 0 }) && DispatchTime.now().uptimeNanoseconds < deadline {
@@ -303,12 +299,10 @@ public final class GDDEngine: Sendable {
         }
         return state.withLock { $0.atomicWriteInFlight == 0 }
     }
-
     public func healthSnapshot() async -> DaemonHealthSnapshot {
         let snap = state.withLock { ($0.lifecycle, $0.atomicWriteInFlight, $0.sessions.count, $0.recoveredInFlightCount) }, sum = executor.pipeline.ledger.summary(limit: 1)
         return DaemonHealthSnapshot(ok: snap.0 != .stopped, version: Tools.version, pid: daemonPID, lifecycleState: snap.0, inFlightOperations: snap.1, activeSessionCount: snap.2, queuedRuns: sum.queuedRuns, runningRuns: sum.runningRuns, needsApprovalRuns: sum.needsApprovalRuns, recoveredInFlightCount: snap.3, bootInode: upgradeWatcher?.bootFingerprint.ino, stageStatus: await stageController?.statusSnapshot(daemonRunning: snap.0 != .stopped))
     }
-
     private func recordSession(_ identity: DaemonClientIdentity, now: Double) {
         state.withLock { s in
             if s.sessions[identity.sessionId] == nil && s.sessions.count >= Self.maxTrackedSessions {
@@ -321,7 +315,6 @@ public final class GDDEngine: Sendable {
             s.sessions[identity.sessionId] = SessionNamespaceRecord(clientKind: identity.clientKind, sessionId: identity.sessionId, firstSeenAt: prev?.firstSeenAt ?? now, lastSeenAt: now, requestCount: (prev?.requestCount ?? 0) + 1)
         }
     }
-
     public func handleRPC(_ request: DaemonRPCRequest) async -> DaemonRPCResponse {
         recordSession(request.identity, now: Date().timeIntervalSince1970)
         switch request.method {
@@ -352,7 +345,6 @@ public final class GDDEngine: Sendable {
             return makeToolResponse(request.requestId, await executor.execute(name: request.toolName ?? defTool, arguments: request.arguments ?? .object([:]), boundIdentity: request.identity))
         }
     }
-
     public func handleWireFrame(_ lineSlice: Data) async -> (responseData: Data, shouldStopDaemon: Bool) {
         let enc = JSONEncoder()
         guard let req = try? JSONDecoder().decode(DaemonRPCRequest.self, from: lineSlice) else {
@@ -361,11 +353,9 @@ public final class GDDEngine: Sendable {
         }
         return ((try? enc.encode(await handleRPC(req))) ?? Data(#"{"ok":false,"lifecycle_state":"stopped","error_code":"ENCODE_ERROR"}"#.utf8), req.method == .shutdown)
     }
-
     private func makeToolResponse(_ requestId: String, _ outcome: ToolCallOutcome) -> DaemonRPCResponse {
         DaemonRPCResponse(requestId: requestId, ok: !outcome.isError, lifecycleState: lifecycleState, toolPayload: outcome.payload, toolIsError: outcome.isError, errorCode: outcome.isError ? outcome.payload["error_code"]?.stringValue : nil, errorMessage: outcome.isError ? outcome.payload["error"]?.stringValue : nil)
     }
-
     private func executeCancellableWaitRPC(_ request: DaemonRPCRequest) async -> DaemonRPCResponse {
         let id = UUID()
         let task = Task { [self] in await self.executor.execute(name: request.toolName ?? "continue", arguments: request.arguments ?? .object([:]), boundIdentity: request.identity) }
@@ -384,7 +374,6 @@ public final class GDDEngine: Sendable {
         }
         return makeToolResponse(request.requestId, out)
     }
-
     private func beginOperation(allowDuringDrain: Bool) -> Bool {
         state.withLock { s in
             guard s.lifecycle == .running || ((s.lifecycle == .drainingForUpgrade || s.lifecycle == .draining) && allowDuringDrain) else { return false }
@@ -392,7 +381,6 @@ public final class GDDEngine: Sendable {
             return true
         }
     }
-
     private func drainingRejectionResponse(for request: DaemonRPCRequest) -> DaemonRPCResponse {
         let cur = lifecycleState, stopping = cur == .draining || cur == .stopped
         return DaemonRPCResponse(requestId: request.requestId, ok: false, lifecycleState: cur == .running ? .drainingForUpgrade : cur, errorCode: stopping ? Self.stoppingErrorCode : Self.drainingErrorCode, errorMessage: stopping ? "gdd daemon is shutting down." : "gdd daemon is draining in-flight operations for binary upgrade, reconnect and retry.")

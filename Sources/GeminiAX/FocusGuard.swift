@@ -37,8 +37,11 @@ public enum FocusGuard {
     private struct BatchState { var depth = 0, rootSnapshot: FocusSnapshot? }
     private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
 
+    private static let virtualStageActiveLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+
     public static var isBatchScopeActive: Bool { batchLock.withLock { $0.depth > 0 } }
-    internal static func updateVirtualStageActiveCache(_ active: Bool) { _ = active }
+    public static func isVirtualStageCurrentlyActive() -> Bool { virtualStageActiveLock.withLock { $0 } }
+    internal static func updateVirtualStageActiveCache(_ active: Bool) { virtualStageActiveLock.withLock { $0 = active } }
     private static func asAXElement(_ ref: CFTypeRef) -> AXUIElement { ref as! AXUIElement }
 
     internal static func extractWindowFrame(from rawBounds: Any?) -> CGRect? {

@@ -19,8 +19,8 @@ public final class GDDDaemon: Sendable {
     public let keeperIntervalNanoseconds, upgradeCheckIntervalNanoseconds, upgradeDrainTimeoutNanoseconds: UInt64
 
     private struct RuntimeState {
-        var lockFD: Int32 = -1, listenFD: Int32 = -1, disconnectKq: Int32 = -1
-        var disconnectSource: (any DispatchSourceRead)?, disconnectTasks: [Int32: Task<(Data, Bool), Never>] = [:]
+        var lockFD: Int32 = -1, listenFD: Int32 = -1, disconnectKq: Int32 = -1, nextDisconnectGen: UInt64 = 1
+        var disconnectSource: (any DispatchSourceRead)?, disconnectTasks: [Int32: (gen: UInt64, task: Task<(Data, Bool), Never>)] = [:]
         var activeClientConnections = 0, activeBlockingWaits = 0
         var stopRequested = false, signalDrainStarted = false, shutdownCompleted = false, appKitRunLoopActive = false
         var keeperTask, serveTask, upgradeWatchTask: Task<Void, Never>?
@@ -75,12 +75,9 @@ public final class GDDDaemon: Sendable {
             }
         }
     }
-
     private func startDaemonServices(installSignalHandlers: Bool) throws -> (signals: [any DispatchSourceSignal], startup: Task<Void, Never>?) {
         try acquireSingleInstanceLock()
-        do {
-            try bindPrivateSocket()
-        } catch {
+        do { try bindPrivateSocket() } catch {
             cleanupDescriptors()
             throw error
         }
@@ -114,7 +111,6 @@ public final class GDDDaemon: Sendable {
         } : nil
         return (signals, startup)
     }
-
     private func teardownServices(_ signals: [any DispatchSourceSignal]) {
         let (w, k) = state.withLock { s -> (Task<Void, Never>?, Task<Void, Never>?) in
             defer { (s.upgradeWatchTask, s.keeperTask, s.serveTask) = (nil, nil, nil) }
@@ -125,7 +121,6 @@ public final class GDDDaemon: Sendable {
         signals.forEach { $0.cancel() }
         cleanupDescriptors()
     }
-
     private func finishDaemonServices(startup: Task<Void, Never>?, serveTask: Task<Void, Never>? = nil) async {
         startup?.cancel()
         let upg = engine.isDrainingForUpgrade
@@ -197,7 +192,6 @@ public final class GDDDaemon: Sendable {
         engine.markStopped()
         requestStop()
     }
-
     internal func acquireSingleInstanceLock() throws {
         try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: lockPath).deletingLastPathComponent())
         let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -211,7 +205,6 @@ public final class GDDDaemon: Sendable {
         locked = true
         state.withLock { $0.lockFD = fd }
     }
-
     private func bindPrivateSocket() throws {
         try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: socketPath).deletingLastPathComponent())
         var existing = Darwin.stat()
@@ -241,7 +234,6 @@ public final class GDDDaemon: Sendable {
         ok = true
         state.withLock { $0.listenFD = fd }
     }
-
     private func ensureDisconnectMultiplexer() -> Int32 {
         let existing = state.withLock { $0.disconnectKq }
         if existing >= 0 { return existing }
@@ -253,8 +245,7 @@ public final class GDDDaemon: Sendable {
             var ev = Darwin.kevent64_s(), ts = Darwin.timespec(tv_sec: 0, tv_nsec: 0)
             while Darwin.kevent64(kq, nil, 0, &ev, 1, 0, &ts) > 0 {
                 if ev.filter == Int16(EVFILT_WRITE), (ev.flags & UInt16(EV_EOF)) != 0 {
-                    let fd = Int32(truncatingIfNeeded: ev.ident)
-                    self?.state.withLock { $0.disconnectTasks.removeValue(forKey: fd) }?.cancel()
+                    self?.cancelDisconnectTaskIfMatching(fd: Int32(truncatingIfNeeded: ev.ident), generation: ev.udata)
                 }
             }
         }
@@ -268,16 +259,28 @@ public final class GDDDaemon: Sendable {
         if winner != kq { src.cancel() }
         return winner
     }
-
-    private func registerDisconnectWatch(clientFD: Int32, rpcTask: Task<(Data, Bool), Never>) {
-        guard !state.withLock({ $0.stopRequested }) else { return }
-        let kq = ensureDisconnectMultiplexer()
-        guard kq >= 0 else { return }
-        state.withLock { $0.disconnectTasks[clientFD] = rpcTask }
-        var addEv = Darwin.kevent64_s(ident: UInt64(UInt(clientFD)), filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD | EV_CLEAR), fflags: 0, data: 0, udata: 0, ext: (0, 0)), ts = Darwin.timespec(tv_sec: 0, tv_nsec: 0)
-        _ = Darwin.kevent64(kq, &addEv, 1, nil, 0, 0, &ts)
+    internal func cancelDisconnectTaskIfMatching(fd: Int32, generation: UInt64) {
+        state.withLock { s -> Task<(Data, Bool), Never>? in
+            guard s.disconnectTasks[fd]?.gen == generation else { return nil }
+            return s.disconnectTasks.removeValue(forKey: fd)?.task
+        }?.cancel()
     }
-
+    internal func registerDisconnectWatch(clientFD: Int32, rpcTask: Task<(Data, Bool), Never>, installKevent: Bool = true) -> UInt64 {
+        guard !state.withLock({ $0.stopRequested }) else { return 0 }
+        let kq = installKevent ? ensureDisconnectMultiplexer() : -1
+        if installKevent && kq < 0 { return 0 }
+        let gen = state.withLock { s -> UInt64 in
+            let g = s.nextDisconnectGen
+            s.nextDisconnectGen = (g == UInt64.max) ? 1 : (g + 1)
+            s.disconnectTasks[clientFD] = (g, rpcTask)
+            return g
+        }
+        if installKevent {
+            var addEv = Darwin.kevent64_s(ident: UInt64(UInt(clientFD)), filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD | EV_CLEAR), fflags: 0, data: 0, udata: gen, ext: (0, 0)), ts = Darwin.timespec(tv_sec: 0, tv_nsec: 0)
+            _ = Darwin.kevent64(kq, &addEv, 1, nil, 0, 0, &ts)
+        }
+        return gen
+    }
     internal func handleTerminationSignal(_ sig: Int32) async {
         if state.withLock({ s -> Bool in
             guard !s.signalDrainStarted else { return false }
@@ -285,7 +288,6 @@ public final class GDDDaemon: Sendable {
             return true
         }) { await drainAndStopDaemon(forUpgrade: false, reason: "signal_\(sig)", timeoutNanoseconds: min(Self.defaultSignalDrainTimeoutNanoseconds, upgradeDrainTimeoutNanoseconds)) }
     }
-
     private func installTerminationSignalSources() -> [any DispatchSourceSignal] {
         Darwin.signal(SIGHUP, SIG_IGN)
         let q = DispatchQueue(label: "com.gdd.daemon.signals", qos: .userInitiated)
@@ -297,14 +299,12 @@ public final class GDDDaemon: Sendable {
             return src
         }
     }
-
     private static func isLongBlockingWaitFrame(_ slice: Data) -> Bool {
         guard !slice.isEmpty, let req = try? JSONDecoder().decode(DaemonRPCRequest.self, from: slice) else { return false }
         let obj = req.arguments?.objectValue ?? [:]
         if (obj["detach"]?.boolValue == true) || (obj["no_wait"]?.boolValue == true) { return false }
         return req.method == .dispatch || (req.method == .continueTool && ["wait", "reply", "approve", "resume"].contains((obj["action"]?.stringValue ?? "wait").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()))
     }
-
     private func acceptNextClient(listenFD: Int32) async -> Int32 {
         while !Task.isCancelled && !state.withLock({ $0.stopRequested || $0.listenFD < 0 }) {
             var storage = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
@@ -319,7 +319,6 @@ public final class GDDDaemon: Sendable {
         }
         return -1
     }
-
     private func serveLoop() async {
         await withTaskGroup(of: Void.self) { group in
             while !Task.isCancelled {
@@ -360,15 +359,17 @@ public final class GDDDaemon: Sendable {
         }) {
             if let req = try? JSONDecoder().decode(DaemonRPCRequest.self, from: lineSlice),
                let busy = try? JSONEncoder().encode(DaemonRPCResponse(requestId: req.requestId, ok: false, lifecycleState: engine.lifecycleState, errorCode: "DAEMON_WAIT_POOL_SATURATED", errorMessage: "Too many concurrent blocking waits.")) {
-                _ = UnixSocketIO.writeLineFrame(busy, to: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+                _ = await UnixSocketIO.writeLineFrameAsync(busy, to: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000, queue: eventQueue)
             }
             return
         }
         defer { if isLongWait { state.withLock { $0.activeBlockingWaits = max(0, $0.activeBlockingWaits - 1) } } }
         let rpcTask = Task { () -> (Data, Bool) in await self.engine.handleWireFrame(lineSlice) }
-        registerDisconnectWatch(clientFD: clientFD, rpcTask: rpcTask)
+        let connGen = registerDisconnectWatch(clientFD: clientFD, rpcTask: rpcTask)
         let (responseData, shouldStop) = await withTaskCancellationHandler { await rpcTask.value } onCancel: { rpcTask.cancel() }
-        _ = state.withLock { $0.disconnectTasks.removeValue(forKey: clientFD) }
+        if connGen != 0 {
+            state.withLock { if $0.disconnectTasks[clientFD]?.gen == connGen { _ = $0.disconnectTasks.removeValue(forKey: clientFD) } }
+        }
         if shouldStop {
             let keeper = state.withLock { s -> Task<Void, Never>? in
                 s.shutdownCompleted = true
@@ -378,7 +379,7 @@ public final class GDDDaemon: Sendable {
             keeper?.cancel()
             await keeper?.value
         }
-        _ = UnixSocketIO.writeLineFrame(responseData, to: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000)
+        _ = await UnixSocketIO.writeLineFrameAsync(responseData, to: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000, queue: eventQueue)
         if shouldStop { requestStop() }
     }
 
