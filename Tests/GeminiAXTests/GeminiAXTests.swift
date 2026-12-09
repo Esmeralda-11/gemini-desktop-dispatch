@@ -387,6 +387,25 @@ struct GeminiAXTests {
         #expect(GeminiSelectors.findComposerInput(in: enTempPane)?.description == "Ask questions in a temporary chat")
         #expect(GeminiSelectors.isTempChatActive(in: enTempPane) == true)
 
+        // Real Gemini.app v1.153+ post-send Chinese temporary chat uses "通过临时对话提问" after tempChat_button disappears from toolbar.
+        let zhLivePostSendTempPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXTextArea", description: "通过临时对话提问", value: ""),
+            ]
+        )
+        #expect(GeminiSelectors.findComposerInput(in: zhLivePostSendTempPane)?.description == "通过临时对话提问")
+        #expect(GeminiSelectors.isTempChatActive(in: zhLivePostSendTempPane) == true)
+
+        // Persistent chat composer whose user-typed draft text mentions "临时对话" must NOT false-positive as active temporary chat.
+        let persistentDraftPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXTextArea", description: "问问 Gemini", value: "请帮我写一个临时对话功能"),
+            ]
+        )
+        #expect(GeminiSelectors.isTempChatActive(in: persistentDraftPane) == false)
+
         #expect(TurnObserver.backoffDuration(attempt: 0) == 0.2)
         #expect(TurnObserver.backoffDuration(attempt: 1) == 0.4)
         #expect(TurnObserver.backoffDuration(attempt: 2) == 0.8)

@@ -69,7 +69,7 @@ public enum GeminiSelectors {
     private static let blockedFailureTokens: Set<String> = pureErrorIconLabels
         .union(pureUIButtonLabels).union(explicitRetryButtonLabels).union(ignoredThinkingStepLabels).union(taskChromeLabels)
     internal static let composerPreferredNames: [String] = [
-        "问问 gemini", "ask gemini", "在临时对话中提问", "ask questions in a temporary chat",
+        "问问 gemini", "ask gemini", "在临时对话中提问", "通过临时对话提问", "ask questions in a temporary chat", "ask in a temporary chat",
         "分配任务", "assign a task", "接下来做什么？", "what's next?", "向 gemini 输入提示", "为 gemini 输入提示",
     ]
     private static let approvalKeywords: [String] = [
@@ -339,9 +339,9 @@ public enum GeminiSelectors {
             if btn.selected == true || label == "关闭临时对话" || label == "exit temporary chat" { return true }
         }
         let hasTempInput = root.firstDescendant {
-            ($0.role == "AXTextArea" || $0.role == "AXTextField")
-                && (($0.description ?? $0.title ?? $0.value ?? "").lowercased().contains("在临时对话中提问")
-                    || ($0.description ?? $0.title ?? $0.value ?? "").lowercased().contains("ask questions in a temporary chat"))
+            guard $0.role == "AXTextArea" || $0.role == "AXTextField" else { return false }
+            let hint = ($0.description ?? $0.title ?? "").lowercased()
+            return hint.contains("临时对话") || hint.contains("temporary chat")
         } != nil
         if hasTempInput { return true }
         return root.firstDescendant { node in
