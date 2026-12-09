@@ -2151,4 +2151,196 @@ struct VirtualStageAndFocusTests {
         let rescued = try #require(firstClampHarness.readGeminiWindowFrame())
         #expect(StageTopologyPlanner.isWindowFullyContained(rescued, within: mainDisp.frame, inset: 0.0) == true)
     }
+
+    @Test("StageEventMonitor Cursor Electronic Fence auto-syncs with VirtualStageManager, warps corner crossings to (1919, 1079), honors 12ms debounce & reused/env bypass, and cleans up on stop/deinit")
+    @MainActor
+    func stageEventMonitorCursorElectronicFenceLifecycleWarpDebounceAndTeardown() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-fence-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        struct FenceSim {
+            var cursor = StagePoint(x: 960, y: 540)
+            var nowNs: UInt64 = 100_000_000
+            var env: [String: String] = [:]
+            var warpedPoints: [StagePoint] = []
+        }
+
+        let sim = OSAllocatedUnfairLock<FenceSim>(initialState: FenceSim())
+        let mainDisplay = makePrimaryMacBookDisplay() // 1920x1080 @ (0, 0)
+        let harness = MockStageHarness(
+            displays: [mainDisplay],
+            mainID: 1,
+            windowFrame: StageRect(x: 120, y: 90, width: 1286, height: 820)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 8282
+        )
+        let gate = StageAutomationGate(stateDir: tempDir)
+        let monitor = StageEventMonitor(
+            manager: manager,
+            automationGate: gate,
+            displayController: harness,
+            windowPositioner: harness,
+            environmentProvider: { sim.withLock { $0.env } },
+            cursorLocationProvider: { sim.withLock { $0.cursor } },
+            cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } },
+            uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } },
+            cursorFenceDebounceNanoseconds: 12_000_000
+        )
+        monitor.start()
+        #expect(manager.cursorFenceObserverCountForTesting == 1)
+
+        // 1. Before virtual stage is active: fence geometry is nil -> zero warps anywhere!
+        #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
+        sim.withLock { $0.cursor = StagePoint(x: 1925, y: 1085) }
+        #expect(monitor.evaluateCursorFence() == nil)
+        #expect(sim.withLock { $0.warpedPoints.isEmpty } == true)
+
+        // 2. Activate GDD-owned virtual stage -> fence geometry syncs synchronously before ensureStage returns!
+        let ensureResp = await manager.ensureStage()
+        #expect(ensureResp.ok == true)
+        let geom = try #require(monitor.cachedCursorFenceGeometryForTesting)
+        #expect(geom.mainFrame == StageRect(x: 0, y: 0, width: 1920, height: 1080))
+        #expect(geom.stageFrame == StageRect(x: 1920, y: 1080, width: 1456, height: 944))
+        #expect(geom.otherPhysicalFrames.isEmpty == true)
+
+        // 3. Primary display interior, edges, and all 4 macOS hot corners (including (1919, 1079)) -> 0 warps!
+        for pt in [
+            StagePoint(x: 0, y: 0),
+            StagePoint(x: 1919, y: 0),
+            StagePoint(x: 0, y: 1079),
+            StagePoint(x: 1919, y: 500),
+            StagePoint(x: 1919, y: 1079),
+            StagePoint(x: 800, y: 450),
+        ] {
+            sim.withLock { $0.cursor = pt }
+            #expect(monitor.evaluateCursorFence() == nil)
+        }
+        #expect(sim.withLock { $0.warpedPoints.isEmpty } == true)
+
+        // 4. Diagonal corner fling into (1920, 1080) -> instantaneous bounce back to (1919, 1079)!
+        sim.withLock {
+            $0.cursor = StagePoint(x: 1920, y: 1080)
+            $0.nowNs = 200_000_000
+        }
+        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
+        #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079)])
+
+        // 5. 12ms anti-oscillation deduplication: +5ms (< 12ms) suppresses duplicate warp; +13ms (>= 12ms) warps cleanly!
+        sim.withLock {
+            $0.cursor = StagePoint(x: 1955, y: 1120)
+            $0.nowNs = 205_000_000 // +5ms < 12ms
+        }
+        #expect(monitor.evaluateCursorFence() == nil)
+        #expect(sim.withLock { $0.warpedPoints.count } == 1)
+
+        sim.withLock { $0.nowNs = 213_000_000 } // +13ms >= 12ms
+        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
+        #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079), StagePoint(x: 1919, y: 1079)])
+
+        // 6. Hotplug real external monitor + topology reconcile -> updates otherPhysicalFrames & relocated stageFrame!
+        let externalDell = DisplayInfo(
+            id: 77,
+            frame: StageRect(x: 1920, y: 0, width: 2560, height: 1440),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            name: "DELL U2723QE"
+        )
+        harness.state.withLock { $0.displays.append(externalDell) }
+        _ = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
+        let dualGeom = try #require(monitor.cachedCursorFenceGeometryForTesting)
+        #expect(dualGeom.otherPhysicalFrames == [externalDell.frame])
+        #expect(dualGeom.stageFrame.origin == StagePoint(x: 4480, y: 1440))
+
+        // Moving onto the real external monitor triggers 0 warps!
+        sim.withLock {
+            $0.cursor = StagePoint(x: 2400, y: 600)
+            $0.nowNs = 300_000_000
+        }
+        #expect(monitor.evaluateCursorFence() == nil)
+        #expect(sim.withLock { $0.warpedPoints.count } == 2)
+
+        // 7. Shutting down virtual stage disables fence immediately (0 warps).
+        _ = await manager.shutdown(reason: "ipc_stop")
+        #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
+        sim.withLock {
+            $0.cursor = StagePoint(x: 4500, y: 1460)
+            $0.nowNs = 400_000_000
+        }
+        #expect(monitor.evaluateCursorFence() == nil)
+        #expect(sim.withLock { $0.warpedPoints.count } == 2)
+
+        // 8. Reused external virtual display (e.g. Crisp 0xEEEE) keeps fence disabled (`nil`) so external screen stays usable!
+        let crispStage = DisplayInfo(
+            id: 88,
+            frame: StageRect(x: 1920, y: 1080, width: 1600, height: 1000),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "Crisp Virtual Display"
+        )
+        harness.state.withLock { $0.displays = [mainDisplay, crispStage] }
+        let reuseResp = await manager.ensureStage()
+        #expect(reuseResp.ok == true)
+        #expect(reuseResp.status?.reusedExternalDisplay == true)
+        #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
+        sim.withLock {
+            $0.cursor = StagePoint(x: 1950, y: 1120)
+            $0.nowNs = 500_000_000
+        }
+        #expect(monitor.evaluateCursorFence() == nil)
+        #expect(sim.withLock { $0.warpedPoints.count } == 2)
+
+        // 9. stop() tears down global monitor & observer cleanly; GDD_DISABLE_CURSOR_FENCE=1 bypasses monitoring; deinit leaks 0 observers!
+        monitor.stop()
+        #expect(manager.cursorFenceObserverCountForTesting == 0)
+        #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
+
+        _ = await manager.shutdown(reason: "reset_for_owned")
+        harness.state.withLock { $0.displays = [mainDisplay] }
+        _ = await manager.ensureStage()
+
+        // Escape hatch GDD_DISABLE_CURSOR_FENCE=1:
+        #expect(StageEventMonitor.isCursorFenceEnabled(environment: [:]) == true)
+        #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "0"]) == true)
+        #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "1"]) == false)
+
+        let disabledMonitor = StageEventMonitor(
+            manager: manager,
+            automationGate: gate,
+            displayController: harness,
+            windowPositioner: harness,
+            environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
+            cursorLocationProvider: { StagePoint(x: 1930, y: 1090) },
+            cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } }
+        )
+        disabledMonitor.start()
+        #expect(manager.cursorFenceObserverCountForTesting == 0)
+        #expect(disabledMonitor.cachedCursorFenceGeometryForTesting == nil)
+        #expect(disabledMonitor.evaluateCursorFence() == nil)
+        disabledMonitor.stop()
+
+        // Ephemeral monitor started when stage is ALREADY active syncs immediately on start(), and deinit without stop() cleans up 100%!
+        do {
+            let ephemeral = StageEventMonitor(
+                manager: manager,
+                automationGate: gate,
+                displayController: harness,
+                windowPositioner: harness,
+                cursorLocationProvider: { StagePoint(x: 1930, y: 1090) },
+                cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } }
+            )
+            ephemeral.start()
+            #expect(manager.cursorFenceObserverCountForTesting == 1)
+            #expect(ephemeral.cachedCursorFenceGeometryForTesting != nil)
+            #expect(ephemeral.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
+        }
+        #expect(manager.cursorFenceObserverCountForTesting == 0)
+        #expect(sim.withLock { $0.warpedPoints.count } == 3)
+    }
 }

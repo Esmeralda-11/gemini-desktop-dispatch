@@ -1,14 +1,32 @@
 import Darwin
 import Foundation
 import GDDCore
+import os
+
+public struct CursorFenceGeometry: Sendable, Equatable {
+    public let stageFrame, mainFrame: StageRect
+    public let otherPhysicalFrames: [StageRect]
+    public init(stageFrame: StageRect, mainFrame: StageRect, otherPhysicalFrames: [StageRect] = []) {
+        (self.stageFrame, self.mainFrame, self.otherPhysicalFrames) = (stageFrame, mainFrame, otherPhysicalFrames)
+    }
+}
 
 public actor VirtualStageManager {
     public static let sideBySideVisibleRatioThreshold: Double = 0.40
+
+    private struct CursorFenceSyncState: Sendable {
+        var activeMode: StageMode = .keepBehind, reusedExternalDisplay = false
+        var stageDisplayID, expectedMainDisplayID: UInt32?
+        var generation: UInt64 = 0
+        var geometry: CursorFenceGeometry?
+        var observers: [UUID: @Sendable (CursorFenceGeometry?) -> Void] = [:]
+    }
 
     private let displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning
     private let prefsStore: StageWindowPrefsStore?, daemonPID: Int32?
     private let moveVerifyDelayNanoseconds, topologySettleDelayNanoseconds: UInt64
     private let maxMainDisplayCorrections, maxWindowMoveAttempts: Int
+    private nonisolated let cursorFenceSync = OSAllocatedUnfairLock<CursorFenceSyncState>(initialState: CursorFenceSyncState())
 
     private var ownedPrimaryAllocation, ownedStageAllocation: VirtualDisplayAllocation?
     private var activeStageDisplayID, expectedMainDisplayID: UInt32?
@@ -317,6 +335,7 @@ public actor VirtualStageManager {
                 actions.append(await rescueWindowToMain(winFrame: winFrame, targetMain: targetMain) ? "rescued_offscreen_window" : "offscreen_rescue_unverified")
             }
         }
+        refreshCursorFenceGeometry()
         return okResp("Reconciled stage topology after '\(reason)' (\(actions.isEmpty ? "no_change" : actions.joined(separator: ","))).")
     }
     public func shutdown(reason: String = "daemon_shutdown") async -> StageIPCResponse {
@@ -341,6 +360,42 @@ public actor VirtualStageManager {
             : errResp("Stopped virtual stage (\(reason)); Gemini.app window recall could not be verified.", code: "WINDOW_RECALL_VERIFICATION_FAILED", running: false)
     }
 
+    nonisolated internal func addCursorFenceObserver(_ observer: @escaping @Sendable (CursorFenceGeometry?) -> Void) -> UUID {
+        let id = UUID(); refreshCursorFenceGeometry(adding: (id, observer)); return id
+    }
+    nonisolated internal func removeCursorFenceObserver(_ id: UUID) { _ = cursorFenceSync.withLock { $0.observers.removeValue(forKey: id) } }
+    nonisolated internal var cursorFenceObserverCountForTesting: Int { cursorFenceSync.withLock { $0.observers.count } }
+    nonisolated internal func refreshCursorFenceGeometry(adding: (id: UUID, cb: @Sendable (CursorFenceGeometry?) -> Void)? = nil) {
+        let snap = cursorFenceSync.withLock { ($0.activeMode, $0.reusedExternalDisplay, $0.stageDisplayID, $0.expectedMainDisplayID, $0.generation) }
+        let fresh = computeCursorFenceGeometry(activeMode: snap.0, reused: snap.1, stageID: snap.2, expectedMainID: snap.3)
+        let (effective, targets) = cursorFenceSync.withLock { s -> (CursorFenceGeometry?, [@Sendable (CursorFenceGeometry?) -> Void]) in
+            if let adding { s.observers[adding.id] = adding.cb }
+            guard s.generation == snap.4 else { return (s.geometry, adding.map { [$0.cb] } ?? []) }
+            s.geometry = fresh
+            return (fresh, adding.map { [$0.cb] } ?? Array(s.observers.values))
+        }
+        targets.forEach { $0(effective) }
+    }
+    private nonisolated func publishCursorFenceState(activeMode: StageMode, reused: Bool, stageID: UInt32?, expectedMainID: UInt32?) {
+        let geom = computeCursorFenceGeometry(activeMode: activeMode, reused: reused, stageID: stageID, expectedMainID: expectedMainID)
+        cursorFenceSync.withLock { s -> [@Sendable (CursorFenceGeometry?) -> Void] in
+            s.generation &+= 1
+            (s.activeMode, s.reusedExternalDisplay, s.stageDisplayID, s.expectedMainDisplayID, s.geometry) = (activeMode, reused, stageID, expectedMainID, geom)
+            return Array(s.observers.values)
+        }.forEach { $0(geom) }
+    }
+    private nonisolated func computeCursorFenceGeometry(activeMode: StageMode, reused: Bool, stageID: UInt32?, expectedMainID: UInt32?) -> CursorFenceGeometry? {
+        guard activeMode == .virtualStage, !reused, let stageID else { return nil }
+        let displays = displayController.onlineDisplays()
+        guard let stageDisp = displays.first(where: { $0.id == stageID }),
+              let mainDisp = displays.first(where: { $0.isMain && $0.id != stageID })
+                  ?? expectedMainID.flatMap({ id in displays.first(where: { $0.id == id && $0.id != stageID }) })
+                  ?? displays.first(where: { $0.id != stageID }),
+              stageDisp.frame.width > 0, stageDisp.frame.height > 0, mainDisp.frame.width > 0, mainDisp.frame.height > 0 else { return nil }
+        let others = displays.compactMap { d in (d.id != stageDisp.id && d.id != mainDisp.id && !StageTopologyPlanner.isHeadlessPlaceholderDisplay(d) && d.frame.width > 0 && d.frame.height > 0) ? d.frame : nil }
+        return CursorFenceGeometry(stageFrame: stageDisp.frame, mainFrame: mainDisp.frame, otherPhysicalFrames: others)
+    }
+
     private func okResp(_ message: String? = nil, running: Bool? = nil) -> StageIPCResponse {
         StageIPCResponse(ok: true, status: statusSnapshot(daemonRunning: running ?? (daemonPID != nil)), message: message)
     }
@@ -350,12 +405,14 @@ public actor VirtualStageManager {
     private func activateStageState(stageID: UInt32, mainID: UInt32?, reused: Bool) {
         (activeStageDisplayID, expectedMainDisplayID, reusedExternalDisplay, activeMode, degradedReason) = (stageID, mainID, reused, .virtualStage, nil)
         if windowState == .degradedKeepBehind { windowState = .backgroundMain }
+        publishCursorFenceState(activeMode: .virtualStage, reused: reused, stageID: stageID, expectedMainID: mainID)
     }
     private func resetStageState(degraded: String? = nil, clearExpectedMain: Bool = false, clearHold: Bool = false) {
         (activeStageDisplayID, reusedExternalDisplay, activeMode) = (nil, false, .keepBehind)
         if clearExpectedMain { expectedMainDisplayID = nil }
         if clearHold { recallHoldReason = nil }
         if let degraded { (degradedReason, windowState) = (degraded, .degradedKeepBehind) } else if clearHold { degradedReason = nil }
+        publishCursorFenceState(activeMode: .keepBehind, reused: false, stageID: nil, expectedMainID: expectedMainDisplayID)
     }
     private func syncUnparkedWindowState() {
         if recallHoldReason != nil { windowState = .pinnedForHuman }

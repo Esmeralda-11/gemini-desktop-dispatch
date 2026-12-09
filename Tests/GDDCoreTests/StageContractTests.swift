@@ -621,4 +621,109 @@ struct StageContractTests {
             ) == true
         )
     }
+
+    @Test("Cursor Electronic Fence clamps diagonal corner crossings back to (1919, 1079) while preserving all 4 macOS hot corners and real external displays")
+    func clampCursorOutOfVirtualStageHotCornersDualDisplaysAndNaNGuards() {
+        let mainFrame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let stageFrame = StageRect(x: 1920, y: 1080, width: 1440, height: 900)
+
+        // 1. Diagonal corner crossing into virtual stage (1920, 1080) / (1925, 1085) / (1955, 1120) -> bounces to (1919, 1079)!
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 1920, y: 1080),
+                stageFrame: stageFrame,
+                mainFrame: mainFrame
+            ) == StagePoint(x: 1919, y: 1079)
+        )
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 1955, y: 1120),
+                stageFrame: stageFrame,
+                mainFrame: mainFrame
+            ) == StagePoint(x: 1919, y: 1079)
+        )
+
+        // 2. All 4 macOS hot corners (including bottom-right Mission Control (1919, 1079)), edges, and main interior -> nil!
+        for safePoint in [
+            StagePoint(x: 0, y: 0),             // Top-left hot corner
+            StagePoint(x: 1919, y: 0),          // Top-right hot corner
+            StagePoint(x: 0, y: 1079),          // Bottom-left hot corner
+            StagePoint(x: 1919, y: 1079),       // Bottom-right Mission Control hot corner
+            StagePoint(x: 1919.75, y: 1079.75), // Sub-pixel Retina corner still inside mainFrame
+            StagePoint(x: 1919, y: 500),        // Right edge
+            StagePoint(x: 960, y: 1079),        // Bottom edge
+            StagePoint(x: 960, y: 540),         // Center
+        ] {
+            #expect(
+                StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                    cursor: safePoint,
+                    stageFrame: stageFrame,
+                    mainFrame: mainFrame
+                ) == nil
+            )
+        }
+
+        // 3. Real external dual-monitor layouts (right monitor & transient hotplug overlap) NEVER intercept user's second screen!
+        let rightPhysicalDell = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let dualStageFrame = StageRect(x: 4480, y: 1440, width: 1440, height: 900)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 2600, y: 720),
+                stageFrame: dualStageFrame,
+                mainFrame: mainFrame,
+                otherPhysicalFrames: [rightPhysicalDell]
+            ) == nil
+        )
+        // Even if a newly hotplugged physical monitor transiently overlaps stageFrame before reconcile relocates stage:
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 2000, y: 1150),
+                stageFrame: stageFrame,
+                mainFrame: mainFrame,
+                otherPhysicalFrames: [rightPhysicalDell]
+            ) == nil
+        )
+        // Crossing into the relocated virtual stage beyond both physical displays still clamps cleanly:
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 4500, y: 1460),
+                stageFrame: dualStageFrame,
+                mainFrame: mainFrame,
+                otherPhysicalFrames: [rightPhysicalDell]
+            ) == StagePoint(x: 1919, y: 1079)
+        )
+
+        // 4. Multi-direction corner stage placements (top-left, top-right, bottom-left) clamp to nearest mainFrame pixel.
+        let topLeftStage = StageRect(x: -1440, y: -900, width: 1440, height: 900)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: -12, y: -8),
+                stageFrame: topLeftStage,
+                mainFrame: mainFrame
+            ) == StagePoint(x: 0, y: 0)
+        )
+        let topRightStage = StageRect(x: 1920, y: -900, width: 1440, height: 900)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 1930, y: -15),
+                stageFrame: topRightStage,
+                mainFrame: mainFrame
+            ) == StagePoint(x: 1919, y: 0)
+        )
+        let bottomLeftStage = StageRect(x: -1440, y: 1080, width: 1440, height: 900)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: -20, y: 1095),
+                stageFrame: bottomLeftStage,
+                mainFrame: mainFrame
+            ) == StagePoint(x: 0, y: 1079)
+        )
+
+        // 5. Invalid NaN / Infinity / zero-dimension safety guards return nil.
+        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: .nan, y: 1085), stageFrame: stageFrame, mainFrame: mainFrame) == nil)
+        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: .infinity), stageFrame: stageFrame, mainFrame: mainFrame) == nil)
+        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: StageRect(x: 1920, y: 1080, width: 0, height: 900), mainFrame: mainFrame) == nil)
+        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: stageFrame, mainFrame: StageRect(x: 0, y: 0, width: -1920, height: 1080)) == nil)
+        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: StageRect(x: .nan, y: 1080, width: 1440, height: 900), mainFrame: mainFrame) == nil)
+    }
 }

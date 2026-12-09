@@ -411,6 +411,19 @@ public enum StageTopologyPlanner {
             || (point.y >= usableTopY && (point.x < mainFrame.minX + bandX || point.x >= mainFrame.maxX - bandX))
     }
 
+    public static func clampCursorOutOfVirtualStage(
+        cursor: StagePoint, stageFrame: StageRect, mainFrame: StageRect, otherPhysicalFrames: [StageRect] = []
+    ) -> StagePoint? {
+        guard cursor.x.isFinite, cursor.y.isFinite,
+              stageFrame.x.isFinite, stageFrame.y.isFinite, stageFrame.width.isFinite, stageFrame.height.isFinite,
+              stageFrame.width > 0, stageFrame.height > 0, stageFrame.maxX.isFinite, stageFrame.maxY.isFinite,
+              mainFrame.x.isFinite, mainFrame.y.isFinite, mainFrame.width.isFinite, mainFrame.height.isFinite,
+              mainFrame.width > 0, mainFrame.height > 0, mainFrame.maxX.isFinite, mainFrame.maxY.isFinite,
+              stageFrame.contains(cursor), !mainFrame.contains(cursor),
+              !otherPhysicalFrames.contains(where: { $0.x.isFinite && $0.y.isFinite && $0.width.isFinite && $0.height.isFinite && $0.contains(cursor) }) else { return nil }
+        return StagePoint(x: min(max(cursor.x, mainFrame.minX), max(mainFrame.minX, mainFrame.maxX - 1.0)), y: min(max(cursor.y, mainFrame.minY), max(mainFrame.minY, mainFrame.maxY - 1.0)))
+    }
+
     private static func intersectRect(_ a: StageRect, _ b: StageRect) -> StageRect? {
         let x0 = max(a.minX, b.minX), y0 = max(a.minY, b.minY), x1 = min(a.maxX, b.maxX), y1 = min(a.maxY, b.maxY)
         return (x1 > x0 && y1 > y0) ? StageRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
