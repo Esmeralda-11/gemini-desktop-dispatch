@@ -155,13 +155,13 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   mkdir -p "${STAGE_DIR}/bin"
   cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
 
-  # Package minimal LSUIElement .app bundle (`GDDStage.app`) so macOS TCC Accessibility
+  # Package minimal LSUIElement .app bundle (`gdd.app`) so macOS TCC Accessibility
   # reliably grants permission to a LaunchAgent-hosted virtual stage daemon (bare Mach-O binaries
   # without Info.plist/CFBundleIdentifier are frequently ignored by macOS 15+ tccd under launchd).
-  STAGE_APP="${STAGE_DIR}/GDDStage.app"
+  STAGE_APP="${STAGE_DIR}/gdd.app"
   mkdir -p "${STAGE_APP}/Contents/MacOS"
-  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_APP}/Contents/MacOS/GDDStage"
-  chmod +x "${STAGE_APP}/Contents/MacOS/GDDStage"
+  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_APP}/Contents/MacOS/gdd"
+  chmod +x "${STAGE_APP}/Contents/MacOS/gdd"
   cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -169,14 +169,16 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>gdd</string>
   <key>CFBundleExecutable</key>
-  <string>GDDStage</string>
+  <string>gdd</string>
   <key>CFBundleIdentifier</key>
-  <string>com.gdd.stage</string>
+  <string>com.gdd.cli</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>GDDStage</string>
+  <string>gdd</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -226,6 +228,21 @@ EOF
 fi
 
 chmod +x "${TARGET_DIR}/bin/gdd"
+
+# Mirror signed `gdd.app` into ~/Applications/gdd.app (visible non-hidden path for System Settings -> Accessibility)
+if [[ -d "${TARGET_DIR}/gdd.app" ]]; then
+  USER_APPS_DIR="${HOME}/Applications"
+  mkdir -p "${USER_APPS_DIR}"
+  USER_APP_STAGE="${USER_APPS_DIR}/.gdd.app.stage.$$"
+  USER_APP_PREV="${USER_APPS_DIR}/.gdd.app.prev.$$"
+  rm -rf "${USER_APP_STAGE}" "${USER_APP_PREV}"
+  cp -R "${TARGET_DIR}/gdd.app" "${USER_APP_STAGE}"
+  if [[ -e "${USER_APPS_DIR}/gdd.app" ]]; then
+    mv "${USER_APPS_DIR}/gdd.app" "${USER_APP_PREV}"
+  fi
+  mv "${USER_APP_STAGE}" "${USER_APPS_DIR}/gdd.app"
+  rm -rf "${USER_APP_PREV}"
+fi
 
 echo "✓ 插件已安装至: ${TARGET_DIR}"
 echo "  - 纯原生单二进制: ${TARGET_DIR}/bin/gdd"
