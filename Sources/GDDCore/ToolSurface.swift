@@ -585,8 +585,11 @@ public struct ToolExecutor: Sendable {
                     ? runs.first(where: { $0.status == .needsApproval })?.runId
                     : (action == "cancel"
                         ? runs.first(where: { [.running, .queued, .needsApproval].contains($0.status) })?.runId
-                        : (runs.first(where: { !$0.conversationId.isEmpty && !$0.conversationId.hasPrefix("pending-") }
-                        )?.runId ?? runs.first?.runId))
+                        : (runs.first(where: {
+                            !$0.isTemporary && !$0.conversationId.isEmpty
+                                && !$0.conversationId.hasPrefix("pending-")
+                                && !$0.conversationId.hasPrefix("ephemeral-")
+                        })?.runId ?? runs.first?.runId))
                 guard singleId != nil else {
                     return .error(
                         "Session namespace isolation: no matching target job found in session '\(scopedSid)' for '\(action)'. Pass explicit 'job_id'.",

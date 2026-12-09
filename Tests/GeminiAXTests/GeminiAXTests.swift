@@ -408,6 +408,40 @@ struct GeminiAXTests {
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: persistentDraftPane) == false)
         #expect(GeminiSelectors.isBlankNewChatReady(in: persistentDraftPane, for: .ask) == true)
 
+        // [V5.1 Blind-Review P1-1 & P2-1] Exit button shortcut suffix stripping, sidebar AXOutline pruning,
+        // static banner detection, and empty sidebar conversation ID filtering:
+        let zhExitShortcutBtn = AXNode(role: "AXButton", identifier: "tempChat_button", description: "关闭临时对话，键盘快捷键为 ⌘T")
+        let enExitShortcutBtn = AXNode(role: "AXButton", description: "Exit temporary chat (⇧⌘T)")
+        let unselectedTempBtn = AXNode(role: "AXButton", identifier: "tempChat_button", description: "开启临时对话，键盘快捷键为 ⌘T", selected: false)
+        #expect(GeminiSelectors.isActiveExitTempChatButton(zhExitShortcutBtn) == true)
+        #expect(GeminiSelectors.isActiveExitTempChatButton(enExitShortcutBtn) == true)
+        #expect(GeminiSelectors.isActiveExitTempChatButton(unselectedTempBtn) == false)
+
+        let sidebarNamedTemp = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(
+                    role: "AXOutline",
+                    children: [
+                        AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", title: "临时对话")]),
+                        AXNode(role: "AXRow", children: [AXNode(role: "AXButton", identifier: "sidebar.conversation.", description: "Empty ID")]),
+                        AXNode(role: "AXRow", children: [AXNode(role: "AXButton", identifier: "sidebar.conversation.c_valid_1", description: "Valid Chat")]),
+                    ]
+                ),
+                AXNode(role: "AXTextArea", description: "问问 Gemini"),
+            ]
+        )
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: sidebarNamedTemp) == false)
+        #expect(GeminiSelectors.extractSidebarConversations(from: sidebarNamedTemp).map(\.id) == ["c_valid_1"])
+
+        let bannerTempPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXStaticText", value: "Temporary chats won't appear in recent chats"),
+            ]
+        )
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: bannerTempPane) == true)
+
         #expect(TurnObserver.backoffDuration(attempt: 0) == 0.2)
         #expect(TurnObserver.backoffDuration(attempt: 1) == 0.4)
         #expect(TurnObserver.backoffDuration(attempt: 2) == 0.8)

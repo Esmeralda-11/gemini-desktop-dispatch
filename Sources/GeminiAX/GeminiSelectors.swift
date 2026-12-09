@@ -421,31 +421,35 @@ public enum GeminiSelectors {
             ?? firstPrunedDescendant(in: root, skipRoles: skip, where: isFallbackNewChatHelpNode)
     }
 
-    /// Detects a user-opened Temporary Chat screen strictly so `submitNewChat` refuses to mistake it for a
-    /// persistent blank composer and retries New Chat recovery back to persistent chat.
-    /// Never matches an unselected toggle button or user-typed draft text inside `AXValue`.
-    internal static func isUserOpenedTemporaryChatView(in root: AXNode) -> Bool {
-        let hasActiveExitControl =
-            root.firstDescendant { node in
-                guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
-                let label = (node.primaryLabel ?? "").lowercased()
-                return (node.identifier == "tempChat_button" && node.selected == true)
-                    || label == "关闭临时对话" || label == "exit temporary chat"
-            } != nil
-        if hasActiveExitControl { return true }
-        let hasTempComposer =
-            root.firstDescendant {
-                guard $0.role == "AXTextArea" || $0.role == "AXTextField" else { return false }
-                let hint = ($0.description ?? $0.title ?? "").lowercased()
-                return hint.contains("临时对话") || hint.contains("temporary chat")
-            } != nil
-        if hasTempComposer { return true }
-        return root.firstDescendant { node in
-            guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
+    /// Matches an already-active Exit Temporary Chat control (never matches unselected toggle buttons).
+    internal static func isActiveExitTempChatButton(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
+        if node.identifier == "tempChat_button" && node.selected == true { return true }
+        let normalized = normalizeControlLabel(node.primaryLabel ?? "")
+        return normalized == "关闭临时对话" || normalized == "exit temporary chat"
+    }
+
+    /// Matches a single AX node indicating a user-opened Temporary Chat surface (active exit control,
+    /// temporary-chat composer description/title — never `AXValue` — or temporary-chat banner text).
+    internal static func isTemporaryChatNode(_ node: AXNode) -> Bool {
+        if isActiveExitTempChatButton(node) { return true }
+        if node.role == "AXTextArea" || node.role == "AXTextField" {
+            let hint = (node.description ?? node.title ?? "").lowercased()
+            return hint.contains("临时对话") || hint.contains("temporary chat")
+        }
+        if node.role == "AXStaticText" || node.role == "AXHeading" {
             let text = (node.primaryLabel ?? "").lowercased()
             return text == "临时对话" || text == "temporary chat" || text.contains("temporary chats")
                 || text.contains("不会出现在近期对话") || text.contains("won't appear in recent chats")
-        } != nil
+        }
+        return false
+    }
+
+    /// Detects a user-opened Temporary Chat screen strictly so `submitNewChat` refuses to mistake it for a
+    /// persistent blank composer and retries New Chat recovery back to persistent chat.
+    /// Prunes sidebar `AXOutline` and never inspects user-typed draft text inside `AXValue`.
+    internal static func isUserOpenedTemporaryChatView(in root: AXNode) -> Bool {
+        firstPrunedDescendant(in: root, skipRoles: nonModeSearchSkipRoles, where: isTemporaryChatNode) != nil
     }
 
     public static func findComposerInput(in rightPane: AXNode) -> AXNode? {
@@ -543,9 +547,11 @@ public enum GeminiSelectors {
                 }),
                 let ident = btn.identifier
             else { return nil }
+            let convId = String(ident.dropFirst("sidebar.conversation.".count))
+            guard !convId.isEmpty else { return nil }
             let rawDesc = btn.description ?? btn.title ?? ""
             return SidebarConversation(
-                id: String(ident.dropFirst("sidebar.conversation.".count)),
+                id: convId,
                 title: rawDesc,
                 selected: (btn.selected == true) || (row.selected == true),
                 ready: UnreadSidebarInspector.hasUnreadReadySuffix(rawDesc),

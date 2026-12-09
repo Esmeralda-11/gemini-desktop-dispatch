@@ -262,7 +262,8 @@ public struct ExecutionPipeline: Sendable {
     private func shouldYieldSidebarCleanup() async -> Bool {
         if hasPendingApprovalRuns() { return true }
         if await driver.isGeminiWindowFrontmost() { return true }
-        return await driver.hasRecallHold()
+        if await driver.hasRecallHold() { return true }
+        return await driver.shouldDeferBackgroundSidebarCleanup()
     }
 
     private func releaseApprovalHoldIfCleared(wasNeedsApproval: Bool) async {
@@ -332,12 +333,13 @@ public struct ExecutionPipeline: Sendable {
                     let item = batch[idx]
                     if await yieldRequeue(tail) { return }
                     if item.autoDeleteAsk {
-                        if ledger.isManagedAutoDeletableAskConversation(item.convId),
-                            !(await driver.deleteManagedConversation(item.convId)), await yieldRequeue(tail)
-                        {
-                            return
+                        if ledger.isManagedAutoDeletableAskConversation(item.convId) {
+                            if await driver.deleteManagedConversation(item.convId) { continue }
+                            if await yieldRequeue(tail) { return }
+                            // Fall through to unread-dot clear fallback if delete menu did not complete and `!keepUnread`.
+                        } else {
+                            continue
                         }
-                        continue
                     }
                     guard !keepUnread, ledger.isManagedCompletedConversation(item.convId),
                         let desc = await driver.readSidebarConversationDescription(item.convId),
@@ -875,7 +877,8 @@ public struct ExecutionPipeline: Sendable {
                                 try await workspace.acquireSlot(
                                     mode: spec.slotMode, runId: candidate.runId, runNonce: nonce, brief: spec.prompt,
                                     sourceRepo: spec.sourceRepo ?? spec.repoDir, inputFiles: spec.files,
-                                    diff: spec.diff, preferredSlot: preferredSlot, authorizedFolders: authorizedFolders),
+                                    diff: spec.diff, preferredSlot: preferredSlot,
+                                    authorizedFolders: authorizedFolders),
                                 Self.buildSlotIgnitionPrompt(nonce: nonce)
                             )
                         }
@@ -1758,7 +1761,8 @@ public struct ExecutionPipeline: Sendable {
                                 title: "Independent Blind Review (\(current.runId))", mode: .ask,
                                 strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
                                 status: .running, deliveryState: .running, stage: "blind_review", keepHistory: true,
-                                isTemporary: false))
+                                isTemporary: false, ownerClientKind: current.ownerClientKind,
+                                ownerClientPID: current.ownerClientPID))
                         reviewSummaryJSON = JSONValue.object([
                             "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
                             "status": .string("dispatched"),
@@ -1982,12 +1986,20 @@ public struct ExecutionPipeline: Sendable {
         let now = Date().timeIntervalSince1970
         let target: RunRecord
         if let ex = existing {
+            let resolvedConvId = !sub.conversation.id.isEmpty ? sub.conversation.id : ex.conversationId
             if ex.strategy.usesSlot, let sid = ex.slotId {
+                if !resolvedConvId.isEmpty && resolvedConvId != ex.conversationId {
+                    workspace.bindConversation(slotId: sid, convId: resolvedConvId)
+                }
                 workspace.renewSlotLease(slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId)
             }
             target =
                 try ledger.mutateRun(ex.runId) {
                     guard !$0.status.isTerminal else { return }
+                    if !resolvedConvId.isEmpty { $0.conversationId = resolvedConvId }
+                    if let t = sub.conversation.title, $0.title == nil || $0.title?.isEmpty == true {
+                        $0.title = t
+                    }
                     $0.status = .running
                     $0.deliveryState = .running
                     $0.model = sub.appliedModel

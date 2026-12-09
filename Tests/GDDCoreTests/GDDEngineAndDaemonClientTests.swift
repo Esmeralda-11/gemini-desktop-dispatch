@@ -14,6 +14,9 @@ private actor V5MockDriver: GeminiDriving {
     var pressedSidebarConversations: [String] = []
     var bounceAwayCalls: [String] = []
     var deletedManagedConversations: [String] = []
+    var deferCleanup = false
+    var failDeleteConvIds: Set<String> = []
+    var pendingFollowupResolutionMap: [String: String] = [:]
     /// Conversations where pressing alone does NOT clear unread suffix (simulates already-selected active sidebar row)
     var stickySelectedConvIds: Set<String> = []
     /// Conversations where even bounce-away cannot clear unread suffix (tests bounded 1-retry fallback without infinite loop)
@@ -25,6 +28,11 @@ private actor V5MockDriver: GeminiDriving {
     func setTurnState(_ state: TurnState, for convId: String) { turnByConvId[convId] = state }
     func setSubmitDelay(nanoseconds: UInt64) { submitGateNanoseconds = nanoseconds }
     func setFrontmost(_ value: Bool) { frontmost = value }
+    func setDeferCleanup(_ value: Bool) { deferCleanup = value }
+    func setFailDeleteConvIds(_ ids: Set<String>) { failDeleteConvIds = ids }
+    func setPendingFollowupResolution(from pendingId: String, to resolvedId: String) {
+        pendingFollowupResolutionMap[pendingId] = resolvedId
+    }
 
     func configureSidebar(
         descriptions: [String: String],
@@ -74,7 +82,8 @@ private actor V5MockDriver: GeminiDriving {
         }
         submitted.append(request)
         nextConvSeq += 1
-        let convId = request.conversation?.id ?? "c_v5_\(nextConvSeq)"
+        let requestedId = request.conversation?.id
+        let convId = requestedId.flatMap { pendingFollowupResolutionMap[$0] ?? $0 } ?? "c_v5_\(nextConvSeq)"
         return SubmitResult(
             conversation: ConversationRef(id: convId, title: "Mock \(nextConvSeq)"),
             appliedModel: request.model,
@@ -94,13 +103,14 @@ private actor V5MockDriver: GeminiDriving {
 
     func isGeminiWindowFrontmost() async -> Bool { frontmost }
     func isUserActivelyUsingGeminiForeground() async -> Bool { frontmost }
+    func shouldDeferBackgroundSidebarCleanup() async -> Bool { deferCleanup }
 
     func readSidebarConversationDescription(_ convId: String) async -> String? {
         sidebarDescriptions[convId]
     }
 
     func pressSidebarConversation(_ convId: String) async -> Bool {
-        guard !frontmost else { return false }
+        guard !frontmost, !deferCleanup else { return false }
         pressedSidebarConversations.append(convId)
         if stubbornUnreadConvIds.contains(convId) { return true }
         if stickySelectedConvIds.contains(convId) && !bouncedOnce.contains(convId) {
@@ -124,7 +134,7 @@ private actor V5MockDriver: GeminiDriving {
     }
 
     func deleteManagedConversation(_ convId: String) async -> Bool {
-        guard !frontmost else { return false }
+        guard !frontmost, !deferCleanup, !failDeleteConvIds.contains(convId) else { return false }
         deletedManagedConversations.append(convId)
         sidebarDescriptions.removeValue(forKey: convId)
         return true
@@ -1016,6 +1026,70 @@ struct GDDEngineAndDaemonClientTests {
             blockedLegacyFollowup = true
         }
         #expect(blockedLegacyFollowup == true)
+
+        // [V5.1 Blind-Review P1-4] Background sidebar cleanup MUST defer and requeue when user manually opened
+        // a Temporary Chat or left an unsent draft (`shouldDeferBackgroundSidebarCleanup() == true`), then flush cleanly once cleared.
+        envBox.withLock { $0.removeAll() }
+        try ledger.upsertRun(RunRecord(runId: "job-defer-1", conversationId: "c_defer_1", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        await driver.configureSidebar(descriptions: ["c_defer_1": "“延迟清理”，准备就绪"])
+        await driver.setDeferCleanup(true)
+        await pipeline.clearUnreadDot("c_defer_1")
+        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().descriptions["c_defer_1"] == "“延迟清理”，准备就绪")
+        await driver.setDeferCleanup(false)
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        #expect(await driver.sidebarInteractionSnapshot().pressed == ["c_defer_1"])
+        #expect(await driver.sidebarInteractionSnapshot().descriptions["c_defer_1"] == "“延迟清理”")
+
+        // [V5.1 Blind-Review P2-3] When `GDD_AUTO_DELETE_MANAGED_ASK=1` and menu delete fails (without yielding),
+        // fallback clears unread dot cleanly when `GDD_KEEP_UNREAD_DOT` is unset!
+        envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
+        try ledger.upsertRun(RunRecord(runId: "job-del-fb", conversationId: "c_del_fb", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        await driver.configureSidebar(descriptions: ["c_del_fb": "“删菜单失败降级”，准备就绪"])
+        await driver.setFailDeleteConvIds(["c_del_fb"])
+        await pipeline.schedulePostCompletionSidebarCleanup(for: ledger.getRun("job-del-fb")!, synchronousForTesting: true)
+        #expect(await driver.sidebarInteractionSnapshot().deleted.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().pressed == ["c_del_fb"])
+        #expect(await driver.sidebarInteractionSnapshot().descriptions["c_del_fb"] == "“删菜单失败降级”")
+        await driver.setFailDeleteConvIds([])
+        envBox.withLock { $0.removeAll() }
+
+        // [V5.1 Blind-Review P1-5] Followup resolving `pending-*` -> `c_real` MUST persist `conversationId` back
+        // to SQLite ledger and bind it onto the active slot lease so subsequent polling never hits bind timeout!
+        let (pendSlotLaunched, _) = try await pipeline.launchPlan(
+            tracks: [CompiledTrack(roleLabel: "Slot Pending Followup", prompt: "Slot task", strategy: .slotPack, mode: .task, model: "carbon", level: nil, attachDiff: false, downgradeBlocked: false)],
+            detach: true
+        )
+        let pendSlotRun = try #require(pendSlotLaunched.first)
+        _ = try ledger.mutateRun(pendSlotRun.runId) {
+            $0.conversationId = "pending-followup-slow"
+            $0.status = .needsApproval
+        }
+        await driver.setPendingFollowupResolution(from: "pending-followup-slow", to: "c_migrated_slot_99")
+        let resumedPending = try await pipeline.followup(
+            runId: pendSlotRun.runId,
+            conversationId: nil,
+            prompt: nil,
+            approveButton: "Allow",
+            noWait: true
+        )
+        #expect(resumedPending.conversationId == "c_migrated_slot_99")
+        #expect(ledger.getRun(pendSlotRun.runId)?.conversationId == "c_migrated_slot_99")
+        #expect(ws.slotStatus().first(where: { $0.slotId == pendSlotRun.slotId })?.convId == "c_migrated_slot_99")
+        _ = try await pipeline.cancelRunAndDrain(pendSlotRun.runId)
+
+        // [V5.1 Blind-Review P2-2] Scoped `continue(action: "reply")` without explicit `job_id` skips legacy
+        // temporary rows and targets the latest valid persistent conversation in that session!
+        let nowSec = Date().timeIntervalSince1970
+        try ledger.upsertRun(RunRecord(runId: "job-sess-persist", conversationId: "c_sess_persist", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: true, isTemporary: false, createdAt: nowSec - 20, updatedAt: nowSec - 20))
+        try ledger.upsertRun(RunRecord(runId: "job-sess-legacy-tmp", conversationId: "ephemeral-stale-top", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: false, isTemporary: true, createdAt: nowSec - 5, updatedAt: nowSec - 5))
+        let implicitReply = await executor.execute(
+            name: "continue",
+            arguments: .object(["action": .string("reply"), "prompt": .string("follow up"), "detach": .bool(true)]),
+            boundIdentity: DaemonClientIdentity(clientKind: .codex, sessionId: "sess-implicit-reply")
+        )
+        #expect(implicitReply.isError == false)
+        #expect(implicitReply.payload["conversation_id"]?.stringValue == "c_sess_persist")
     }
 
     @Test("Anti-cross-conversation false completion: interleaved Ask / mismatched run_nonce / pending conv_id / 0-change slot_git NEVER falsely completes or releases slot")

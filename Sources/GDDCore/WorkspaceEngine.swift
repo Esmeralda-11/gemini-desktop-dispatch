@@ -588,7 +588,7 @@ public struct WorkspaceEngine: Sendable {
             let br = overrideBranch ?? ((mode == "git" || mode == "readonly") ? "gemini/\(targetId)-\(slug)" : nil)
             map[targetId] = SlotLeaseRecord(
                 slotId: targetId, path: dir.path, inode: Self.inode(of: dir.path), status: "acquiring",
-                leaseId: leaseId, mode: mode, owner: "gdd-v4", runId: runId, convId: nil, sourceRepo: sourceRepo,
+                leaseId: leaseId, mode: mode, owner: "gdd-v5", runId: runId, convId: nil, sourceRepo: sourceRepo,
                 baseRef: baseRef, baseCommit: nil, branch: br, workDir: dir.path, acquiredAt: now,
                 expiresAt: now + max(300, ttlSec))
             return (targetId, dir, br)
@@ -626,7 +626,7 @@ public struct WorkspaceEngine: Sendable {
             try ledger.withSlotTransaction { map in
                 map[res.slotId] = SlotLeaseRecord(
                     slotId: res.slotId, path: res.slotDir.path, inode: Self.inode(of: res.slotDir.path),
-                    status: "leased", leaseId: res.leaseId, mode: mode, owner: "gdd-v4", runId: runId, convId: nil,
+                    status: "leased", leaseId: res.leaseId, mode: mode, owner: "gdd-v5", runId: runId, convId: nil,
                     sourceRepo: mat.repo, baseRef: baseRef, baseCommit: mat.commit, branch: res.branch,
                     workDir: mat.workDir.path, acquiredAt: res.acquiredAt, expiresAt: res.acquiredAt + ttlSec)
             }

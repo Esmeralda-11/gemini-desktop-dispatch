@@ -49,7 +49,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/g
   - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`、`diff`
   - `folder`（**日常留空**！仅在显式直挂已在 `Gemini.app` 手动授权的特定目录时使用；普通仓库/文件请用 `slot_mode` + `source_repo`/`repo`/`files`）
   - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审）
-  - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（`15..1500`，默认 `100`；Codex 单次等齐多路可传 `1500`）
+  - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（Schema 上限 `15..1800`，默认 `100`；Codex 单次等齐多路推荐传 `1500`）
 
 ```json
 // 示例 A：单页原型入槽 + 静态 HTML 校验 + 异步等回（留空 folder！）
@@ -96,7 +96,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/g
   "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd" wait --job-ids job-1,job-2,job-3,job-4,job-5,job-6 --wait-mode all --timeout 1800
   ```
 - **MCP `continue`**：
-  `action`（`wait` | `reply` | `approve` | `tick` | `harvest` | `cancel` | `resume`）、`job_id`、`job_ids`、`wait_mode`（`all` | `any`）、`conversation_id`、`prompt`、`approve_button`、`output_file`、`wait_seconds`（`15..1500`，单条长阻塞等齐推荐 `1500`）。
+  `action`（`wait` | `reply` | `approve` | `tick` | `harvest` | `cancel` | `resume`）、`job_id`、`job_ids`、`wait_mode`（`all` | `any`）、`conversation_id`、`prompt`、`approve_button`、`output_file`、`wait_seconds`（Schema 上限 `15..1800`，Codex 单条长阻塞等齐推荐 `1500`）。
   - `action: "resume"`：从失败任务保存的 `partial_snapshot_path` 将半成品恢复至空闲授权槽位（满槽则自动入队）接力跑完。
   - `action: "tick"`：自动巡检回收超过 1 小时失联的非槽位僵尸 `Ask` 记录，并推进 FIFO 待入槽队列。
 

@@ -449,6 +449,34 @@ struct V5BlindReviewDaemonAndDriverTests {
         }
         #expect(threwStuckTemp == true)
 
+        //    [V5.1 Blind-Review P1-2] `driveModeTransition` for `.ask` MUST ALSO fail closed when switching
+        //    from `.task` -> `.ask` fails to select `chat-input-mode-ask` (never silently sends into Task mode!).
+        var threwAskSwitchFail = false
+        do {
+            try await GeminiDriver.driveModeTransition(
+                targetMode: .ask,
+                maxDiscoveryPolls: 2,
+                maxActivationPollsPerPress: 2,
+                maxPressAttempts: 2,
+                pollDelayNanoseconds: 0,
+                inspect: {
+                    GeminiDriver.ModeInspectionSnapshot(
+                        detectedMode: .task,
+                        targetButtonAvailable: true,
+                        anyModeToggleAvailable: true,
+                        hasExistingMessageRows: false,
+                        isNonPersistentView: false
+                    )
+                },
+                recoverBlankChat: {},
+                pressTargetButton: { true },
+                diagnostics: { "stuck_task_mode" }
+            )
+        } catch DriverError.unavailable(let msg) {
+            threwAskSwitchFail = msg.contains("chat-input-mode-ask")
+        }
+        #expect(threwAskSwitchFail == true)
+
         // 3. [Carbon P1-2] Dedicated blocking-wait backpressure counter starts at 0 with 48 budget:
         #expect(GDDDaemon.maxConcurrentBlockingWaits == 48)
 
@@ -537,9 +565,11 @@ struct V5BlindReviewDaemonAndDriverTests {
         await driver.migrateConversationIdForTesting(from: "pending-bg-task", to: "c_confirmed_bg_task")
         #expect(await driver.metaPromptPrefixForTesting("c_confirmed_bg_task") == "Audit VirtualStageManager")
 
-        // 2. Background sidebar cleanup allowed when not frontmost and no recall hold; blocked when recall hold active:
+        // 2. Background sidebar cleanup allowed when not frontmost, no recall hold, and no user temp chat / unsent draft:
         let freshDriver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
         #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == true)
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed(isUserTempChatOrDraft: { true }) == false)
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed(isUserTempChatOrDraft: { false }) == true)
         _ = await manager.handle(.recall(reason: "needs_approval"))
         #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == false)
         _ = await manager.handle(.releaseHold(reason: "needs_approval"))

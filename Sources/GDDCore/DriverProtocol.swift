@@ -154,6 +154,7 @@ public protocol GeminiDriving: Sendable {
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
     func hasRecallHold() async -> Bool
+    func shouldDeferBackgroundSidebarCleanup() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
     func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
@@ -190,6 +191,8 @@ extension GeminiDriving {
     public func isGeminiWindowFrontmost() async -> Bool { await isUserActivelyUsingGeminiForeground() }
 
     public func hasRecallHold() async -> Bool { false }
+
+    public func shouldDeferBackgroundSidebarCleanup() async -> Bool { false }
 
     public func recallWindowToMainDisplay(reason: String) async {}
 

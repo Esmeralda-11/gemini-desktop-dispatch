@@ -419,13 +419,35 @@ public struct GeminiDriver: GeminiDriving {
         await state.meta(for: conversationId)?.promptPrefix
     }
 
-    internal func evaluateBackgroundSidebarCleanupAllowed() async -> Bool {
+    internal func evaluateBackgroundSidebarCleanupAllowed(
+        isUserTempChatOrDraft: () async -> Bool = { false }
+    ) async -> Bool {
         guard !windowPositioner.isGeminiFrontmost() else { return false }
-        return (await stageController?.handle(.status))?.status?.recallHoldReason == nil
+        guard (await stageController?.handle(.status))?.status?.recallHoldReason == nil else { return false }
+        return !(await isUserTempChatOrDraft())
     }
 
-    private func canPerformBackgroundSidebarCleanupLocked() async -> Bool {
-        await evaluateBackgroundSidebarCleanupAllowed()
+    private func hasUnsentUserComposerDraft(in window: AXUIElement) -> Bool {
+        let rightPane = ax.findRightPaneElement(in: window) ?? window
+        guard let composer = findComposerLiveElement(in: rightPane) ?? findComposerLiveElement(in: window) else {
+            return false
+        }
+        return GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(composer))
+    }
+
+    /// Defers background sidebar cleanup (unread-dot clearing / optional managed Ask deletion) when the user
+    /// manually opened a personal Temporary Chat or left an unsent composer draft in `Gemini.app`.
+    public func shouldDeferBackgroundSidebarCleanup() async -> Bool {
+        guard ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
+            let window = await resolveAccessibleWindow(pid: running.processIdentifier)
+        else { return false }
+        return isRightPaneShowingUserTemporaryChat(in: window) || hasUnsentUserComposerDraft(in: window)
+    }
+
+    private func canPerformBackgroundSidebarCleanupLocked(in window: AXUIElement) async -> Bool {
+        await evaluateBackgroundSidebarCleanupAllowed {
+            self.isRightPaneShowingUserTemporaryChat(in: window) || self.hasUnsentUserComposerDraft(in: window)
+        }
     }
 
     internal func evaluateForegroundUserActivity(hidIdleSeconds: Double, probeDraft: () async -> Bool) async -> Bool {
@@ -465,7 +487,7 @@ public struct GeminiDriver: GeminiDriving {
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
             let pid = running.processIdentifier
             guard let window = await resolveAccessibleWindow(pid: pid),
-                await canPerformBackgroundSidebarCleanupLocked()
+                await canPerformBackgroundSidebarCleanupLocked(in: window)
             else { return nil }
             _ = try? await ensureSidebarExpandedIfNeeded(in: window)
             return await action(window, pid)
@@ -844,14 +866,14 @@ public struct GeminiDriver: GeminiDriving {
         -> SubmitResult
     {
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
-        let beforeSidebarIDs = Set(
+        var beforeSidebarIDs = Set(
             readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
         try await triggerNewChatAction(in: window, appEl: appEl, pid: pid)
         var newChatPolls = 0
         _ = try await Self.awaitCondition(timeout: 0.9, pollNanoseconds: 70_000_000, evaluateFirst: false) {
             () -> Bool? in
             let activePane = ax.findRightPaneElement(in: window) ?? window
-            if !hasActiveMessageRows(in: activePane, window: window) {
+            if findActiveExitTempChatButton(in: window) == nil, !hasActiveMessageRows(in: activePane, window: window) {
                 if req.mode == .task && findModeLiveButton(.task, in: window) != nil { return true }
                 if let snap = try? await ax.snapshotTree(
                     activePane, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
@@ -876,8 +898,10 @@ public struct GeminiDriver: GeminiDriving {
                 var detected = GeminiSelectors.detectMode(in: paneSnap)
                 var targetBtn = GeminiSelectors.findModeButton(in: paneSnap, mode: req.mode) != nil
                 var otherBtn = GeminiSelectors.findModeButton(in: paneSnap, mode: otherMode) != nil
-                var nonPersistent = GeminiSelectors.isUserOpenedTemporaryChatView(in: paneSnap)
-                if detected == nil || (detected != req.mode && !targetBtn) || nonPersistent, pane != window,
+                var nonPersistent =
+                    (self.findActiveExitTempChatButton(in: window) != nil)
+                    || GeminiSelectors.isUserOpenedTemporaryChatView(in: paneSnap)
+                if detected == nil || (detected != req.mode && !targetBtn), pane != window,
                     let winSnap = try? await self.ax.snapshotTree(
                         window, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
                 {
@@ -913,14 +937,19 @@ public struct GeminiDriver: GeminiDriving {
             mode: req.mode, requestedModel: req.model, requestedLevel: req.level, in: window, pid: pid)
         let appliedFolder: String? =
             (req.mode == .task) ? try await ensureTaskFolder(req.folder, in: window, appEl: appEl, pid: pid) : nil
+        // Re-snapshot pre-existing sidebar conversation IDs right before sending (covers mini-window
+        // expansion or delayed sidebar hydration so we never bind an existing conversation as the new chat).
+        _ = try? await ensureSidebarExpandedIfNeeded(in: window)
+        beforeSidebarIDs.formUnion(
+            readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
         try await enterPromptAndSend(req.prompt, in: window, pid: pid)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
         let polled =
             try await Self.awaitCondition(timeout: 12.0, pollNanoseconds: 200_000_000) {
                 () -> SidebarConversation? in
                 let current = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-                return current.first(where: { !beforeSidebarIDs.contains($0.id) })
-                    ?? current.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })
+                return current.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })
+                    ?? current.first(where: { !beforeSidebarIDs.contains($0.id) })
             }
             ?? readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit).first(where: {
                 !beforeSidebarIDs.contains($0.id)
@@ -1167,15 +1196,25 @@ public struct GeminiDriver: GeminiDriving {
                 }
             }
             if activated { return }
-            if pressAttempt + 1 < pressBudget && latest.hasExistingMessageRows { try await recoverBlankChat() }
+            if pressAttempt + 1 < pressBudget && (latest.hasExistingMessageRows || latest.isNonPersistentView) {
+                try await recoverBlankChat()
+            }
         }
-        if targetMode == .task {
-            let diag = await diagnostics()
+        let diag = await diagnostics()
+        if latest.isNonPersistentView {
             throw DriverError.unavailable(
-                anyPressDelivered
-                    ? "Failed to switch Gemini.app into Task mode ('chat-input-mode-assign' did not become selected). [\(diag)]"
-                    : "Could not find Gemini mode button for '\(targetMode.rawValue)'. [\(diag)]")
+                "Gemini.app remained on a temporary chat screen after New Chat recovery. [\(diag)]")
         }
+        if latest.hasExistingMessageRows {
+            throw DriverError.unavailable(
+                "Gemini.app did not clear existing message rows for a new '\(targetMode.rawValue)' chat. [\(diag)]")
+        }
+        let modeName = targetMode == .task ? "Task" : "Ask"
+        let buttonID = targetMode == .task ? "chat-input-mode-assign" : "chat-input-mode-ask"
+        throw DriverError.unavailable(
+            anyPressDelivered
+                ? "Failed to switch Gemini.app into \(modeName) mode ('\(buttonID)' did not become selected). [\(diag)]"
+                : "Could not find Gemini mode button for '\(targetMode.rawValue)'. [\(diag)]")
     }
 
     private func hasActiveMessageRows(in pane: AXUIElement, window: AXUIElement) -> Bool {
@@ -1585,9 +1624,9 @@ public struct GeminiDriver: GeminiDriving {
             currentSize: winFrame.size, preferredOrigin: winFrame.origin, useEffectiveSize: false)
         if first.contained { return true }
         guard let afterFirst = first.liveFrame else { return false }
-        return
-            (await runClampPass(currentSize: afterFirst.size, preferredOrigin: first.originUsed, useEffectiveSize: true))
-            .contained
+        let second = await runClampPass(
+            currentSize: afterFirst.size, preferredOrigin: first.originUsed, useEffectiveSize: true)
+        return second.contained
     }
 
     internal func driveFolderPopupSelection<Button, Item>(
@@ -1818,10 +1857,9 @@ public struct GeminiDriver: GeminiDriving {
     private func isRightPaneShowingUserTemporaryChat(in window: AXUIElement) -> Bool {
         if findActiveExitTempChatButton(in: window) != nil { return true }
         let rightPane = ax.findRightPaneElement(in: window) ?? window
-        guard let composer = findComposerLiveElement(in: rightPane) else { return false }
-        let node = ax.readShallowNode(composer)
-        let hint = (node.description ?? node.title ?? "").lowercased()
-        return hint.contains("临时对话") || hint.contains("temporary chat")
+        return ax.findFirstElement(
+            in: rightPane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: Self.nonControlRoles,
+            matching: { GeminiSelectors.isTemporaryChatNode($0) }) != nil
     }
 
     private func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t) async throws {
@@ -1857,12 +1895,7 @@ public struct GeminiDriver: GeminiDriving {
     private func findActiveExitTempChatButton(in window: AXUIElement) -> AXUIElement? {
         ax.findFirstElement(
             in: window, maxDepth: 7, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: { node in
-                guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
-                let label = (node.primaryLabel ?? "").lowercased()
-                return (node.identifier == "tempChat_button" && node.selected == true)
-                    || label == "关闭临时对话" || label == "exit temporary chat"
-            })
+            matching: { GeminiSelectors.isActiveExitTempChatButton($0) })
     }
 
     private func findModeLiveButton(_ mode: GeminiMode, in window: AXUIElement) -> AXUIElement? {
