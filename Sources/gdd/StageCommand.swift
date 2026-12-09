@@ -6,7 +6,7 @@ import GeminiAX
 enum StageCommand {
     private struct Options {
         var subcommand, reason, source, socketPath, lockPath: String?
-        var outputJSON = false, noQueueKeeper = false
+        var outputJSON = false, noQueueKeeper = false, autoEnsure = false
     }
     private enum Parsed { case run(Options), exited(Int32) }
 
@@ -60,6 +60,8 @@ enum StageCommand {
                 opts.outputJSON = true; idx += 1
             } else if arg == "--no-queue-keeper" {
                 opts.noQueueKeeper = true; idx += 1
+            } else if arg == "--auto-ensure" {
+                opts.autoEnsure = true; idx += 1
             } else if ["-h", "--help", "help"].contains(arg) {
                 print("Usage: gdd stage <status|on|off|park|recall|summon|release-hold|serve> [--reason R] [--source S] [--json]")
                 return .exited(0)
@@ -90,7 +92,8 @@ enum StageCommand {
             stateDir: stateDir,
             socketPath: opts.socketPath,
             lockPath: opts.lockPath,
-            queueKeeper: makeQueueKeeper(opts)
+            queueKeeper: makeQueueKeeper(opts),
+            autoEnsureOnStart: opts.autoEnsure
         )
     }
     private static func offlineManager(stateDir: URL?) -> VirtualStageManager {

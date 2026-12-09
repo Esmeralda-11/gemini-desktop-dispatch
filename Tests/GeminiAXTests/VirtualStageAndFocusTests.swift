@@ -1938,4 +1938,65 @@ struct VirtualStageAndFocusTests {
             Issue.record("Expected .stopped on clean lock/socket release, got \(cleanOutcome)")
         }
     }
+
+    @Test("VirtualStageDaemon autoEnsureOnStart activates virtual stage and parks background Gemini window automatically on boot")
+    func testDaemonAutoEnsureOnStartActivatesStage() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-ae-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let main = DisplayInfo(
+            id: 1,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0x0610,
+            modelNumber: 1,
+            serialNumber: 1,
+            name: "Studio Display"
+        )
+        let harness = MockStageHarness(
+            displays: [main],
+            mainID: 1,
+            windowFrame: StageRect(x: 100, y: 120, width: 1200, height: 800)
+        )
+        let mgr = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            prefsStore: StageWindowPrefsStore(stateDir: tempDir),
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let sockPath = tempDir.appendingPathComponent("stage.sock").path
+        let lockPath = tempDir.appendingPathComponent("stage.lock").path
+        let daemon = VirtualStageDaemon(
+            stateDir: tempDir,
+            socketPath: sockPath,
+            lockPath: lockPath,
+            manager: mgr,
+            queueKeeper: nil,
+            autoEnsureOnStart: true
+        )
+        let runTask = Task { try await daemon.run(installSignalHandlers: false, useAppKitRunLoop: false) }
+        defer {
+            daemon.requestStop()
+            runTask.cancel()
+        }
+
+        let client = StageClient(stateDir: tempDir, socketPath: sockPath, lockPath: lockPath, timeoutMilliseconds: 500)
+        var activated = false
+        for _ in 0..<40 {
+            if case .response(let r) = client.status(),
+               r.status?.activeMode == .virtualStage,
+               r.status?.isGeminiParked == true {
+                activated = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(activated == true)
+
+        _ = client.stop()
+        try await runTask.value
+    }
 }

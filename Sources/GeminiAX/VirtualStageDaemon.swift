@@ -16,6 +16,7 @@ public final class VirtualStageDaemon: Sendable {
     public let socketPath, lockPath: String
     public let manager: VirtualStageManager
     public let queueKeeper: QueueKeeper?
+    public let autoEnsureOnStart: Bool
 
     private struct RuntimeState {
         var lockFD: Int32 = -1, listenFD: Int32 = -1
@@ -25,12 +26,13 @@ public final class VirtualStageDaemon: Sendable {
     private let state = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
     private let ioQueue = DispatchQueue(label: "com.gdd.virtual-stage.io", qos: .userInitiated, attributes: .concurrent)
 
-    public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, manager: VirtualStageManager? = nil, queueKeeper: QueueKeeper? = nil) {
+    public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, manager: VirtualStageManager? = nil, queueKeeper: QueueKeeper? = nil, autoEnsureOnStart: Bool = false) {
         self.stateDir = stateDir
         self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: stateDir)
         self.manager = manager ?? VirtualStageManager(prefsStore: StageWindowPrefsStore(stateDir: stateDir), daemonPID: Darwin.getpid())
         self.queueKeeper = queueKeeper
+        self.autoEnsureOnStart = autoEnsureOnStart
     }
     deinit { cleanupDescriptors() }
 
@@ -57,6 +59,9 @@ public final class VirtualStageDaemon: Sendable {
             await self.serveLoop()
             self.requestStop()
         }
+        let startupTask: Task<Void, Never>? = autoEnsureOnStart ? Task.detached(priority: .userInitiated) { [self] in
+            await self.performStartupAutoEnsure()
+        } : nil
         let (gate, mgr) = (StageAutomationGate(stateDir: stateDir), manager)
         MainActor.assumeIsolated {
             let app = NSApplication.shared
@@ -78,8 +83,10 @@ public final class VirtualStageDaemon: Sendable {
             monitor.stop()
         }
         requestStop()
+        startupTask?.cancel()
         let shutdownDone = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) { [self] in
+            await startupTask?.value
             await serveTask.value
             await activeKeeper?.stopAndWait(timeoutSeconds: 3.0)
             _ = await self.performSafeShutdownOnce(reason: "daemon_exit")
@@ -118,12 +125,36 @@ public final class VirtualStageDaemon: Sendable {
             state.withLock { $0.activeKeeper = nil }
             teardownServer(signalSources)
         }
+        let startupTask: Task<Void, Never>? = autoEnsureOnStart ? Task.detached(priority: .userInitiated) { [self] in
+            await self.performStartupAutoEnsure()
+        } : nil
         await withTaskCancellationHandler { await serveLoop() } onCancel: { self.requestStop() }
+        startupTask?.cancel()
         if let monitor { await MainActor.run { monitor.stop() } }
         await Task { [self] in
+            await startupTask?.value
             await activeKeeper?.stopAndWait(timeoutSeconds: 3.0)
             _ = await self.performSafeShutdownOnce(reason: "daemon_exit")
         }.value
+    }
+
+    /// Ensures the virtual stage is created at daemon login startup (e.g. LaunchAgent `--auto-ensure`),
+    /// retrying briefly while macOS WindowServer finishes initializing after login, and gently parks
+    /// an already-open background Gemini.app window while respecting frontmost/recall-hold guards.
+    private func performStartupAutoEnsure() async {
+        for attempt in 0..<5 {
+            guard !Task.isCancelled, !state.withLock({ $0.stopRequested }) else { return }
+            let resp = await manager.ensureStage(requestedWindowSize: nil)
+            if resp.ok, resp.status?.activeMode == .virtualStage {
+                if resp.status?.geminiWindowFrame != nil, !Task.isCancelled, !state.withLock({ $0.stopRequested }) {
+                    _ = await manager.parkGeminiWindow(respectRecallHold: true)
+                }
+                return
+            }
+            if attempt < 4 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 
     private func prepareServer(installSignalHandlers: Bool) throws -> [any DispatchSourceSignal] {
