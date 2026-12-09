@@ -56,8 +56,7 @@ private actor AffinityAndRecallMockDriver: GeminiDriving {
         let convId = req.conversation?.id ?? "conv-aff-\(nextId)"
         let ref = ConversationRef(
             id: convId,
-            title: "Mock \(nextId)",
-            isTemporary: !req.keepHistory && req.mode == .ask
+            title: "Mock \(nextId)"
         )
         return SubmitResult(
             conversation: ref,
@@ -130,7 +129,6 @@ struct SlotAffinityAndRecallTests {
             mode: .task,
             model: "carbon",
             level: nil,
-            keepHistory: true,
             attachDiff: false,
             downgradeBlocked: false
         )

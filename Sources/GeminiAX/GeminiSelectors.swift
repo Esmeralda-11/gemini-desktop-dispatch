@@ -93,9 +93,8 @@ public enum GeminiSelectors {
         .union(pureUIButtonLabels).union(explicitRetryButtonLabels).union(ignoredThinkingStepLabels).union(
             taskChromeLabels)
     internal static let composerPreferredNames: [String] = [
-        "问问 gemini", "ask gemini", "在临时对话中提问", "通过临时对话提问", "ask questions in a temporary chat",
-        "ask in a temporary chat",
-        "分配任务", "assign a task", "接下来做什么？", "what's next?", "向 gemini 输入提示", "为 gemini 输入提示",
+        "问问 gemini", "ask gemini", "分配任务", "assign a task", "接下来做什么？", "what's next?",
+        "向 gemini 输入提示", "为 gemini 输入提示",
     ]
     private static let approvalKeywords: [String] = [
         "always allow", "allow", "approve", "continue", "run",
@@ -255,7 +254,7 @@ public enum GeminiSelectors {
         let askBtn = findModeButton(in: rightPane, mode: .ask)
         if let taskBtn, isModeButtonSelected(taskBtn) { return .task }
         if let askBtn, isModeButtonSelected(askBtn) { return .ask }
-        guard taskBtn == nil, askBtn == nil, !isTempChatActive(in: rightPane) else { return nil }
+        guard taskBtn == nil, askBtn == nil, !isUserOpenedTemporaryChatView(in: rightPane) else { return nil }
         if findFolderAttachButton(in: rightPane) != nil || detectAttachedFolderName(in: rightPane) != nil {
             return .task
         }
@@ -269,7 +268,9 @@ public enum GeminiSelectors {
     }
 
     public static func isBlankNewChatReady(in paneSnap: AXNode, for mode: GeminiMode) -> Bool {
-        guard collectMessageRows(from: paneSnap).isEmpty else { return false }
+        guard collectMessageRows(from: paneSnap).isEmpty, !isUserOpenedTemporaryChatView(in: paneSnap) else {
+            return false
+        }
         if detectMode(in: paneSnap) == mode || findModeButton(in: paneSnap, mode: mode) != nil { return true }
         return mode == .ask && findModeButton(in: paneSnap, mode: .task) == nil
             && findComposerInput(in: paneSnap) != nil
@@ -399,16 +400,16 @@ public enum GeminiSelectors {
             .canonical
     }
 
-    // MARK: - New Chat, Temp Chat, Composer, Send/Stop & Folder Menu
+    // MARK: - New Chat, Composer, Send/Stop & Folder Menu
 
     public static func isPrimaryNewChatNode(_ node: AXNode) -> Bool {
-        guard (node.role == "AXButton" || node.role == "AXLink"), node.enabled != false else { return false }
+        guard node.role == "AXButton" || node.role == "AXLink", node.enabled != false else { return false }
         if let ident = node.identifier?.lowercased(), newChatIdentifiers.contains(ident) { return true }
         return node.textCandidates.contains { newChatLabels.contains(normalizeControlLabel($0)) }
     }
 
     public static func isFallbackNewChatHelpNode(_ node: AXNode) -> Bool {
-        guard (node.role == "AXButton" || node.role == "AXLink"), node.enabled != false,
+        guard node.role == "AXButton" || node.role == "AXLink", node.enabled != false,
             let help = node.help?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !help.isEmpty
         else { return false }
         return help.hasPrefix("new chat") || help.hasPrefix("发起新对话") || help.hasPrefix("新建对话")
@@ -420,27 +421,25 @@ public enum GeminiSelectors {
             ?? firstPrunedDescendant(in: root, skipRoles: skip, where: isFallbackNewChatHelpNode)
     }
 
-    public static func findTempChatButton(in root: AXNode) -> AXNode? {
-        root.firstDescendant(where: { $0.identifier == "tempChat_button" })
-            ?? root.firstDescendant {
-                $0.role == "AXButton" && $0.identifier != "collapse_button"
-                    && ["temporary chat", "exit temporary chat", "开启临时对话", "关闭临时对话"].contains(
-                        ($0.primaryLabel ?? "").lowercased())
-            }
-    }
-
-    public static func isTempChatActive(in root: AXNode) -> Bool {
-        if let btn = findTempChatButton(in: root) {
-            let label = (btn.primaryLabel ?? "").lowercased()
-            if btn.selected == true || label == "关闭临时对话" || label == "exit temporary chat" { return true }
-        }
-        let hasTempInput =
+    /// Detects a user-opened Temporary Chat screen strictly so `submitNewChat` refuses to mistake it for a
+    /// persistent blank composer and retries New Chat recovery back to persistent chat.
+    /// Never matches an unselected toggle button or user-typed draft text inside `AXValue`.
+    internal static func isUserOpenedTemporaryChatView(in root: AXNode) -> Bool {
+        let hasActiveExitControl =
+            root.firstDescendant { node in
+                guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
+                let label = (node.primaryLabel ?? "").lowercased()
+                return (node.identifier == "tempChat_button" && node.selected == true)
+                    || label == "关闭临时对话" || label == "exit temporary chat"
+            } != nil
+        if hasActiveExitControl { return true }
+        let hasTempComposer =
             root.firstDescendant {
                 guard $0.role == "AXTextArea" || $0.role == "AXTextField" else { return false }
                 let hint = ($0.description ?? $0.title ?? "").lowercased()
                 return hint.contains("临时对话") || hint.contains("temporary chat")
             } != nil
-        if hasTempInput { return true }
+        if hasTempComposer { return true }
         return root.firstDescendant { node in
             guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
             let text = (node.primaryLabel ?? "").lowercased()
@@ -861,14 +860,14 @@ public enum GeminiSelectors {
                     return (!best.isEmpty && !pureUIButtonLabels.contains(best.lowercased())) ? best : nil
                 }
                 let placeholders = children.reduce(0) { acc, child in
-                    guard (child.role == "AXTextArea" || child.role == "AXStaticText"), let text = child.longestText
+                    guard child.role == "AXTextArea" || child.role == "AXStaticText", let text = child.longestText
                     else { return acc }
                     return acc + text.filter { $0 == "\u{FFFC}" }.count
                 }
                 if !widgets.isEmpty && widgets.count == placeholders {
                     var widgetIdx = 0
                     for child in children where !isCodeWidgetButton(child) {
-                        if (child.role == "AXTextArea" || child.role == "AXStaticText"),
+                        if child.role == "AXTextArea" || child.role == "AXStaticText",
                             let rawText = child.longestText, rawText.contains("\u{FFFC}")
                         {
                             let segments = rawText.split(separator: "\u{FFFC}", omittingEmptySubsequences: false)

@@ -120,7 +120,7 @@ private actor DaemonWaitStubDriver: GeminiDriving {
 
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
         SubmitResult(
-            conversation: ConversationRef(id: "c_wait_stub_1", title: "Wait Stub", isTemporary: true),
+            conversation: ConversationRef(id: "c_wait_stub_1", title: "Wait Stub"),
             appliedModel: request.model,
             appliedLevel: request.level,
             appliedMode: request.mode,
@@ -375,7 +375,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         ) == false)
     }
 
-    @Test("M2 Dual-Model Blind-Review Driver & Daemon Regressions: default auto-mode lazy stage activation (no chicken-and-egg deadlock), 3-state temporary tombstone vs stale sidebar highlight, and activeBlockingWaits limit")
+    @Test("M2/V5.1 Driver & Daemon Regressions: default auto-mode lazy stage activation, New Chat recovery off user-opened temp chat, and activeBlockingWaits limit")
     func m2BlindReviewDriverAndDaemonRegressions() async throws {
         // 1. [Carbon P0-2] Fresh VirtualStageManager starts in `.keepBehind` (autoEnsureOnStart=false);
         //    `GeminiDriver.parkWindowOnStageIfEnabled` in default `auto` mode MUST lazily trigger `.park` -> `.virtualStage`!
@@ -392,32 +392,62 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(afterSnap.activeMode == .virtualStage)
         #expect(afterSnap.isGeminiParked == true)
 
-        // 2. [Carbon P1-4] 3-state temporary conversation view guard:
-        //    (a) `.exitedToPersistent` tombstone blocks blind read even if user manually opens a new temp chat (`isTempChatUIActive == true, selectedSidebar == nil`)
-        #expect(throws: DriverError.self) {
-            try GeminiDriver.validateTemporaryConversationView(
-                requestedConvId: "ephemeral-old",
-                trackedState: .exitedToPersistent,
-                isTempChatUIActive: true,
-                selectedSidebarConvId: nil
-            )
+        // 2. [V5.1 Persistent New Chat Guard] If user manually left Gemini.app on a Temporary Chat screen
+        //    (`isNonPersistentView == true`), `driveModeTransition` MUST invoke `recoverBlankChat` to switch back
+        //    to persistent chat, and fail closed if the view stays non-persistent!
+        struct TempRecoverySim {
+            var nonPersistent = true
+            var recoverCalls = 0
         }
-        //    (b) `.active("ephemeral-live")` with `isTempChatUIActive == true` MUST NOT false-kill when NSOutlineView leaves stale `selectedSidebarConvId`!
-        try GeminiDriver.validateTemporaryConversationView(
-            requestedConvId: "ephemeral-live",
-            trackedState: .active("ephemeral-live"),
-            isTempChatUIActive: true,
-            selectedSidebarConvId: "c_stale_outline_highlight"
+        let recSim = OSAllocatedUnfairLock(initialState: TempRecoverySim())
+        try await GeminiDriver.driveModeTransition(
+            targetMode: .ask,
+            maxDiscoveryPolls: 4,
+            pollDelayNanoseconds: 0,
+            inspect: {
+                let np = recSim.withLock { $0.nonPersistent }
+                return GeminiDriver.ModeInspectionSnapshot(
+                    detectedMode: np ? nil : .ask,
+                    targetButtonAvailable: !np,
+                    anyModeToggleAvailable: !np,
+                    hasExistingMessageRows: false,
+                    isNonPersistentView: np
+                )
+            },
+            recoverBlankChat: {
+                recSim.withLock {
+                    $0.recoverCalls += 1
+                    $0.nonPersistent = false
+                }
+            },
+            pressTargetButton: { true },
+            diagnostics: { "recovered" }
         )
-        //    (c) `.unknownAfterRestart` conservatively rejects when `selectedSidebarConvId` is non-nil:
-        #expect(throws: DriverError.self) {
-            try GeminiDriver.validateTemporaryConversationView(
-                requestedConvId: "ephemeral-restarted",
-                trackedState: .unknownAfterRestart,
-                isTempChatUIActive: true,
-                selectedSidebarConvId: "c_other_chat"
+        #expect(recSim.withLock { $0.recoverCalls } == 1)
+
+        var threwStuckTemp = false
+        do {
+            try await GeminiDriver.driveModeTransition(
+                targetMode: .ask,
+                maxDiscoveryPolls: 3,
+                pollDelayNanoseconds: 0,
+                inspect: {
+                    GeminiDriver.ModeInspectionSnapshot(
+                        detectedMode: nil,
+                        targetButtonAvailable: false,
+                        anyModeToggleAvailable: false,
+                        hasExistingMessageRows: false,
+                        isNonPersistentView: true
+                    )
+                },
+                recoverBlankChat: {},
+                pressTargetButton: { false },
+                diagnostics: { "stuck_temp" }
             )
+        } catch DriverError.unavailable(let msg) {
+            threwStuckTemp = msg.contains("temporary chat screen")
         }
+        #expect(threwStuckTemp == true)
 
         // 3. [Carbon P1-2] Dedicated blocking-wait backpressure counter starts at 0 with 48 budget:
         #expect(GDDDaemon.maxConcurrentBlockingWaits == 48)
@@ -495,42 +525,25 @@ struct V5BlindReviewDaemonAndDriverTests {
         _ = await newTask.value
     }
 
-    @Test("M3 Round-1 Pack 3 Driver, Daemon, Selector, FocusGuard & Bookmark Privacy Regressions: migrateConversationId preserves active temp chat, fail-closed temp chat cleanup blocks on AX error, serveLoop reaps TaskGroup tasks, whitespace buttonCandidateLabel, and private parentHint redaction")
+    @Test("M3/V5.1 Pack 3 Driver, Daemon, Selector, FocusGuard & Bookmark Privacy Regressions: migrateConversationId preserves promptPrefix, background sidebar cleanup gates on frontmost/recallHold, serveLoop reaps TaskGroup tasks, whitespace buttonCandidateLabel, and private parentHint redaction")
     func m3Round1Pack3DriverDaemonSelectorFocusAndPrivacyRegressions() async throws {
         let mainDisp = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true, isBuiltin: true, name: "Main")
         let harness = ReviewDaemonDisplayHarness(displays: [mainDisp], windowFrame: StageRect(x: 120, y: 120, width: 1280, height: 760))
         let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 9090)
         let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
 
-        // 1. [Neon P1-5] migrateConversationId MUST NOT tombstone an active temporary conversation, while preserving promptPrefix:
-        await driver.recordSubmissionForTesting(conversationId: "pending-bg-task", isTemporary: false, promptPrefix: "Audit VirtualStageManager", folder: "/tmp/gemini-slots/slot-3", pid: 7001, beforeSidebarIDs: ["c_old"])
-        await driver.recordSubmissionForTesting(conversationId: "ephemeral-live-42", isTemporary: true, promptPrefix: "Quick temp question", pid: 7001)
-        #expect(await driver.currentTemporaryTrackingStateForTesting() == .active("ephemeral-live-42"))
-
+        // 1. migrateConversationId preserves promptPrefix across pending -> confirmed sidebar ID migration:
+        await driver.recordSubmissionForTesting(conversationId: "pending-bg-task", promptPrefix: "Audit VirtualStageManager", folder: "/tmp/gemini-slots/slot-3", pid: 7001, beforeSidebarIDs: ["c_old"])
         await driver.migrateConversationIdForTesting(from: "pending-bg-task", to: "c_confirmed_bg_task")
-        #expect(await driver.currentTemporaryTrackingStateForTesting() == .active("ephemeral-live-42"))
         #expect(await driver.metaPromptPrefixForTesting("c_confirmed_bg_task") == "Audit VirtualStageManager")
-        try GeminiDriver.validateTemporaryConversationView(
-            requestedConvId: "ephemeral-live-42",
-            trackedState: await driver.currentTemporaryTrackingStateForTesting(),
-            isTempChatUIActive: true,
-            selectedSidebarConvId: nil
-        )
 
-        // 2. [Neon P1-4] Fail-closed temp-chat guard: when AX probe throws, cleanup is BLOCKED (false) and hasActiveTemporaryConversation assumes TRUE!
+        // 2. Background sidebar cleanup allowed when not frontmost and no recall hold; blocked when recall hold active:
         let freshDriver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
-        #expect(await freshDriver.currentTemporaryTrackingStateForTesting() == .unknownAfterRestart)
-        let cleanupOnThrow = await freshDriver.evaluateBackgroundSidebarCleanupAllowed {
-            throw DriverError.unavailable("Simulated AX timeout during temp-chat detection")
-        }
-        #expect(cleanupOnThrow == false)
-        let hasTempOnThrow = await freshDriver.evaluateHasActiveTemporaryConversation {
-            throw DriverError.unavailable("Simulated AX timeout during temp-chat detection")
-        }
-        #expect(hasTempOnThrow == true)
-        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed { true } == false)
-        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed { false } == true)
-        #expect(await freshDriver.evaluateHasActiveTemporaryConversation { false } == false)
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == true)
+        _ = await manager.handle(.recall(reason: "needs_approval"))
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == false)
+        _ = await manager.handle(.releaseHold(reason: "needs_approval"))
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == true)
 
         // 3. [Carbon P1-2 & Pack3 P2] Whitespace-only title falls back cleanly to trimmed description in buttonCandidateLabel & findApprovalInfo,
         //    and isPressAccepted accepts both .success and .cannotComplete (-25204):

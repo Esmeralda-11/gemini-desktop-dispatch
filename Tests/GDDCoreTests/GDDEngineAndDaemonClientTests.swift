@@ -75,9 +75,8 @@ private actor V5MockDriver: GeminiDriving {
         submitted.append(request)
         nextConvSeq += 1
         let convId = request.conversation?.id ?? "c_v5_\(nextConvSeq)"
-        let isTemp = (request.mode == .ask && !request.keepHistory)
         return SubmitResult(
-            conversation: ConversationRef(id: convId, title: "Mock \(nextConvSeq)", isTemporary: isTemp),
+            conversation: ConversationRef(id: convId, title: "Mock \(nextConvSeq)"),
             appliedModel: request.model,
             appliedLevel: request.mode == .task ? nil : request.level,
             appliedMode: request.mode,
@@ -838,10 +837,10 @@ struct GDDEngineAndDaemonClientTests {
         // - `c_temp`: gdd-managed temporary conversation (Guardrail 1: must ignore!)
         // - `c_personal`: user's personal chat NOT in ledger (Guardrail 1: must ignore!)
         try ledger.upsertRun(RunRecord(runId: "job-u1", conversationId: "c_done_1", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-u2", conversationId: "c_done_2", mode: .ask, strategy: .ephemeralAsk, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-u2", conversationId: "c_done_2", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         try ledger.upsertRun(RunRecord(runId: "job-read", conversationId: "c_already_read", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         try ledger.upsertRun(RunRecord(runId: "job-run", conversationId: "c_running", mode: .task, strategy: .slotPack, status: .running, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-tmp", conversationId: "c_temp", mode: .ask, strategy: .ephemeralAsk, status: .done, keepHistory: false, isTemporary: true))
+        try ledger.upsertRun(RunRecord(runId: "job-tmp", conversationId: "c_temp", mode: .ask, strategy: .ask, status: .done, keepHistory: false, isTemporary: true))
 
         await driver.configureSidebar(descriptions: [
             "c_done_1": "“任务一报告”，准备就绪",
@@ -911,26 +910,20 @@ struct GDDEngineAndDaemonClientTests {
         #expect(snapFallback.descriptions["c_sticky_sel"] == "“当前已选中会话”")
     }
 
-    @Test("M2 Anti-Cross-Talk & Optional GDD_AUTO_DELETE_MANAGED_ASK=1: forces persistent sidebar chat on review_gate or active runs, preserves solo Ask temp chat, and supports optional managed Ask auto-deletion")
+    @Test("V5.1 Unified Persistent Ask/Task & Optional GDD_AUTO_DELETE_MANAGED_ASK=1: all Ask/Task runs generate persistent sidebar conversations, unread-dot clears cleanly, and optional managed Ask auto-deletion works")
     func antiCrossTalkPersistentAskEnforcementAndOptionalManagedAskAutoDelete() async throws {
         let root = try makeTempDir("gdd-v5-antixtalk-ask")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
 
-        // 1. RouteCompiler deterministic rules:
-        //    - Solo Ask with 0 active runs & reviewGate == false -> `keepHistory == false` (Temporary Chat allowed).
-        let soloPlan = try RouteCompiler.compile(prompt: "Quick solo question", requestedIntent: .quick, hasActiveRuns: false, reviewGate: false)
+        // 1. V5.1 RouteCompiler deterministic rules: solo Ask, Task, and footer formatting are all persistent (no temporary chat).
+        let soloPlan = try RouteCompiler.compile(prompt: "Quick solo question", requestedIntent: .quick)
         #expect(soloPlan.tracks.count == 1)
-        #expect(soloPlan.tracks[0].keepHistory == false)
-
-        //    - Solo Ask when `reviewGate == true` -> FORCED `keepHistory == true`!
-        let reviewGateAskPlan = try RouteCompiler.compile(prompt: "Audit this diff", requestedIntent: .quick, hasActiveRuns: false, reviewGate: true)
-        #expect(reviewGateAskPlan.tracks[0].keepHistory == true)
-
-        //    - Solo Ask when `hasActiveRuns == true` (another slot/Ask task is running/queued/needsApproval) -> FORCED `keepHistory == true`!
-        let concurrentAskPlan = try RouteCompiler.compile(prompt: "Quick question while slot builds", requestedIntent: .quick, hasActiveRuns: true, reviewGate: false)
-        #expect(concurrentAskPlan.tracks[0].keepHistory == true)
+        #expect(soloPlan.tracks[0].strategy == .ask)
+        #expect(soloPlan.tracks[0].mode == .ask)
+        #expect(Presets.formatFooter(model: "carbon", level: "medium", elapsedSeconds: 2.3, mode: .ask).hasSuffix("· ask"))
+        #expect(Presets.formatFooter(model: "carbon", level: nil, elapsedSeconds: 5.0, mode: .task).hasSuffix("· task"))
 
         // 2. End-to-end ExecutionPipeline enforcement + `GDD_AUTO_DELETE_MANAGED_ASK=1` optional cleanup hook:
         let driver = V5MockDriver()
@@ -938,9 +931,6 @@ struct GDDEngineAndDaemonClientTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
         let slots = try ws.initSlots(count: 1)
         await driver.setAuthorizedFolders(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
-
-        // Seed an active slot run in the ledger, then launch a single-track Ask even if caller passed `keepHistory: false`!
-        try ledger.upsertRun(RunRecord(runId: "job-active-bg", conversationId: "c_slot_bg", mode: .task, strategy: .slotPack, status: .running, keepHistory: true, isTemporary: false))
 
         let envBox = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
         let pipeline = ExecutionPipeline(
@@ -952,28 +942,59 @@ struct GDDEngineAndDaemonClientTests {
             environmentProvider: { envBox.withLock { $0 } }
         )
 
-        let (launchedForced, _) = try await pipeline.launchPlan(
-            tracks: [CompiledTrack(roleLabel: nil, prompt: "Interleaved Ask", strategy: .ephemeralAsk, mode: .ask, model: "carbon", level: "medium", keepHistory: false, attachDiff: false, downgradeBlocked: false)],
+        // Even a solo Ask with ZERO active runs launches as a persistent non-temporary sidebar conversation!
+        let (launchedSolo, _) = try await pipeline.launchPlan(
+            tracks: [CompiledTrack(roleLabel: nil, prompt: "Solo Persistent Ask", strategy: .ask, mode: .ask, model: "carbon", level: "medium", attachDiff: false, downgradeBlocked: false)],
             detach: true
         )
-        let forcedAskRun = try #require(launchedForced.first)
-        #expect(forcedAskRun.keepHistory == true)
-        #expect(forcedAskRun.isTemporary == false)
+        let persistentAskRun = try #require(launchedSolo.first)
+        #expect(persistentAskRun.keepHistory == true)
+        #expect(persistentAskRun.isTemporary == false)
+        #expect(persistentAskRun.conversationId.hasPrefix("c_"))
+
+        // Also verify ToolExecutor ignores any legacy `keep_history: false` argument and emits no `temporary_chat` field!
+        let executor = try ToolExecutor(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            unreadVerifyDelayNanoseconds: 0,
+            profileStateDir: stateDir,
+            slotsRoot: slotsRoot,
+            environmentProvider: { envBox.withLock { $0 } }
+        )
+        let toolRes = await executor.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Legacy keep_history=false caller"),
+                "intent": .string("quick"),
+                "keep_history": .bool(false),
+                "detach": .bool(true),
+            ])
+        )
+        #expect(toolRes.isError == false)
+        #expect(toolRes.payload["temporary_chat"] == nil)
+        let toolConvId = try #require(toolRes.payload["conversation_id"]?.stringValue)
+        #expect(toolConvId.hasPrefix("c_"))
+        let toolRunId = try #require(toolRes.payload["job_id"]?.stringValue)
+        let toolRun = try #require(ledger.getRun(toolRunId))
+        #expect(toolRun.isTemporary == false)
+        #expect(toolRun.keepHistory == true)
 
         // Default (`GDD_AUTO_DELETE_MANAGED_ASK` unset): completing managed Ask clears unread dot and NEVER deletes history!
-        await driver.configureSidebar(descriptions: [forcedAskRun.conversationId: "“并发问答”，准备就绪"])
-        await driver.setTurnState(.done(markdown: "Safe persistent answer", steps: []), for: forcedAskRun.conversationId)
-        _ = try await pipeline.awaitRuns(runIds: [forcedAskRun.runId], waitMode: "all", waitSeconds: 15)
+        await driver.configureSidebar(descriptions: [persistentAskRun.conversationId: "“持久化问答”，准备就绪"])
+        await driver.setTurnState(.done(markdown: "Safe persistent answer", steps: []), for: persistentAskRun.conversationId)
+        _ = try await pipeline.awaitRuns(runIds: [persistentAskRun.runId], waitMode: "all", waitSeconds: 15)
         try await Task.sleep(nanoseconds: 25_000_000)
         await pipeline.flushPendingUnreadDotsIfIdle()
         let snapDefault = await driver.sidebarInteractionSnapshot()
         #expect(snapDefault.deleted.isEmpty)
-        #expect(snapDefault.descriptions[forcedAskRun.conversationId] == "“并发问答”")
+        #expect(snapDefault.descriptions[persistentAskRun.conversationId] == "“持久化问答”")
 
         // Optional `GDD_AUTO_DELETE_MANAGED_ASK=1`: completing managed Ask deletes the managed Ask row (while NEVER deleting slot Task conversations!).
         envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
         let (launchedAutoDel, _) = try await pipeline.launchPlan(
-            tracks: [CompiledTrack(roleLabel: nil, prompt: "Auto-clean Ask", strategy: .ephemeralAsk, mode: .ask, model: "carbon", level: "medium", keepHistory: true, attachDiff: false, downgradeBlocked: false)],
+            tracks: [CompiledTrack(roleLabel: nil, prompt: "Auto-clean Ask", strategy: .ask, mode: .ask, model: "carbon", level: "medium", attachDiff: false, downgradeBlocked: false)],
             detach: true
         )
         let autoDelAsk = try #require(launchedAutoDel.first)
@@ -985,6 +1006,16 @@ struct GDDEngineAndDaemonClientTests {
         })
         await pipeline.schedulePostCompletionSidebarCleanup(for: completedAutoDel, synchronousForTesting: true)
         #expect(await driver.sidebarInteractionSnapshot().deleted == [autoDelAsk.conversationId])
+
+        // Legacy temporary records decoded from older SQLite ledgers fail closed on followup (refusing blind write).
+        try ledger.upsertRun(RunRecord(runId: "job-legacy-temp", conversationId: "ephemeral-old-uuid", mode: .ask, strategy: .ask, status: .done, keepHistory: false, isTemporary: true))
+        var blockedLegacyFollowup = false
+        do {
+            _ = try await pipeline.followup(runId: "job-legacy-temp", conversationId: nil, prompt: "hi", approveButton: nil)
+        } catch DriverError.conversationNotFound {
+            blockedLegacyFollowup = true
+        }
+        #expect(blockedLegacyFollowup == true)
     }
 
     @Test("Anti-cross-conversation false completion: interleaved Ask / mismatched run_nonce / pending conv_id / 0-change slot_git NEVER falsely completes or releases slot")
@@ -1028,7 +1059,6 @@ struct GDDEngineAndDaemonClientTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     sourceRepo: sourceRepo.path,
                     downgradeBlocked: false
@@ -1127,10 +1157,10 @@ struct GDDEngineAndDaemonClientTests {
 
         // 3. [Neon P0-3] `isManagedCompletedConversation` rejects conversations with ANY active follow-up run:
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
-        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ephemeralAsk, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         #expect(ledger.isManagedCompletedConversation("c_active_followup") == true)
         #expect(ledger.isManagedAutoDeletableAskConversation("c_active_followup") == true)
-        try ledger.upsertRun(RunRecord(runId: "job-c1-r2", conversationId: "c_active_followup", mode: .ask, strategy: .ephemeralAsk, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r2", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
         #expect(ledger.isManagedCompletedConversation("c_active_followup") == false)
         #expect(ledger.isManagedAutoDeletableAskConversation("c_active_followup") == false)
         try ledger.upsertRun(RunRecord(runId: "job-c2-slot", conversationId: "c_slot_conv", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
@@ -1378,7 +1408,7 @@ struct GDDEngineAndDaemonClientTests {
             conversationId: "c_dead_cx",
             sessionId: "old-codex-room",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             status: .done,
             deliveryState: .pendingDelivery,
             markdown: "Takeover harvest",

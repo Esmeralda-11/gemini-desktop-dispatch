@@ -37,7 +37,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
 }
 
 public enum Tools {
-    public static let version = "5.0.0"
+    public static let version = "5.1.0"
     private static let strOrObjItems: JSONValue = .object([
         "anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])
     ])
@@ -89,7 +89,6 @@ public enum Tools {
                     "string", "API media command.", values: ["generate", "analyze", "image", "deep_research", "agent"]),
                 "input_files": p("array", "API media files or YouTube URLs.", items: "string"),
                 "system": p("string", "API system instruction."), "dry_run": p("boolean", "Preview API argv only."),
-                "keep_history": p("boolean", "Keep sidebar chat history."),
                 "verify": p(
                     "string", "Verification profile.", values: ["none", "auto", "build", "test", "html_check"]),
                 "review_gate": p("boolean", "Run Neon High blind review after verify."),
@@ -496,8 +495,6 @@ public struct ToolExecutor: Sendable {
                 slotMode: slotMode, hasDiff: effDiff != nil, hasFiles: !files.isEmpty, estimatedContextBytes: est.bytes,
                 hasIdleSlot: idleSlots > 0, idleSlotCount: idleSlots, isGitRepoDir: est.isGitRepo,
                 apiCommand: trim(args["command"]), explicitTasks: stringTasks,
-                keepHistory: args["keep_history"]?.boolValue, hasActiveRuns: pipeline.ledger.hasAnyActiveRuns(),
-                reviewGate: reviewGate,
                 availableModels: cools.isEmpty
                     ? [] : ["carbon", "neon", "hydrogen", "auto"].filter { !cools.contains($0) })
             if plan.tracks.first?.strategy == .apiMedia {
@@ -636,7 +633,7 @@ public struct ToolExecutor: Sendable {
                     files: try parseFiles(args["files"]),
                     repoDir: try trim(args["repo"]).map(Security.validateMountFolderPath),
                     diff: try parseDiff(args["diff"]), outputFile: outputFile, waitSeconds: waitSec, noWait: noWait)
-                if let scopedSid, (rec.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                if let scopedSid, rec.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
                     rec = (try? pipeline.ledger.mutateRun(rec.runId) { $0.sessionId = scopedSid }) ?? rec
                 }
                 return consumeDeliveredRuns([rec], outputFile: outputFile)
@@ -848,7 +845,7 @@ public struct ToolExecutor: Sendable {
         {
             let body =
                 runs.enumerated().map {
-                    "## \($1.title ?? "Track \($0 + 1)")\n\n\($1.markdown ?? "")\n\n\(Presets.formatFooter(model: $1.model, level: $1.level, elapsedSeconds: $1.elapsedSeconds, isTemporary: $1.isTemporary, mode: $1.mode))"
+                    "## \($1.title ?? "Track \($0 + 1)")\n\n\($1.markdown ?? "")\n\n\(Presets.formatFooter(model: $1.model, level: $1.level, elapsedSeconds: $1.elapsedSeconds, mode: $1.mode))"
                 }.joined(separator: "\n\n---\n\n") + "\n"
             combinedPath = try? Security.writeExplicitOutput(to: batchOut, content: body)
             if let combinedPath {
@@ -899,11 +896,9 @@ public struct ToolExecutor: Sendable {
             "status": .string(r.status.rawValue), "delivery_state": .string(r.deliveryState.rawValue),
             "strategy": .string(r.strategy.rawValue), "stage": .string(r.stage), "mode": .string(r.mode.rawValue),
             "model": .string(r.model), "elapsed_seconds": .double((r.elapsedSeconds * 10).rounded() / 10),
-            "temporary_chat": .bool(r.isTemporary),
             "footer": .string(
                 Presets.formatFooter(
-                    model: r.model, level: r.level, elapsedSeconds: r.elapsedSeconds, isTemporary: r.isTemporary,
-                    mode: r.mode)),
+                    model: r.model, level: r.level, elapsedSeconds: r.elapsedSeconds, mode: r.mode)),
         ]
         if summaryOnly {
             obj["has_markdown"] = .bool(!(r.markdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))

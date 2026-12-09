@@ -262,8 +262,7 @@ public struct ExecutionPipeline: Sendable {
     private func shouldYieldSidebarCleanup() async -> Bool {
         if hasPendingApprovalRuns() { return true }
         if await driver.isGeminiWindowFrontmost() { return true }
-        if await driver.hasRecallHold() { return true }
-        return await driver.hasActiveTemporaryConversation()
+        return await driver.hasRecallHold()
     }
 
     private func releaseApprovalHoldIfCleared(wasNeedsApproval: Bool) async {
@@ -295,7 +294,7 @@ public struct ExecutionPipeline: Sendable {
         let convId = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         let autoDeleteAsk = isAutoDeleteManagedAskEnabled && run.mode == .ask && !run.strategy.usesSlot
         guard run.status == .done, !run.isTemporary, !convId.isEmpty, !convId.hasPrefix("pending-"),
-            !convId.hasPrefix("ephemeral-"), (!isKeepUnreadDotEnabled || autoDeleteAsk)
+            !convId.hasPrefix("ephemeral-"), !isKeepUnreadDotEnabled || autoDeleteAsk
         else { return }
         await uiActor.enqueuePostCompletionSidebarCleanup(convId: convId, autoDeleteManagedAsk: autoDeleteAsk)
         if synchronousForTesting {
@@ -316,7 +315,7 @@ public struct ExecutionPipeline: Sendable {
     public func flushPendingUnreadDotsIfIdle() async {
         let keepUnread = isKeepUnreadDotEnabled
         let autoDeleteEnabled = isAutoDeleteManagedAskEnabled
-        guard (!keepUnread || autoDeleteEnabled), !(await shouldYieldSidebarCleanup()),
+        guard !keepUnread || autoDeleteEnabled, !(await shouldYieldSidebarCleanup()),
             await uiActor.tryBeginUnreadFlush()
         else { return }
         try? await uiActor.withSerialUI {
@@ -436,7 +435,7 @@ public struct ExecutionPipeline: Sendable {
     private func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
         for slot in ledger.loadAllSlots() where slot.status == "leased" {
             guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now, let run = ledger.getRun(rid),
-                (run.status == .running || run.status == .needsApproval), run.slotId == slot.slotId,
+                run.status == .running || run.status == .needsApproval, run.slotId == slot.slotId,
                 Self.slotOwnsRun(slot, run)
             else { continue }
             if run.status == .needsApproval || now <= exp + 600
@@ -648,7 +647,6 @@ public struct ExecutionPipeline: Sendable {
             let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
             let batchOut: String? = tracks.count > 1 ? validatedOut : nil
             let baseNow = Date().timeIntervalSince1970
-            let forcePersistentAsk = tracks.count > 1 || reviewGate || ledger.hasAnyActiveRuns()
             let verifyReqJSON =
                 verifyProfile != .none
                 ? JSONValue.object(["requested": .string(verifyProfile.rawValue)]).prettyPrintedJSONString() : nil
@@ -675,7 +673,7 @@ public struct ExecutionPipeline: Sendable {
                             warnings.append(contentsOf: acq.warnings)
                             let req = SubmitRequest(
                                 prompt: Self.buildSlotIgnitionPrompt(nonce: nonce), mode: .task, model: track.model,
-                                level: nil, keepHistory: true, folder: acq.slotPath)
+                                level: nil, folder: acq.slotPath)
                             launched.append(
                                 try await submitBoundSlotRequest(req, workspace: acq) { sub in
                                     try upsertAndReturn(
@@ -724,26 +722,21 @@ public struct ExecutionPipeline: Sendable {
                         let packed = try await WorkspaceEngine.packSmallContext(
                             basePrompt: track.prompt, files: files, repoDir: repoDir, diff: effectiveDiff)
                         if let w = packed.warning { warnings.append(w) }
-                        let baseForcePersistent =
-                            track.keepHistory || track.mode == .task || forcePersistentAsk || !launched.isEmpty
                         launched.append(
                             try await uiActor.withSerialUI {
-                                let effectiveKeep = baseForcePersistent || ledger.hasAnyActiveRuns()
                                 let sub = try await driver.submit(
                                     SubmitRequest(
                                         prompt: packed.prompt, mode: track.mode, model: track.model,
-                                        level: track.mode == .task ? nil : track.level, keepHistory: effectiveKeep,
-                                        folder: track.folder))
+                                        level: track.mode == .task ? nil : track.level, folder: track.folder))
                                 return try upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
                                         batchId: batchId, batchOutputFile: batchOut,
                                         title: track.roleLabel ?? (tracks.count > 1 ? "Track \(idx + 1)" : nil),
-                                        roleLabel: track.roleLabel, mode: track.mode, strategy: .ephemeralAsk,
+                                        roleLabel: track.roleLabel, mode: track.mode, strategy: .ask,
                                         model: sub.appliedModel, level: track.mode == .task ? nil : sub.appliedLevel,
                                         status: .running, deliveryState: .running, stage: "primary", reviewGate: false,
-                                        detach: detach, keepHistory: effectiveKeep,
-                                        isTemporary: sub.conversation.isTemporary,
+                                        detach: detach, keepHistory: true, isTemporary: false,
                                         folder: sub.appliedFolder ?? track.folder, outputFile: singleOut,
                                         runNonce: nonce, note: Self.joinNotes(track.note, sub.note, packed.warning),
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
@@ -891,8 +884,7 @@ public struct ExecutionPipeline: Sendable {
                         return .started(nil)
                     }
                     let req = SubmitRequest(
-                        prompt: ignitionPrompt, mode: .task, model: spec.model, level: nil, keepHistory: true,
-                        folder: acq.slotPath)
+                        prompt: ignitionPrompt, mode: .task, model: spec.model, level: nil, folder: acq.slotPath)
                     let updated = try await submitBoundSlotRequest(req, workspace: acq) {
                         (sub: SubmitResult) -> RunRecord? in
                         let startedAt = Date().timeIntervalSince1970
@@ -973,7 +965,7 @@ public struct ExecutionPipeline: Sendable {
                 let prevStatus = states[id]?.status
                 let prevNonce = states[id]?.runNonce
                 if let latest = ledger.getRun(id),
-                    (states[id]?.status == .queued || latest.status != states[id]?.status)
+                    states[id]?.status == .queued || latest.status != states[id]?.status
                 {
                     states[id] = latest
                 }
@@ -1170,7 +1162,7 @@ public struct ExecutionPipeline: Sendable {
                             active.runId,
                             {
                                 $0.conversationId = resolved.id
-                                if let t = resolved.title, ($0.title == nil || $0.title?.isEmpty == true) {
+                                if let t = resolved.title, $0.title == nil || $0.title?.isEmpty == true {
                                     $0.title = t
                                 }
                             })
@@ -1447,7 +1439,7 @@ public struct ExecutionPipeline: Sendable {
                 let samePrompt =
                     "上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。"
                 let sameReq = SubmitRequest(
-                    prompt: samePrompt, mode: .task, model: current.model, level: nil, keepHistory: true, folder: nil,
+                    prompt: samePrompt, mode: .task, model: current.model, level: nil, folder: nil,
                     conversation: current.conversationRef)
                 resumedSub = try? await uiActor.withSerialUI { try await driver.submit(sameReq) }
             }
@@ -1455,8 +1447,8 @@ public struct ExecutionPipeline: Sendable {
                 let relayPrompt =
                     "请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(newNonce)`）。\n上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查 `outputs/` 与 `workspace/` 中已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。"
                 let relayReq = SubmitRequest(
-                    prompt: relayPrompt, mode: .task, model: current.model, level: nil, keepHistory: true,
-                    folder: slotPath, conversation: nil)
+                    prompt: relayPrompt, mode: .task, model: current.model, level: nil, folder: slotPath,
+                    conversation: nil)
                 var lastRelayError: Error?
                 do { resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId) } catch {
                     lastRelayError = error
@@ -1677,8 +1669,8 @@ public struct ExecutionPipeline: Sendable {
                     let reworkMsg =
                         "宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：\n- 校验项：\(verifyOut.profile)\n- 摘要：\(verifyOut.summary)\n- 问题列表：\(verifyOut.issues.joined(separator: "; "))\n- 输出尾部：\n\(verifyOut.outputTail ?? "(none)")\n\n修完后请重新落盘产物，并写入包含新令牌 `run_nonce`: `\(newNonce)` 的 `STATUS.json`。"
                     let req = SubmitRequest(
-                        prompt: reworkMsg, mode: .task, model: current.model, level: nil, keepHistory: true,
-                        folder: slotPath, conversation: current.conversationRef)
+                        prompt: reworkMsg, mode: .task, model: current.model, level: nil, folder: slotPath,
+                        conversation: current.conversationRef)
                     do {
                         let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
                         workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
@@ -1758,16 +1750,15 @@ public struct ExecutionPipeline: Sendable {
                         let sub = try await uiActor.withSerialUI {
                             try await driver.submit(
                                 SubmitRequest(
-                                    prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high",
-                                    keepHistory: true))
+                                    prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
                         }
                         let revRec = try upsertAndReturn(
                             RunRecord(
                                 conversationId: sub.conversation.id, sessionId: current.sessionId,
                                 title: "Independent Blind Review (\(current.runId))", mode: .ask,
-                                strategy: .ephemeralAsk, model: sub.appliedModel, level: sub.appliedLevel,
+                                strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
                                 status: .running, deliveryState: .running, stage: "blind_review", keepHistory: true,
-                                isTemporary: sub.conversation.isTemporary))
+                                isTemporary: false))
                         reviewSummaryJSON = JSONValue.object([
                             "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
                             "status": .string("dispatched"),
@@ -1825,7 +1816,7 @@ public struct ExecutionPipeline: Sendable {
         {
             let req = SubmitRequest(
                 prompt: Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction),
-                mode: .task, model: existing.model, level: nil, keepHistory: true, folder: acq.slotPath)
+                mode: .task, model: existing.model, level: nil, folder: acq.slotPath)
             await parkStageUnlessApprovalPending()
             let resumed = try await driver.withBatchFocusScope {
                 try await submitBoundSlotRequest(req, workspace: acq) { sub in
@@ -1929,7 +1920,12 @@ public struct ExecutionPipeline: Sendable {
             throw SecurityError.invalidPath(
                 "Slot for job '\(ex.runId)' (status=\(ex.status.rawValue)) has already been released. \(hint)")
         }
-        let convRef = existing?.conversationRef ?? ConversationRef(id: conversationId!, isTemporary: false)
+        let convRef = existing?.conversationRef ?? ConversationRef(id: conversationId!)
+        if existing?.isTemporary == true || convRef.id.hasPrefix("ephemeral-") {
+            throw DriverError.conversationNotFound(
+                "Legacy temporary conversation '\(convRef.id)' is unsupported in V5.1; start a new conversation."
+            )
+        }
         let mode = existing?.mode ?? .ask
         let model = existing?.model ?? "carbon"
         let level = (mode == .task) ? nil : existing?.level
@@ -1970,8 +1966,7 @@ public struct ExecutionPipeline: Sendable {
             workspace.renewSlotLease(slotId: sid, expectedLeaseId: ex.leaseId)
         }
         let req = SubmitRequest(
-            prompt: finalPrompt, mode: mode, model: model, level: level,
-            keepHistory: existing?.keepHistory ?? !convRef.isTemporary, folder: nil, conversation: convRef,
+            prompt: finalPrompt, mode: mode, model: model, level: level, folder: nil, conversation: convRef,
             approvalButton: isFileBusApproval ? nil : cleanApproveBtn)
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
         let sub: SubmitResult
@@ -2009,10 +2004,9 @@ public struct ExecutionPipeline: Sendable {
         } else {
             target = try upsertAndReturn(
                 RunRecord(
-                    conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ephemeralAsk,
+                    conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ask,
                     model: sub.appliedModel, level: sub.appliedLevel, status: .running, deliveryState: .running,
-                    keepHistory: !sub.conversation.isTemporary, isTemporary: sub.conversation.isTemporary,
-                    outputFile: validatedOut, lastProgressAt: now))
+                    keepHistory: true, isTemporary: false, outputFile: validatedOut, lastProgressAt: now))
         }
         await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
         if holdsClaim, let cid = claimedRunId {

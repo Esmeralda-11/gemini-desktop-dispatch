@@ -97,13 +97,13 @@ public enum Presets {
     }
 
     public static func formatFooter(
-        model: String, level: String?, elapsedSeconds: Double, isTemporary: Bool, mode: GeminiMode = .ask
+        model: String, level: String?, elapsedSeconds: Double, mode: GeminiMode = .ask
     ) -> String {
         let l =
             (level?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? displayName(for: level!) : (mode == .task ? "Task" : "Auto")
         return
-            "— Gemini · \(displayName(for: model)) · \(l) · \(String(format: "%.1f", max(0, elapsedSeconds)))s · \(mode == .task ? "task" : (isTemporary ? "temporary chat" : "kept"))"
+            "— Gemini · \(displayName(for: model)) · \(l) · \(String(format: "%.1f", max(0, elapsedSeconds)))s · \(mode.rawValue)"
     }
 }
 
@@ -280,13 +280,30 @@ public enum CommandParser {
 }
 
 public struct CompiledTrack: Sendable, Equatable {
-    public var roleLabel: String?, prompt: String, strategy: RunStrategyKind, mode: GeminiMode, model: String,
-        level: String?, keepHistory: Bool, attachDiff: Bool, sourceRepo: String?, folder: String?,
-        downgradeBlocked: Bool, note: String?
+    public var roleLabel: String?
+    public var prompt: String
+    public var strategy: RunStrategyKind
+    public var mode: GeminiMode
+    public var model: String
+    public var level: String?
+    public var attachDiff: Bool
+    public var sourceRepo: String?
+    public var folder: String?
+    public var downgradeBlocked: Bool
+    public var note: String?
+
     public init(
-        roleLabel: String? = nil, prompt: String, strategy: RunStrategyKind, mode: GeminiMode, model: String,
-        level: String? = nil, keepHistory: Bool, attachDiff: Bool, sourceRepo: String? = nil, folder: String? = nil,
-        downgradeBlocked: Bool, note: String? = nil
+        roleLabel: String? = nil,
+        prompt: String,
+        strategy: RunStrategyKind,
+        mode: GeminiMode,
+        model: String,
+        level: String? = nil,
+        attachDiff: Bool,
+        sourceRepo: String? = nil,
+        folder: String? = nil,
+        downgradeBlocked: Bool,
+        note: String? = nil
     ) {
         self.roleLabel = roleLabel
         self.prompt = prompt
@@ -294,7 +311,6 @@ public struct CompiledTrack: Sendable, Equatable {
         self.mode = mode
         self.model = model
         self.level = level
-        self.keepHistory = keepHistory
         self.attachDiff = attachDiff
         self.sourceRepo = sourceRepo
         self.folder = folder
@@ -408,8 +424,7 @@ public enum RouteCompiler {
         parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil,
         slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, estimatedContextBytes: Int = 0,
         hasIdleSlot: Bool = true, idleSlotCount: Int? = nil, isGitRepoDir: Bool = false, apiCommand: String? = nil,
-        explicitTasks: [String]? = nil, keepHistory: Bool? = nil, hasActiveRuns: Bool = false, reviewGate: Bool = false,
-        availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]
+        explicitTasks: [String]? = nil, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]
     ) throws -> CompiledPlan {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedTasks = explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
@@ -423,7 +438,7 @@ public enum RouteCompiler {
                 hasFiles: hasFiles) : requestedIntent
         let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
         let useGit = repoDir != nil && isGitRepoDir
-        var strategy: RunStrategyKind = .ephemeralAsk
+        var strategy: RunStrategyKind = .ask
         var resolvedSourceRepo = sourceRepo
         var escalated = false
         var escalationReason: String?
@@ -433,7 +448,7 @@ public enum RouteCompiler {
         {
             strategy = .apiMedia
         } else if let sm = slotMode?.lowercased(), ["none", "git", "pack"].contains(sm) {
-            strategy = sm == "none" ? .ephemeralAsk : (sm == "git" ? .slotGit : .slotPack)
+            strategy = sm == "none" ? .ask : (sm == "git" ? .slotGit : .slotPack)
             if strategy == .slotGit && resolvedSourceRepo == nil { resolvedSourceRepo = repoDir }
         } else if resolvedSourceRepo != nil {
             strategy = .slotGit
@@ -467,7 +482,7 @@ public enum RouteCompiler {
         let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
         if strategy != .apiMedia {
             if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
-                (normAvail.isEmpty || !normAvail.contains(rm.lowercased()))
+                normAvail.isEmpty || !normAvail.contains(rm.lowercased())
             {
                 throw PresetError.unknownModel(rm)
             }
@@ -496,7 +511,6 @@ public enum RouteCompiler {
                     ? ((hm == nil && hl == nil) ? (true, true) : (hm == "hydrogen" || hm == "auto", hl == "low"))
                     : (false, false)
             } else { fromBracketOverride ? (effBM == "hydrogen" || effBM == "auto", effBL == "low") : (false, false) }
-        let effKeepHistory = (keepHistory ?? false) || mode == .task || seeds.count > 1 || reviewGate || hasActiveRuns
         let attachDiff = hasDiff || resolvedIntent == .review
 
         let tracks = try seeds.map { seed -> CompiledTrack in
@@ -564,7 +578,7 @@ public enum RouteCompiler {
             }
             return CompiledTrack(
                 roleLabel: seed.role, prompt: seed.prompt, strategy: strategy, mode: mode, model: chosenModel,
-                level: finalLevel, keepHistory: effKeepHistory, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo,
+                level: finalLevel, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo,
                 folder: explicitFolder, downgradeBlocked: downgradeBlocked,
                 note: notes.isEmpty ? nil : notes.joined(separator: ", "))
         }

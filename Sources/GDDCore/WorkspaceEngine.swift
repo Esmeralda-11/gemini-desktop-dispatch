@@ -5,7 +5,7 @@ import os
 @_silgen_name("clonefile")
 private func posixClonefile(_ src: UnsafePointer<CChar>, _ dst: UnsafePointer<CChar>, _ flags: UInt32) -> Int32
 
-fileprivate func isDirectoryPath(_ path: String) -> Bool {
+private func isDirectoryPath(_ path: String) -> Bool {
     var flag: ObjCBool = false
     return FileManager.default.fileExists(atPath: path, isDirectory: &flag) && flag.boolValue
 }
@@ -307,7 +307,7 @@ public enum VerifyGate {
         var cur = lower.startIndex
         while let r = lower.range(of: prefix, range: cur..<lower.endIndex) {
             if r.upperBound < lower.endIndex,
-                (lower[r.upperBound] == ">" || lower[r.upperBound] == "/" || lower[r.upperBound].isWhitespace),
+                lower[r.upperBound] == ">" || lower[r.upperBound] == "/" || lower[r.upperBound].isWhitespace,
                 let e = lower[r.upperBound...].firstIndex(of: ">")
             {
                 if !allowSelfClose || !lower[r.lowerBound...e].hasSuffix("/>") { count += 1 }
@@ -663,7 +663,7 @@ public struct WorkspaceEngine: Sendable {
             var stagedInputs: [String] = []
             let inputsDir = reserved.slotDir.appendingPathComponent("inputs", isDirectory: true)
             try FileManager.default.createDirectory(at: inputsDir, withIntermediateDirectories: true)
-            if (mode == "git" || mode == "readonly"), let rawRepo = sourceRepo {
+            if mode == "git" || mode == "readonly", let rawRepo = sourceRepo {
                 let validRepo = try Security.validateMountFolderPath(rawRepo)
                 guard !Security.pathsOverlap(validRepo, reserved.slotDir.path) else {
                     throw SecurityError.forbiddenMountPath("Source repo cannot overlap slot directory.")
@@ -1324,7 +1324,7 @@ public struct WorkspaceEngine: Sendable {
             warnings.isEmpty
             ? "" : "\n\n> **Workspace Notice**: \(warnings.map(Security.scrubSecrets).joined(separator: " | "))"
         return
-            "# GDD v4.1 Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
+            "# GDD v5.1 Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
     }
 
     private static func runGitAsync(
@@ -1349,7 +1349,7 @@ public struct WorkspaceEngine: Sendable {
         while i < tokens.count {
             if tokens[i].count >= 4 {
                 out.append(String(tokens[i].dropFirst(3)))
-                if (tokens[i].prefix(2).contains("R") || tokens[i].prefix(2).contains("C")), i + 1 < tokens.count {
+                if tokens[i].prefix(2).contains("R") || tokens[i].prefix(2).contains("C"), i + 1 < tokens.count {
                     (i, out) = (i + 1, out + [tokens[i + 1]])
                 }
             }

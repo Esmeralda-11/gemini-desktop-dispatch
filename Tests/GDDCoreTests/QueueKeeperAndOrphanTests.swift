@@ -30,7 +30,7 @@ private actor KeeperMockDriver: GeminiDriving {
         submitted.append(req)
         seq += 1
         return SubmitResult(
-            conversation: ConversationRef(id: "conv-keeper-\(seq)", isTemporary: false),
+            conversation: ConversationRef(id: "conv-keeper-\(seq)"),
             appliedModel: req.model,
             appliedLevel: nil,
             appliedMode: req.mode,
@@ -245,11 +245,11 @@ struct QueueKeeperAndOrphanTests {
 
         // Step 4: Pure Ask reaper uses 1h (3600s) default — 2000s detached Ask stays protected, >3600s Ask is reaped!
         try ledger.upsertRun(RunRecord(
-            runId: "job-long-ask-2000s", conversationId: "c-ask-live", mode: .ask, strategy: .ephemeralAsk, status: .running,
+            runId: "job-long-ask-2000s", conversationId: "c-ask-live", mode: .ask, strategy: .ask, status: .running,
             createdAt: baseNow - 2000, updatedAt: baseNow - 2000, lastProgressAt: baseNow - 2000
         ))
         try ledger.upsertRun(RunRecord(
-            runId: "job-stale-ask", conversationId: "c-ask", mode: .ask, strategy: .ephemeralAsk, status: .running,
+            runId: "job-stale-ask", conversationId: "c-ask", mode: .ask, strategy: .ask, status: .running,
             createdAt: baseNow - 3700, updatedAt: baseNow - 3700, lastProgressAt: baseNow - 3700
         ))
 

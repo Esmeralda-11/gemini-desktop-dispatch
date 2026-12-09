@@ -52,9 +52,8 @@ private actor Review11MockDriver: GeminiDriving {
         submitted.append(request)
         nextConvSeq += 1
         let convId = request.conversation?.id ?? "c_rev11_\(nextConvSeq)"
-        let isTemp = (request.mode == .ask && !request.keepHistory)
         return SubmitResult(
-            conversation: ConversationRef(id: convId, title: "Mock \(nextConvSeq)", isTemporary: isTemp),
+            conversation: ConversationRef(id: convId, title: "Mock \(nextConvSeq)"),
             appliedModel: request.model,
             appliedLevel: request.mode == .task ? nil : request.level,
             appliedMode: request.mode,
@@ -194,7 +193,6 @@ struct V5BlindReview11GroupsTests {
                 mode: .task,
                 model: "carbon",
                 level: nil,
-                keepHistory: true,
                 attachDiff: false,
                 sourceRepo: repoDir.path,
                 downgradeBlocked: false
@@ -220,7 +218,6 @@ struct V5BlindReview11GroupsTests {
                 mode: .task,
                 model: "carbon",
                 level: nil,
-                keepHistory: true,
                 attachDiff: false,
                 sourceRepo: repoDir.path,
                 downgradeBlocked: false
@@ -251,7 +248,6 @@ struct V5BlindReview11GroupsTests {
                 mode: .task,
                 model: "carbon",
                 level: nil,
-                keepHistory: true,
                 attachDiff: false,
                 sourceRepo: nil,
                 downgradeBlocked: false
@@ -295,7 +291,6 @@ struct V5BlindReview11GroupsTests {
                 mode: .task,
                 model: "carbon",
                 level: nil,
-                keepHistory: true,
                 attachDiff: false,
                 sourceRepo: repoDir.path,
                 downgradeBlocked: false
@@ -305,7 +300,7 @@ struct V5BlindReview11GroupsTests {
         )
         let pendRun = try #require(pendLaunched.first)
         _ = try ledger.mutateRun(pendRun.runId) { $0.conversationId = "pending-sidebar-slow" }
-        await driver.setPendingResolution(ConversationRef(id: "c_resolved_sidebar_99", title: "Resolved Title", isTemporary: false))
+        await driver.setPendingResolution(ConversationRef(id: "c_resolved_sidebar_99", title: "Resolved Title"))
         await driver.setTurnState(.done(markdown: "Completed after sidebar rebind!", steps: []), for: "c_resolved_sidebar_99")
         let reboundDone = try #require(try await pipeline.awaitRuns(runIds: [pendRun.runId], waitSeconds: 15).runs.first)
         #expect(reboundDone.status == .done)
@@ -322,7 +317,6 @@ struct V5BlindReview11GroupsTests {
                 mode: .task,
                 model: "carbon",
                 level: nil,
-                keepHistory: true,
                 attachDiff: false,
                 sourceRepo: nil,
                 downgradeBlocked: false
@@ -808,7 +802,7 @@ struct V5BlindReview11GroupsTests {
             conversationId: "c_exited_1",
             sessionId: "mcp-999998-deadbeef",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             status: .needsApproval,
             approvalPrompt: "Resume after MCP restart?",
             approvalButtons: ["Allow"],

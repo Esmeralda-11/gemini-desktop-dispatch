@@ -22,7 +22,7 @@ public enum DeliveryState: String, Codable, Sendable, Equatable {
 }
 
 public enum RunStrategyKind: String, Codable, Sendable, Equatable {
-    case ephemeralAsk = "ask"
+    case ask = "ask"
     case slotGit = "slot_git"
     case slotPack = "slot_pack"
     case slotReadOnly = "slot_readonly"
@@ -72,16 +72,16 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var approvalButtons, steps: [String], createdAt, updatedAt, elapsedSeconds: Double, lastProgressAt: Double?,
         ownerClientPID: Int32?
     public var conversationRef: ConversationRef {
-        ConversationRef(id: conversationId, title: title, isTemporary: isTemporary)
+        ConversationRef(id: conversationId, title: title)
     }
 
     public init(
         runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())", conversationId: String = "",
         sessionId: String? = nil, batchId: String? = nil, batchOutputFile: String? = nil, title: String? = nil,
-        roleLabel: String? = nil, mode: GeminiMode = .ask, strategy: RunStrategyKind = .ephemeralAsk,
+        roleLabel: String? = nil, mode: GeminiMode = .ask, strategy: RunStrategyKind = .ask,
         model: String = "carbon", level: String? = nil, status: RunStatus = .running,
         deliveryState: DeliveryState? = nil, stage: String = "primary", reworkCount: Int = 0, maxRework: Int = 1,
-        reviewGate: Bool = false, detach: Bool = false, keepHistory: Bool = false, isTemporary: Bool = true,
+        reviewGate: Bool = false, detach: Bool = false, keepHistory: Bool = true, isTemporary: Bool = false,
         slotId: String? = nil, leaseId: String? = nil, branch: String? = nil, baseCommit: String? = nil,
         folder: String? = nil, sourceRepo: String? = nil, workDir: String? = nil, outputFile: String? = nil,
         savedTo: String? = nil, runNonce: String = UUID().uuidString.lowercased(), approvalPrompt: String? = nil,
@@ -170,7 +170,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.title = try opt(.title)
         self.roleLabel = try opt(.roleLabel)
         self.mode = try val(.mode, .ask)
-        self.strategy = try val(.strategy, .ephemeralAsk)
+        self.strategy = try val(.strategy, .ask)
         self.model = try val(.model, "carbon")
         self.level = try opt(.level)
         self.status = st
@@ -179,8 +179,10 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.maxRework = try val(.maxRework, 1)
         self.reviewGate = try val(.reviewGate, false)
         self.detach = try val(.detach, false)
-        self.keepHistory = try val(.keepHistory, false)
-        self.isTemporary = try val(.isTemporary, true)
+        // Keep backward-compatible decoding for historical SQLite rows that stored `keepHistory` / `isTemporary`,
+        // defaulting new or omitted records to persistent (`keepHistory: true`, `isTemporary: false`).
+        self.keepHistory = try val(.keepHistory, true)
+        self.isTemporary = try val(.isTemporary, false)
         self.slotId = try opt(.slotId)
         self.leaseId = try opt(.leaseId)
         self.branch = try opt(.branch)
@@ -466,7 +468,7 @@ public struct QuickAttentionSummary: Sendable, Equatable {
     }
 }
 
-fileprivate enum SQLValue {
+private enum SQLValue {
     case text(String)
     case int64(Int64)
     case double(Double)
@@ -474,7 +476,7 @@ fileprivate enum SQLValue {
     case null
 }
 
-fileprivate protocol SQLBindable { var sqlValue: SQLValue { get } }
+private protocol SQLBindable { var sqlValue: SQLValue { get } }
 
 extension SQLValue: SQLBindable { fileprivate var sqlValue: SQLValue { self } }
 

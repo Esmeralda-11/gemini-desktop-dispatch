@@ -342,7 +342,7 @@ struct GeminiAXTests {
         #expect(markdown == longCode)
     }
 
-    @Test("Mode, Chinese/English temp chat toolbar+placeholder, folder chip, and backoff helpers")
+    @Test("Mode, persistent blank-chat guard against user-opened temp chat, folder chip, and backoff helpers")
     func modeTempChatFolderAndBackoff() {
         let pane = AXNode(
             role: "AXGroup",
@@ -355,28 +355,30 @@ struct GeminiAXTests {
             ]
         )
         #expect(GeminiSelectors.detectMode(in: pane) == .task)
-        #expect(GeminiSelectors.isTempChatActive(in: pane) == true)
         #expect(GeminiSelectors.detectAttachedFolderName(in: pane) == "my-repo")
+        // Active user-opened temporary chat toggle blocks blank persistent new-chat readiness until exited.
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: pane) == true)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: pane, for: .ask) == false)
 
-        // Ensure collapse_button with spoofed "Temporary chat" description is ignored in favor of tempChat_button.
-        let toolbar = AXNode(
+        // Unselected tempChat_button and spoofed collapse_button never trigger non-persistent view guard.
+        let normalToolbar = AXNode(
             role: "AXToolbar",
             children: [
-                AXNode(role: "AXButton", identifier: "collapse_button", description: "Temporary chat"),
-                AXNode(role: "AXButton", identifier: "tempChat_button", description: "Temporary chat"),
+                AXNode(role: "AXButton", identifier: "collapse_button", description: "Exit temporary chat"),
+                AXNode(role: "AXButton", identifier: "tempChat_button", description: "Temporary chat", selected: false),
             ]
         )
-        #expect(GeminiSelectors.findTempChatButton(in: toolbar)?.identifier == "tempChat_button")
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: normalToolbar) == false)
 
-        // Chinese & English temporary chat composer placeholders both recognized as composer AND active temp chat.
+        // Chinese & English user-opened temporary chat composers are NOT accepted as ready persistent blank chats.
         let zhTempPane = AXNode(
             role: "AXGroup",
             children: [
                 AXNode(role: "AXTextArea", description: "在临时对话中提问"),
             ]
         )
-        #expect(GeminiSelectors.findComposerInput(in: zhTempPane)?.description == "在临时对话中提问")
-        #expect(GeminiSelectors.isTempChatActive(in: zhTempPane) == true)
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: zhTempPane) == true)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: zhTempPane, for: .ask) == false)
 
         let enTempPane = AXNode(
             role: "AXGroup",
@@ -384,27 +386,27 @@ struct GeminiAXTests {
                 AXNode(role: "AXTextArea", description: "Ask questions in a temporary chat"),
             ]
         )
-        #expect(GeminiSelectors.findComposerInput(in: enTempPane)?.description == "Ask questions in a temporary chat")
-        #expect(GeminiSelectors.isTempChatActive(in: enTempPane) == true)
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: enTempPane) == true)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: enTempPane, for: .ask) == false)
 
-        // Real Gemini.app v1.153+ post-send Chinese temporary chat uses "通过临时对话提问" after tempChat_button disappears from toolbar.
         let zhLivePostSendTempPane = AXNode(
             role: "AXGroup",
             children: [
                 AXNode(role: "AXTextArea", description: "通过临时对话提问", value: ""),
             ]
         )
-        #expect(GeminiSelectors.findComposerInput(in: zhLivePostSendTempPane)?.description == "通过临时对话提问")
-        #expect(GeminiSelectors.isTempChatActive(in: zhLivePostSendTempPane) == true)
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: zhLivePostSendTempPane) == true)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: zhLivePostSendTempPane, for: .ask) == false)
 
-        // Persistent chat composer whose user-typed draft text mentions "临时对话" must NOT false-positive as active temporary chat.
+        // Persistent chat composer whose user-typed draft text mentions "临时对话" must NOT false-positive!
         let persistentDraftPane = AXNode(
             role: "AXGroup",
             children: [
                 AXNode(role: "AXTextArea", description: "问问 Gemini", value: "请帮我写一个临时对话功能"),
             ]
         )
-        #expect(GeminiSelectors.isTempChatActive(in: persistentDraftPane) == false)
+        #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: persistentDraftPane) == false)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: persistentDraftPane, for: .ask) == true)
 
         #expect(TurnObserver.backoffDuration(attempt: 0) == 0.2)
         #expect(TurnObserver.backoffDuration(attempt: 1) == 0.4)
@@ -572,12 +574,12 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("GeminiDriver doctor(includeModels:includeFolders:) v5.0.0 zero-popover passive capability report and unauthorized folder zero-UI guard")
+    @Test("GeminiDriver doctor(includeModels:includeFolders:) v5.1.0 zero-popover passive capability report and unauthorized folder zero-UI guard")
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
         ]
-        #expect(GeminiDriver.driverVersion == "5.0.0")
+        #expect(GeminiDriver.driverVersion == "5.1.0")
 
         // Default zero-popover doctor(includeModels: true): on cold cache, never actively pops open
         // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
@@ -588,7 +590,7 @@ struct GeminiAXTests {
         #expect(seeded.models == ["auto", "hydrogen", "carbon"])
         await passiveDriver.clearCachedCapabilities()
         let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(passiveReport.version == "5.0.0")
+        #expect(passiveReport.version == "5.1.0")
         #expect(passiveReport.focusPreserved == true)
         #expect(passiveReport.availableModels.contains("auto"))
         #expect(passiveReport.availableModels.contains("hydrogen"))
@@ -603,7 +605,7 @@ struct GeminiAXTests {
         }
 
         let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "5.0.0")
+        #expect(reportWithoutFolders.version == "5.1.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
@@ -851,7 +853,7 @@ struct GeminiAXTests {
     @Test("SubmitResult populates appliedMode and appliedFolder cleanly")
     func submitResultAppliedFields() {
         let res = SubmitResult(
-            conversation: ConversationRef(id: "conv-1", title: "Demo", isTemporary: false),
+            conversation: ConversationRef(id: "conv-1", title: "Demo"),
             appliedModel: "carbon",
             appliedLevel: nil,
             appliedMode: .task,
@@ -1144,7 +1146,7 @@ struct GeminiAXTests {
 
         // GeminiDriver.waitForTurnSignal respects Task cancellation immediately.
         let driver = GeminiDriver()
-        let conv = ConversationRef(id: "ephemeral-cancel-test", isTemporary: true)
+        let conv = ConversationRef(id: "c_cancel_test")
         let start = Date()
         let waitTask = Task {
             await driver.waitForTurnSignal(conv, maxWait: 5.0)

@@ -92,7 +92,7 @@ struct RouteAndVerifyTests {
             profile: .power,
             slotMode: "none"
         )
-        #expect(noSlotPlan.tracks[0].strategy == .ephemeralAsk)
+        #expect(noSlotPlan.tracks[0].strategy == .ask)
         #expect(noSlotPlan.tracks[0].mode == .ask)
 
         // 3. Explicit level in Task mode is always stripped cleanly with skip note.
@@ -188,7 +188,7 @@ struct RouteAndVerifyTests {
             engine: "auto"
         )
         #expect(plan.tracks.count == 3)
-        #expect(plan.tracks.allSatisfy { $0.strategy == .ephemeralAsk })
+        #expect(plan.tracks.allSatisfy { $0.strategy == .ask })
         #expect(plan.tracks.map(\.model) == ["carbon", "neon", "carbon"])
         #expect(plan.tracks.allSatisfy { $0.level == "high" })
 
@@ -308,7 +308,7 @@ struct RouteAndVerifyTests {
         #expect(dispatchProps["input_files"]?["items"]?["type"]?.stringValue == "string")
         #expect(dispatchProps["system"]?["type"]?.stringValue == "string")
         #expect(dispatchProps["dry_run"]?["type"]?.stringValue == "boolean")
-        #expect(dispatchProps["keep_history"]?["type"]?.stringValue == "boolean")
+        #expect(dispatchProps["keep_history"] == nil)
         #expect(dispatchProps["wait_seconds"]?["maximum"]?.intValue == 1_800)
         #expect(continueProps["wait_seconds"]?["maximum"]?.intValue == 1_800)
 

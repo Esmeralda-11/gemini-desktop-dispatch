@@ -56,7 +56,7 @@ struct HookReconnectTests {
             conversationId: "conv-ask",
             sessionId: "sess-before-quit",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             status: .done,
             deliveryState: .delivered,
             markdown: "Quick answer",

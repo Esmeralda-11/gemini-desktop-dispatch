@@ -79,7 +79,7 @@ private actor MockGeminiDriver: GeminiDriving {
         onSubmitWriteBeacon?(request)
         nextId += 1
         let convId = request.conversation?.id ?? "conv-mock-\(nextId)"
-        let ref = ConversationRef(id: convId, title: "Mock \(nextId)", isTemporary: !request.keepHistory && request.mode == .ask)
+        let ref = ConversationRef(id: convId, title: "Mock \(nextId)")
         return SubmitResult(
             conversation: ref,
             appliedModel: request.model,
@@ -257,13 +257,13 @@ struct WorkspaceAndPipelineTests {
         #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("workspace/feature.txt").path))
     }
 
-    @Test("MCP 3-tool schema is <7.5KB, reports v5.0.0, and hard-blocks forbidden shell/binary keys")
+    @Test("MCP 3-tool schema is <7.5KB, reports v5.1.0, and hard-blocks forbidden shell/binary keys")
     func compactSurfaceAndSecurityBlocks() async throws {
         let root = try makeTempDir("gdd-mcp")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        #expect(Tools.version == "5.0.0")
-        #expect(MCPServer.serverVersion == "5.0.0")
+        #expect(Tools.version == "5.1.0")
+        #expect(MCPServer.serverVersion == "5.1.0")
         #expect(Tools.definitions.map(\.name) == ["dispatch", "continue", "inspect"])
         let schemaData = try JSONEncoder().encode(Tools.definitions)
         #expect(schemaData.count < 7_500)
@@ -289,7 +289,7 @@ struct WorkspaceAndPipelineTests {
         // MCPServer JSON-RPC 2.0 round-trip
         let server = MCPServer(executor: executor)
         let initResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
-        #expect(initResp.contains(#""version":"5.0.0""#))
+        #expect(initResp.contains(#""version":"5.1.0""#))
         let listResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         #expect(listResp.contains(#""dispatch""#))
         #expect(listResp.contains(#""continue""#))
@@ -681,7 +681,7 @@ struct WorkspaceAndPipelineTests {
             runId: "job-zombie-ask1",
             conversationId: "conv-zombie",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             status: .running,
             createdAt: staleNow - 7200,
             updatedAt: staleNow - 7200,
@@ -800,7 +800,6 @@ struct WorkspaceAndPipelineTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     downgradeBlocked: false
                 )
@@ -871,7 +870,6 @@ struct WorkspaceAndPipelineTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     downgradeBlocked: false
                 )
@@ -920,7 +918,6 @@ struct WorkspaceAndPipelineTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     downgradeBlocked: false
                 )
@@ -1101,7 +1098,7 @@ struct WorkspaceAndPipelineTests {
             conversationId: "conv-done-1",
             title: "Sensitive Discussion",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             model: "carbon",
             status: .done,
             markdown: "SUPER_PRIVATE_CROSS_SESSION_CONVERSATION_BODY",
@@ -1237,7 +1234,6 @@ struct WorkspaceAndPipelineTests {
                 mode: .task,
                 model: "carbon",
                 level: nil,
-                keepHistory: true,
                 attachDiff: false,
                 downgradeBlocked: false
             )
@@ -1467,7 +1463,6 @@ struct WorkspaceAndPipelineTests {
             mode: .task,
             model: "carbon",
             level: nil,
-            keepHistory: true,
             attachDiff: false,
             downgradeBlocked: false
         )

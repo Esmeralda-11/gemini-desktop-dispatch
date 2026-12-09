@@ -3,27 +3,37 @@ import Foundation
 public enum GeminiMode: String, Codable, Sendable, CaseIterable, Equatable { case ask, task }
 
 public struct ConversationRef: Codable, Sendable, Hashable, Equatable {
-    public var id: String, title: String?, isTemporary: Bool
-    public init(id: String, title: String? = nil, isTemporary: Bool = true) {
+    public var id: String
+    public var title: String?
+
+    public init(id: String, title: String? = nil) {
         self.id = id
         self.title = title
-        self.isTemporary = isTemporary
     }
 }
 
 public struct SubmitRequest: Codable, Sendable, Equatable {
-    public var prompt: String, mode: GeminiMode, model: String, level: String?, keepHistory: Bool, folder: String?,
-        conversation: ConversationRef?, approvalButton: String?
+    public var prompt: String
+    public var mode: GeminiMode
+    public var model: String
+    public var level: String?
+    public var folder: String?
+    public var conversation: ConversationRef?
+    public var approvalButton: String?
+
     public init(
-        prompt: String, mode: GeminiMode = .ask, model: String = "hydrogen", level: String? = "low",
-        keepHistory: Bool = false, folder: String? = nil, conversation: ConversationRef? = nil,
+        prompt: String,
+        mode: GeminiMode = .ask,
+        model: String = "hydrogen",
+        level: String? = "low",
+        folder: String? = nil,
+        conversation: ConversationRef? = nil,
         approvalButton: String? = nil
     ) {
         self.prompt = prompt
         self.mode = mode
         self.model = model
         self.level = level
-        self.keepHistory = keepHistory
         self.folder = folder
         self.conversation = conversation
         self.approvalButton = approvalButton
@@ -66,7 +76,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.0.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.1.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {
@@ -144,7 +154,6 @@ public protocol GeminiDriving: Sendable {
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
     func hasRecallHold() async -> Bool
-    func hasActiveTemporaryConversation() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
     func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
@@ -156,49 +165,51 @@ public protocol GeminiDriving: Sendable {
     func deleteManagedConversation(_ convId: String) async -> Bool
 }
 
-public extension GeminiDriving {
-    func doctor(includeModels: Bool) async -> DoctorReport {
+extension GeminiDriving {
+    public func doctor(includeModels: Bool) async -> DoctorReport {
         await doctor(includeModels: includeModels, includeFolders: false)
     }
 
-    func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws
+    public func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>)
+        async throws
         -> ConversationRef?
     { nil }
 
-    func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async {
+    public func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async {
         try? await Task.sleep(nanoseconds: UInt64(max(0.01, maxWait) * 1_000_000_000))
     }
 
-    func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T { try await body() }
+    public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+        try await body()
+    }
 
-    func currentAttachedFolderHint() async -> String? { nil }
+    public func currentAttachedFolderHint() async -> String? { nil }
 
-    func isUserActivelyUsingGeminiForeground() async -> Bool { false }
+    public func isUserActivelyUsingGeminiForeground() async -> Bool { false }
 
-    func isGeminiWindowFrontmost() async -> Bool { await isUserActivelyUsingGeminiForeground() }
+    public func isGeminiWindowFrontmost() async -> Bool { await isUserActivelyUsingGeminiForeground() }
 
-    func hasRecallHold() async -> Bool { false }
+    public func hasRecallHold() async -> Bool { false }
 
-    func hasActiveTemporaryConversation() async -> Bool { false }
+    public func recallWindowToMainDisplay(reason: String) async {}
 
-    func recallWindowToMainDisplay(reason: String) async {}
+    public func releaseRecallHold(reason: String?) async {}
 
-    func releaseRecallHold(reason: String?) async {}
+    public func parkWindowOnStageIfEnabled() async {}
 
-    func parkWindowOnStageIfEnabled() async {}
+    public func rescueWindowIfOffscreen() async {}
 
-    func rescueWindowIfOffscreen() async {}
+    public func readSidebarConversationDescription(_ convId: String) async -> String? { nil }
 
-    func readSidebarConversationDescription(_ convId: String) async -> String? { nil }
+    public func pressSidebarConversation(_ convId: String) async -> Bool { false }
 
-    func pressSidebarConversation(_ convId: String) async -> Bool { false }
+    public func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool { false }
 
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool { false }
-
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async -> Bool
+    public func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async
+        -> Bool
     { await pressBounceAwayForUnreadClear(excluding: targetConvId) }
 
-    func deleteManagedConversation(_ convId: String) async -> Bool { false }
+    public func deleteManagedConversation(_ convId: String) async -> Bool { false }
 }
 
 public enum FailureReasonSanitizer {

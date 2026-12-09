@@ -135,7 +135,7 @@ private actor DaemonStubDriver: GeminiDriving {
     }
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
         SubmitResult(
-            conversation: ConversationRef(id: "c_daemon_stub", title: "Stub", isTemporary: true),
+            conversation: ConversationRef(id: "c_daemon_stub", title: "Stub"),
             appliedModel: request.model,
             appliedLevel: request.level,
             appliedMode: request.mode,
@@ -316,7 +316,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         #expect(daemon.manager.cursorFenceObserverCountForTesting == 0)
     }
 
-    @Test("Direct in-memory stageController path enforces 24px full-rect containment clamp, strict persistent sidebar conv_id selection, and temporary chat view anti-blind-read guard")
+    @Test("Direct in-memory stageController path enforces 24px full-rect containment clamp and strict persistent sidebar conv_id selection anti-cross-talk guard")
     func directStageController24pxClampAndStrictSidebarAndTempViewGuards() async throws {
         let mainDisp = DisplayInfo(
             id: 1,
@@ -376,13 +376,13 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         #expect(harness.state.withLock { $0.setOriginCalls.count } == 2)
 
         // 2. Strict `GeminiDriver.verifyAndSelectSidebarConversation` anti-cross-conversation guard:
+        //    - Unconfirmed `pending-` ID -> refuses blind DOM read (`transientWindowLost`).
         do {
             try await GeminiDriver.verifyAndSelectSidebarConversation(
                 convID: "pending-unconfirmed-id",
                 pollIntervalNanoseconds: 0,
-                readState: { ([], false) },
+                readConversations: { [] },
                 expandSidebar: {},
-                exitTemporaryChatIfActive: {},
                 pressTargetButton: { true }
             )
             Issue.record("Expected transientWindowLost for pending- conversation ID")
@@ -390,10 +390,24 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             #expect(err.isRecoverableTransient == true)
         }
 
+        //    - Legacy `ephemeral-` ID -> fails fast with `conversationNotFound` (never blind reads DOM).
+        do {
+            try await GeminiDriver.verifyAndSelectSidebarConversation(
+                convID: "ephemeral-legacy-ask",
+                pollIntervalNanoseconds: 0,
+                readConversations: { [] },
+                expandSidebar: {},
+                pressTargetButton: { true }
+            )
+            Issue.record("Expected conversationNotFound for legacy ephemeral- conversation ID")
+        } catch DriverError.conversationNotFound(let msg) {
+            #expect(msg.contains("ephemeral-legacy-ask"))
+        }
+
+        //    - Switches cleanly from `c_other_ask` (even if right pane was temporarily non-persistent) to confirmed `c_slot_2`.
         struct SidebarSim {
-            var tempChatActive = true
+            var rightPanePersistent = false
             var selectedId: String? = "c_other_ask"
-            var exitedTempCount = 0
             var pressCount = 0
         }
         let sim = OSAllocatedUnfairLock(initialState: SidebarSim())
@@ -401,53 +415,65 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             convID: "c_slot_2",
             maxVerifyPolls: 4,
             pollIntervalNanoseconds: 0,
-            readState: {
+            readConversations: {
                 sim.withLock { s in
-                    let convs = [
+                    [
                         SidebarConversation(id: "c_other_ask", title: "Other", selected: s.selectedId == "c_other_ask", ready: true, needsAttention: false),
                         SidebarConversation(id: "c_slot_2", title: "Slot 2", selected: s.selectedId == "c_slot_2", ready: true, needsAttention: false),
                     ]
-                    return (convs, s.tempChatActive)
                 }
             },
+            isRightPanePersistent: { sim.withLock { $0.rightPanePersistent } },
             expandSidebar: {},
-            exitTemporaryChatIfActive: {
-                sim.withLock {
-                    $0.exitedTempCount += 1
-                    $0.tempChatActive = false
-                }
-            },
             pressTargetButton: {
                 sim.withLock {
                     $0.pressCount += 1
                     $0.selectedId = "c_slot_2"
+                    $0.rightPanePersistent = true
                 }
                 return true
             }
         )
         let simAfter = sim.withLock { $0 }
-        #expect(simAfter.exitedTempCount == 1)
         #expect(simAfter.pressCount == 1)
         #expect(simAfter.selectedId == "c_slot_2")
-        #expect(simAfter.tempChatActive == false)
+        #expect(simAfter.rightPanePersistent == true)
 
-        // When click fails to transition sidebar selection away from `c_other_ask`, MUST throw `DriverError.transientWindowLost`!
+        //    - Stale sidebar highlight (`c_slot_2` selected) while right pane stays non-persistent MUST NOT short-circuit and MUST refuse blind read!
+        do {
+            try await GeminiDriver.verifyAndSelectSidebarConversation(
+                convID: "c_slot_2",
+                maxVerifyPolls: 2,
+                pollIntervalNanoseconds: 0,
+                readConversations: {
+                    [SidebarConversation(id: "c_slot_2", title: "Slot 2", selected: true, ready: true, needsAttention: false)]
+                },
+                isRightPanePersistent: { false },
+                expandSidebar: {},
+                pressTargetButton: { true }
+            )
+            Issue.record("Expected transientWindowLost when right pane stays non-persistent despite stale sidebar highlight")
+        } catch let err as DriverError {
+            if case .transientWindowLost(let msg) = err {
+                #expect(msg.contains("c_slot_2"))
+            } else {
+                Issue.record("Expected transientWindowLost, got \(err)")
+            }
+        }
+
+        //    - When click fails to transition sidebar selection away from `c_other_ask`, MUST throw `DriverError.transientWindowLost`!
         do {
             try await GeminiDriver.verifyAndSelectSidebarConversation(
                 convID: "c_slot_2",
                 maxVerifyPolls: 3,
                 pollIntervalNanoseconds: 0,
-                readState: {
-                    (
-                        [
-                            SidebarConversation(id: "c_other_ask", title: "Other", selected: true, ready: true, needsAttention: false),
-                            SidebarConversation(id: "c_slot_2", title: "Slot 2", selected: false, ready: true, needsAttention: false),
-                        ],
-                        false
-                    )
+                readConversations: {
+                    [
+                        SidebarConversation(id: "c_other_ask", title: "Other", selected: true, ready: true, needsAttention: false),
+                        SidebarConversation(id: "c_slot_2", title: "Slot 2", selected: false, ready: true, needsAttention: false),
+                    ]
                 },
                 expandSidebar: {},
-                exitTemporaryChatIfActive: {},
                 pressTargetButton: { true }
             )
             Issue.record("Expected transientWindowLost when target convID never becomes selected")
@@ -459,76 +485,21 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             }
         }
 
-        // 3. Explicit Temporary Chat (`isTemporary == true`) anti-cross-talk DOM read guard (`validateTemporaryConversationView`):
-        //    - Active matching Temporary Chat with no selected sidebar conversation -> succeeds cleanly.
-        try GeminiDriver.validateTemporaryConversationView(
-            requestedConvId: "ephemeral-ask-1",
-            trackedState: .active("ephemeral-ask-1"),
-            isTempChatUIActive: true,
-            selectedSidebarConvId: nil
-        )
-
-        //    - View switched away from Temporary Chat (`isTempChatUIActive == false`) -> refuses blind DOM read!
+        //    - When target sidebar row does not exist (`pressTargetButton` returns `false`), throws `conversationNotFound`!
         do {
-            try GeminiDriver.validateTemporaryConversationView(
-                requestedConvId: "ephemeral-ask-1",
-                trackedState: .active("ephemeral-ask-1"),
-                isTempChatUIActive: false,
-                selectedSidebarConvId: nil
+            try await GeminiDriver.verifyAndSelectSidebarConversation(
+                convID: "c_deleted_row",
+                maxVerifyPolls: 2,
+                pollIntervalNanoseconds: 0,
+                readConversations: {
+                    [SidebarConversation(id: "c_other_ask", title: "Other", selected: true, ready: true, needsAttention: false)]
+                },
+                expandSidebar: {},
+                pressTargetButton: { false }
             )
-            Issue.record("Expected conversationNotFound when Temporary Chat UI is no longer active")
-        } catch let DriverError.conversationNotFound(msg) {
-            #expect(msg.contains("refusing blind DOM read"))
-        }
-
-        //    - Active Temporary Chat with residual `NSOutlineView` selection does NOT false-kill (Carbon P1-4):
-        try GeminiDriver.validateTemporaryConversationView(
-            requestedConvId: "ephemeral-ask-1",
-            trackedState: .active("ephemeral-ask-1"),
-            isTempChatUIActive: true,
-            selectedSidebarConvId: "c_slot_1"
-        )
-
-        //    - Unknown-after-restart state with persistent sidebar conversation selected -> refuses blind DOM read!
-        do {
-            try GeminiDriver.validateTemporaryConversationView(
-                requestedConvId: "ephemeral-ask-1",
-                trackedState: .unknownAfterRestart,
-                isTempChatUIActive: true,
-                selectedSidebarConvId: "c_slot_1"
-            )
-            Issue.record("Expected conversationNotFound when sidebar conversation stole view focus after restart")
-        } catch let DriverError.conversationNotFound(msg) {
-            #expect(msg.contains("c_slot_1"))
-            #expect(msg.contains("refusing blind DOM read"))
-        }
-
-        //    - Tombstone `.exitedToPersistent` blocks stale temp handle even if user manually opened a new personal temp chat!
-        do {
-            try GeminiDriver.validateTemporaryConversationView(
-                requestedConvId: "ephemeral-ask-1",
-                trackedState: .exitedToPersistent,
-                isTempChatUIActive: true,
-                selectedSidebarConvId: nil
-            )
-            Issue.record("Expected conversationNotFound when Temporary Chat was exited to persistent")
-        } catch let DriverError.conversationNotFound(msg) {
-            #expect(msg.contains("exited to a persistent conversation"))
-            #expect(msg.contains("refusing blind DOM read"))
-        }
-
-        //    - Superseded by a newer Temporary Chat (`trackedState != requestedConvId`) -> refuses blind DOM read!
-        do {
-            try GeminiDriver.validateTemporaryConversationView(
-                requestedConvId: "ephemeral-ask-1",
-                trackedState: .active("ephemeral-ask-2"),
-                isTempChatUIActive: true,
-                selectedSidebarConvId: nil
-            )
-            Issue.record("Expected conversationNotFound when Temporary Chat was superseded")
-        } catch let DriverError.conversationNotFound(msg) {
-            #expect(msg.contains("ephemeral-ask-2"))
-            #expect(msg.contains("refusing blind DOM read"))
+            Issue.record("Expected conversationNotFound when sidebar conversation row is missing")
+        } catch DriverError.conversationNotFound(let msg) {
+            #expect(msg.contains("c_deleted_row"))
         }
     }
 }

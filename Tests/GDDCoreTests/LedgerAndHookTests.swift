@@ -75,18 +75,38 @@ struct LedgerAndHookTests {
         #expect(ledger2.isTierCoolingDown("neon") == true)
         #expect(ledger2.isTierCoolingDown("carbon") == false)
 
-        // Backward-compatible decoding of legacy pre-v4.1 RunRecord JSON (missing queue & auto-resume fields).
+        // Backward-compatible decoding of legacy pre-v5.1 RunRecord JSON (explicit `isTemporary: false`,
+        // explicit `isTemporary: true`, and minimal JSON omitting `isTemporary` / `keepHistory`).
         let legacyRunJSON = #"""
         {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
         """#
         let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: Data(legacyRunJSON.utf8))
         #expect(decodedLegacy.runId == "legacy-job-1")
+        #expect(decodedLegacy.isTemporary == false)
+        #expect(decodedLegacy.keepHistory == true)
         #expect(decodedLegacy.deliveryState == .pendingDelivery)
         #expect(decodedLegacy.queuedSpecJSON == nil)
         #expect(decodedLegacy.autoResumeCount == 0)
         #expect(decodedLegacy.maxAutoResume == 2)
         #expect(decodedLegacy.partialSnapshotPath == nil)
         #expect(decodedLegacy.lastProgressAt == nil)
+
+        let legacyTempJSON = #"""
+        {"runId":"legacy-temp-1","conversationId":"ephemeral-abc123","mode":"ask","strategy":"ask","model":"carbon","status":"done","stage":"primary","keepHistory":false,"isTemporary":true}
+        """#
+        let decodedLegacyTemp = try JSONDecoder().decode(RunRecord.self, from: Data(legacyTempJSON.utf8))
+        #expect(decodedLegacyTemp.runId == "legacy-temp-1")
+        #expect(decodedLegacyTemp.strategy == .ask)
+        #expect(decodedLegacyTemp.isTemporary == true)
+        #expect(decodedLegacyTemp.keepHistory == false)
+
+        let v51MinimalJSON = #"""
+        {"runId":"v51-job-1","conversationId":"c_persist_1","mode":"ask","strategy":"ask","model":"carbon","status":"done"}
+        """#
+        let decodedV51 = try JSONDecoder().decode(RunRecord.self, from: Data(v51MinimalJSON.utf8))
+        #expect(decodedV51.runId == "v51-job-1")
+        #expect(decodedV51.isTemporary == false)
+        #expect(decodedV51.keepHistory == true)
 
         // FIFO queued runs ordering & queuedRuns summary counter.
         for idx in 1...3 {
@@ -415,7 +435,7 @@ struct LedgerAndHookTests {
             runId: "job-sep-ask",
             sessionId: "codex-sess-sep",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             model: "carbon",
             status: .done,
             deliveryState: .delivered,

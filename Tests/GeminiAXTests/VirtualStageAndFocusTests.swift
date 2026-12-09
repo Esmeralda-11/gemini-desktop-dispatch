@@ -17,7 +17,7 @@ private actor StageTestStubDriver: GeminiDriving {
     }
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
         SubmitResult(
-            conversation: ConversationRef(id: "c_stage_stub", title: "StageStub", isTemporary: true),
+            conversation: ConversationRef(id: "c_stage_stub", title: "StageStub"),
             appliedModel: request.model,
             appliedLevel: request.level,
             appliedMode: request.mode,
