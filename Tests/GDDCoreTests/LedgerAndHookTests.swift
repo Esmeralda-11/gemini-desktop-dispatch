@@ -592,4 +592,74 @@ struct LedgerAndHookTests {
         let verifier = try LedgerStore(databaseURL: dbURL)
         #expect(verifier.loadAllSlots().map(\.slotId) == ["slot-1"])
     }
+
+    @Test("P2-3: HookStateStore.withExclusiveLock and mutate explicitly reject lock or state file symlinks without unlocked fallback")
+    func hookStateStoreRejectsLockAndStateSymlinksWithoutUnlockedFallback() throws {
+        let root = try makeTempDir("gdd-p2-3-symlink")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(stateDir)
+        let victimFile = root.appendingPathComponent("victim.json")
+        try "untouched-victim".write(to: victimFile, atomically: true, encoding: .utf8)
+
+        let lockURL = GDDPaths.hookStateLockFileURL(stateDir: stateDir)
+        let stateURL = GDDPaths.hookStateFileURL(stateDir: stateDir)
+
+        // 1. Symlink at `.hook_state.lock` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` refuses write.
+        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
+        try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: victimFile)
+        var lockBodyExecuted = false
+        #expect(throws: SecurityError.symlinkRejected(lockURL.path)) {
+            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
+                lockBodyExecuted = true
+            }
+        }
+        #expect(lockBodyExecuted == false)
+        let lockDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
+        #expect(lockDiag.contains("HookStateStore rejected write"))
+        #expect(lockDiag.contains(lockURL.path))
+
+        var mutateOnLockSymlinkRan = false
+        HookStateStore.mutate(stateDir: stateDir) { payload in
+            mutateOnLockSymlinkRan = true
+            payload.stickySessions["s1"] = SessionStickyRecord(conversationId: "s1", stickyActive: true, updatedAt: 100)
+        }
+        #expect(mutateOnLockSymlinkRan == false)
+        #expect(!FileManager.default.fileExists(atPath: stateURL.path))
+        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
+        try FileManager.default.removeItem(at: lockURL)
+
+        // 2. Symlink at `hook_state.json` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` preserves symlink & victim.
+        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
+        try FileManager.default.createSymbolicLink(at: stateURL, withDestinationURL: victimFile)
+        var stateBodyExecuted = false
+        #expect(throws: SecurityError.symlinkRejected(stateURL.path)) {
+            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
+                stateBodyExecuted = true
+            }
+        }
+        #expect(stateBodyExecuted == false)
+        let stateDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
+        #expect(stateDiag.contains("HookStateStore rejected write"))
+        #expect(stateDiag.contains(stateURL.path))
+
+        var mutateOnStateSymlinkRan = false
+        HookStateStore.mutate(stateDir: stateDir) { payload in
+            mutateOnStateSymlinkRan = true
+            payload.stickySessions["s2"] = SessionStickyRecord(conversationId: "s2", stickyActive: true, updatedAt: 200)
+        }
+        #expect(mutateOnStateSymlinkRan == false)
+        #expect(Security.isSymlink(stateURL.path) == true)
+        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
+        #expect(HookStateStore.load(stateDir: stateDir).stickySessions.isEmpty)
+
+        // 3. Remove symlink -> legitimate protected write succeeds with 0600 regular file.
+        try FileManager.default.removeItem(at: stateURL)
+        let now = Date().timeIntervalSince1970
+        HookStateStore.mutate(stateDir: stateDir, now: now) { payload in
+            payload.stickySessions["s-clean"] = SessionStickyRecord(conversationId: "s-clean", stickyActive: true, updatedAt: now)
+        }
+        #expect(Security.isSymlink(stateURL.path) == false)
+        #expect(HookStateStore.load(stateDir: stateDir).stickySessions["s-clean"]?.stickyActive == true)
+    }
 }

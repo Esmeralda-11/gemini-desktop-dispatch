@@ -603,136 +603,89 @@ struct VirtualStageAndFocusTests {
         #expect(StageRect(x: 0, y: 0, width: 1920, height: 1080).contains(finalFrame.center) == true)
     }
 
-    @Test("FocusGuard multi-display upgrade: zero primary raise on cross-screen virtual stage coexistence vs immediate raise on same-screen occlusion")
-    func focusGuardMultiDisplayCoexistenceVsSameScreenOcclusion() async {
-        #expect(FocusGuard.backgroundWindowStrategy(environment: [:]) == .keepBehind)
-        #expect(FocusGuard.backgroundWindowStrategy(environment: [:], virtualStageActive: true) == .virtualStage)
-        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto"], virtualStageActive: false) == .keepBehind)
-        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto"], virtualStageActive: true) == .virtualStage)
-        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "virtual_stage"], virtualStageActive: false) == .virtualStage)
-        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "keep_behind"], virtualStageActive: true) == .keepBehind)
-        #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto_hide"], virtualStageActive: true) == .autoHide)
-        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_STAGE_MODE": "auto_hide"]) == true)
-        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_STAGE_MODE": "virtual_stage"]) == false)
-        #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "1"]) == true)
+    @Test("FocusGuard pure-fallback keep-behind focus restorer: zero raise when focus unstolen, immediate restore on stolen focus, and original hidden-state restore")
+    func focusGuardPureFallbackKeepBehindAndOriginalHiddenRestore() async {
+        FocusGuard.updateVirtualStageActiveCache(true)
+        let extracted = FocusGuard.extractWindowFrame(from: ["X": 60, "Y": 80, "Width": 1280, "Height": 820] as [String: Any])
+        #expect(extracted == CGRect(x: 60, y: 80, width: 1280, height: 820))
 
-        let userPrimaryEntry = LayerZeroWindowEntry(
-            pid: 4242,
-            frame: CGRect(x: 60, y: 60, width: 1440, height: 900),
-            displayID: 1
-        )
-        let geminiOnVirtualStageEntry = LayerZeroWindowEntry(
-            pid: 9999,
-            frame: CGRect(x: 2005, y: 1140, width: 1286, height: 820),
-            displayID: 500
-        )
-        let geminiOnPrimaryOverlappingEntry = LayerZeroWindowEntry(
-            pid: 9999,
-            frame: CGRect(x: 200, y: 140, width: 1200, height: 780),
-            displayID: 1
-        )
-        let geminiOnPrimarySideBySideEntry = LayerZeroWindowEntry(
-            pid: 9999,
-            frame: CGRect(x: 1520, y: 60, width: 380, height: 700),
-            displayID: 1
-        )
-        let geminiStraddlingBoundaryEntry = LayerZeroWindowEntry(
-            pid: 9999,
-            frame: CGRect(x: 1400, y: 400, width: 800, height: 600),
-            displayID: 500
-        )
-
-        #expect(
-            FocusGuard.isGeminiOverlappingAbovePreviousWindow(
-                entries: [geminiOnVirtualStageEntry, userPrimaryEntry],
-                previousPID: 4242,
-                geminiPID: 9999
-            ) == false
-        )
-        #expect(
-            FocusGuard.isGeminiOverlappingAbovePreviousWindow(
-                entries: [geminiOnPrimaryOverlappingEntry, userPrimaryEntry],
-                previousPID: 4242,
-                geminiPID: 9999
-            ) == true
-        )
-        #expect(
-            FocusGuard.isGeminiOverlappingAbovePreviousWindow(
-                entries: [geminiOnPrimarySideBySideEntry, userPrimaryEntry],
-                previousPID: 4242,
-                geminiPID: 9999
-            ) == true
-        )
-        #expect(
-            FocusGuard.isGeminiOverlappingAbovePreviousWindow(
-                entries: [geminiStraddlingBoundaryEntry, userPrimaryEntry],
-                previousPID: 4242,
-                geminiPID: 9999
-            ) == true
-        )
-        #expect(
-            FocusGuard.isGeminiOverlappingAbovePreviousWindow(
-                entries: [userPrimaryEntry, geminiOnPrimaryOverlappingEntry],
-                previousPID: 4242,
-                geminiPID: 9999
-            ) == false
-        )
-
-        struct MultiScreenSim {
+        struct FallbackFocusSim {
             var frontmost: FocusGuard.AppIdentity?
-            var entries: [LayerZeroWindowEntry]
+            var geminiHidden: Bool = false
+            var hideCalls: Int = 0
             var raisedPIDs: [pid_t] = []
             var restoredFrontmostPIDs: [pid_t] = []
         }
 
         let userApp = FocusGuard.AppIdentity(pid: 4242, bundleIdentifier: "com.google.antigravity")
-        let sim = OSAllocatedUnfairLock<MultiScreenSim>(
-            initialState: MultiScreenSim(
-                frontmost: userApp,
-                entries: [geminiOnVirtualStageEntry, userPrimaryEntry]
-            )
-        )
+        let geminiApp = FocusGuard.AppIdentity(pid: 9999, bundleIdentifier: AXClient.geminiBundleIdentifier)
+        let sim = OSAllocatedUnfairLock<FallbackFocusSim>(initialState: FallbackFocusSim(frontmost: userApp))
 
         let hooks = FocusGuard.RuntimeHooks(
             frontmostApp: { sim.withLock { $0.frontmost } },
             captureFocusedWindow: { _ in nil },
-            isGeminiHidden: { _ in false },
-            hideGemini: { _ in },
+            isGeminiHidden: { _ in sim.withLock { $0.geminiHidden } },
+            hideGemini: { _ in
+                sim.withLock {
+                    $0.hideCalls += 1
+                    $0.geminiHidden = true
+                }
+            },
             restorePreviousApp: { pid, _, restoreFront, raiseWin in
                 sim.withLock { s in
                     if restoreFront { s.restoredFrontmostPIDs.append(pid) }
                     if raiseWin { s.raisedPIDs.append(pid) }
+                    s.frontmost = userApp
                 }
             },
-            autoHideEnabled: { false },
-            layerZeroWindowPIDs: { sim.withLock { $0.entries.map(\.pid) } },
-            layerZeroWindowEntries: { sim.withLock { $0.entries } },
             geminiPIDOverride: { 9999 }
         )
 
         await FocusGuard.$testHooks.withValue(hooks) {
             let snap = FocusGuard.capture(geminiApp: nil)
             #expect(snap.previousAppPID == 4242)
-            #expect(snap.previousWindowFrame == userPrimaryEntry.frame)
-            #expect(snap.previousWindowDisplayID == 1)
+            #expect(snap.geminiWasHidden == false)
 
             await FocusGuard.restoreIfStolenAsync(
                 snap,
                 geminiApp: nil,
-                rehideIfWasHidden: false,
+                rehideIfWasHidden: true,
                 verifyDelayNanoseconds: 5_000_000
             )
             #expect(sim.withLock { $0.raisedPIDs.isEmpty } == true)
             #expect(sim.withLock { $0.restoredFrontmostPIDs.isEmpty } == true)
+            #expect(sim.withLock { $0.hideCalls } == 0)
 
-            sim.withLock { $0.entries = [geminiOnPrimaryOverlappingEntry, userPrimaryEntry] }
+            sim.withLock { $0.frontmost = geminiApp }
             await FocusGuard.restoreIfStolenAsync(
                 snap,
                 geminiApp: nil,
-                rehideIfWasHidden: false,
+                rehideIfWasHidden: true,
                 verifyDelayNanoseconds: 0
             )
+            #expect(sim.withLock { $0.restoredFrontmostPIDs } == [4242])
             #expect(sim.withLock { $0.raisedPIDs } == [4242])
+            #expect(sim.withLock { $0.hideCalls } == 0)
+
+            sim.withLock {
+                $0.frontmost = userApp
+                $0.geminiHidden = true
+            }
+            let hiddenSnap = FocusGuard.capture(geminiApp: nil)
+            #expect(hiddenSnap.geminiWasHidden == true)
+
+            sim.withLock {
+                $0.geminiHidden = false
+                $0.frontmost = geminiApp
+            }
+            await FocusGuard.restoreIfStolenAsync(
+                hiddenSnap,
+                geminiApp: nil,
+                rehideIfWasHidden: true,
+                verifyDelayNanoseconds: 0
+            )
+            #expect(sim.withLock { $0.hideCalls } == 1)
+            #expect(sim.withLock { $0.restoredFrontmostPIDs } == [4242, 4242])
         }
     }
 
@@ -749,37 +702,36 @@ struct VirtualStageAndFocusTests {
         }
 
         let sim = OSAllocatedUnfairLock<DriverHintSim>(initialState: DriverHintSim())
-        let driver = GeminiDriver(
-            folderProvider: { sim.withLock { $0.authorized } },
-            runningPIDOverride: { sim.withLock { $0.activePID } },
-            passiveAttachedChipProbeOverride: {
+        let driver = GeminiDriver(folderProvider: { sim.withLock { $0.authorized } })
+        let probeHint: @Sendable () async -> String? = {
+            await driver.resolveAttachedFolderHint(pid: sim.withLock { $0.activePID }) {
                 sim.withLock { state in
                     state.passiveProbeCount += 1
                     return state.passiveChipName
                 }
             }
-        )
+        }
 
         let expectedSlot3 = BookmarkReader.normalizePath("/tmp/gdd-pid-cache/slot-3")
-        let hint1 = await driver.currentAttachedFolderHint()
+        let hint1 = await probeHint()
         #expect(hint1 == expectedSlot3)
         #expect(sim.withLock { $0.passiveProbeCount } == 1)
 
         sim.withLock { $0.passiveChipName = "slot-1" }
-        let hint2 = await driver.currentAttachedFolderHint()
+        let hint2 = await probeHint()
         #expect(hint2 == expectedSlot3)
         #expect(sim.withLock { $0.passiveProbeCount } == 1)
 
         let expectedSlot1 = BookmarkReader.normalizePath("/tmp/gdd-pid-cache/slot-1")
         await driver.recordAttachedFolderForTesting(expectedSlot1, pid: 1001)
-        #expect(await driver.currentAttachedFolderHint() == expectedSlot1)
+        #expect(await probeHint() == expectedSlot1)
         #expect(await driver.cachedAttachedFolder(for: 1001) == expectedSlot1)
 
         sim.withLock {
             $0.activePID = 2002
             $0.passiveChipName = nil
         }
-        #expect(await driver.currentAttachedFolderHint() == nil)
+        #expect(await probeHint() == nil)
         #expect(await driver.cachedAttachedFolder(for: 1001) == nil)
         #expect(await driver.cachedAttachedFolder(for: 2002) == nil)
 
@@ -790,13 +742,11 @@ struct VirtualStageAndFocusTests {
             ]
             $0.passiveChipName = "slot-3"
         }
-        #expect(await driver.currentAttachedFolderHint() == nil)
+        #expect(await probeHint() == nil)
     }
 
     @Test("GeminiDriver parkWindowOnStageIfEnabled, recallWindowToMainDisplay, and rescueWindowIfOffscreen obey strict single-screen no-op and offscreen self-healing")
     func geminiDriverStageParkRecallAndOffscreenRescueSemantics() async throws {
-        defer { FocusGuard.clearVirtualStageActiveCache() }
-
         let mainDisplay = makePrimaryMacBookDisplay()
         let secondaryStage = DisplayInfo(
             id: 500,
@@ -818,6 +768,56 @@ struct VirtualStageAndFocusTests {
             var recallReasons: [String?] = []
         }
 
+        struct MockStageController: StageControlling {
+            let stub: OSAllocatedUnfairLock<StageDirectiveStub>
+            let mainDisplay: DisplayInfo
+            let secondaryStage: DisplayInfo
+
+            func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot {
+                stub.withLock { s in
+                    StageStatusSnapshot(
+                        daemonRunning: daemonRunning && s.daemonOnline,
+                        daemonPID: 777,
+                        virtualDisplayAvailable: true,
+                        activeMode: s.activeMode,
+                        isHeadless: false,
+                        mainDisplay: mainDisplay,
+                        stageDisplay: secondaryStage,
+                        isGeminiParked: s.isGeminiParked,
+                        onlineDisplayCount: 2
+                    )
+                }
+            }
+
+            func handle(_ req: StageDirective) async -> StageOutcome {
+                stub.withLock { s in
+                    s.sentActions.append(req.action)
+                    guard s.daemonOnline else {
+                        return StageOutcome(ok: false, status: nil)
+                    }
+                    if req.action == .park {
+                        s.isGeminiParked = true
+                        s.activeMode = .virtualStage
+                    } else if req.action == .recall {
+                        s.isGeminiParked = false
+                        s.recallReasons.append(req.reason)
+                    }
+                    let snap = StageStatusSnapshot(
+                        daemonRunning: true,
+                        daemonPID: 777,
+                        virtualDisplayAvailable: true,
+                        activeMode: s.activeMode,
+                        isHeadless: false,
+                        mainDisplay: mainDisplay,
+                        stageDisplay: secondaryStage,
+                        isGeminiParked: s.isGeminiParked,
+                        onlineDisplayCount: 2
+                    )
+                    return StageOutcome(ok: true, status: snap)
+                }
+            }
+        }
+
         let ipcStub = OSAllocatedUnfairLock<StageDirectiveStub>(initialState: StageDirectiveStub())
         let harness = MockStageHarness(
             displays: [mainDisplay],
@@ -828,31 +828,7 @@ struct VirtualStageAndFocusTests {
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageDirectiveOverride: { req in
-                ipcStub.withLock { stub in
-                    stub.sentActions.append(req.action)
-                    guard stub.daemonOnline else { return nil }
-                    if req.action == .park {
-                        stub.isGeminiParked = true
-                        stub.activeMode = .virtualStage
-                    } else if req.action == .recall {
-                        stub.isGeminiParked = false
-                        stub.recallReasons.append(req.reason)
-                    }
-                    let snap = StageStatusSnapshot(
-                        daemonRunning: true,
-                        daemonPID: 777,
-                        virtualDisplayAvailable: true,
-                        activeMode: stub.activeMode,
-                        isHeadless: false,
-                        mainDisplay: mainDisplay,
-                        stageDisplay: secondaryStage,
-                        isGeminiParked: stub.isGeminiParked,
-                        onlineDisplayCount: 2
-                    )
-                    return StageOutcome(ok: true, status: snap)
-                }
-            },
+            stageController: MockStageController(stub: ipcStub, mainDisplay: mainDisplay, secondaryStage: secondaryStage),
             environmentProvider: { ipcStub.withLock { $0.env } },
             stageMoveVerifyDelayNanoseconds: 0
         )
@@ -901,7 +877,7 @@ struct VirtualStageAndFocusTests {
         await driver.recallWindowToMainDisplay(reason: "setup")
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        // Offline + window parked on secondary screen -> local VirtualStageManager fallback recalls to main display!
+        // Offline + window parked on secondary screen -> local fallback recalls to main display!
         harness.state.withLock {
             $0.displays = [mainDisplay, secondaryStage]
             $0.windowFrame = StageRect(x: 2000, y: 1150, width: 1280, height: 800)
@@ -932,89 +908,6 @@ struct VirtualStageAndFocusTests {
         #expect(harness.state.withLock { $0.setOriginCallCount } == 1)
         let rescuedFrame = try #require(harness.readGeminiWindowFrame())
         #expect(mainDisplay.frame.contains(rescuedFrame.center) == true)
-    }
-
-    @Test("FocusGuard short-TTL virtual-stage probe caches hot path and enforces .virtualStage (0 hide, 0 cross-screen raise)")
-    func focusGuardShortTTLStageProbeAndVirtualStageZeroHideZeroRaise() async throws {
-        FocusGuard.clearVirtualStageActiveCache()
-        defer { FocusGuard.clearVirtualStageActiveCache() }
-
-        let probeCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stageFlag = OSAllocatedUnfairLock<Bool>(initialState: true)
-
-        let direct = FocusGuard.isVirtualStageCurrentlyActive(probeOverride: {
-            probeCalls.withLock { $0 += 1 }
-            return stageFlag.withLock { $0 }
-        })
-        #expect(direct == true)
-        #expect(probeCalls.withLock { $0 } == 1)
-
-        FocusGuard.updateVirtualStageActiveCache(true, ttlNanoseconds: 2_000_000_000)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
-        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: [:]) == .virtualStage)
-        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto"]) == .virtualStage)
-        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "keep_behind"]) == .keepBehind)
-        #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto_hide"]) == .autoHide)
-
-        struct StageFocusSim {
-            var frontmost: FocusGuard.AppIdentity? = FocusGuard.AppIdentity(
-                pid: 4242,
-                bundleIdentifier: "com.google.antigravity"
-            )
-            var hideCalls: Int = 0
-            var raisedPIDs: [pid_t] = []
-            var restoredFrontPIDs: [pid_t] = []
-        }
-
-        let sim = OSAllocatedUnfairLock<StageFocusSim>(initialState: StageFocusSim())
-        let hooks = FocusGuard.RuntimeHooks(
-            frontmostApp: { sim.withLock { $0.frontmost } },
-            captureFocusedWindow: { _ in nil },
-            isGeminiHidden: { _ in false },
-            hideGemini: { _ in sim.withLock { $0.hideCalls += 1 } },
-            restorePreviousApp: { pid, _, restoreFront, raiseWin in
-                sim.withLock { s in
-                    if restoreFront { s.restoredFrontPIDs.append(pid) }
-                    if raiseWin { s.raisedPIDs.append(pid) }
-                }
-            },
-            virtualStageActive: { true },
-            environmentOverride: { ["GDD_STAGE_MODE": "auto"] },
-            layerZeroWindowPIDs: { [9999, 4242] },
-            layerZeroWindowEntries: nil,
-            geminiPIDOverride: { 9999 }
-        )
-
-        await FocusGuard.$testHooks.withValue(hooks) {
-            #expect(FocusGuard.liveBackgroundWindowStrategy() == .virtualStage)
-            let snap = FocusGuard.capture(geminiApp: nil)
-            await FocusGuard.restoreIfStolenAsync(
-                snap,
-                geminiApp: nil,
-                rehideIfWasHidden: true,
-                verifyDelayNanoseconds: 5_000_000
-            )
-            #expect(sim.withLock { $0.hideCalls } == 0)
-            #expect(sim.withLock { $0.raisedPIDs.isEmpty } == true)
-            #expect(sim.withLock { $0.restoredFrontPIDs.isEmpty } == true)
-        }
-
-        var defaultHooks = hooks
-        defaultHooks.virtualStageActive = nil
-        defaultHooks.environmentOverride = nil
-        defaultHooks.autoHideEnabled = { false }
-        await FocusGuard.$testHooks.withValue(defaultHooks) {
-            #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
-            #expect(FocusGuard.liveBackgroundWindowStrategy() == .keepBehind)
-            let snap = FocusGuard.capture(geminiApp: nil)
-            await FocusGuard.restoreIfStolenAsync(
-                snap,
-                geminiApp: nil,
-                rehideIfWasHidden: true,
-                verifyDelayNanoseconds: 0
-            )
-            #expect(sim.withLock { $0.raisedPIDs } == [4242])
-        }
     }
 
     @Test("Blind-review P0/P1 regressions: external Crisp shutdown recalls window, recallHold blocks passive re-park, and degrade clears activeStageDisplayID")
@@ -1321,7 +1214,6 @@ struct VirtualStageAndFocusTests {
     func focusGuardHumanPassthroughSummonYieldVsStaleBeaconRestore() async {
         struct SummonSim {
             var frontmost: FocusGuard.AppIdentity?
-            var entries: [LayerZeroWindowEntry]
             var summonMs: Int64? = nil
             var hideCalls: Int = 0
             var restoredFrontPIDs: [pid_t] = []
@@ -1330,13 +1222,9 @@ struct VirtualStageAndFocusTests {
 
         let userApp = FocusGuard.AppIdentity(pid: 4242, bundleIdentifier: "com.google.antigravity")
         let geminiApp = FocusGuard.AppIdentity(pid: 9999, bundleIdentifier: AXClient.geminiBundleIdentifier)
-        let geminiAboveEntry = LayerZeroWindowEntry(pid: 9999, frame: CGRect(x: 100, y: 80, width: 1200, height: 800), displayID: 1)
-        let userEntry = LayerZeroWindowEntry(pid: 4242, frame: CGRect(x: 60, y: 60, width: 1400, height: 880), displayID: 1)
-
         let sim = OSAllocatedUnfairLock<SummonSim>(
             initialState: SummonSim(
                 frontmost: geminiApp,
-                entries: [geminiAboveEntry, userEntry],
                 summonMs: 50_000
             )
         )
@@ -1352,9 +1240,6 @@ struct VirtualStageAndFocusTests {
                     if raiseWin { s.raisedPIDs.append(pid) }
                 }
             },
-            autoHideEnabled: { true },
-            layerZeroWindowPIDs: { sim.withLock { $0.entries.map(\.pid) } },
-            layerZeroWindowEntries: { sim.withLock { $0.entries } },
             geminiPIDOverride: { 9999 },
             latestHumanSummonMs: { sim.withLock { $0.summonMs } }
         )
@@ -1364,8 +1249,6 @@ struct VirtualStageAndFocusTests {
             previousBundleIdentifier: userApp.bundleIdentifier,
             previousWindow: nil,
             geminiWasHidden: true,
-            previousWindowFrame: userEntry.frame,
-            previousWindowDisplayID: 1,
             capturedAtMs: 50_000
         )
 
@@ -1404,48 +1287,31 @@ struct VirtualStageAndFocusTests {
         }
     }
 
-    @Test("FocusGuard.visibleAreaRatioOnMainDisplay computes 70% vs 15% exposure and drives GeminiDriver.parkWindowOnStageIfEnabled side-by-side protection")
+    @Test("StageTopologyPlanner.computeVisibleAreaRatio computes 70% vs 15% exposure and VirtualStageManager + GeminiDriver preserve side-by-side & approval hold semantics")
     func visibleAreaRatio70Vs15AndGeminiDriverParkLinkage() async throws {
-        defer { FocusGuard.clearVirtualStageActiveCache() }
+        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let geminiRect = StageRect(x: 660, y: 100, width: 1000, height: 800)
+        let sideBySideIDE = StageRect(x: 0, y: 0, width: 960, height: 1080)
+        let coveringIDE = StageRect(x: 0, y: 0, width: 1510, height: 1080)
 
-        let mainCGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let geminiEntry = LayerZeroWindowEntry(
-            pid: 9999,
-            frame: CGRect(x: 660, y: 100, width: 1000, height: 800),
-            displayID: 1
-        )
-        let sideBySideIDE = LayerZeroWindowEntry(
-            pid: 4242,
-            frame: CGRect(x: 0, y: 0, width: 960, height: 1080),
-            displayID: 1
-        )
-        let coveringIDE = LayerZeroWindowEntry(
-            pid: 4242,
-            frame: CGRect(x: 0, y: 0, width: 1510, height: 1080),
-            displayID: 1
-        )
-
-        let ratio70 = FocusGuard.visibleAreaRatioOnMainDisplay(
-            forPID: 9999,
-            in: [sideBySideIDE, geminiEntry],
-            mainFrame: mainCGRect
+        let ratio70 = StageTopologyPlanner.computeVisibleAreaRatio(
+            target: geminiRect,
+            occludersAbove: [sideBySideIDE],
+            within: mainRect
         )
         #expect(abs(ratio70 - 0.70) < 0.0001)
 
-        let ratio15 = FocusGuard.visibleAreaRatioOnMainDisplay(
-            forPID: 9999,
-            in: [coveringIDE, geminiEntry],
-            mainFrame: mainCGRect
+        let ratio15 = StageTopologyPlanner.computeVisibleAreaRatio(
+            target: geminiRect,
+            occludersAbove: [coveringIDE],
+            within: mainRect
         )
         #expect(abs(ratio15 - 0.15) < 0.0001)
-
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-vis-link-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let harness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
             mainID: 1,
-            windowFrame: StageRect(geminiEntry.frame)
+            windowFrame: geminiRect
         )
         let manager = VirtualStageManager(
             displayController: harness,
@@ -1456,67 +1322,50 @@ struct VirtualStageAndFocusTests {
         )
         _ = await manager.ensureStage()
 
-        let entriesLock = OSAllocatedUnfairLock<[LayerZeroWindowEntry]>(initialState: [sideBySideIDE, geminiEntry])
-        let forwardedParkRatios = OSAllocatedUnfairLock<[Double?]>(initialState: [])
+        _ = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: ratio70)
+        let snap70 = await manager.statusSnapshot()
+        #expect(snap70.isGeminiParked == false)
+        #expect(snap70.windowState == .backgroundMain)
 
-        // Bridge `stageDirectiveOverride` through `GDDDaemon` over a real Unix socketpair!
-        let daemon = try makeTestDaemon(stateDir: tempDir, manager: manager)
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageDirectiveOverride: { directive in
-                if directive.action == .park {
-                    forwardedParkRatios.withLock { $0.append(directive.visibleAreaRatio) }
-                }
-                return try? await self.sendOverUnixSocketPair(directive, to: daemon)
-            },
+            stageController: manager,
             environmentProvider: { ["GDD_STAGE_MODE": "auto"] },
-            runningPIDOverride: { 9999 },
             stageMoveVerifyDelayNanoseconds: 0
         )
-
-        let hooks = FocusGuard.RuntimeHooks(
-            frontmostApp: { FocusGuard.AppIdentity(pid: 4242, bundleIdentifier: "com.google.antigravity") },
-            captureFocusedWindow: { _ in nil },
-            isGeminiHidden: { _ in false },
-            hideGemini: { _ in },
-            restorePreviousApp: { _, _, _, _ in },
-            layerZeroWindowEntries: { entriesLock.withLock { $0 } },
-            geminiPIDOverride: { 9999 }
-        )
-
-        await FocusGuard.$testHooks.withValue(hooks) {
-            await driver.parkWindowOnStageIfEnabled()
-            let snap70 = await manager.statusSnapshot()
-            #expect(snap70.isGeminiParked == false)
-            #expect(snap70.windowState == .backgroundMain)
-            let firstRatio = try? #require(forwardedParkRatios.withLock { $0.first } ?? nil)
-            #expect(abs((firstRatio ?? 0.0) - 0.70) < 0.0001)
-
-            entriesLock.withLock { $0 = [coveringIDE, geminiEntry] }
-            await driver.parkWindowOnStageIfEnabled()
-            let snap15 = await manager.statusSnapshot()
-            #expect(snap15.isGeminiParked == true)
-            #expect(snap15.windowState == .cloakedOnStage)
-            let secondRatio = try? #require(forwardedParkRatios.withLock { $0.last } ?? nil)
-            #expect(abs((secondRatio ?? 0.0) - 0.15) < 0.0001)
-        }
+        await driver.parkWindowOnStageIfEnabled()
+        let snapParked = await manager.statusSnapshot()
+        #expect(snapParked.isGeminiParked == true)
+        #expect(snapParked.windowState == .cloakedOnStage)
 
         _ = await manager.recallGeminiWindow(reason: "needs_approval")
         #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
+        #expect(await driver.hasRecallHold() == true)
         await driver.releaseRecallHold(reason: "needs_approval")
         let afterRelease = await manager.statusSnapshot()
         #expect(afterRelease.recallHoldReason == nil)
         #expect(afterRelease.windowState == .backgroundMain)
     }
 
-    @Test("GeminiDriver.isUserActivelyUsingGeminiForeground detects active typing/recent HID and returns false when user switches away")
+    @Test("GeminiDriver foreground user activity detection honors HID idle threshold, unsent composer draft, and automation critical section")
     func geminiDriverIsUserActivelyUsingGeminiForegroundSemantics() async {
         struct ForegroundActivitySim {
-            var isFrontmost: Bool = true
             var hidIdleSeconds: Double = 1.5
             var hasDraft: Bool = false
             var ipcCalls: Int = 0
+        }
+
+        struct CountingStageController: StageControlling {
+            let sim: OSAllocatedUnfairLock<ForegroundActivitySim>
+            func handle(_ directive: StageDirective) async -> StageOutcome {
+                _ = directive
+                sim.withLock { $0.ipcCalls += 1 }
+                return StageOutcome(ok: false, status: nil)
+            }
+            func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot {
+                StageStatusSnapshot(daemonRunning: daemonRunning, virtualDisplayAvailable: false, activeMode: .keepBehind, isHeadless: false)
+            }
         }
 
         let sim = OSAllocatedUnfairLock<ForegroundActivitySim>(initialState: ForegroundActivitySim())
@@ -1530,33 +1379,33 @@ struct VirtualStageAndFocusTests {
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageDirectiveOverride: { _ in
-                sim.withLock { $0.ipcCalls += 1 }
-                return nil
-            },
-            hidIdleSecondsProvider: { sim.withLock { $0.hidIdleSeconds } },
-            composerHasDraftOverride: { sim.withLock { $0.hasDraft } }
+            stageController: CountingStageController(sim: sim)
         )
+        let probeActivity: @Sendable () async -> Bool = {
+            await driver.evaluateForegroundUserActivity(hidIdleSeconds: sim.withLock { $0.hidIdleSeconds }) {
+                sim.withLock { $0.hasDraft }
+            }
+        }
 
-        #expect(await driver.isUserActivelyUsingGeminiForeground() == true)
-        await driver.parkWindowOnStageIfEnabled()
-        #expect(sim.withLock { $0.ipcCalls } == 0)
+        #expect(await probeActivity() == true)
 
         sim.withLock {
             $0.hidIdleSeconds = 35.0
             $0.hasDraft = true
         }
-        #expect(await driver.isUserActivelyUsingGeminiForeground() == true)
+        #expect(await probeActivity() == true)
 
         sim.withLock { $0.hasDraft = false }
-        #expect(await driver.isUserActivelyUsingGeminiForeground() == false)
+        #expect(await probeActivity() == false)
 
         harness.state.withLock { $0.isFrontmost = false }
         sim.withLock {
             $0.hidIdleSeconds = 0.2
             $0.hasDraft = true
         }
-        #expect(await driver.isUserActivelyUsingGeminiForeground() == false)
+        #expect(await probeActivity() == false)
+        await driver.parkWindowOnStageIfEnabled()
+        #expect(sim.withLock { $0.ipcCalls } == 1)
 
         #expect(GeminiSelectors.hasUnsentComposerDraft(AXNode(role: "AXTextArea", description: "Ask Gemini", value: "")) == false)
         #expect(GeminiSelectors.hasUnsentComposerDraft(AXNode(role: "AXTextArea", description: "Ask Gemini", value: "Ask Gemini")) == false)
@@ -2007,7 +1856,7 @@ struct VirtualStageAndFocusTests {
         let offlineDriver = GeminiDriver(
             displayController: firstClampHarness,
             windowPositioner: firstClampHarness,
-            stageDirectiveOverride: { _ in nil },
+            stageController: nil,
             stageMoveVerifyDelayNanoseconds: 0
         )
         await offlineDriver.rescueWindowIfOffscreen()

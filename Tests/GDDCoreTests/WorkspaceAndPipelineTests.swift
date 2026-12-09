@@ -1202,4 +1202,104 @@ struct WorkspaceAndPipelineTests {
         #expect(harvestReport.cleanMergeable == true)
         #expect(harvestReport.warnings.contains { $0.contains("changes.patch") && ($0.contains("secret") || $0.contains("credential")) })
     }
+
+    @Test("P2-4: shouldAutoDrainProvider returning false skips drainQueueIfPossible on slot harvest, failure release, cancel, and keeper tick")
+    func p24DrainingSkipsAutoDrainOnHarvestAndFailureRelease() async throws {
+        let root = try makeTempDir("gdd-p24-drain")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+
+        let driver = MockGeminiDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let slots = try ws.initSlots(count: 2)
+        let authOne = [AuthorizedFolderEntry(path: slots[0].path, name: slots[0].slotId)]
+        await driver.setAuthorizedFolders(authOne)
+
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 1.5,
+            shouldAutoDrainProvider: { false }
+        )
+        #expect(pipeline.shouldAutoDrainProvider() == false)
+
+        let tracks = ["Task 1", "Task 2", "Task 3", "Task 4"].map { (title: String) in
+            CompiledTrack(
+                roleLabel: title,
+                prompt: "Execute \(title)",
+                strategy: .slotPack,
+                mode: .task,
+                model: "carbon",
+                level: nil,
+                keepHistory: true,
+                attachDiff: false,
+                downgradeBlocked: false
+            )
+        }
+        let (launched, _) = try await pipeline.launchPlan(tracks: tracks, detach: true, authorizedFolders: authOne)
+        #expect(launched.count == 4)
+        #expect(launched[0].status == .running)
+        #expect(launched[0].slotId == "slot-1")
+        #expect(launched[1].status == .queued)
+        #expect(launched[2].status == .queued)
+        #expect(launched[3].status == .queued)
+        #expect(await driver.submittedCount() == 1)
+
+        // 1. Harvest completion (`finalizeSlotRun` via STATUS.json: "done") with `shouldAutoDrainProvider == false`
+        //    releases `slot-1` to idle and leaves all queued tasks untouched in `.queued`.
+        let folder1 = try #require(launched[0].folder)
+        let doneBeacon1 = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(launched[0].runNonce)","status":"done","summary":"Task 1 harvested"}"#
+        try doneBeacon1.write(to: URL(fileURLWithPath: folder1).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+
+        let wait1 = try await pipeline.awaitRuns(runIds: [launched[0].runId], waitMode: "all", waitSeconds: 15)
+        #expect(wait1.runs.first?.status == .done)
+        #expect(ws.idleSlotCount(authorizedFolders: authOne) == 1)
+        #expect(ledger.getRun(launched[1].runId)?.status == .queued)
+        #expect(ledger.getRun(launched[2].runId)?.status == .queued)
+        #expect(await driver.submittedCount() == 1)
+
+        // Background keeper tick also respects `shouldAutoDrainProvider == false`.
+        let tickWhileDraining = await pipeline.tickBackgroundKeeper()
+        #expect(tickWhileDraining.dequeuedIds.isEmpty)
+        #expect(ledger.getRun(launched[1].runId)?.status == .queued)
+
+        // 2. Temporarily allow drain to promote Task 2 into `slot-1`, then re-disable via thread-safe setter to test `failAndReleaseSlot`.
+        pipeline.shouldAutoDrainProvider = { true }
+        let promotedBatch1 = await pipeline.drainQueueIfPossible()
+        #expect(promotedBatch1.map(\.runId) == [launched[1].runId])
+        let running2 = try #require(ledger.getRun(launched[1].runId))
+        #expect(running2.status == .running)
+        #expect(running2.slotId == "slot-1")
+        #expect(await driver.submittedCount() == 2)
+
+        pipeline.setShouldAutoDrainProvider { false }
+        let folder2 = try #require(running2.folder)
+        let failBeacon2 = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(running2.runNonce)","status":"failed","summary":"Deterministic failure during drain"}"#
+        try failBeacon2.write(to: URL(fileURLWithPath: folder2).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+
+        let wait2 = try await pipeline.awaitRuns(runIds: [running2.runId], waitMode: "all", waitSeconds: 15)
+        #expect(wait2.runs.first?.status == .failed)
+        #expect(ws.idleSlotCount(authorizedFolders: authOne) == 1)
+        #expect(ledger.getRun(launched[2].runId)?.status == .queued)
+        #expect(ledger.getRun(launched[3].runId)?.status == .queued)
+        #expect(await driver.submittedCount() == 2)
+
+        // 3. Cancel release (`cancelRunAndDrain`) while `shouldAutoDrainProvider == false` also skips autoDrain,
+        //    and flipping back to `{ true }` drains remaining queued work cleanly.
+        _ = try await pipeline.cancelRunAndDrain(launched[2].runId)
+        #expect(ledger.getRun(launched[2].runId)?.status == .cancelled)
+        #expect(ledger.getRun(launched[3].runId)?.status == .queued)
+        #expect(await driver.submittedCount() == 2)
+
+        pipeline.shouldAutoDrainProvider = { true }
+        let promotedAfterResume = await pipeline.drainQueueIfPossible()
+        #expect(promotedAfterResume.map(\.runId) == [launched[3].runId])
+        #expect(ledger.getRun(launched[3].runId)?.status == .running)
+        #expect(await driver.submittedCount() == 3)
+    }
 }
