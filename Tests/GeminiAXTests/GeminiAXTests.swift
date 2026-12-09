@@ -413,9 +413,22 @@ struct GeminiAXTests {
         let zhExitShortcutBtn = AXNode(role: "AXButton", identifier: "tempChat_button", description: "关闭临时对话，键盘快捷键为 ⌘T")
         let enExitShortcutBtn = AXNode(role: "AXButton", description: "Exit temporary chat (⇧⌘T)")
         let unselectedTempBtn = AXNode(role: "AXButton", identifier: "tempChat_button", description: "开启临时对话，键盘快捷键为 ⌘T", selected: false)
+        let sidebarTitledExit = AXNode(role: "AXButton", identifier: "sidebar.conversation.c_fake", description: "关闭临时对话")
         #expect(GeminiSelectors.isActiveExitTempChatButton(zhExitShortcutBtn) == true)
         #expect(GeminiSelectors.isActiveExitTempChatButton(enExitShortcutBtn) == true)
         #expect(GeminiSelectors.isActiveExitTempChatButton(unselectedTempBtn) == false)
+        #expect(GeminiSelectors.isActiveExitTempChatButton(sidebarTitledExit) == false)
+
+        // Half-hydrated Task composer (no mode buttons yet, but Task folder button/placeholder present) must NOT be treated as blank Ask ready!
+        let halfHydratedTaskPane = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "Folder", enabled: true),
+                AXNode(role: "AXTextArea", description: "Assign a task"),
+            ]
+        )
+        #expect(GeminiSelectors.detectMode(in: halfHydratedTaskPane) == .task)
+        #expect(GeminiSelectors.isBlankNewChatReady(in: halfHydratedTaskPane, for: .ask) == false)
 
         let sidebarNamedTemp = AXNode(
             role: "AXGroup",

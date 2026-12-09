@@ -271,8 +271,9 @@ public enum GeminiSelectors {
         guard collectMessageRows(from: paneSnap).isEmpty, !isUserOpenedTemporaryChatView(in: paneSnap) else {
             return false
         }
-        if detectMode(in: paneSnap) == mode || findModeButton(in: paneSnap, mode: mode) != nil { return true }
-        return mode == .ask && findModeButton(in: paneSnap, mode: .task) == nil
+        let detected = detectMode(in: paneSnap)
+        if detected == mode || findModeButton(in: paneSnap, mode: mode) != nil { return true }
+        return mode == .ask && detected == nil && findModeButton(in: paneSnap, mode: .task) == nil
             && findComposerInput(in: paneSnap) != nil
     }
 
@@ -421,9 +422,12 @@ public enum GeminiSelectors {
             ?? firstPrunedDescendant(in: root, skipRoles: skip, where: isFallbackNewChatHelpNode)
     }
 
-    /// Matches an already-active Exit Temporary Chat control (never matches unselected toggle buttons).
+    /// Matches an already-active Exit Temporary Chat control (never matches unselected toggle buttons
+    /// or sidebar conversation rows).
     internal static func isActiveExitTempChatButton(_ node: AXNode) -> Bool {
-        guard node.role == "AXButton", node.identifier != "collapse_button" else { return false }
+        guard node.role == "AXButton", node.identifier != "collapse_button",
+            !(node.identifier?.hasPrefix("sidebar.") ?? false)
+        else { return false }
         if node.identifier == "tempChat_button" && node.selected == true { return true }
         let normalized = normalizeControlLabel(node.primaryLabel ?? "")
         return normalized == "关闭临时对话" || normalized == "exit temporary chat"

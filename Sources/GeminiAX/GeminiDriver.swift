@@ -463,11 +463,8 @@ public struct GeminiDriver: GeminiDriving {
                 let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
                 let window = await resolveAccessibleWindow(pid: running.processIdentifier)
             else { return false }
-            let rightPane = ax.findRightPaneElement(in: window) ?? window
-            guard let composer = findComposerLiveElement(in: rightPane) ?? findComposerLiveElement(in: window) else {
-                return false
-            }
-            return GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(composer))
+            if isRightPaneShowingUserTemporaryChat(in: window) { return true }
+            return hasUnsentUserComposerDraft(in: window)
         }
     }
 
@@ -951,9 +948,11 @@ public struct GeminiDriver: GeminiDriving {
                 return current.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })
                     ?? current.first(where: { !beforeSidebarIDs.contains($0.id) })
             }
-            ?? readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit).first(where: {
-                !beforeSidebarIDs.contains($0.id)
-            })
+            ?? {
+                let fallback = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
+                return fallback.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })
+                    ?? fallback.first(where: { !beforeSidebarIDs.contains($0.id) })
+            }()
         let convRef =
             polled.map { ConversationRef(id: $0.id, title: $0.title) }
             ?? ConversationRef(id: "pending-\(UUID().uuidString.lowercased())", title: nil)
@@ -1139,7 +1138,8 @@ public struct GeminiDriver: GeminiDriving {
     ) async throws {
         func matchesTarget(_ snap: ModeInspectionSnapshot) -> Bool {
             !snap.hasExistingMessageRows && !snap.isNonPersistentView
-                && (snap.detectedMode == targetMode || (targetMode == .ask && !snap.anyModeToggleAvailable))
+                && (snap.detectedMode == targetMode
+                    || (targetMode == .ask && snap.detectedMode == nil && !snap.anyModeToggleAvailable))
         }
         var latest = try await inspect()
         var recoveryCount = 0
@@ -1858,8 +1858,8 @@ public struct GeminiDriver: GeminiDriving {
         if findActiveExitTempChatButton(in: window) != nil { return true }
         let rightPane = ax.findRightPaneElement(in: window) ?? window
         return ax.findFirstElement(
-            in: rightPane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: Self.nonControlRoles,
-            matching: { GeminiSelectors.isTemporaryChatNode($0) }) != nil
+            in: rightPane, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true,
+            skipRoles: Self.nonControlRoles, matching: { GeminiSelectors.isTemporaryChatNode($0) }) != nil
     }
 
     private func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t) async throws {
@@ -1894,7 +1894,7 @@ public struct GeminiDriver: GeminiDriving {
 
     private func findActiveExitTempChatButton(in window: AXUIElement) -> AXUIElement? {
         ax.findFirstElement(
-            in: window, maxDepth: 7, outlineRowLimit: 1, skipMessageListRows: true,
+            in: window, maxDepth: 7, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: Self.nonControlRoles,
             matching: { GeminiSelectors.isActiveExitTempChatButton($0) })
     }
 

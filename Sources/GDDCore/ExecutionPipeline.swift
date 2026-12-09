@@ -336,7 +336,7 @@ public struct ExecutionPipeline: Sendable {
                         if ledger.isManagedAutoDeletableAskConversation(item.convId) {
                             if await driver.deleteManagedConversation(item.convId) { continue }
                             if await yieldRequeue(tail) { return }
-                            // Fall through to unread-dot clear fallback if delete menu did not complete and `!keepUnread`.
+                            // If delete menu did not complete and `!keepUnread`, fall through to unread-dot clearing.
                         } else {
                             continue
                         }
@@ -1496,6 +1496,9 @@ public struct ExecutionPipeline: Sendable {
                     wallElapsed: wallElapsed, autoDrain: autoDrain)
             }
             let now = Date().timeIntervalSince1970
+            if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
+                workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+            }
             let updated =
                 try ledger.mutateRun(current.runId) {
                     $0.status = .running
@@ -1676,6 +1679,9 @@ public struct ExecutionPipeline: Sendable {
                         conversation: current.conversationRef)
                     do {
                         let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
+                        if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
+                            workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                        }
                         workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
                         return try ledger.mutateRun(current.runId) {
                             $0.stage = previousStage
@@ -1941,6 +1947,11 @@ public struct ExecutionPipeline: Sendable {
             diskBeacon?.status.map { ["needs_approval", "blocked"].contains($0.lowercased()) } ?? false
         let trimmedApprove = approveButton?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanApproveBtn = (trimmedApprove?.isEmpty == false) ? trimmedApprove : nil
+        if let ex = existing, cleanApproveBtn != nil, !isFileBusApproval, ex.status != .needsApproval {
+            throw SecurityError.invalidPath(
+                "Job '\(ex.runId)' currently has status '\(ex.status.rawValue)'; approval applies only to 'needs_approval' runs."
+            )
+        }
         let rotatedNonce: String? =
             ((existing?.strategy.usesSlot ?? false) && (cleanApproveBtn == nil || isFileBusApproval))
             ? UUID().uuidString.lowercased() : nil
@@ -1973,6 +1984,7 @@ public struct ExecutionPipeline: Sendable {
             prompt: finalPrompt, mode: mode, model: model, level: level, folder: nil, conversation: convRef,
             approvalButton: isFileBusApproval ? nil : cleanApproveBtn)
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
+        let wasTerminalBeforeSubmit = existing?.status.isTerminal ?? false
         let sub: SubmitResult
         do { sub = try await uiActor.withSerialUI { try await driver.submit(req) } } catch {
             if let newNonce = rotatedNonce, let ex = existing, let slotPath = ex.folder {
@@ -1995,7 +2007,9 @@ public struct ExecutionPipeline: Sendable {
             }
             target =
                 try ledger.mutateRun(ex.runId) {
-                    guard !$0.status.isTerminal else { return }
+                    // Preserve concurrent cancellation/completion that occurred while a non-terminal submit was
+                    // in flight, while allowing completed/failed persistent Ask runs to reopen into `.running`.
+                    if !wasTerminalBeforeSubmit && $0.status.isTerminal { return }
                     if !resolvedConvId.isEmpty { $0.conversationId = resolvedConvId }
                     if let t = sub.conversation.title, $0.title == nil || $0.title?.isEmpty == true {
                         $0.title = t
@@ -2008,10 +2022,23 @@ public struct ExecutionPipeline: Sendable {
                     $0.approvalButtons = []
                     $0.errorReason = nil
                     $0.lastProgressAt = now
-                    if cleanApproveBtn == nil { ($0.elapsedSeconds, $0.createdAt) = (0, now) }
-                    if ex.strategy.usesSlot { $0.savedTo = nil }
+                    if cleanApproveBtn == nil {
+                        $0.elapsedSeconds = 0
+                        $0.createdAt = now
+                        $0.savedTo = nil
+                        $0.ignoredDomDoneCount = 0
+                        if !ex.strategy.usesSlot {
+                            $0.markdown = nil
+                            $0.steps = []
+                        }
+                    } else if ex.strategy.usesSlot {
+                        $0.savedTo = nil
+                    }
                     if let newNonce = rotatedNonce { $0.runNonce = newNonce }
-                    if let validatedOut { ($0.outputFile, $0.savedTo) = (validatedOut, nil) }
+                    if let validatedOut {
+                        $0.outputFile = validatedOut
+                        $0.savedTo = nil
+                    }
                 } ?? ex
         } else {
             target = try upsertAndReturn(

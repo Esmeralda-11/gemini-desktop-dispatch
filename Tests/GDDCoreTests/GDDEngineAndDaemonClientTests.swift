@@ -1078,10 +1078,12 @@ struct GDDEngineAndDaemonClientTests {
         #expect(ws.slotStatus().first(where: { $0.slotId == pendSlotRun.slotId })?.convId == "c_migrated_slot_99")
         _ = try await pipeline.cancelRunAndDrain(pendSlotRun.runId)
 
-        // [V5.1 Blind-Review P2-2] Scoped `continue(action: "reply")` without explicit `job_id` skips legacy
-        // temporary rows and targets the latest valid persistent conversation in that session!
+        // [V5.1 Blind-Review P2-2 & R2 Carbon P1-1] Scoped `continue(action: "reply")` without explicit `job_id`
+        // skips legacy temporary rows, reopens completed persistent Ask into `.running` (clearing stale markdown/steps/savedTo),
+        // blocks premature unread-dot/auto-delete while Turn 2 runs, and synchronous reply returns Turn 2's fresh answer & rewrites outputFile!
+        let turnOutPath = root.appendingPathComponent("turn-reply.md").path
         let nowSec = Date().timeIntervalSince1970
-        try ledger.upsertRun(RunRecord(runId: "job-sess-persist", conversationId: "c_sess_persist", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: true, isTemporary: false, createdAt: nowSec - 20, updatedAt: nowSec - 20))
+        try ledger.upsertRun(RunRecord(runId: "job-sess-persist", conversationId: "c_sess_persist", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: true, isTemporary: false, outputFile: turnOutPath, savedTo: turnOutPath, markdown: "Turn 1 stale answer", steps: ["Step 1"], createdAt: nowSec - 20, updatedAt: nowSec - 20))
         try ledger.upsertRun(RunRecord(runId: "job-sess-legacy-tmp", conversationId: "ephemeral-stale-top", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: false, isTemporary: true, createdAt: nowSec - 5, updatedAt: nowSec - 5))
         let implicitReply = await executor.execute(
             name: "continue",
@@ -1090,6 +1092,39 @@ struct GDDEngineAndDaemonClientTests {
         )
         #expect(implicitReply.isError == false)
         #expect(implicitReply.payload["conversation_id"]?.stringValue == "c_sess_persist")
+        #expect(implicitReply.payload["status"]?.stringValue == "running")
+        #expect(implicitReply.payload["delivery_state"]?.stringValue == "running")
+        let midTurnRec = try #require(ledger.getRun("job-sess-persist"))
+        #expect(midTurnRec.status == .running)
+        #expect(midTurnRec.markdown == nil)
+        #expect(midTurnRec.steps.isEmpty)
+        #expect(midTurnRec.savedTo == nil)
+        #expect(ledger.isManagedCompletedConversation("c_sess_persist") == false)
+        #expect(ledger.isManagedAutoDeletableAskConversation("c_sess_persist") == false)
+
+        // Complete Turn 2 via wait, then run a synchronous Turn 3 follow-up on the `.done` Ask and verify fresh answer & rewritten outputFile!
+        await driver.setTurnState(.done(markdown: "Turn 2 fresh answer", steps: ["Step 2"]), for: "c_sess_persist")
+        let waitedTurn2 = try #require(try await pipeline.awaitRuns(runIds: ["job-sess-persist"], waitSeconds: 15).runs.first)
+        #expect(waitedTurn2.status == .done)
+        #expect(waitedTurn2.markdown == "Turn 2 fresh answer")
+        let expectedSavedPath = try Security.validateOutputPath(turnOutPath)
+        #expect(waitedTurn2.savedTo == expectedSavedPath)
+        #expect((try? String(contentsOfFile: turnOutPath, encoding: .utf8)) == "Turn 2 fresh answer")
+
+        await driver.setTurnState(.done(markdown: "Turn 3 fresh answer", steps: ["Step 3"]), for: "c_sess_persist")
+        let syncTurn3 = try await pipeline.followup(runId: "job-sess-persist", conversationId: nil, prompt: "Turn 3 question", approveButton: nil, noWait: false)
+        #expect(syncTurn3.status == .done)
+        #expect(syncTurn3.markdown == "Turn 3 fresh answer")
+        #expect((try? String(contentsOfFile: turnOutPath, encoding: .utf8)) == "Turn 3 fresh answer")
+
+        // Calling UI `approve` on a `.done` run fails fast instead of searching UI!
+        var rejectedInvalidApprove = false
+        do {
+            _ = try await pipeline.followup(runId: "job-sess-persist", conversationId: nil, prompt: nil, approveButton: "Allow", noWait: true)
+        } catch SecurityError.invalidPath {
+            rejectedInvalidApprove = true
+        }
+        #expect(rejectedInvalidApprove == true)
     }
 
     @Test("Anti-cross-conversation false completion: interleaved Ask / mismatched run_nonce / pending conv_id / 0-change slot_git NEVER falsely completes or releases slot")

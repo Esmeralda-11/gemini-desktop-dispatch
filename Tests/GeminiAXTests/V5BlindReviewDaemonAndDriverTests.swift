@@ -477,6 +477,32 @@ struct V5BlindReviewDaemonAndDriverTests {
         }
         #expect(threwAskSwitchFail == true)
 
+        //    [V5.1 R2 Carbon P2-3] Half-hydrated `.task` screen (`detectedMode == .task`, `anyModeToggleAvailable == false`)
+        //    must NOT falsely match `.ask` readiness!
+        var threwHalfHydratedTask = false
+        do {
+            try await GeminiDriver.driveModeTransition(
+                targetMode: .ask,
+                maxDiscoveryPolls: 2,
+                pollDelayNanoseconds: 0,
+                inspect: {
+                    GeminiDriver.ModeInspectionSnapshot(
+                        detectedMode: .task,
+                        targetButtonAvailable: false,
+                        anyModeToggleAvailable: false,
+                        hasExistingMessageRows: false,
+                        isNonPersistentView: false
+                    )
+                },
+                recoverBlankChat: {},
+                pressTargetButton: { false },
+                diagnostics: { "half_hydrated_task" }
+            )
+        } catch DriverError.unavailable {
+            threwHalfHydratedTask = true
+        }
+        #expect(threwHalfHydratedTask == true)
+
         // 3. [Carbon P1-2] Dedicated blocking-wait backpressure counter starts at 0 with 48 budget:
         #expect(GDDDaemon.maxConcurrentBlockingWaits == 48)
 
