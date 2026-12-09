@@ -113,6 +113,17 @@ if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   cp "${BUILD_BIN}" "${SCRIPT_DIR}/bin/gdd"
   chmod +x "${SCRIPT_DIR}/bin/gdd"
   echo "✓ 已生成原生单二进制: ${SCRIPT_DIR}/bin/gdd"
+
+  # Stable local code-signing (if user has a matching Apple Development cert) so LaunchAgent TCC trust survives rebuilds
+  SIGN_ID="${GDD_CODESIGN_IDENTITY:-}"
+  if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -i "Apple Development:.*$(whoami)" | head -n 1 | awk '{print $2}' || true)"
+  fi
+  if [[ -n "${SIGN_ID}" ]] && command -v codesign >/dev/null 2>&1; then
+    if codesign --force --sign "${SIGN_ID}" -i "com.gdd.cli" "${SCRIPT_DIR}/bin/gdd" >/dev/null 2>&1; then
+      echo "✓ 已使用本机开发者证书稳定签名 (identifier=com.gdd.cli)，后续重编免重授辅助功能权限"
+    fi
+  fi
 else
   echo ""
   echo "✓ 直接复用发布包内预编译单二进制: ${SCRIPT_DIR}/bin/gdd"
