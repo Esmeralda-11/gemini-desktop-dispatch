@@ -87,6 +87,9 @@ public struct GeminiDriver: GeminiDriving {
         }
 
         func meta(for conversationId: String) -> Meta? { metadata[conversationId] }
+        func registeredConfirmedConversationIds(excluding convId: String) -> Set<String> {
+            Set(metadata.keys.filter { !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-") && $0 != convId })
+        }
         func cachedWindow(for pid: pid_t) -> AXElementHandle? { cachedWindowEntry?.pid == pid ? cachedWindowEntry?.handle : nil }
         func setCachedWindow(_ handle: AXElementHandle?, pid: pid_t) { cachedWindowEntry = handle.map { (pid, $0) } }
         func clearCachedRefs() { cachedWindowEntry = nil }
@@ -611,14 +614,10 @@ public struct GeminiDriver: GeminiDriving {
         pollAndPressConfirmInModal: @Sendable () async -> (modalPresent: Bool, confirmed: Bool),
         dismissResidualModal: @Sendable () async -> Void
     ) async -> Bool {
-        var sawModal = false
         for _ in 0..<max(1, pollCount) {
             if pollIntervalNanoseconds > 0 { try? await Task.sleep(nanoseconds: pollIntervalNanoseconds) }
-            let step = await pollAndPressConfirmInModal()
-            if step.modalPresent { sawModal = true }
-            if step.confirmed { return true }
+            if (await pollAndPressConfirmInModal()).confirmed { return true }
         }
-        _ = sawModal
         await dismissResidualModal()
         return false
     }
@@ -794,21 +793,6 @@ public struct GeminiDriver: GeminiDriving {
                 )
             }
         }
-    }
-
-    internal static func validateTemporaryConversationView(
-        requestedConvId: String,
-        trackedActiveTempConvId: String?,
-        isTempChatUIActive: Bool,
-        selectedSidebarConvId: String?
-    ) throws {
-        let mapped: TemporaryConversationTrackingState = trackedActiveTempConvId.map { $0.isEmpty ? .unknownAfterRestart : .active($0) } ?? .unknownAfterRestart
-        try validateTemporaryConversationView(
-            requestedConvId: requestedConvId,
-            trackedState: mapped,
-            isTempChatUIActive: isTempChatUIActive,
-            selectedSidebarConvId: selectedSidebarConvId
-        )
     }
 
     private func verifyTemporaryConversationViewIsActive(_ convId: String, in window: AXUIElement) async throws {
@@ -1074,13 +1058,25 @@ public struct GeminiDriver: GeminiDriving {
         return resolved
     }
 
+    internal static func selectUniqueUnclaimedPendingConversation(
+        currentConvs: [(id: String, title: String?, selected: Bool)],
+        beforeSidebarIDs: Set<String>,
+        registeredConfirmedIDs: Set<String>
+    ) -> (id: String, title: String?)? {
+        let unclaimed = currentConvs.filter { !beforeSidebarIDs.contains($0.id) && !registeredConfirmedIDs.contains($0.id) }
+        guard unclaimed.count == 1 else { return nil }
+        return (unclaimed[0].id, unclaimed[0].title)
+    }
+
     private func tryResolvePendingConversationUnlocked(_ conv: ConversationRef, in window: AXUIElement, pid: pid_t) async -> ConversationRef? {
         guard !conv.isTemporary, conv.id.hasPrefix("pending-") else { return nil }
         _ = try? await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
-        guard let savedBefore = await state.meta(for: conv.id)?.beforeSidebarIDs, !savedBefore.isEmpty else { return nil }
+        guard let savedBefore = await state.meta(for: conv.id)?.beforeSidebarIDs else { return nil }
         let currentConvs = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-        guard let discovered = currentConvs.first(where: { $0.selected && !savedBefore.contains($0.id) })
-            ?? currentConvs.first(where: { !savedBefore.contains($0.id) }) else { return nil }
+        let registered = await state.registeredConfirmedConversationIds(excluding: conv.id)
+        guard let discovered = Self.selectUniqueUnclaimedPendingConversation(
+            currentConvs: currentConvs.map { ($0.id, $0.title, $0.selected) }, beforeSidebarIDs: savedBefore, registeredConfirmedIDs: registered
+        ) else { return nil }
         await state.migrateConversationId(from: conv.id, to: discovered.id)
         return ConversationRef(id: discovered.id, title: discovered.title, isTemporary: false)
     }

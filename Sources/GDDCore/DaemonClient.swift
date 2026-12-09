@@ -63,7 +63,7 @@ public enum UnixSocketIO {
                     tm.resume()
                     if box.withLock({ s -> Bool in
                         (s.rs, s.tm) = (rs, tm)
-                        return s.cancelled || Task.isCancelled
+                        return s.cancelled
                     }) { finish(false) }
                 }
             }

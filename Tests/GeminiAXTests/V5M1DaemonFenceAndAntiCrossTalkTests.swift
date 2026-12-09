@@ -463,7 +463,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         //    - Active matching Temporary Chat with no selected sidebar conversation -> succeeds cleanly.
         try GeminiDriver.validateTemporaryConversationView(
             requestedConvId: "ephemeral-ask-1",
-            trackedActiveTempConvId: "ephemeral-ask-1",
+            trackedState: .active("ephemeral-ask-1"),
             isTempChatUIActive: true,
             selectedSidebarConvId: nil
         )
@@ -472,7 +472,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         do {
             try GeminiDriver.validateTemporaryConversationView(
                 requestedConvId: "ephemeral-ask-1",
-                trackedActiveTempConvId: "ephemeral-ask-1",
+                trackedState: .active("ephemeral-ask-1"),
                 isTempChatUIActive: false,
                 selectedSidebarConvId: nil
             )
@@ -517,11 +517,11 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             #expect(msg.contains("refusing blind DOM read"))
         }
 
-        //    - Superseded by a newer Temporary Chat (`trackedActiveTempConvId != requestedConvId`) -> refuses blind DOM read!
+        //    - Superseded by a newer Temporary Chat (`trackedState != requestedConvId`) -> refuses blind DOM read!
         do {
             try GeminiDriver.validateTemporaryConversationView(
                 requestedConvId: "ephemeral-ask-1",
-                trackedActiveTempConvId: "ephemeral-ask-2",
+                trackedState: .active("ephemeral-ask-2"),
                 isTempChatUIActive: true,
                 selectedSidebarConvId: nil
             )

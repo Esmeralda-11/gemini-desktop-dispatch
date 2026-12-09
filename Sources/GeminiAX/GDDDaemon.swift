@@ -270,6 +270,7 @@ public final class GDDDaemon: Sendable {
     }
 
     private func registerDisconnectWatch(clientFD: Int32, rpcTask: Task<(Data, Bool), Never>) {
+        guard !state.withLock({ $0.stopRequested }) else { return }
         let kq = ensureDisconnectMultiplexer()
         guard kq >= 0 else { return }
         state.withLock { $0.disconnectTasks[clientFD] = rpcTask }

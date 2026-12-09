@@ -421,5 +421,43 @@ struct V5BlindReviewDaemonAndDriverTests {
 
         // 3. [Carbon P1-2] Dedicated blocking-wait backpressure counter starts at 0 with 48 budget:
         #expect(GDDDaemon.maxConcurrentBlockingWaits == 48)
+
+        // 4. [Carbon Round-2 P1-B] Explicit `gdd daemon stage-off` (`.stop`) MUST NOT be overridden by subsequent automatic `parkWindowOnStageIfEnabled()`,
+        //    and explicit `.ensure` (`gdd daemon stage-on`) re-enables virtual stage cleanly:
+        let stopOut = await manager.handle(.stop)
+        #expect(stopOut.ok == true)
+        #expect(stopOut.status?.activeMode == .keepBehind)
+        #expect(stopOut.status?.degradedReason == "manual_stage_off")
+        await driver.parkWindowOnStageIfEnabled()
+        let afterAutoPark = await manager.statusSnapshot(daemonRunning: true)
+        #expect(afterAutoPark.activeMode == .keepBehind)
+        #expect(afterAutoPark.isGeminiParked == false)
+        let ensureOut = await manager.handle(.ensure())
+        #expect(ensureOut.ok == true)
+        #expect(ensureOut.status?.activeMode == .virtualStage)
+        #expect(ensureOut.status?.degradedReason == nil)
+
+        // 5. [Carbon Round-2 P1-A] `selectUniqueUnclaimedPendingConversation`:
+        //    (a) Excludes conversation already registered to another run (`c_bbb` selected!), uniquely matching `c_aaa`:
+        let uniqueHit = GeminiDriver.selectUniqueUnclaimedPendingConversation(
+            currentConvs: [(id: "c_bbb", title: "Task B", selected: true), (id: "c_aaa", title: "Task A", selected: false), (id: "c_0", title: "Old", selected: false)],
+            beforeSidebarIDs: ["c_0"],
+            registeredConfirmedIDs: ["c_bbb"]
+        )
+        #expect(uniqueHit?.id == "c_aaa")
+        //    (b) Refuses when 2+ unclaimed new conversations exist (ambiguous ownership -> nil, NEVER blindly picks selected!):
+        let ambiguous = GeminiDriver.selectUniqueUnclaimedPendingConversation(
+            currentConvs: [(id: "c_bbb", title: "Task B", selected: true), (id: "c_aaa", title: "Task A", selected: false), (id: "c_0", title: "Old", selected: false)],
+            beforeSidebarIDs: ["c_0"],
+            registeredConfirmedIDs: []
+        )
+        #expect(ambiguous == nil)
+        //    (c) Works cleanly on fresh Gemini.app with empty initial sidebar snapshot (`beforeSidebarIDs == []`):
+        let freshInstall = GeminiDriver.selectUniqueUnclaimedPendingConversation(
+            currentConvs: [(id: "c_first", title: "First Chat", selected: true)],
+            beforeSidebarIDs: [],
+            registeredConfirmedIDs: []
+        )
+        #expect(freshInstall?.id == "c_first")
     }
 }

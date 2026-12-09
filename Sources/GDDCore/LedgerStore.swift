@@ -630,7 +630,9 @@ public final class LedgerStore: @unchecked Sendable {
             : "(COALESCE(json_extract(payload_json, '$.harvested'), 0) != 0 OR (json_extract(payload_json, '$.harvested') IS NULL AND (json_extract(payload_json, '$.harvestJSON') IS NOT NULL OR json_extract(payload_json, '$.savedTo') IS NOT NULL)))"
         let caseExpr = """
         CASE
-            WHEN json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IN ('pending_delivery', 'delivered')
+            WHEN NOT json_valid(payload_json)
+                THEN 'delivered'
+            WHEN json_extract(payload_json, '$.deliveryState') IN ('pending_delivery', 'delivered')
                 THEN json_extract(payload_json, '$.deliveryState')
             WHEN \(notifiedExpr)
                 THEN 'delivered'

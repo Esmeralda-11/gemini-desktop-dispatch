@@ -50,7 +50,7 @@ public actor VirtualStageManager: StageControlling {
         case .recall: return await recallGeminiWindow(reason: directive.reason)
         case .releaseHold: return releaseRecallHold(reason: directive.reason)
         case .summon: return await summonToMainDisplay(source: directive.source ?? directive.reason ?? "ipc_summon")
-        case .stop: return await shutdown(reason: directive.reason ?? "ipc_stop")
+        case .stop: return await shutdown(reason: directive.reason ?? "ipc_stop", manualStageOff: true)
         }
     }
 
@@ -126,6 +126,10 @@ public actor VirtualStageManager: StageControlling {
         let initialFrame = windowPositioner.readGeminiWindowFrame()
         if let initialFrame { _ = recordMainScreenWindowFrameIfValid(initialFrame) }
         if respectRecallHold {
+            if degradedReason == "manual_stage_off" {
+                windowState = .backgroundMain
+                return okResp("Skipped automatic park because virtual stage was manually stopped (stage-off).")
+            }
             if let hold = recallHoldReason {
                 windowState = .pinnedForHuman
                 return okResp("Skipped automatic park while primary-display recall hold is active (\(hold)).")
@@ -302,7 +306,7 @@ public actor VirtualStageManager: StageControlling {
         return okResp("Reconciled stage topology after '\(reason)' (\(actions.isEmpty ? "no_change" : actions.joined(separator: ","))).")
     }
 
-    public func shutdown(reason: String = "daemon_shutdown") async -> StageOutcome {
+    public func shutdown(reason: String = "daemon_shutdown", manualStageOff: Bool = false) async -> StageOutcome {
         var recalledCleanly = true
         if let winFrame = windowPositioner.readGeminiWindowFrame() {
             let displays = displayController.onlineDisplays(), ownedStageID = ownedStageAllocation?.displayID
@@ -315,6 +319,7 @@ public actor VirtualStageManager: StageControlling {
         }
         destroyOwnedDisplays()
         resetStageState(clearExpectedMain: true, clearHold: true)
+        if manualStageOff { degradedReason = "manual_stage_off" }
         windowState = .backgroundMain
         return recalledCleanly
             ? okResp("Recalled Gemini.app window to primary display and stopped virtual stage (\(reason)).", running: false)
