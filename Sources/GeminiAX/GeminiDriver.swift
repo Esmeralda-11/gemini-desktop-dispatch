@@ -41,6 +41,7 @@ public struct GeminiDriver: GeminiDriving {
             var promptPrefix: String?
             var lastFolder: String?
             var submittedPID: pid_t?
+            var beforeSidebarIDs: Set<String>
         }
 
         private struct CachedAttachedFolder: Sendable {
@@ -55,15 +56,37 @@ public struct GeminiDriver: GeminiDriving {
         private var cachedCapabilities: CachedCapabilities?
         private var lastAttachedFolderByPID: [pid_t: CachedAttachedFolder] = [:]
 
-        func recordSubmission(conversationId: String, promptPrefix: String?, folder: String? = nil, pid: pid_t? = nil) {
+        func recordSubmission(
+            conversationId: String,
+            promptPrefix: String?,
+            folder: String? = nil,
+            pid: pid_t? = nil,
+            beforeSidebarIDs: Set<String> = []
+        ) {
             if metadata[conversationId] == nil {
                 insertionOrder.append(conversationId)
             }
-            metadata[conversationId] = Meta(startedAt: Date(), promptPrefix: promptPrefix, lastFolder: folder, submittedPID: pid)
+            metadata[conversationId] = Meta(
+                startedAt: Date(),
+                promptPrefix: promptPrefix,
+                lastFolder: folder,
+                submittedPID: pid,
+                beforeSidebarIDs: beforeSidebarIDs
+            )
             while insertionOrder.count > Self.maxMetadataEntries {
                 let oldest = insertionOrder.removeFirst()
                 metadata.removeValue(forKey: oldest)
             }
+        }
+
+        func migrateConversationId(from oldId: String, to newId: String) {
+            guard oldId != newId, let existing = metadata.removeValue(forKey: oldId) else { return }
+            if let idx = insertionOrder.firstIndex(of: oldId) {
+                insertionOrder[idx] = newId
+            } else if metadata[newId] == nil {
+                insertionOrder.append(newId)
+            }
+            metadata[newId] = existing
         }
 
         func meta(for conversationId: String) -> Meta? {
@@ -943,6 +966,40 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
+    public func resolvePendingConversation(
+        _ conv: ConversationRef,
+        knownExistingConversationIds: Set<String>
+    ) async throws -> ConversationRef? {
+        guard !conv.isTemporary, conv.id.hasPrefix("pending-") else {
+            return conv
+        }
+        guard ax.isAXTrusted(), let running = ax.runningApp() else {
+            return nil
+        }
+        return await withAutomationCriticalSection(op: "resolve_pending_conv") {
+            let focusSnap = FocusGuard.capture(geminiApp: running)
+            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+
+            let pid = running.processIdentifier
+            let appEl = ax.appElement(for: pid)
+            guard let window = try? await ax.findMainWindow(appEl: appEl, maxAttempts: 1) else {
+                return nil
+            }
+            await state.setCachedWindow(AXElementHandle(window), pid: pid)
+            _ = try? await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
+
+            let savedBefore = await state.meta(for: conv.id)?.beforeSidebarIDs ?? []
+            let baselineIDs = savedBefore.union(knownExistingConversationIds)
+            let currentConvs = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
+            guard let discovered = currentConvs.first(where: { $0.selected && !baselineIDs.contains($0.id) })
+                ?? currentConvs.first(where: { !baselineIDs.contains($0.id) }) else {
+                return nil
+            }
+            await state.migrateConversationId(from: conv.id, to: discovered.id)
+            return ConversationRef(id: discovered.id, title: discovered.title, isTemporary: false)
+        }
+    }
+
     /// Event-driven `AXObserver` wakeup overriding the default sleep fallback.
     /// Watches `kAXUIElementDestroyedNotification`, `kAXLayoutChangedNotification`,
     /// `kAXValueChangedNotification`, and `kAXTitleChangedNotification` on the active
@@ -1317,7 +1374,13 @@ public struct GeminiDriver: GeminiDriving {
             }
         }
 
-        await state.recordSubmission(conversationId: convRef.id, promptPrefix: promptPrefix, folder: appliedFolder, pid: pid)
+        await state.recordSubmission(
+            conversationId: convRef.id,
+            promptPrefix: promptPrefix,
+            folder: appliedFolder,
+            pid: pid,
+            beforeSidebarIDs: beforeSidebarIDs
+        )
         return SubmitResult(
             conversation: convRef,
             appliedModel: appliedModel,
@@ -2126,37 +2189,63 @@ public struct GeminiDriver: GeminiDriving {
         guard !displays.isEmpty else { return false }
         let onlineFrames = displays.map(\.frame)
 
+        // 1) Prioritize active in-memory `stageController` virtual stage BEFORE checking `winFrame.center`
+        //    so a background window that drifted across the seam is NEVER yanked back onto the user's main screen!
+        var lockedVirtualStageDisplay: DisplayInfo? = nil
+        if let stageController {
+            let snap = await stageController.statusSnapshot(daemonRunning: true)
+            if snap.activeMode == .virtualStage,
+               snap.recallHoldReason == nil,
+               !windowPositioner.isGeminiFrontmost(),
+               let sDisp = snap.stageDisplay,
+               let liveStage = displays.first(where: { $0.id == sDisp.id }) {
+                lockedVirtualStageDisplay = liveStage
+            }
+        }
+
+        let visibleMainFrame = windowPositioner.visibleMainDisplayFrame()
+        func effectiveBoundsAndInset(for disp: DisplayInfo) -> (bounds: StageRect, requiredInset: Double) {
+            if disp.isMain {
+                let bounds: StageRect
+                if let vis = visibleMainFrame, vis.width > 0, vis.height > 0, disp.frame.intersects(vis) {
+                    bounds = vis
+                } else {
+                    bounds = disp.frame
+                }
+                return (bounds, 0.0)
+            }
+            return (disp.frame, StageTopologyPlanner.safeWindowInset)
+        }
+
         let isOffscreen = StageTopologyPlanner.isWindowOffscreen(
             windowFrame: winFrame,
             onlineDisplayFrames: onlineFrames
         )
-        let isSafelyContained = !isOffscreen && displays.contains { disp in
-            let requiredInset = disp.isMain ? 0.0 : StageTopologyPlanner.safeWindowInset
-            return StageTopologyPlanner.isWindowFullyContained(
+        let isSafelyContained: Bool
+        if let lockedStage = lockedVirtualStageDisplay {
+            isSafelyContained = !isOffscreen && StageTopologyPlanner.isWindowFullyContained(
                 winFrame,
-                within: disp.frame,
-                inset: requiredInset
+                within: lockedStage.frame,
+                inset: StageTopologyPlanner.safeWindowInset
             )
+        } else {
+            isSafelyContained = !isOffscreen && displays.contains { disp in
+                let (bounds, reqInset) = effectiveBoundsAndInset(for: disp)
+                return StageTopologyPlanner.isWindowFullyContained(
+                    winFrame,
+                    within: bounds,
+                    inset: reqInset
+                )
+            }
         }
 
         guard force || !isSafelyContained else {
             return false
         }
 
-        // Resolve target display cleanly across both IPC and `gdd daemon` direct in-memory `stageController` paths:
-        // 1) Display containing window center -> 2) Active in-memory virtual stage display intersecting window ->
-        // 3) Display with largest non-zero intersection -> 4) Primary display.
-        var resolvedTarget: DisplayInfo? = displays.first(where: { $0.frame.contains(winFrame.center) })
-        if resolvedTarget == nil, let stageController {
-            let snap = await stageController.statusSnapshot(daemonRunning: true)
-            if snap.activeMode == .virtualStage,
-               snap.recallHoldReason == nil,
-               !windowPositioner.isGeminiFrontmost(),
-               let sDisp = snap.stageDisplay,
-               let liveStage = displays.first(where: { $0.id == sDisp.id }),
-               liveStage.frame.intersects(winFrame) {
-                resolvedTarget = liveStage
-            }
+        var resolvedTarget: DisplayInfo? = lockedVirtualStageDisplay
+        if resolvedTarget == nil {
+            resolvedTarget = displays.first(where: { $0.frame.contains(winFrame.center) })
         }
         if resolvedTarget == nil {
             if let bestOverlap = displays
@@ -2172,48 +2261,65 @@ public struct GeminiDriver: GeminiDriving {
             return false
         }
 
-        let inset = StageTopologyPlanner.safeWindowInset
-        let maxSafeWidth = max(StageWindowPrefsStore.minimumValidWidth, targetDisplay.frame.width - inset * 2.0)
-        let maxSafeHeight = max(StageWindowPrefsStore.minimumValidHeight, targetDisplay.frame.height - inset * 2.0)
-        var effectiveSize = winFrame.size
-        if !targetDisplay.isMain,
-           (effectiveSize.width > maxSafeWidth || effectiveSize.height > maxSafeHeight) {
-            let fitted = StageSize(
-                width: min(effectiveSize.width, maxSafeWidth),
-                height: min(effectiveSize.height, maxSafeHeight)
-            )
-            if windowPositioner.setGeminiWindowSize(fitted) {
-                effectiveSize = fitted
-            }
-        }
+        let (clampBounds, requiredInset) = effectiveBoundsAndInset(for: targetDisplay)
+        let inset = (clampBounds.width > StageWindowPrefsStore.minimumValidWidth + StageTopologyPlanner.safeWindowInset * 2.0
+            && clampBounds.height > StageWindowPrefsStore.minimumValidHeight + StageTopologyPlanner.safeWindowInset * 2.0)
+            ? (targetDisplay.isMain ? 0.0 : StageTopologyPlanner.safeWindowInset)
+            : 0.0
+        let maxSafeWidth = max(StageWindowPrefsStore.minimumValidWidth, clampBounds.width - inset * 2.0)
+        let maxSafeHeight = max(StageWindowPrefsStore.minimumValidHeight, clampBounds.height - inset * 2.0)
+        let fittedSize = StageSize(
+            width: min(winFrame.size.width, maxSafeWidth),
+            height: min(winFrame.size.height, maxSafeHeight)
+        )
+        let needsResize = (winFrame.size.width > maxSafeWidth + 0.5 || winFrame.size.height > maxSafeHeight + 0.5)
 
+        // Step 1: Move window origin into `targetDisplay` safe zone FIRST (avoids offscreen WindowServer resize clipping).
         let clampedOrigin = StageTopologyPlanner.clampWindowOrigin(
-            effectiveSize,
-            within: targetDisplay.frame,
+            fittedSize,
+            within: clampBounds,
             preferredOrigin: winFrame.origin,
             inset: inset
         )
         _ = windowPositioner.setGeminiWindowOrigin(clampedOrigin)
+
+        // Step 2: Shrink oversized dimensions SECOND once origin has been placed on target display.
+        if needsResize {
+            _ = windowPositioner.setGeminiWindowSize(fittedSize)
+        }
         if settleNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: settleNanoseconds)
         }
 
-        // Verify read-back containment; if WindowServer partially clamped a cross-display move, enforce once more.
-        let requiredInset = targetDisplay.isMain ? 0.0 : inset
-        if let afterFrame = windowPositioner.readGeminiWindowFrame(),
-           !StageTopologyPlanner.isWindowFullyContained(afterFrame, within: targetDisplay.frame, inset: requiredInset) {
-            let retryOrigin = StageTopologyPlanner.clampWindowOrigin(
-                afterFrame.size,
-                within: targetDisplay.frame,
-                preferredOrigin: clampedOrigin,
-                inset: inset
-            )
-            _ = windowPositioner.setGeminiWindowOrigin(retryOrigin)
-            if settleNanoseconds > 0 {
-                try? await Task.sleep(nanoseconds: settleNanoseconds)
+        // Step 3: Read back and retry BOTH size (if still oversized) and origin if WindowServer partially clamped.
+        guard let afterFrame = windowPositioner.readGeminiWindowFrame() else {
+            return false
+        }
+        if StageTopologyPlanner.isWindowFullyContained(afterFrame, within: clampBounds, inset: requiredInset) {
+            return true
+        }
+
+        var retriedSize = afterFrame.size
+        if afterFrame.size.width > maxSafeWidth + 0.5 || afterFrame.size.height > maxSafeHeight + 0.5 {
+            if windowPositioner.setGeminiWindowSize(fittedSize) {
+                retriedSize = fittedSize
             }
         }
-        return true
+        let retryOrigin = StageTopologyPlanner.clampWindowOrigin(
+            retriedSize,
+            within: clampBounds,
+            preferredOrigin: clampedOrigin,
+            inset: inset
+        )
+        _ = windowPositioner.setGeminiWindowOrigin(retryOrigin)
+        if settleNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: settleNanoseconds)
+        }
+
+        guard let finalFrame = windowPositioner.readGeminiWindowFrame() else {
+            return false
+        }
+        return StageTopologyPlanner.isWindowFullyContained(finalFrame, within: clampBounds, inset: requiredInset)
     }
 
     /// Coordinates pre-open whole-window containment clamping, popup menu polling, and a single
@@ -2517,9 +2623,23 @@ public struct GeminiDriver: GeminiDriving {
         return GeminiSelectors.extractSidebarConversations(from: outlineSnap)
     }
 
+    internal static func mergeSidebarRowSelection(
+        inOutlineSelectedRows: Bool,
+        rowSelected: Bool?,
+        cellSelectedStates: [Bool?],
+        buttonSelected: Bool?
+    ) -> Bool {
+        inOutlineSelectedRows
+            || (rowSelected == true)
+            || cellSelectedStates.contains(where: { $0 == true })
+            || (buttonSelected == true)
+    }
+
     private func buildSyncOutlineSnapshot(_ outline: AXUIElement, rowLimit: Int) throws -> AXNode? {
-        // Preserve parent `AXRow.selected` alongside child `AXButton.selected` so SwiftUI sidebar selection
-        // is accurately detected regardless of whether `kAXSelectedAttribute` lives on the row or the button.
+        // Merge `outline` `kAXSelectedRowsAttribute`, `AXRow.selected`, intermediate `AXCell.selected`,
+        // and child `AXButton.selected` (`maxDepth: 4`) so SwiftUI/AppKit `NSOutlineView` selection
+        // is detected accurately across macOS versions.
+        let outlineSelectedRows = ax.copyElementArrayAttribute(outline, attribute: kAXSelectedRowsAttribute)
         let rows = ax.findAllElements(
             in: outline,
             maxDepth: 2,
@@ -2532,15 +2652,28 @@ public struct GeminiDriver: GeminiDriving {
             var rowNodes: [AXNode] = []
             for rowEl in rows.prefix(rowLimit) {
                 let rowShallow = ax.readShallowNode(rowEl)
+                let inOutlineSelected = outlineSelectedRows.contains { CFEqual($0, rowEl) }
+                let cellEls = ax.findAllElements(
+                    in: rowEl,
+                    maxDepth: 2,
+                    outlineRowLimit: 4,
+                    skipMessageListRows: true
+                ) { $0.role == "AXCell" }
+                let cellSelectedStates = cellEls.map { ax.readShallowNode($0).selected }
                 if let btnEl = ax.findFirstElement(
                     in: rowEl,
-                    maxDepth: 3,
+                    maxDepth: 4,
                     outlineRowLimit: 1,
                     skipMessageListRows: true,
                     matching: { $0.role == "AXButton" && ($0.identifier?.hasPrefix("sidebar.conversation.") ?? false) }
                 ) {
                     var btnShallow = ax.readShallowNode(btnEl)
-                    let combinedSelected = (rowShallow.selected == true) || (btnShallow.selected == true)
+                    let combinedSelected = Self.mergeSidebarRowSelection(
+                        inOutlineSelectedRows: inOutlineSelected,
+                        rowSelected: rowShallow.selected,
+                        cellSelectedStates: cellSelectedStates,
+                        buttonSelected: btnShallow.selected
+                    )
                     if combinedSelected && btnShallow.selected != true {
                         btnShallow.selected = true
                     }
@@ -2553,7 +2686,7 @@ public struct GeminiDriver: GeminiDriving {
         }
         let buttons = ax.findAllElements(
             in: outline,
-            maxDepth: 4,
+            maxDepth: 5,
             outlineRowLimit: rowLimit,
             skipMessageListRows: true
         ) { node in

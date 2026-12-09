@@ -34,7 +34,8 @@ public final class MCPServer: @unchecked Sendable {
         }
         return DaemonClientIdentity.resolved(
             environment: executor.environmentProvider(),
-            fallbackSessionId: connectionFallbackSessionId
+            fallbackSessionId: connectionFallbackSessionId,
+            fallbackIsSynthetic: true
         )
     }
 
@@ -165,14 +166,17 @@ public final class MCPServer: @unchecked Sendable {
         case "initialize":
             let clientVersion = request.params?["protocolVersion"]?.stringValue ?? "2024-11-05"
             let clientName = request.params?["clientInfo"]?.objectValue?["name"]?.stringValue
-            let explicitSid = request.params?["clientInfo"]?.objectValue?["sessionId"]?.stringValue
-                ?? request.params?["sessionId"]?.stringValue
+            let explicitSid = (request.params?["clientInfo"]?.objectValue?["sessionId"]?.stringValue
+                ?? request.params?["sessionId"]?.stringValue)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let nonEmptyExplicitSid = (explicitSid?.isEmpty == false) ? explicitSid : nil
             negotiatedClientIdentity.withLock { current in
                 if current == nil {
                     let resolved = DaemonClientIdentity.resolved(
                         environment: executor.environmentProvider(),
                         clientName: clientName,
-                        fallbackSessionId: explicitSid ?? connectionFallbackSessionId
+                        fallbackSessionId: nonEmptyExplicitSid ?? connectionFallbackSessionId,
+                        fallbackIsSynthetic: nonEmptyExplicitSid == nil
                     )
                     current = resolved
                 }

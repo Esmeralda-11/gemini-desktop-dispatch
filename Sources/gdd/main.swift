@@ -400,8 +400,12 @@ func runWait(args: [String], driver: any GeminiDriving) async -> Int32 {
         return 1
     }
     // CLI background wait safely allows 1..1800s (default 1200s) with 60s stderr progress heartbeat (stdout stays pure JSON).
-    let deadlineOverride: TimeInterval? = waitSeconds.map { TimeInterval(min(1800, max(1, $0))) } ?? 1200.0
-    var toolArgs: [String: JSONValue] = ["action": .string("wait")]
+    let resolvedWaitSec = waitSeconds.map { min(1800, max(1, $0)) } ?? 1200
+    let deadlineOverride: TimeInterval? = TimeInterval(resolvedWaitSec)
+    var toolArgs: [String: JSONValue] = [
+        "action": .string("wait"),
+        "wait_seconds": .int(resolvedWaitSec),
+    ]
     if cleanIds.count == 1 {
         toolArgs["job_id"] = .string(cleanIds[0])
     } else {

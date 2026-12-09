@@ -125,6 +125,15 @@ public struct ToolExecutor: Sendable {
     public let environmentProvider: @Sendable () -> [String: String]
     public let defaultIdentity: DaemonClientIdentity?
     public let isInsideDaemon: Bool
+    public let isProcessAlive: @Sendable (Int32) -> Bool
+
+    public static func defaultIsProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if Darwin.kill(pid, 0) == 0 {
+            return true
+        }
+        return Darwin.errno == EPERM
+    }
 
     private init(
         pipeline: ExecutionPipeline,
@@ -132,7 +141,8 @@ public struct ToolExecutor: Sendable {
         daemonClient: DaemonClient?,
         environmentProvider: @escaping @Sendable () -> [String: String],
         defaultIdentity: DaemonClientIdentity?,
-        isInsideDaemon: Bool
+        isInsideDaemon: Bool,
+        isProcessAlive: @escaping @Sendable (Int32) -> Bool
     ) {
         self.pipeline = pipeline
         self.profileStateDir = profileStateDir
@@ -140,6 +150,7 @@ public struct ToolExecutor: Sendable {
         self.environmentProvider = environmentProvider
         self.defaultIdentity = defaultIdentity
         self.isInsideDaemon = isInsideDaemon
+        self.isProcessAlive = isProcessAlive
     }
 
     public init(
@@ -156,7 +167,8 @@ public struct ToolExecutor: Sendable {
         daemonClient: DaemonClient? = nil,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         defaultIdentity: DaemonClientIdentity? = nil,
-        isInsideDaemon: Bool = false
+        isInsideDaemon: Bool = false,
+        isProcessAlive: @escaping @Sendable (Int32) -> Bool = ToolExecutor.defaultIsProcessAlive
     ) throws {
         let resolvedLedger: LedgerStore
         if let ledger {
@@ -185,7 +197,8 @@ public struct ToolExecutor: Sendable {
             daemonClient: daemonClient,
             environmentProvider: environmentProvider,
             defaultIdentity: defaultIdentity,
-            isInsideDaemon: isInsideDaemon
+            isInsideDaemon: isInsideDaemon,
+            isProcessAlive: isProcessAlive
         )
     }
 
@@ -197,7 +210,8 @@ public struct ToolExecutor: Sendable {
             daemonClient: nil,
             environmentProvider: environmentProvider,
             defaultIdentity: defaultIdentity,
-            isInsideDaemon: true
+            isInsideDaemon: true,
+            isProcessAlive: isProcessAlive
         )
     }
 
@@ -270,18 +284,70 @@ public struct ToolExecutor: Sendable {
     private func resolveScopedSessionId(for identity: DaemonClientIdentity?) -> String? {
         guard let identity, !identity.isGlobalAdminScope else { return nil }
         let clean = identity.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.isEmpty ? nil : clean
+        guard !clean.isEmpty else { return nil }
+        if identity.isSyntheticSession {
+            return pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800) ?? clean
+        }
+        return clean
     }
 
-    private func validateRunOwnership(_ run: RunRecord, scopedSessionId: String?) -> ToolCallOutcome? {
-        guard let scopedSessionId else { return nil }
-        guard run.sessionId == scopedSessionId else {
-            return .error(
-                "Session namespace isolation: job '\(run.runId)' belongs to another client session.",
-                errorCode: GDDEngine.sessionMismatchErrorCode
-            )
+    private func canAccessRun(
+        _ run: RunRecord,
+        scopedSessionId: String?,
+        callerIdentity: DaemonClientIdentity?,
+        allowExitedSameClientTakeover: Bool
+    ) -> Bool {
+        guard let scopedSessionId else { return true }
+        if run.sessionId == scopedSessionId {
+            return true
         }
-        return nil
+        if let callerIdentity, callerIdentity.isSyntheticSession {
+            let rawSession = callerIdentity.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawSession.isEmpty && run.sessionId == rawSession {
+                return true
+            }
+            if let callerPID = callerIdentity.clientPID,
+               callerPID > 0,
+               run.ownerClientPID == callerPID,
+               run.ownerClientKind == callerIdentity.clientKind.rawValue {
+                return true
+            }
+        }
+        let isUnfinishedOrUnharvested = !run.status.isTerminal
+            || (run.strategy.usesSlot && !run.harvested)
+            || run.backgroundCompleted
+        if allowExitedSameClientTakeover,
+           let callerIdentity,
+           callerIdentity.clientKind != .cli,
+           let ownerKind = run.ownerClientKind,
+           ownerKind == callerIdentity.clientKind.rawValue,
+           let ownerPID = run.ownerClientPID,
+           ownerPID > 0,
+           !isProcessAlive(ownerPID),
+           isUnfinishedOrUnharvested {
+            return true
+        }
+        return false
+    }
+
+    private func validateRunOwnership(
+        _ run: RunRecord,
+        scopedSessionId: String?,
+        callerIdentity: DaemonClientIdentity?,
+        allowExitedSameClientTakeover: Bool
+    ) -> ToolCallOutcome? {
+        if canAccessRun(
+            run,
+            scopedSessionId: scopedSessionId,
+            callerIdentity: callerIdentity,
+            allowExitedSameClientTakeover: allowExitedSameClientTakeover
+        ) {
+            return nil
+        }
+        return .error(
+            "Session namespace isolation: job '\(run.runId)' belongs to another client session.",
+            errorCode: GDDEngine.sessionMismatchErrorCode
+        )
     }
 
     // MARK: - Tool 1: dispatch
@@ -321,23 +387,34 @@ public struct ToolExecutor: Sendable {
             let verifyProfile = try VerifyProfile.parse(args["verify"] ?? args["qc"])
             let reviewGate = args["review_gate"]?.boolValue ?? false
             let detach = args["detach"]?.boolValue ?? (args["no_wait"]?.boolValue ?? false)
-            let waitSec = min(1500, max(15, args["wait_seconds"]?.intValue ?? 100))
+            let requestedWaitSec = DaemonClient.parseRequestedWaitSeconds(from: .object(args))
             let outputFile = try trim(args["output_file"]).map { try Security.validateOutputPath($0) }
             let files = try parseFiles(args["files"] ?? args["context_files"])
             let diff = try parseDiff(args["diff"] ?? args["git_diff"])
 
-            let scopedSessionId = resolveScopedSessionId(for: boundIdentity)
+            let isSynthetic = boundIdentity?.isSyntheticSession == true
+            let explicitStableScope: String? = isSynthetic ? nil : resolveScopedSessionId(for: boundIdentity)
             let requestedSessionArg = trim(args["session_id"]) ?? trim(args["conversation_id"])
-            if let scopedSessionId, let requestedSessionArg, requestedSessionArg != scopedSessionId {
+            if let explicitStableScope, let requestedSessionArg, requestedSessionArg != explicitStableScope {
                 return .error(
-                    "Session namespace mismatch: client bound to session '\(scopedSessionId)' cannot dispatch into '\(requestedSessionArg)'.",
+                    "Session namespace mismatch: client bound to session '\(explicitStableScope)' cannot dispatch into '\(requestedSessionArg)'.",
                     errorCode: GDDEngine.sessionMismatchErrorCode
                 )
             }
-            // Auto-bind active human host conversation ONLY when unbound (direct legacy mode) and caller omits `session_id`.
-            let sessionId = scopedSessionId
+            let activeHumanConvId = pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800)
+            let fallbackSyntheticSession: String? = {
+                guard isSynthetic, let sid = boundIdentity?.sessionId.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty else {
+                    return nil
+                }
+                return sid
+            }()
+            // When bound to a stable host session ID, enforce it strictly; when unbound or using an MCP
+            // connection-level synthetic fallback (`mcp-<pid>-<uuid>`), honor explicit `session_id` or
+            // `latestActiveHumanConversationId` so `PreInvocation` and `Stop` hooks stay 100% linked.
+            let sessionId = explicitStableScope
                 ?? requestedSessionArg
-                ?? pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800)
+                ?? activeHumanConvId
+                ?? fallbackSyntheticSession
             let profile = ProfileStore.load(stateDir: profileStateDir)
 
             var cleanedPrompt = rawPrompt ?? ""
@@ -382,8 +459,8 @@ public struct ToolExecutor: Sendable {
             let authFolders = await pipeline.currentAuthorizedFolders()
             let idleSlots = pipeline.workspace.idleSlotCount(authorizedFolders: authFolders)
             let humanIntent: TurnIntentRecord?
-            if let scopedSessionId {
-                humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: scopedSessionId)
+            if let explicitStableScope {
+                humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: explicitStableScope)
             } else {
                 humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: sessionId)
             }
@@ -438,7 +515,7 @@ public struct ToolExecutor: Sendable {
                 return out
             }
 
-            let (launched, warnings) = try await pipeline.launchPlan(
+            var (launched, warnings) = try await pipeline.launchPlan(
                 tracks: plan.tracks,
                 files: files,
                 repoDir: repoDir,
@@ -450,11 +527,25 @@ public struct ToolExecutor: Sendable {
                 detach: detach,
                 authorizedFolders: authFolders
             )
+            if let boundIdentity {
+                let kindRaw = boundIdentity.clientKind.rawValue
+                let pidVal = boundIdentity.clientPID
+                for i in launched.indices {
+                    if let stamped = try? pipeline.ledger.mutateRun(launched[i].runId, {
+                        $0.ownerClientKind = kindRaw
+                        $0.ownerClientPID = pidVal
+                    }) {
+                        launched[i] = stamped
+                    }
+                }
+            }
 
             let routingObj = routingJSON(plan: plan, warnings: warnings)
             if detach {
                 return formatRunsOutcome(launched, routing: routingObj, outputFile: outputFile)
             }
+            let defaultDispatchWaitSec = (plan.tracks.contains(where: { $0.strategy.usesSlot }) || reviewGate) ? 1_800 : 100
+            let waitSec = min(1_800, max(15, requestedWaitSec ?? defaultDispatchWaitSec))
             let waited = try await pipeline.awaitRuns(
                 runIds: launched.map(\.runId),
                 waitMode: "all",
@@ -482,22 +573,54 @@ public struct ToolExecutor: Sendable {
             let prompt = trim(args["prompt"])
             let approveButton = trim(args["approve_button"])
             let waitMode = (trim(args["wait_mode"]) ?? "all").lowercased()
-            let waitSec = min(1500, max(15, args["wait_seconds"]?.intValue ?? 100))
+            let requestedWaitSec = DaemonClient.parseRequestedWaitSeconds(from: .object(args))
+            let waitSec = min(1_800, max(15, requestedWaitSec ?? 100))
             let outputFile = try trim(args["output_file"]).map { try Security.validateOutputPath($0) }
             let noWait = (args["no_wait"]?.boolValue ?? false) || (args["detach"]?.boolValue ?? false)
 
-            // Enforce strict `session_id` namespace ownership on explicit run/conversation references.
+            // Enforce strict `session_id` namespace ownership on explicit run/conversation references
+            // (allowing same-clientKind takeover only when the prior owning process PID has exited).
+            var adoptedRunIds: [String] = []
             if let scopedSessionId {
                 for explicitId in ([jobId].compactMap { $0 } + jobIds) {
-                    if let existing = pipeline.ledger.getRun(explicitId),
-                       let mismatch = validateRunOwnership(existing, scopedSessionId: scopedSessionId) {
-                        return mismatch
+                    if let existing = pipeline.ledger.getRun(explicitId) {
+                        if let mismatch = validateRunOwnership(
+                            existing,
+                            scopedSessionId: scopedSessionId,
+                            callerIdentity: boundIdentity,
+                            allowExitedSameClientTakeover: true
+                        ) {
+                            return mismatch
+                        }
+                        if existing.sessionId != scopedSessionId {
+                            adoptedRunIds.append(existing.runId)
+                        }
                     }
                 }
                 if let convId,
-                   let foundByConv = pipeline.ledger.findRun(byConversationId: convId),
-                   let mismatch = validateRunOwnership(foundByConv, scopedSessionId: scopedSessionId) {
-                    return mismatch
+                   let foundByConv = pipeline.ledger.findRun(byConversationId: convId) {
+                    if let mismatch = validateRunOwnership(
+                        foundByConv,
+                        scopedSessionId: scopedSessionId,
+                        callerIdentity: boundIdentity,
+                        allowExitedSameClientTakeover: true
+                    ) {
+                        return mismatch
+                    }
+                    if foundByConv.sessionId != scopedSessionId {
+                        adoptedRunIds.append(foundByConv.runId)
+                    }
+                }
+                if !adoptedRunIds.isEmpty {
+                    for adoptedId in Set(adoptedRunIds) {
+                        _ = try? pipeline.ledger.mutateRun(adoptedId) {
+                            $0.sessionId = scopedSessionId
+                            if let boundIdentity {
+                                $0.ownerClientKind = boundIdentity.clientKind.rawValue
+                                $0.ownerClientPID = boundIdentity.clientPID
+                            }
+                        }
+                    }
                 }
             }
 
@@ -514,6 +637,33 @@ public struct ToolExecutor: Sendable {
                 action = "tick"
             } else {
                 action = "wait"
+            }
+
+            // Strictly resolve implicit `reply` / `approve` / `cancel` targets inside `scopedSessionId`
+            // so omitting `job_id` can NEVER fall back across sessions to another client's run.
+            var resolvedSingleJobId: String? = jobId ?? jobIds.first
+            if ["reply", "approve", "cancel"].contains(action),
+               resolvedSingleJobId == nil,
+               convId == nil,
+               let scopedSessionId {
+                let sessionRuns = pipeline.ledger.listRuns(limit: 20, activeOnly: false, sessionId: scopedSessionId)
+                if action == "approve" {
+                    resolvedSingleJobId = sessionRuns.first(where: { $0.status == .needsApproval })?.runId
+                } else if action == "cancel" {
+                    resolvedSingleJobId = sessionRuns.first(where: {
+                        $0.status == .running || $0.status == .queued || $0.status == .needsApproval
+                    })?.runId
+                } else {
+                    resolvedSingleJobId = sessionRuns.first(where: {
+                        !$0.conversationId.isEmpty && !$0.conversationId.hasPrefix("pending-")
+                    })?.runId ?? sessionRuns.first?.runId
+                }
+                guard resolvedSingleJobId != nil else {
+                    return .error(
+                        "Session namespace isolation: no matching target job found in session '\(scopedSessionId)' for '\(action)'. Pass explicit 'job_id'.",
+                        errorCode: GDDEngine.sessionMismatchErrorCode
+                    )
+                }
             }
 
             switch action {
@@ -560,7 +710,7 @@ public struct ToolExecutor: Sendable {
                 let files = try parseFiles(args["files"] ?? args["context_files"])
                 let repoDir = try (trim(args["repo"]) ?? trim(args["repo_dir"])).map { try Security.validateMountFolderPath($0) }
                 var rec = try await pipeline.followup(
-                    runId: jobId, conversationId: convId, prompt: prompt, approveButton: nil,
+                    runId: resolvedSingleJobId, conversationId: convId, prompt: prompt, approveButton: nil,
                     files: files, repoDir: repoDir, diff: try parseDiff(args["diff"]),
                     outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
@@ -574,13 +724,13 @@ public struct ToolExecutor: Sendable {
                     return .error("Action 'approve' requires explicit 'approve_button' label (gdd never auto-approves).")
                 }
                 let rec = try await pipeline.followup(
-                    runId: jobId, conversationId: convId, prompt: nil, approveButton: approveButton,
+                    runId: resolvedSingleJobId, conversationId: convId, prompt: nil, approveButton: approveButton,
                     outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
                 return consumeContinueRuns([rec], outputFile: outputFile)
 
             case "resume":
-                guard let id = jobId ?? jobIds.first else {
+                guard let id = resolvedSingleJobId else {
                     return .error("Action 'resume' requires 'job_id' (or 'task_id') with a saved partial_snapshot_path.")
                 }
                 let resumed = try await pipeline.resumeRun(
@@ -593,7 +743,7 @@ public struct ToolExecutor: Sendable {
                 return consumeContinueRuns([resumed], outputFile: outputFile)
 
             case "cancel":
-                guard let id = jobId ?? jobIds.first else { return .error("Action 'cancel' requires 'job_id' or 'task_id'.") }
+                guard let id = resolvedSingleJobId else { return .error("Action 'cancel' requires 'job_id' or 'task_id'.") }
                 let cancelled = try await pipeline.cancelRunAndDrain(id)
                 return formatRunsOutcome([cancelled], routing: nil, outputFile: nil)
 
@@ -732,7 +882,12 @@ public struct ToolExecutor: Sendable {
                         let matchedSlot = pipeline.workspace.slotStatus().first { $0.slotId == s || $0.leaseId == s }
                         if let activeRunId = matchedSlot?.runId,
                            let ownerRun = pipeline.ledger.getRun(activeRunId),
-                           ownerRun.sessionId != scopedSessionId {
+                           !canAccessRun(
+                               ownerRun,
+                               scopedSessionId: scopedSessionId,
+                               callerIdentity: boundIdentity,
+                               allowExitedSameClientTakeover: true
+                           ) {
                             return .error(
                                 "Session namespace isolation: slot '\(matchedSlot?.slotId ?? s)' is leased by another client session.",
                                 errorCode: GDDEngine.sessionMismatchErrorCode

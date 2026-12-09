@@ -184,6 +184,7 @@ public protocol GeminiDriving: Sendable {
     func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport
     func submit(_ req: SubmitRequest) async throws -> SubmitResult
     func read(_ conv: ConversationRef) async throws -> TurnState
+    func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws -> ConversationRef?
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
     func currentAttachedFolderHint() async -> String?
     func isUserActivelyUsingGeminiForeground() async -> Bool
@@ -196,6 +197,11 @@ public protocol GeminiDriving: Sendable {
 public extension GeminiDriving {
     func doctor(includeModels: Bool) async -> DoctorReport {
         await doctor(includeModels: includeModels, includeFolders: false)
+    }
+
+    /// Resolves a temporary `"pending-..."` conversation ID against newly appeared sidebar conversation items.
+    func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws -> ConversationRef? {
+        nil
     }
 
     /// Default signal wait falls back to sleeping `maxWait`; `GeminiDriver` overrides this

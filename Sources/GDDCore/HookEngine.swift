@@ -69,13 +69,14 @@ public enum HookEngine {
             guard invNum == 0 || invNum == 4 else { return encodeJSON(.object([:])) }
             let userInput = (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !userInput.isEmpty else { return encodeJSON(.object([:])) }
-            if invNum == 4, let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) {
+            if invNum == 4 {
+                guard let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
+                    return encodeJSON(.object([:]))
+                }
                 return handlePreInvocation(inputObj, invNum: 4, userInput: userInput, ledger: roLedger, stateDir: stateDir, slotsRoot: slotsRoot)
             }
-            guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
-                return encodeJSON(.object([:]))
-            }
-            return handlePreInvocation(inputObj, invNum: invNum, userInput: userInput, ledger: ledger, stateDir: stateDir, slotsRoot: slotsRoot)
+            let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
+            return handlePreInvocation(inputObj, invNum: 0, userInput: userInput, ledger: roLedger, stateDir: stateDir, slotsRoot: slotsRoot)
 
         case "codex-stop", "codex_stop":
             if inputObj["stop_hook_active"]?.boolValue == true {
@@ -156,7 +157,7 @@ public enum HookEngine {
         _ input: [String: JSONValue],
         invNum: Int,
         userInput: String,
-        ledger: LedgerStore,
+        ledger: LedgerStore?,
         stateDir: URL?,
         slotsRoot: URL?
     ) -> Data {
@@ -168,14 +169,16 @@ public enum HookEngine {
             || (envProactive != "0" && envProactive?.lowercased() != "false" && profile == .power)
         let cls = classifyUserPrompt(userInput)
 
-        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
-        let slots = ws.slotStatus()
-        let totalSlots = max(1, slots.count)
-        let idleSlots = slots.filter { $0.status == "idle" || $0.isExpired(at: now) }.count
-        let queuedCount = ledger.queuedRunCount()
+        // Pure read-only slot availability calculation (never initializes slot_leases or mutates disk on read-only path).
+        let loadedSlots = ledger?.loadAllSlots() ?? []
+        let totalSlots = loadedSlots.isEmpty ? WorkspaceEngine.defaultSlotCount : max(1, loadedSlots.count)
+        let idleSlots = loadedSlots.isEmpty
+            ? WorkspaceEngine.defaultSlotCount
+            : loadedSlots.filter { $0.status == "idle" || $0.isExpired(at: now) }.count
+        let queuedCount = ledger?.queuedRunCount() ?? 0
         let queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
 
-        var sticky = ledger.getStickySession(convId) ?? SessionStickyRecord(
+        var sticky = ledger?.getStickySession(convId) ?? SessionStickyRecord(
             conversationId: convId, stickyActive: false, lastRunId: nil, lastSlotId: nil,
             lastDigest: nil, lastStopDigest: nil, phase: "explore", midTurnKey: nil, updatedAt: now
         )
@@ -187,10 +190,13 @@ public enum HookEngine {
 
         // MARK: Stage 2 — Mid-Turn Step-5 Escalation (tail append -> 0 prefix KV cache bust!)
         if invNum == 4 {
+            guard let roLedger = ledger else {
+                return encodeJSON(.object([:]))
+            }
             guard proactiveEnabled && !cls.isFinalize && !cls.isQuickExempt && idleSlots > 0 else {
                 return encodeJSON(.object([:]))
             }
-            if ledger.hasRecentRun(sessionId: convId, sinceEpoch: now - 600) {
+            if roLedger.hasRecentRun(sessionId: convId, sinceEpoch: now - 600) {
                 return encodeJSON(.object([:]))
             }
             // Deterministic FNV-1a prompt hash guarantees one mid-turn reminder per unique user prompt.
@@ -198,30 +204,23 @@ public enum HookEngine {
             guard sticky.midTurnKey != turnKey else { return encodeJSON(.object([:])) }
             sticky.midTurnKey = turnKey
             sticky.updatedAt = now
-            if let rw = writableLedger(for: ledger, stateDir: stateDir) {
+            if let rw = writableLedger(for: roLedger, stateDir: stateDir) {
                 try? rw.upsertStickySession(sticky)
             }
             let midHint = "[gdd] 本轮已连续执行 5 步且桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)（\(profile.rawValue) 档）。若后续仍需写长报告/原型/多文件改造或深度盲审，请立即免建子代理直调 dispatch 整包转交桌面端。"
             return injectSystemMessage(midHint)
         }
 
-        // MARK: Stage 1 — First Model Step (`invocationNum == 0`)
+        // MARK: Stage 1 — First Model Step (`invocationNum == 0`, Read-Only First + Lazy RW Upgrade)
         let bracket = CommandParser.extractHumanBracketOverride(from: userInput)
-        try? ledger.upsertTurnIntent(TurnIntentRecord(
-            conversationId: convId,
-            allowDowngrade: bracket.allowDowngrade,
-            explicitModel: bracket.model,
-            explicitLevel: bracket.level,
-            updatedAt: now,
-            expiresAt: now + 600
-        ))
+        let hasExplicitTurnIntent = cls.hasAtG || bracket.allowDowngrade || bracket.model != nil || bracket.level != nil
 
         // Session-scoped SQL aggregate check (avoids deserializing historical run rows).
-        let attention = ledger.quickAttentionSummary(sessionId: convId)
+        let attention = ledger?.quickAttentionSummary(sessionId: convId) ?? QuickAttentionSummary(approvalRuns: [], unharvestedDoneRuns: 0)
         var globalHint: String? = nil
         var globalDigest = ""
-        if attention.approvalRuns.isEmpty && attention.unharvestedDoneRuns == 0 {
-            let global = ledger.globalPendingAttentionSummary(sinceEpoch: now - 86_400, limit: 5)
+        if let roLedger = ledger, attention.approvalRuns.isEmpty && attention.unharvestedDoneRuns == 0 {
+            let global = roLedger.globalPendingAttentionSummary(sinceEpoch: now - 86_400, limit: 5)
             var globalParts: [String] = []
             var digestParts: [String] = []
             if let appr = global.approvalRuns.first {
@@ -300,10 +299,25 @@ public enum HookEngine {
             sticky.lastDigest = digestKey
             stickyDirty = true
         }
-        if stickyDirty {
-            sticky.updatedAt = now
-            try? ledger.upsertStickySession(sticky)
+
+        // Lazy RW upgrade ONLY when recording human turn intent or sticky state transitions.
+        if hasExplicitTurnIntent || stickyDirty {
+            if let rw = writableLedger(for: ledger, stateDir: stateDir) {
+                try? rw.upsertTurnIntent(TurnIntentRecord(
+                    conversationId: convId,
+                    allowDowngrade: bracket.allowDowngrade,
+                    explicitModel: bracket.model,
+                    explicitLevel: bracket.level,
+                    updatedAt: now,
+                    expiresAt: now + 600
+                ))
+                if stickyDirty {
+                    sticky.updatedAt = now
+                    try? rw.upsertStickySession(sticky)
+                }
+            }
         }
+
         if !emittedParts.isEmpty {
             return injectSystemMessage(emittedParts.joined(separator: " "))
         }
@@ -346,8 +360,8 @@ public enum HookEngine {
         return ro.quickAttentionSummary(sessionId: sessionId)
     }
 
-    private static func writableLedger(for ledger: LedgerStore, stateDir: URL?) -> LedgerStore? {
-        if !ledger.isReadOnly { return ledger }
+    private static func writableLedger(for ledger: LedgerStore?, stateDir: URL?) -> LedgerStore? {
+        if let ledger, !ledger.isReadOnly { return ledger }
         return try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50)
     }
 
@@ -405,10 +419,12 @@ public enum HookEngine {
             }
             sticky.lastStopDigest = digest
             sticky.updatedAt = now
-            if let rw = writableLedger(for: ledger, stateDir: stateDir) {
-                try? rw.upsertStickySession(sticky)
-                _ = try? rw.mutateRun(first.runId) { $0.notifiedStop = true }
+            guard let rw = writableLedger(for: ledger, stateDir: stateDir),
+                  (try? rw.upsertStickySession(sticky)) != nil else {
+                // Fail-open when 50ms write lock times out so dedup failure can never cause repeated stop blocks.
+                return encodeJSON(.object([:]))
             }
+            _ = try? rw.mutateRun(first.runId) { $0.notifiedStop = true }
 
             let reason: String
             if first.status == .needsApproval {
@@ -469,8 +485,9 @@ public enum HookEngine {
         }
         sticky.lastStopDigest = digest
         sticky.updatedAt = now
-        if let rw = writableLedger(for: ledger, stateDir: stateDir) {
-            try? rw.upsertStickySession(sticky)
+        guard let rw = writableLedger(for: ledger, stateDir: stateDir),
+              (try? rw.upsertStickySession(sticky)) != nil else {
+            return encodeJSON(.object([:]))
         }
 
         let quoted = sortedPending.map { "\"\($0)\"" }.joined(separator: ", ")
@@ -521,10 +538,12 @@ public enum HookEngine {
 
         sticky.lastStopDigest = digest
         sticky.updatedAt = Date().timeIntervalSince1970
-        if let rw = writableLedger(for: ledger, stateDir: stateDir) {
-            try? rw.upsertStickySession(sticky)
-            _ = try? rw.mutateRun(first.runId) { $0.notifiedStop = true }
+        guard let rw = writableLedger(for: ledger, stateDir: stateDir),
+              (try? rw.upsertStickySession(sticky)) != nil else {
+            // Fail-open when 50ms write lock times out so host never enters an unrecorded repeat-intercept loop.
+            return encodeJSON(.object(["decision": .string("stop")]))
         }
+        _ = try? rw.mutateRun(first.runId) { $0.notifiedStop = true }
 
         let msg: String
         if first.status == .needsApproval {

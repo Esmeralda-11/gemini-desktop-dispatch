@@ -62,7 +62,42 @@ public enum GDDPaths {
         return base.appendingPathComponent("gdd.lock").path
     }
 
-    /// Resolves `<state_dir>/gdd.sock`, falling back deterministically to a `0700` per-UID `/tmp`
+    /// Resolves a short per-user private temporary directory (`confstr(_CS_DARWIN_USER_TEMP_DIR)`, fallback `/tmp`)
+    /// guaranteed short enough for 103-byte BSD `sockaddr_un.sun_path` fallback sockets.
+    public static func privateShortSocketDirectoryPath() -> String {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let len = Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count)
+        if len > 0 {
+            let raw = String(
+                decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+                as: UTF8.self
+            )
+            var cleaned = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL.path
+            while cleaned.count > 1 && cleaned.hasSuffix("/") {
+                cleaned.removeLast()
+            }
+            let candidate = "\(cleaned)/gdd-\(Darwin.getuid())"
+            if !cleaned.isEmpty && (candidate.utf8.count + 24) < 104 {
+                return candidate
+            }
+        }
+        return "/tmp/gdd-\(Darwin.getuid())"
+    }
+
+    /// True when `socketPath` lives inside the long-path short-socket fallback directory rather than `<state_dir>`.
+    public static func isShortSocketFallbackPath(_ socketPath: String) -> Bool {
+        let std = URL(fileURLWithPath: socketPath).standardizedFileURL.path
+        let parent = URL(fileURLWithPath: std).deletingLastPathComponent().path
+        if parent == "/tmp/gdd-\(Darwin.getuid())" || parent == "/private/tmp/gdd-\(Darwin.getuid())" {
+            return true
+        }
+        let userTmp = URL(fileURLWithPath: privateShortSocketDirectoryPath()).standardizedFileURL.path
+        let resolvedUserTmp = URL(fileURLWithPath: privateShortSocketDirectoryPath()).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedParent = URL(fileURLWithPath: parent).resolvingSymlinksInPath().standardizedFileURL.path
+        return parent == userTmp || resolvedParent == resolvedUserTmp
+    }
+
+    /// Resolves `<state_dir>/gdd.sock`, falling back deterministically to a `0700` per-user temporary
     /// directory ONLY when `<state_dir>/gdd.sock` exceeds the 103-byte BSD `sockaddr_un.sun_path` limit.
     public static func daemonSocketPath(stateDir: URL? = nil) -> String {
         let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
@@ -76,7 +111,7 @@ public enum GDDPaths {
             fnv &*= 1_099_511_628_211
         }
         let hex = String(format: "%016llx", fnv)
-        return "/tmp/gdd-\(Darwin.getuid())/gdd-\(hex.prefix(12)).sock"
+        return "\(privateShortSocketDirectoryPath())/gdd-\(hex.prefix(12)).sock"
     }
 
     /// Resolves `<state_dir>/stage.lock` for single-instance `VirtualStageDaemon` mutual exclusion.
@@ -103,7 +138,7 @@ public enum GDDPaths {
         return base.appendingPathComponent("stage_window_prefs.json").path
     }
 
-    /// Resolves `<state_dir>/stage.sock`, falling back deterministically to a `0700` per-UID `/tmp`
+    /// Resolves `<state_dir>/stage.sock`, falling back deterministically to a `0700` per-user temporary
     /// directory ONLY when `<state_dir>/stage.sock` exceeds the 103-byte BSD `sockaddr_un.sun_path` limit.
     public static func stageSocketPath(stateDir: URL? = nil) -> String {
         let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
@@ -117,7 +152,7 @@ public enum GDDPaths {
             fnv &*= 1_099_511_628_211
         }
         let hex = String(format: "%016llx", fnv)
-        return "/tmp/gdd-\(Darwin.getuid())/stage-\(hex.prefix(12)).sock"
+        return "\(privateShortSocketDirectoryPath())/stage-\(hex.prefix(12)).sock"
     }
 
     public static var defaultSlotsRootURL: URL {

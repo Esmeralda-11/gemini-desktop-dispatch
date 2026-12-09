@@ -501,6 +501,10 @@ public struct AXClient: Sendable {
         return makeNode(from: attrs, children: nil)
     }
 
+    public func copyElementArrayAttribute(_ element: AXUIElement, attribute: String) -> [AXUIElement] {
+        (copyAttribute(element, attribute: attribute) as? [AXUIElement]) ?? []
+    }
+
     /// Lightweight liveness check for a cached `AXWindow` handle (1 IPC call).
     public func isWindowElementAlive(_ element: AXUIElement) -> Bool {
         readRole(element) == "AXWindow"

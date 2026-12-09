@@ -4,56 +4,20 @@ import GDDCore
 import GeminiAX
 
 enum DaemonCommand {
-    private struct Options {
-        var subcommand: String?
-        var socketPath: String?
-        var lockPath: String?
-        var outputJSON = false
-        var noQueueKeeper = false
-        var autoEnsure = false
-    }
-
-    private enum Parsed {
-        case run(Options)
-        case exited(Int32)
-    }
-
-    /// True when `cliArgs` invokes the resident daemon server (`gdd daemon` or `gdd daemon serve`),
+    /// True when `cliArgs` invokes the resident daemon server (`gdd daemon` or `gdd daemon [...options...] serve`),
     /// which MUST run synchronously on the OS main thread before Swift's top-level `await`.
     static func isForegroundServeInvocation(args: [String]) -> Bool {
-        for arg in args {
-            if ["-h", "--help", "help"].contains(arg) {
-                return false
-            }
-            if arg.hasPrefix("-") {
-                continue
-            }
-            return arg.lowercased() == "serve"
-        }
-        return true
-    }
-
-    private static func derivedStateDir(_ opts: Options) -> URL? {
-        if let socketPath = opts.socketPath {
-            if socketPath == GDDPaths.defaultDaemonSocketFilePath {
-                return nil
-            }
-            return URL(fileURLWithPath: socketPath).deletingLastPathComponent()
-        }
-        if let lockPath = opts.lockPath {
-            if lockPath == GDDPaths.defaultDaemonLockFilePath {
-                return nil
-            }
-            return URL(fileURLWithPath: lockPath).deletingLastPathComponent()
-        }
-        return nil
+        DaemonCLIParser.isForegroundServeInvocation(args: args)
     }
 
     static func runServeSynchronouslyOnMainThread(args: [String]) -> Int32 {
-        switch parseOrExit(args: args) {
-        case .exited(let code):
-            return code
-        case .run(let opts):
+        switch DaemonCLIParser.parse(args: args) {
+        case .helpRequested:
+            printUsageLine()
+            return 0
+        case .error(let msg, let outputJSON):
+            return emitError(msg, outputJSON: outputJSON)
+        case .options(let opts):
             do {
                 let daemon = try makeDaemon(opts)
                 try daemon.runSynchronouslyOnMainThread(installSignalHandlers: true)
@@ -65,27 +29,29 @@ enum DaemonCommand {
     }
 
     static func run(args: [String]) async -> Int32 {
-        let opts: Options
-        switch parseOrExit(args: args) {
-        case .exited(let code):
-            return code
-        case .run(let parsed):
+        let opts: DaemonCLIOptions
+        switch DaemonCLIParser.parse(args: args) {
+        case .helpRequested:
+            printUsageLine()
+            return 0
+        case .error(let msg, let outputJSON):
+            return emitError(msg, outputJSON: outputJSON)
+        case .options(let parsed):
             opts = parsed
         }
 
         let action = (opts.subcommand ?? "serve").lowercased()
-        let stateDir = derivedStateDir(opts)
+        let stateDir = opts.resolvedStateDirURL
         let socketPath = opts.socketPath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
 
         switch action {
         case "serve":
-            do {
-                let daemon = try makeDaemon(opts)
-                try await daemon.run(installSignalHandlers: true, useAppKitRunLoop: false)
-                return 0
-            } catch {
-                return emitError(error.localizedDescription, outputJSON: opts.outputJSON)
-            }
+            // Never degrade silently to `useAppKitRunLoop: false`: Cursor Electronic Fence, hotplug notifications,
+            // and NSWorkspace focus tracking require the OS main-thread AppKit RunLoop (`runServeSynchronouslyOnMainThread`).
+            return emitError(
+                "gdd daemon serve must run synchronously on the OS main thread with an active AppKit RunLoop (refusing headless fallback without StageEventMonitor).",
+                outputJSON: opts.outputJSON
+            )
 
         case "ping", "status", "health":
             let client = DaemonClient(
@@ -144,57 +110,24 @@ enum DaemonCommand {
         }
     }
 
-    private static func makeDaemon(_ opts: Options) throws -> GDDDaemon {
-        let stateDir = derivedStateDir(opts)
-        let useDefaultSocket = (opts.socketPath == nil || opts.socketPath == GDDPaths.defaultDaemonSocketFilePath)
-            && (opts.lockPath == nil || opts.lockPath == GDDPaths.defaultDaemonLockFilePath)
+    private static func makeDaemon(_ opts: DaemonCLIOptions) throws -> GDDDaemon {
+        let stateDir = opts.resolvedStateDirURL
+        let expectedDefaultSocket = GDDPaths.daemonSocketPath(stateDir: stateDir)
+        let expectedDefaultLock = GDDPaths.daemonLockPath(stateDir: stateDir)
+        let usesCanonicalEndpoints = (opts.socketPath == nil || opts.socketPath == expectedDefaultSocket)
+            && (opts.lockPath == nil || opts.lockPath == expectedDefaultLock)
+            && (stateDir == nil || stateDir?.standardizedFileURL.path == GDDPaths.stateDirectoryURL.standardizedFileURL.path)
         return try GDDDaemon(
             stateDir: stateDir,
             socketPath: opts.socketPath,
             lockPath: opts.lockPath,
-            enableDefaultQueueKeeper: useDefaultSocket && !opts.noQueueKeeper,
+            enableDefaultQueueKeeper: usesCanonicalEndpoints && !opts.noQueueKeeper,
             autoEnsureOnStart: opts.autoEnsure
         )
     }
 
-    private static func parseOrExit(args: [String]) -> Parsed {
-        var opts = Options()
-        var idx = 0
-        let map: [String: WritableKeyPath<Options, String?>] = [
-            "--socket": \.socketPath,
-            "--lock": \.lockPath,
-        ]
-        while idx < args.count {
-            let arg = args[idx]
-            if arg == "--json" {
-                opts.outputJSON = true
-                idx += 1
-            } else if arg == "--no-queue-keeper" {
-                opts.noQueueKeeper = true
-                idx += 1
-            } else if arg == "--auto-ensure" {
-                opts.autoEnsure = true
-                idx += 1
-            } else if ["-h", "--help", "help"].contains(arg) {
-                print("Usage: gdd daemon [serve|status|ping|health|stop] [--socket PATH] [--lock PATH] [--auto-ensure] [--no-queue-keeper] [--json]")
-                return .exited(0)
-            } else if let eq = arg.firstIndex(of: "="), let kp = map[String(arg[..<eq])] {
-                opts[keyPath: kp] = String(arg[arg.index(after: eq)...])
-                idx += 1
-            } else if let kp = map[arg] {
-                guard idx + 1 < args.count else {
-                    return .exited(emitError("Missing value for \(arg).", outputJSON: opts.outputJSON))
-                }
-                opts[keyPath: kp] = args[idx + 1]
-                idx += 2
-            } else if !arg.hasPrefix("-"), opts.subcommand == nil {
-                opts.subcommand = arg.lowercased()
-                idx += 1
-            } else {
-                return .exited(emitError("Unknown argument '\(arg)' for `gdd daemon`.", outputJSON: opts.outputJSON))
-            }
-        }
-        return .run(opts)
+    private static func printUsageLine() {
+        print("Usage: gdd daemon [serve|status|ping|health|stop] [--state-dir PATH] [--socket PATH] [--lock PATH] [--auto-ensure] [--no-queue-keeper] [--json]")
     }
 
     private static func emitHealth(_ health: DaemonHealthSnapshot, socketPath: String, outputJSON: Bool) {

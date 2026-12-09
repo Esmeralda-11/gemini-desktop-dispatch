@@ -33,6 +33,8 @@ public struct ExecutionPipeline: Sendable {
     public let deadlineOverrideSeconds: TimeInterval?
     public let progressHeartbeatSeconds: TimeInterval?
     public let staleFinalizingSeconds: TimeInterval
+    public let maxIgnoredDomDoneChecks: Int
+    public let pendingConversationTimeoutSeconds: TimeInterval
 
     public init(
         driver: any GeminiDriving,
@@ -44,7 +46,9 @@ public struct ExecutionPipeline: Sendable {
         relayRetryDelayNanoseconds: UInt64 = 350_000_000,
         deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil,
-        staleFinalizingSeconds: TimeInterval = 900
+        staleFinalizingSeconds: TimeInterval = 900,
+        maxIgnoredDomDoneChecks: Int = 3,
+        pendingConversationTimeoutSeconds: TimeInterval = 20.0
     ) {
         self.driver = driver
         self.uiLock = uiLock
@@ -56,6 +60,8 @@ public struct ExecutionPipeline: Sendable {
         self.deadlineOverrideSeconds = deadlineOverrideSeconds
         self.progressHeartbeatSeconds = progressHeartbeatSeconds
         self.staleFinalizingSeconds = max(1, staleFinalizingSeconds)
+        self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
+        self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
     }
 
     public func currentAuthorizedFolders() async -> [AuthorizedFolderEntry] {
@@ -835,7 +841,7 @@ public struct ExecutionPipeline: Sendable {
         waitSeconds: Int = 100,
         verifyProfile: VerifyProfile = .none
     ) async throws -> BatchWaitResult {
-        let clampedBudget = deadlineOverrideSeconds ?? TimeInterval(min(1500, max(15, waitSeconds)))
+        let clampedBudget = deadlineOverrideSeconds ?? TimeInterval(min(1800, max(15, waitSeconds)))
         let waitStartedAt = Date()
         let deadline = waitStartedAt.addingTimeInterval(clampedBudget)
         let stopOnAny = waitMode.lowercased() == "any"
@@ -853,8 +859,10 @@ public struct ExecutionPipeline: Sendable {
         var polls = 0
 
         while true {
+            try Task.checkCancellation()
             // Drain FIFO queue whenever any slot may have freed up or expired.
             _ = await drainQueueIfPossible()
+            try Task.checkCancellation()
 
             var anyTerminalOrApproval = false
             var allSettled = true
@@ -1050,44 +1058,109 @@ public struct ExecutionPipeline: Sendable {
             }
         }
 
-        // 2. Skip redundant SQLite writes on unchanged slot ticks, or when target slot `conversationId`
-        //    is unconfirmed (`""` or `"pending-..."`) where reading visible DOM risks cross-conversation false completion.
-        if current.strategy.usesSlot && (!checkAXNow || current.conversationId.isEmpty || current.conversationId.hasPrefix("pending-")) {
-            var copy = current
+        // 2. Handle unconfirmed `"pending-..."` conversations with bounded sidebar diff re-binding,
+        //    and skip redundant SQLite writes on non-AX slot ticks.
+        var activeCurrent = current
+        if activeCurrent.conversationId.hasPrefix("pending-") {
+            var knownIds = Set(
+                ledger.listRuns(limit: 100, activeOnly: false)
+                    .filter { $0.runId != activeCurrent.runId }
+                    .map(\.conversationId)
+                    .filter { !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-") }
+            )
+            for slot in workspace.slotStatus() {
+                if slot.runId != activeCurrent.runId,
+                   let cid = slot.convId,
+                   !cid.isEmpty,
+                   !cid.hasPrefix("pending-") {
+                    knownIds.insert(cid)
+                }
+            }
+            let pendingConvRef = activeCurrent.conversationRef
+            let snapshotKnownIds = knownIds
+            if let resolvedConv = try? await uiLock.withLock({
+                try await driver.resolvePendingConversation(
+                    pendingConvRef,
+                    knownExistingConversationIds: snapshotKnownIds
+                )
+            }),
+               !resolvedConv.id.isEmpty,
+               !resolvedConv.id.hasPrefix("pending-") {
+                if let sid = activeCurrent.slotId {
+                    workspace.bindConversation(slotId: sid, convId: resolvedConv.id)
+                }
+                activeCurrent = (try? ledger.mutateRun(activeCurrent.runId) {
+                    $0.conversationId = resolvedConv.id
+                    if let resolvedTitle = resolvedConv.title, ($0.title == nil || $0.title?.isEmpty == true) {
+                        $0.title = resolvedTitle
+                    }
+                }) ?? {
+                    var c = activeCurrent
+                    c.conversationId = resolvedConv.id
+                    return c
+                }()
+            }
+            if activeCurrent.conversationId.hasPrefix("pending-") {
+                if wallElapsed >= pendingConversationTimeoutSeconds {
+                    let timeoutReason = "pending_conversation_bind_timeout: sidebar conversation ID ('\(activeCurrent.conversationId)') could not be resolved within \(Int(pendingConversationTimeoutSeconds.rounded()))s."
+                    if activeCurrent.strategy.usesSlot {
+                        return try await handleSlotInterruptionFailure(
+                            activeCurrent,
+                            reason: timeoutReason,
+                            forceNewConversation: true,
+                            wallElapsed: wallElapsed,
+                            autoDrain: autoDrain
+                        )
+                    }
+                    return try ledger.mutateRun(activeCurrent.runId) {
+                        $0.status = .failed
+                        $0.errorReason = timeoutReason
+                        $0.elapsedSeconds = wallElapsed
+                    } ?? activeCurrent
+                }
+                var copy = activeCurrent
+                copy.elapsedSeconds = wallElapsed
+                return copy
+            }
+        }
+
+        if activeCurrent.strategy.usesSlot && (!checkAXNow || activeCurrent.conversationId.isEmpty) {
+            var copy = activeCurrent
             copy.elapsedSeconds = wallElapsed
             return copy
         }
 
         let turn: TurnState
+        let activeConvRef = activeCurrent.conversationRef
         do {
-            turn = try await uiLock.withLock { try await driver.read(current.conversationRef) }
+            turn = try await uiLock.withLock { try await driver.read(activeConvRef) }
         } catch let err as DriverError where err.isRecoverableTransient {
             // Do NOT fail slot immediately on transient/hidden-UI glitch; avoid redundant SQLite writes when unchanged.
             let nextNote = "transient_retry: \(err.localizedDescription)"
-            if current.note == nextNote && (now - current.updatedAt) < 60 {
-                var copy = current
+            if activeCurrent.note == nextNote && (now - activeCurrent.updatedAt) < 60 {
+                var copy = activeCurrent
                 copy.elapsedSeconds = wallElapsed
                 return copy
             }
-            if current.strategy.usesSlot, let sid = current.slotId, (now - current.updatedAt) >= 60 {
+            if activeCurrent.strategy.usesSlot, let sid = activeCurrent.slotId, (now - activeCurrent.updatedAt) >= 60 {
                 workspace.renewSlotLease(slotId: sid)
             }
-            return try ledger.mutateRun(current.runId) {
+            return try ledger.mutateRun(activeCurrent.runId) {
                 $0.elapsedSeconds = wallElapsed
                 $0.lastProgressAt = now
                 $0.note = nextNote
-            } ?? current
-        } catch let err as DriverError where current.strategy.usesSlot {
+            } ?? activeCurrent
+        } catch let err as DriverError where activeCurrent.strategy.usesSlot {
             let reason = FailureReasonSanitizer.sanitize(
                 err.localizedDescription,
                 stage: "driver_read",
-                runId: current.runId,
-                slotId: current.slotId,
-                conversationId: current.conversationId,
+                runId: activeCurrent.runId,
+                slotId: activeCurrent.slotId,
+                conversationId: activeCurrent.conversationId,
                 extraContext: "code=\(err.errorCode)"
             )
             if Self.isQuotaOrRateLimitError(reason) {
-                return try await failSlotOnQuotaCooldown(current, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                return try await failSlotOnQuotaCooldown(activeCurrent, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
             }
             let forceNew: Bool
             switch err {
@@ -1097,7 +1170,7 @@ public struct ExecutionPipeline: Sendable {
                 forceNew = false
             }
             return try await handleSlotInterruptionFailure(
-                current,
+                activeCurrent,
                 reason: reason,
                 forceNewConversation: forceNew,
                 wallElapsed: wallElapsed,
@@ -1107,167 +1180,204 @@ public struct ExecutionPipeline: Sendable {
             let safeErrReason = FailureReasonSanitizer.sanitize(
                 error.localizedDescription,
                 stage: "driver_read",
-                runId: current.runId,
-                slotId: current.slotId,
-                conversationId: current.conversationId
+                runId: activeCurrent.runId,
+                slotId: activeCurrent.slotId,
+                conversationId: activeCurrent.conversationId
             )
-            if current.strategy.usesSlot {
+            if activeCurrent.strategy.usesSlot {
                 if Self.isQuotaOrRateLimitError(safeErrReason) {
-                    return try await failSlotOnQuotaCooldown(current, reason: safeErrReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                    return try await failSlotOnQuotaCooldown(activeCurrent, reason: safeErrReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                 }
                 return try await handleSlotInterruptionFailure(
-                    current,
+                    activeCurrent,
                     reason: safeErrReason,
                     forceNewConversation: false,
                     wallElapsed: wallElapsed,
                     autoDrain: autoDrain
                 )
             }
-            return try ledger.mutateRun(current.runId) {
+            return try ledger.mutateRun(activeCurrent.runId) {
                 $0.status = .failed; $0.errorReason = safeErrReason; $0.elapsedSeconds = wallElapsed
-            } ?? current
+            } ?? activeCurrent
         }
 
         switch turn {
         case .running(let elapsed):
             // Keep active slot leases renewed so long (>30m) runs are never reclaimed mid-flight.
-            if current.strategy.usesSlot, let sid = current.slotId, (now - current.updatedAt) >= 60 {
+            if activeCurrent.strategy.usesSlot, let sid = activeCurrent.slotId, (now - activeCurrent.updatedAt) >= 60 {
                 workspace.renewSlotLease(slotId: sid)
-                return try ledger.mutateRun(current.runId) {
+                return try ledger.mutateRun(activeCurrent.runId) {
                     $0.status = .running
                     $0.elapsedSeconds = max(elapsed, wallElapsed)
                     $0.lastProgressAt = now
+                    $0.ignoredDomDoneCount = 0
                     $0.approvalPrompt = nil; $0.approvalButtons = []
-                } ?? current
+                } ?? activeCurrent
             }
-            if current.status != .running || current.approvalPrompt != nil {
-                return try ledger.mutateRun(current.runId) {
+            if activeCurrent.status != .running || activeCurrent.approvalPrompt != nil || activeCurrent.ignoredDomDoneCount > 0 {
+                return try ledger.mutateRun(activeCurrent.runId) {
                     $0.status = .running
                     $0.elapsedSeconds = max(elapsed, wallElapsed)
                     $0.lastProgressAt = now
+                    $0.ignoredDomDoneCount = 0
                     $0.approvalPrompt = nil; $0.approvalButtons = []
-                } ?? current
+                } ?? activeCurrent
             }
-            var copy = current
+            var copy = activeCurrent
             copy.elapsedSeconds = max(elapsed, wallElapsed)
             return copy
 
         case .needsApproval(let prompt, let buttons):
             // Hard-stop iron law: NEVER auto-approve, NEVER release slot, and renew TTL while awaiting user!
-            if current.strategy.usesSlot, let sid = current.slotId {
+            if activeCurrent.strategy.usesSlot, let sid = activeCurrent.slotId {
                 workspace.renewSlotLease(slotId: sid)
             }
-            if current.status != .needsApproval {
+            if activeCurrent.status != .needsApproval {
                 await driver.recallWindowToMainDisplay(reason: "needs_approval")
             }
-            return try ledger.mutateRun(current.runId) {
+            return try ledger.mutateRun(activeCurrent.runId) {
                 $0.status = .needsApproval
                 $0.elapsedSeconds = wallElapsed
                 $0.lastProgressAt = now
+                $0.ignoredDomDoneCount = 0
                 $0.approvalPrompt = Security.scrubSecrets(prompt)
                 $0.approvalButtons = buttons
                 $0.notifiedStop = false
-            } ?? current
+            } ?? activeCurrent
 
         case .failed(let rawReason):
             let reason = FailureReasonSanitizer.sanitize(
                 rawReason,
                 stage: "ax_turn_failed",
-                runId: current.runId,
-                slotId: current.slotId,
-                conversationId: current.conversationId
+                runId: activeCurrent.runId,
+                slotId: activeCurrent.slotId,
+                conversationId: activeCurrent.conversationId
             )
             if Self.isQuotaOrRateLimitError(reason) {
-                if current.strategy.usesSlot {
-                    return try await failSlotOnQuotaCooldown(current, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                if activeCurrent.strategy.usesSlot {
+                    return try await failSlotOnQuotaCooldown(activeCurrent, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                 }
-                ledger.setTierCooldown(tier: current.model, durationSeconds: 900, reason: reason)
-                return try ledger.mutateRun(current.runId) {
+                ledger.setTierCooldown(tier: activeCurrent.model, durationSeconds: 900, reason: reason)
+                return try ledger.mutateRun(activeCurrent.runId) {
                     $0.status = .failed; $0.errorReason = reason; $0.elapsedSeconds = wallElapsed
-                } ?? current
+                } ?? activeCurrent
             }
-            if current.strategy.usesSlot {
+            if activeCurrent.strategy.usesSlot {
                 return try await handleSlotInterruptionFailure(
-                    current,
+                    activeCurrent,
                     reason: reason,
                     forceNewConversation: false,
                     wallElapsed: wallElapsed,
                     autoDrain: autoDrain
                 )
             }
-            return try ledger.mutateRun(current.runId) {
+            return try ledger.mutateRun(activeCurrent.runId) {
                 $0.status = .failed; $0.errorReason = reason; $0.elapsedSeconds = wallElapsed
-            } ?? current
+            } ?? activeCurrent
 
         case .done(let markdown, let steps):
             let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            if current.strategy.usesSlot {
-                let validBeacon = current.folder.flatMap { workspace.readValidBeacon(slotPath: $0, expectedNonce: current.runNonce) }
+            if activeCurrent.strategy.usesSlot {
+                let validBeacon = activeCurrent.folder.flatMap { workspace.readValidBeacon(slotPath: $0, expectedNonce: activeCurrent.runNonce) }
                 if validBeacon == nil {
-                    // Anti-cross-conversation false completion guard:
-                    // 1) Reject immediately if visible DOM markdown explicitly carries another run's `run_nonce`
-                    //    or if `STATUS.json` on disk belongs to a different `run_nonce`.
-                    let hasDiskNonceMismatch = current.folder.map { Self.hasMismatchedBeaconOnDisk(slotPath: $0, expectedNonce: current.runNonce) } ?? false
-                    if Self.containsMismatchedRunNonce(in: markdown, expectedNonce: current.runNonce) || hasDiskNonceMismatch {
+                    let hasDiskNonceMismatch = activeCurrent.folder.map {
+                        Self.hasMismatchedBeaconOnDisk(slotPath: $0, expectedNonce: activeCurrent.runNonce)
+                    } ?? false
+
+                    // Read-only slot tasks (`slot_readonly`) do not write `STATUS.json` or `outputs/`;
+                    // once `driver.read` confirms sidebar selection of `activeCurrent.conversationId`
+                    // (and no foreign beacon sits on disk), harvest directly.
+                    if activeCurrent.strategy == .slotReadOnly && !hasDiskNonceMismatch {
+                        if cleaned.isEmpty && steps.isEmpty {
+                            return try await handleSlotInterruptionFailure(
+                                activeCurrent,
+                                reason: "empty_response_after_completion: readonly slot turn ended without readable output.",
+                                forceNewConversation: false,
+                                wallElapsed: wallElapsed,
+                                autoDrain: autoDrain
+                            )
+                        }
+                        return try await finalizeSlotRun(
+                            activeCurrent,
+                            beaconMarkdown: markdown,
+                            verifyProfile: verifyProfile,
+                            wallElapsed: wallElapsed,
+                            autoDrain: autoDrain
+                        )
+                    }
+
+                    let hasOutputsFile = activeCurrent.folder.map { Self.slotOutputsContainAnyFile(slotPath: $0) } ?? false
+                    let hasGitChanges: Bool
+                    if activeCurrent.strategy == .slotGit, let slotPath = activeCurrent.folder {
+                        hasGitChanges = await Self.slotGitHasAnyChanges(slotPath: slotPath, baseCommit: activeCurrent.baseCommit)
+                    } else {
+                        hasGitChanges = false
+                    }
+                    let hasDeliverableOnDisk = hasOutputsFile || hasGitChanges
+
+                    // 1) Mismatched `run_nonce` guard:
+                    //    - Only matches strict 36-char UUID tokens (never code identifiers like `nonce-wal-1`).
+                    //    - When `slot_git` already has real repository changes (`hasGitChanges == true`) and no
+                    //      foreign `STATUS.json` on disk, quoting an example UUID in prose does NOT block harvest.
+                    //    - Never renews slot lease or refreshes `lastProgressAt`; escalates after bounded checks.
+                    let hasTextUuidMismatch = !hasGitChanges && Self.containsMismatchedRunNonce(
+                        in: markdown,
+                        expectedNonce: activeCurrent.runNonce
+                    )
+                    if hasDiskNonceMismatch || hasTextUuidMismatch {
+                        let nextIgnored = activeCurrent.ignoredDomDoneCount + 1
+                        if nextIgnored > maxIgnoredDomDoneChecks {
+                            return try await handleSlotInterruptionFailure(
+                                activeCurrent,
+                                reason: "mismatched_run_nonce_after_\(nextIgnored)_verified_polls: target conversation finished without matching STATUS.json.",
+                                forceNewConversation: false,
+                                wallElapsed: wallElapsed,
+                                autoDrain: autoDrain
+                            )
+                        }
                         let guardNote = "ignored_cross_conversation_mismatched_run_nonce"
-                        if current.note == guardNote && (now - current.updatedAt) < 60 {
-                            var copy = current
-                            copy.elapsedSeconds = wallElapsed
-                            return copy
-                        }
-                        if let sid = current.slotId, (now - current.updatedAt) >= 60 {
-                            workspace.renewSlotLease(slotId: sid)
-                        }
-                        return try ledger.mutateRun(current.runId) {
+                        return try ledger.mutateRun(activeCurrent.runId) {
                             $0.status = .running
                             $0.elapsedSeconds = wallElapsed
-                            $0.lastProgressAt = now
                             $0.note = guardNote
-                        } ?? current
+                            $0.ignoredDomDoneCount = nextIgnored
+                        } ?? activeCurrent
                     }
-                    // 2) Reject unverified DOM `.done` when `STATUS.json` is absent AND zero slot outputs or git
-                    //    changes exist (e.g. an interleaved Ask switched Gemini.app away while `slot_git` has 0 edits).
-                    let hasDeliverableOnDisk: Bool
-                    if let slotPath = current.folder {
-                        if Self.slotOutputsContainAnyFile(slotPath: slotPath) {
-                            hasDeliverableOnDisk = true
-                        } else if current.strategy == .slotGit {
-                            hasDeliverableOnDisk = await Self.slotGitHasAnyChanges(slotPath: slotPath, baseCommit: current.baseCommit)
-                        } else {
-                            hasDeliverableOnDisk = false
-                        }
-                    } else {
-                        hasDeliverableOnDisk = false
-                    }
+
+                    // 2) Missing `STATUS.json` + zero disk deliverables guard:
+                    //    Tolerate at most `maxIgnoredDomDoneChecks` consecutive confirmed AX probes (never renewing
+                    //    slot lease or resetting `lastProgressAt`), then transition into controlled interruption recovery.
                     if !hasDeliverableOnDisk {
                         if cleaned.isEmpty && steps.isEmpty {
                             return try await handleSlotInterruptionFailure(
-                                current,
+                                activeCurrent,
                                 reason: "empty_response_after_completion: slot turn ended without STATUS.json or readable output.",
                                 forceNewConversation: false,
                                 wallElapsed: wallElapsed,
                                 autoDrain: autoDrain
                             )
                         }
+                        let nextIgnored = activeCurrent.ignoredDomDoneCount + 1
+                        if nextIgnored > maxIgnoredDomDoneChecks {
+                            return try await handleSlotInterruptionFailure(
+                                activeCurrent,
+                                reason: "missing_status_beacon_after_dom_done: target slot conversation finished (\(nextIgnored) verified checks) without STATUS.json or disk deliverables.",
+                                forceNewConversation: false,
+                                wallElapsed: wallElapsed,
+                                autoDrain: autoDrain
+                            )
+                        }
                         let guardNote = "ignored_dom_done_without_status_beacon"
-                        if current.note == guardNote && (now - current.updatedAt) < 60 {
-                            var copy = current
-                            copy.elapsedSeconds = wallElapsed
-                            return copy
-                        }
-                        if let sid = current.slotId, (now - current.updatedAt) >= 60 {
-                            workspace.renewSlotLease(slotId: sid)
-                        }
-                        return try ledger.mutateRun(current.runId) {
+                        return try ledger.mutateRun(activeCurrent.runId) {
                             $0.status = .running
                             $0.elapsedSeconds = wallElapsed
-                            $0.lastProgressAt = now
                             $0.note = guardNote
-                        } ?? current
+                            $0.ignoredDomDoneCount = nextIgnored
+                        } ?? activeCurrent
                     }
                 }
                 return try await finalizeSlotRun(
-                    current,
+                    activeCurrent,
                     beaconMarkdown: validBeacon?.summary ?? markdown,
                     verifyProfile: verifyProfile,
                     wallElapsed: wallElapsed,
@@ -1276,25 +1386,26 @@ public struct ExecutionPipeline: Sendable {
             }
             // Never accept an empty Ask response as completed.
             if cleaned.isEmpty && steps.isEmpty {
-                return try ledger.mutateRun(current.runId) {
+                return try ledger.mutateRun(activeCurrent.runId) {
                     $0.status = .failed
                     $0.errorReason = "empty_response_after_completion: Gemini.app finished with no readable output (retry safe)."
                     $0.elapsedSeconds = wallElapsed
-                } ?? current
+                } ?? activeCurrent
             }
-            var savedTo = current.savedTo
-            if let out = current.outputFile, !out.isEmpty, savedTo == nil {
+            var savedTo = activeCurrent.savedTo
+            if let out = activeCurrent.outputFile, !out.isEmpty, savedTo == nil {
                 savedTo = try Security.writeExplicitOutput(to: out, content: cleaned)
             }
-            return try ledger.mutateRun(current.runId) {
+            return try ledger.mutateRun(activeCurrent.runId) {
                 $0.status = .done
                 $0.markdown = cleaned
                 $0.steps = steps
                 $0.savedTo = savedTo
                 $0.elapsedSeconds = wallElapsed
                 $0.lastProgressAt = now
+                $0.ignoredDomDoneCount = 0
                 $0.approvalPrompt = nil; $0.approvalButtons = []
-            } ?? current
+            } ?? activeCurrent
         }
     }
 
@@ -1551,6 +1662,7 @@ public struct ExecutionPipeline: Sendable {
                     $0.conversationId = sub.conversation.id
                     $0.runNonce = newNonce
                     $0.autoResumeCount = attempt
+                    $0.ignoredDomDoneCount = 0
                     $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
                     $0.lastProgressAt = now
                     $0.errorReason = nil
@@ -1627,8 +1739,8 @@ public struct ExecutionPipeline: Sendable {
         return diskNonce.lowercased() != expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    /// Returns `true` when `text` explicitly mentions one or more `run_nonce` tokens (e.g. from another historical
-    /// slot conversation) and NONE of them matches `expectedNonce`.
+    /// Returns `true` when `text` explicitly mentions one or more standard UUID `run_nonce` tokens
+    /// (e.g. from another historical slot conversation) and NONE of them matches `expectedNonce`.
     public static func containsMismatchedRunNonce(in text: String, expectedNonce: String) -> Bool {
         let cleanExpected = expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cleanExpected.isEmpty else { return false }
@@ -1636,10 +1748,10 @@ public struct ExecutionPipeline: Sendable {
         if lowerText.contains(cleanExpected) {
             return false
         }
+        let uuidPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
         let patterns = [
-            #"run_nonce[`"'\s:=]+[`"']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"#,
-            #"\"run_nonce\"\s*:\s*\"([a-z0-9_\-]{6,64})\""#,
-            #"run_nonce`?\s*[:=]\s*`([a-z0-9_\-]{6,64})`"#
+            "run_nonce[`\"'\\s:=]+[`\"']?(\(uuidPattern))",
+            "\\\"run_nonce\\\"\\s*:\\s*\\\"(\(uuidPattern))\\\"",
         ]
         var extracted: Set<String> = []
         let nsRange = NSRange(lowerText.startIndex..<lowerText.endIndex, in: lowerText)
@@ -1647,10 +1759,7 @@ public struct ExecutionPipeline: Sendable {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
             for match in regex.matches(in: lowerText, range: nsRange) where match.numberOfRanges >= 2 {
                 if let tokenRange = Range(match.range(at: 1), in: lowerText) {
-                    let token = String(lowerText[tokenRange])
-                    if token != "run_nonce" {
-                        extracted.insert(token)
-                    }
+                    extracted.insert(String(lowerText[tokenRange]))
                 }
             }
         }

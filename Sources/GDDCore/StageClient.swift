@@ -25,7 +25,13 @@ public struct StageClient: Sendable {
     public let timeoutMilliseconds: Int32
 
     public static func derivedStateDir(socketPath: String?, lockPath: String?) -> URL? {
-        (socketPath ?? lockPath).map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+        if let lockPath, !GDDPaths.isShortSocketFallbackPath(lockPath) {
+            return URL(fileURLWithPath: lockPath).deletingLastPathComponent()
+        }
+        if let socketPath, !GDDPaths.isShortSocketFallbackPath(socketPath) {
+            return URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        }
+        return nil
     }
 
     public init(stateDir: URL? = nil, socketPath: String? = nil, lockPath: String? = nil, timeoutMilliseconds: Int32 = 400) {
@@ -37,8 +43,21 @@ public struct StageClient: Sendable {
         self.timeoutMilliseconds = max(25, timeoutMilliseconds)
     }
 
-    private func resolveActiveSocketAndLock() -> (socket: String, lock: String) {
-        if !Self.isSocketAbsent(socketPath) {
+    /// Selects the active IPC endpoint, skipping stale/zombie `stage.sock` files whose `stage.lock` is released
+    /// when a healthy `gdd.sock` (`fallbackDaemonSocketPath`) is available.
+    public func resolveActiveSocketAndLock() -> (socket: String, lock: String) {
+        let stageSockPresent = !Self.isSocketAbsent(socketPath)
+        if let daemonSock = fallbackDaemonSocketPath, daemonSock != socketPath {
+            let stageLockHeld = (Self.probeLockReleaseState(at: lockPath) == .held)
+            let daemonSockPresent = !Self.isSocketAbsent(daemonSock)
+            if stageSockPresent && stageLockHeld {
+                return (socketPath, lockPath)
+            }
+            if daemonSockPresent {
+                return (daemonSock, fallbackDaemonLockPath ?? lockPath)
+            }
+        }
+        if stageSockPresent {
             return (socketPath, lockPath)
         }
         if let daemonSock = fallbackDaemonSocketPath, !Self.isSocketAbsent(daemonSock) {
@@ -73,7 +92,14 @@ public struct StageClient: Sendable {
         return Darwin.lstat(path, &st) != 0 && errno == ENOENT
     }
 
-    private enum LockProbeState {
+    public static func isLockHeld(at lockPath: String) -> Bool {
+        if case .held = probeLockReleaseState(at: lockPath) {
+            return true
+        }
+        return false
+    }
+
+    private enum LockProbeState: Equatable {
         case released
         case held
         case invalid(Int32)
@@ -109,6 +135,7 @@ public struct StageClient: Sendable {
         let target = resolveActiveSocketAndLock()
         let activeSocketPath = target.socket
         let activeLockPath = target.lock
+        let routedToUnifiedDaemon = (fallbackDaemonSocketPath != nil && activeSocketPath == fallbackDaemonSocketPath)
         let resp: StageIPCResponse
         switch (stopProbe ?? { self.stop() })() {
         case .response(let r):
@@ -130,6 +157,12 @@ public struct StageClient: Sendable {
             case .invalid(let err):
                 return .error("Unable to verify stage lock at '\(activeLockPath)' (errno=\(err)).")
             }
+        }
+
+        // Unified `gdd daemon` (`gdd.sock`) degrades virtual stage to `.keepBehind` on `gdd stage off`
+        // WITHOUT terminating the multi-session daemon process or unlinking `gdd.sock`!
+        if routedToUnifiedDaemon || (resp.status?.daemonRunning == true && resp.status?.activeMode != .virtualStage) {
+            return .stopped(resp)
         }
 
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
@@ -162,7 +195,23 @@ public struct StageClient: Sendable {
     }
 
     public func send(_ request: StageIPCRequest, timeoutOverrideMs: Int32? = nil) -> StageClientResult {
-        let targetSocketPath = resolveActiveSocketAndLock().socket
+        let primarySocket = resolveActiveSocketAndLock().socket
+        let first = sendToSingleSocket(request, targetSocketPath: primarySocket, timeoutOverrideMs: timeoutOverrideMs)
+        if first.isUnavailable,
+           let daemonSock = fallbackDaemonSocketPath,
+           daemonSock != primarySocket,
+           !Self.isSocketAbsent(daemonSock) {
+            // Automatic fallback when `stage.sock` is a zombie (`ECONNREFUSED` / dead listener) while `gdd.sock` is healthy.
+            return sendToSingleSocket(request, targetSocketPath: daemonSock, timeoutOverrideMs: timeoutOverrideMs)
+        }
+        return first
+    }
+
+    private func sendToSingleSocket(
+        _ request: StageIPCRequest,
+        targetSocketPath: String,
+        timeoutOverrideMs: Int32?
+    ) -> StageClientResult {
         var st = Darwin.stat()
         guard Darwin.lstat(targetSocketPath, &st) == 0 else { return .unavailable("Stage socket not found at '\(targetSocketPath)'.") }
         guard (st.st_mode & S_IFMT) == S_IFSOCK else { return .unavailable("Path '\(targetSocketPath)' is not a Unix domain socket.") }
@@ -224,21 +273,26 @@ public struct StageClient: Sendable {
 
     public static func readLineFrame(from fd: Int32, deadlineNs: UInt64) -> Data? {
         var buffer = Data(), chunk = [UInt8](repeating: 0, count: 4096)
-        while buffer.count < maxPayloadBytes {
+        while buffer.count <= maxPayloadBytes {
             guard waitForReady(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs) else { return nil }
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n > 0 {
+                if let nlOffset = chunk[0..<n].firstIndex(of: 0x0A) {
+                    if buffer.count + nlOffset > maxPayloadBytes { return nil }
+                    if nlOffset > 0 { buffer.append(chunk, count: nlOffset) }
+                    return buffer
+                }
+                if buffer.count + n > maxPayloadBytes { return nil }
                 buffer.append(chunk, count: n)
-                if buffer.contains(0x0A) { break }
             } else if n == 0 {
-                break
+                return nil
             } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
                 continue
             } else {
                 return nil
             }
         }
-        return buffer.firstIndex(of: 0x0A).map { Data(buffer.prefix(upTo: $0)) } ?? buffer
+        return nil
     }
 
     public static func makeUnixSockAddr(path: String) -> sockaddr_un? {

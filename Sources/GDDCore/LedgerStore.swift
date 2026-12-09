@@ -131,6 +131,9 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var partialSnapshotPath: String?
     public var lastProgressAt: Double?
     public var backgroundCompleted: Bool
+    public var ownerClientKind: String?
+    public var ownerClientPID: Int32?
+    public var ignoredDomDoneCount: Int
 
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title, isTemporary: isTemporary)
@@ -186,7 +189,10 @@ public struct RunRecord: Codable, Sendable, Equatable {
         maxAutoResume: Int = 2,
         partialSnapshotPath: String? = nil,
         lastProgressAt: Double? = nil,
-        backgroundCompleted: Bool = false
+        backgroundCompleted: Bool = false,
+        ownerClientKind: String? = nil,
+        ownerClientPID: Int32? = nil,
+        ignoredDomDoneCount: Int = 0
     ) {
         self.runId = runId; self.conversationId = conversationId; self.sessionId = sessionId
         self.batchId = batchId; self.batchOutputFile = batchOutputFile
@@ -208,6 +214,9 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.partialSnapshotPath = partialSnapshotPath
         self.lastProgressAt = lastProgressAt
         self.backgroundCompleted = backgroundCompleted
+        self.ownerClientKind = ownerClientKind
+        self.ownerClientPID = ownerClientPID
+        self.ignoredDomDoneCount = ignoredDomDoneCount
     }
 
     enum CodingKeys: String, CodingKey {
@@ -218,6 +227,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         case steps, errorReason, note, requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON
         case harvested, notifiedStop, createdAt, updatedAt, elapsedSeconds
         case queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, backgroundCompleted
+        case ownerClientKind, ownerClientPID, ignoredDomDoneCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -272,6 +282,9 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.partialSnapshotPath = try c.decodeIfPresent(String.self, forKey: .partialSnapshotPath)
         self.lastProgressAt = try c.decodeIfPresent(Double.self, forKey: .lastProgressAt)
         self.backgroundCompleted = try c.decodeIfPresent(Bool.self, forKey: .backgroundCompleted) ?? false
+        self.ownerClientKind = try c.decodeIfPresent(String.self, forKey: .ownerClientKind)
+        self.ownerClientPID = try c.decodeIfPresent(Int32.self, forKey: .ownerClientPID)
+        self.ignoredDomDoneCount = try c.decodeIfPresent(Int.self, forKey: .ignoredDomDoneCount) ?? 0
     }
 }
 
@@ -401,7 +414,13 @@ public final class LedgerStore: @unchecked Sendable {
         self.databaseURL = databaseURL
         self.isReadOnly = readOnly
         if !readOnly {
-            try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
+            let parentDir = databaseURL.deletingLastPathComponent()
+            var dirSt = Darwin.stat()
+            if Darwin.lstat(parentDir.path, &dirSt) != 0
+                || (dirSt.st_mode & S_IFMT) != S_IFDIR
+                || (dirSt.st_mode & 0o777) != 0o700 {
+                try GDDPaths.ensurePrivateDirectory(parentDir)
+            }
         }
         var handle: OpaquePointer?
         let flags = readOnly
@@ -418,11 +437,42 @@ public final class LedgerStore: @unchecked Sendable {
         sqlite3_busy_timeout(handle, busyTimeoutMs)
         if readOnly {
             _ = try? execUnlocked(handle, sql: "PRAGMA query_only=ON;")
+            // Probe `sqlite_master` (page 1 read transaction) immediately so WAL databases missing their `-shm`
+            // sidecar invoke `unixShmMap` (`open("-shm", O_RDONLY)`) and surface `SQLITE_CANTOPEN` (14) here
+            // rather than failing silently inside `try?` on subsequent read queries.
+            var probeStmt: OpaquePointer?
+            let prepRC = sqlite3_prepare_v2(handle, "SELECT count(*) FROM sqlite_master;", -1, &probeStmt, nil)
+            var stepRC: Int32 = SQLITE_OK
+            if prepRC == SQLITE_OK, let probeStmt {
+                stepRC = sqlite3_step(probeStmt)
+                sqlite3_finalize(probeStmt)
+            } else if let probeStmt {
+                sqlite3_finalize(probeStmt)
+            }
+            let failedRC = (prepRC != SQLITE_OK) ? prepRC : ((stepRC != SQLITE_ROW && stepRC != SQLITE_DONE) ? stepRC : SQLITE_OK)
+            if failedRC != SQLITE_OK {
+                let msg = String(cString: sqlite3_errmsg(handle))
+                sqlite3_close(handle)
+                self.db = nil
+                throw NSError(domain: "GDDLedger", code: Int(failedRC), userInfo: [NSLocalizedDescriptionKey: msg])
+            }
         } else {
-            _ = Darwin.chmod(databaseURL.path, 0o600)
+            Self.tightenFileModeIfNeeded(path: databaseURL.path, targetMode: 0o600)
             try configureAndMigrate(handle)
             tightenSidecarPermissions()
         }
+    }
+
+    @discardableResult
+    private static func tightenFileModeIfNeeded(path: String, targetMode: mode_t) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else {
+            return false
+        }
+        if (st.st_mode & 0o777) == targetMode {
+            return true
+        }
+        return Darwin.chmod(path, targetMode) == 0
     }
 
     private func tightenSidecarPermissions() {
@@ -430,11 +480,11 @@ public final class LedgerStore: @unchecked Sendable {
             return
         }
         let walPath = databaseURL.path + "-wal"
-        if !walPermissionsTightened, !Security.isSymlink(walPath), Darwin.chmod(walPath, 0o600) == 0 {
+        if !walPermissionsTightened, Self.tightenFileModeIfNeeded(path: walPath, targetMode: 0o600) {
             walPermissionsTightened = true
         }
         let shmPath = databaseURL.path + "-shm"
-        if !shmPermissionsTightened, !Security.isSymlink(shmPath), Darwin.chmod(shmPath, 0o600) == 0 {
+        if !shmPermissionsTightened, Self.tightenFileModeIfNeeded(path: shmPath, targetMode: 0o600) {
             shmPermissionsTightened = true
         }
     }
@@ -451,13 +501,48 @@ public final class LedgerStore: @unchecked Sendable {
         return try LedgerStore(databaseURL: url, readOnly: false, busyTimeoutMs: busyTimeoutMs)
     }
 
-    /// Pure `SQLITE_OPEN_READONLY` WAL reader for 3~5ms `gdd hook` fast paths (never creates files or mutates disk).
+    internal static func healWalSharedMemoryAndOpenReadOnly(
+        databaseURL url: URL,
+        busyTimeoutMs: Int32
+    ) -> LedgerStore? {
+        let shmPath = url.path + "-shm"
+        if FileManager.default.fileExists(atPath: shmPath), !Security.isSymlink(shmPath) {
+            _ = tightenFileModeIfNeeded(path: shmPath, targetMode: 0o600)
+        }
+        guard let healer = try? LedgerStore(databaseURL: url, readOnly: false, busyTimeoutMs: busyTimeoutMs) else {
+            return nil
+        }
+        // Touch a page read so SQLite recreates and maps `-shm`, then open the read-only handle
+        // while `healer` is still alive so `-shm` remains mapped (`nRef >= 1`) across `healer` close.
+        _ = healer.queuedRunCount()
+        healer.tightenSidecarPermissions()
+        return withExtendedLifetime(healer) {
+            try? LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs)
+        }
+    }
+
+    /// Pure `SQLITE_OPEN_READONLY` WAL reader for 3~5ms `gdd hook` fast paths (never creates a new database file;
+    /// automatically self-heals WAL `-shm` index when an existing WAL database lacks its `-shm` sidecar or hits `SQLITE_CANTOPEN`).
     public static func openReadOnlyIfPresent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 50) -> LedgerStore? {
         let url = stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL
         guard FileManager.default.fileExists(atPath: url.path), !Security.isSymlink(url.path) else {
             return nil
         }
-        return try? LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs)
+        let walPath = url.path + "-wal"
+        let shmPath = url.path + "-shm"
+        if FileManager.default.fileExists(atPath: walPath) && !FileManager.default.fileExists(atPath: shmPath) {
+            if let healed = healWalSharedMemoryAndOpenReadOnly(databaseURL: url, busyTimeoutMs: busyTimeoutMs) {
+                return healed
+            }
+        }
+        do {
+            return try LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs)
+        } catch let err as NSError {
+            if (Int32(err.code) & 0xFF) == SQLITE_CANTOPEN {
+                return healWalSharedMemoryAndOpenReadOnly(databaseURL: url, busyTimeoutMs: busyTimeoutMs)
+            }
+            return nil
+        }
     }
 
     private func queryInt32Unlocked(_ handle: OpaquePointer, sql: String) -> Int32 {
