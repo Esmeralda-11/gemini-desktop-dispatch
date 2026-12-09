@@ -553,7 +553,7 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("GeminiDriver doctor(includeModels:includeFolders:) v4.1.0 zero-popover passive capability report and unauthorized folder zero-UI guard")
+    @Test("GeminiDriver doctor(includeModels:includeFolders:) v5.0.0 zero-popover passive capability report and unauthorized folder zero-UI guard")
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
@@ -572,10 +572,10 @@ struct GeminiAXTests {
             }
         )
 
-        #expect(GeminiDriver.driverVersion == "4.1.0")
+        #expect(GeminiDriver.driverVersion == "5.0.0")
 
         let reportWithOverride = await overrideDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(reportWithOverride.version == "4.1.0")
+        #expect(reportWithOverride.version == "5.0.0")
         #expect(reportWithOverride.focusPreserved == true)
         #expect(reportWithOverride.availableModels == ["auto", "hydrogen", "carbon"])
         #expect(reportWithOverride.authorizedFolders == mockFolders)
@@ -584,7 +584,7 @@ struct GeminiAXTests {
         // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
         let passiveDriver = GeminiDriver(folderProvider: { mockFolders })
         let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(passiveReport.version == "4.1.0")
+        #expect(passiveReport.version == "5.0.0")
         #expect(passiveReport.focusPreserved == true)
         #expect(passiveReport.availableModels.contains("auto"))
         #expect(passiveReport.availableModels.contains("hydrogen"))
@@ -599,7 +599,7 @@ struct GeminiAXTests {
         }
 
         let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "4.1.0")
+        #expect(reportWithoutFolders.version == "5.0.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 

@@ -256,13 +256,13 @@ struct WorkspaceAndPipelineTests {
         #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("workspace/feature.txt").path))
     }
 
-    @Test("MCP 3-tool schema is <7.5KB, reports v4.1.0, and hard-blocks forbidden shell/binary keys")
+    @Test("MCP 3-tool schema is <7.5KB, reports v5.0.0, and hard-blocks forbidden shell/binary keys")
     func compactSurfaceAndSecurityBlocks() async throws {
         let root = try makeTempDir("gdd-mcp")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        #expect(Tools.version == "4.1.0")
-        #expect(MCPServer.serverVersion == "4.1.0")
+        #expect(Tools.version == "5.0.0")
+        #expect(MCPServer.serverVersion == "5.0.0")
         #expect(Tools.definitions.map(\.name) == ["dispatch", "continue", "inspect"])
         let schemaData = try JSONEncoder().encode(Tools.definitions)
         #expect(schemaData.count < 7_500)
@@ -270,7 +270,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: root.appendingPathComponent("state", isDirectory: true),
             slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
@@ -289,7 +288,7 @@ struct WorkspaceAndPipelineTests {
         // MCPServer JSON-RPC 2.0 round-trip
         let server = MCPServer(executor: executor)
         let initResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
-        #expect(initResp.contains(#""version":"4.1.0""#))
+        #expect(initResp.contains(#""version":"5.0.0""#))
         let listResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         #expect(listResp.contains(#""dispatch""#))
         #expect(listResp.contains(#""continue""#))
@@ -307,7 +306,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
@@ -363,7 +361,6 @@ struct WorkspaceAndPipelineTests {
         await emptyDriver.setReadError(for: "conv-mock-1", error: DriverError.emptyResponse("empty"))
         let emptyExec = try ToolExecutor(
             driver: emptyDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: root.appendingPathComponent("state2", isDirectory: true),
             slotsRoot: root.appendingPathComponent("slots2", isDirectory: true)
@@ -399,7 +396,6 @@ struct WorkspaceAndPipelineTests {
         try ProfileStore.save(.power, stateDir: fwState)
         let fwExec = try ToolExecutor(
             driver: fwDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-fw.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: fwState,
             slotsRoot: fwSlots
@@ -435,7 +431,6 @@ struct WorkspaceAndPipelineTests {
         let followSlots = root.appendingPathComponent("slots-follow", isDirectory: true)
         let followExec = try ToolExecutor(
             driver: followDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-follow.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: followState,
             slotsRoot: followSlots
@@ -475,7 +470,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
@@ -528,7 +522,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: stateDir,
@@ -570,7 +563,6 @@ struct WorkspaceAndPipelineTests {
         let driver2 = MockGeminiDriver()
         let exec2 = try ToolExecutor(
             driver: driver2,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 2.0,
             profileStateDir: root.appendingPathComponent("state2", isDirectory: true),
@@ -638,7 +630,6 @@ struct WorkspaceAndPipelineTests {
         let rlDriver = MockGeminiDriver()
         let rlExec = try ToolExecutor(
             driver: rlDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-rl.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: root.appendingPathComponent("state-rl", isDirectory: true),
@@ -664,7 +655,6 @@ struct WorkspaceAndPipelineTests {
         let apDriver = MockGeminiDriver()
         let apExec = try ToolExecutor(
             driver: apDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-ap.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: root.appendingPathComponent("state-ap", isDirectory: true),
@@ -714,7 +704,6 @@ struct WorkspaceAndPipelineTests {
         let privDriver = MockGeminiDriver()
         let privExec = try ToolExecutor(
             driver: privDriver,
-            uiLock: UILock(lockFilePath: privRoot.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             profileStateDir: privState,
             slotsRoot: privSlots
@@ -791,7 +780,6 @@ struct WorkspaceAndPipelineTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -867,7 +855,6 @@ struct WorkspaceAndPipelineTests {
         await failDriver.setDoctorNotes(["Current Gemini.app selection: carbon."])
         let failPipeline = ExecutionPipeline(
             driver: failDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-fail.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -917,7 +904,6 @@ struct WorkspaceAndPipelineTests {
         await noRetryDriver.setAuthorizedFolders(authSlots)
         let noRetryPipeline = ExecutionPipeline(
             driver: noRetryDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-noretry.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -971,7 +957,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: stateDir,
@@ -1084,7 +1069,6 @@ struct WorkspaceAndPipelineTests {
 
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,

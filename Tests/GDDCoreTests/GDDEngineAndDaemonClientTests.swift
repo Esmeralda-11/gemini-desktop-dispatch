@@ -9,18 +9,44 @@ private actor V5MockDriver: GeminiDriving {
     var turnByConvId: [String: TurnState] = [:]
     var authorizedFolders: [AuthorizedFolderEntry] = []
     var submitGateNanoseconds: UInt64 = 0
+    var frontmost = false
+    var sidebarDescriptions: [String: String] = [:]
+    var pressedSidebarConversations: [String] = []
+    var bounceAwayCalls: [String] = []
+    var deletedManagedConversations: [String] = []
+    /// Conversations where pressing alone does NOT clear unread suffix (simulates already-selected active sidebar row)
+    var stickySelectedConvIds: Set<String> = []
+    /// Conversations where even bounce-away cannot clear unread suffix (tests bounded 1-retry fallback without infinite loop)
+    var stubbornUnreadConvIds: Set<String> = []
+    private var bouncedOnce: Set<String> = []
     private var nextConvSeq = 0
 
-    func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]) {
-        authorizedFolders = folders
+    func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]) { authorizedFolders = folders }
+    func setTurnState(_ state: TurnState, for convId: String) { turnByConvId[convId] = state }
+    func setSubmitDelay(nanoseconds: UInt64) { submitGateNanoseconds = nanoseconds }
+    func setFrontmost(_ value: Bool) { frontmost = value }
+
+    func configureSidebar(
+        descriptions: [String: String],
+        stickySelected: Set<String> = [],
+        stubbornUnread: Set<String> = []
+    ) {
+        sidebarDescriptions = descriptions
+        stickySelectedConvIds = stickySelected
+        stubbornUnreadConvIds = stubbornUnread
+        bouncedOnce.removeAll()
+        pressedSidebarConversations.removeAll()
+        bounceAwayCalls.removeAll()
+        deletedManagedConversations.removeAll()
     }
 
-    func setTurnState(_ state: TurnState, for convId: String) {
-        turnByConvId[convId] = state
-    }
-
-    func setSubmitDelay(nanoseconds: UInt64) {
-        submitGateNanoseconds = nanoseconds
+    func sidebarInteractionSnapshot() -> (
+        descriptions: [String: String],
+        pressed: [String],
+        bounced: [String],
+        deleted: [String]
+    ) {
+        (sidebarDescriptions, pressedSidebarConversations, bounceAwayCalls, deletedManagedConversations)
     }
 
     func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
@@ -66,43 +92,81 @@ private actor V5MockDriver: GeminiDriving {
     func waitForTurnSignal(_ conversation: ConversationRef, maxWait: TimeInterval) async {
         try? await Task.sleep(nanoseconds: UInt64(min(maxWait, 0.01) * 1_000_000_000))
     }
+
+    func isGeminiWindowFrontmost() async -> Bool { frontmost }
+    func isUserActivelyUsingGeminiForeground() async -> Bool { frontmost }
+
+    func readSidebarConversationDescription(_ convId: String) async -> String? {
+        sidebarDescriptions[convId]
+    }
+
+    func pressSidebarConversation(_ convId: String) async -> Bool {
+        guard !frontmost else { return false }
+        pressedSidebarConversations.append(convId)
+        if stubbornUnreadConvIds.contains(convId) { return true }
+        if stickySelectedConvIds.contains(convId) && !bouncedOnce.contains(convId) {
+            return true
+        }
+        if let desc = sidebarDescriptions[convId] {
+            sidebarDescriptions[convId] = desc
+                .replacingOccurrences(of: "，准备就绪", with: "")
+                .replacingOccurrences(of: ", 准备就绪", with: "")
+                .replacingOccurrences(of: ", ready", with: "")
+                .replacingOccurrences(of: ", Ready", with: "")
+        }
+        return true
+    }
+
+    func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool {
+        guard !frontmost else { return false }
+        bounceAwayCalls.append(targetConvId)
+        bouncedOnce.insert(targetConvId)
+        return true
+    }
+
+    func deleteManagedConversation(_ convId: String) async -> Bool {
+        guard !frontmost else { return false }
+        deletedManagedConversations.append(convId)
+        sidebarDescriptions.removeValue(forKey: convId)
+        return true
+    }
 }
 
 private actor MockStageController: StageControlling {
     var activeMode: StageMode = .virtualStage
     var isParked = false
     var holdReason: String? = nil
-    var receivedActions: [StageIPCAction] = []
+    var receivedActions: [StageAction] = []
 
-    func handle(_ request: StageIPCRequest) async -> StageIPCResponse {
-        receivedActions.append(request.action)
-        switch request.action {
+    func handle(_ directive: StageDirective) async -> StageOutcome {
+        receivedActions.append(directive.action)
+        switch directive.action {
         case .status:
-            return StageIPCResponse(ok: true, status: snapshot(running: true), message: "status ok")
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "status ok")
         case .ensure:
             activeMode = .virtualStage
-            return StageIPCResponse(ok: true, status: snapshot(running: true), message: "ensured")
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "ensured")
         case .park:
-            if (request.respectRecallHold ?? false), holdReason != nil {
-                return StageIPCResponse(ok: true, status: snapshot(running: true), message: "held")
+            if (directive.respectRecallHold ?? false), holdReason != nil {
+                return StageOutcome(ok: true, status: snapshot(running: true), message: "held")
             }
             isParked = true
-            return StageIPCResponse(ok: true, status: snapshot(running: true), message: "parked")
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "parked")
         case .recall:
             isParked = false
-            holdReason = request.reason ?? "manual"
-            return StageIPCResponse(ok: true, status: snapshot(running: true), message: "recalled")
+            holdReason = directive.reason ?? "manual"
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "recalled")
         case .releaseHold:
             holdReason = nil
-            return StageIPCResponse(ok: true, status: snapshot(running: true), message: "released")
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "released")
         case .summon:
             isParked = false
             holdReason = nil
-            return StageIPCResponse(ok: true, status: snapshot(running: true), message: "summoned")
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "summoned")
         case .stop:
             activeMode = .keepBehind
             isParked = false
-            return StageIPCResponse(ok: true, status: snapshot(running: false), message: "stopped")
+            return StageOutcome(ok: true, status: snapshot(running: false), message: "stopped")
         }
     }
 
@@ -131,7 +195,7 @@ private actor MockStageController: StageControlling {
     }
 }
 
-@Suite("V5.0 M1: GDDEngine Kernel, Multi-Client Session Isolation, DaemonClient Bootstrap/Reconnect, Drain-for-Upgrade & ReadOnly Hook")
+@Suite("V5.0 M2: Single-Engine Kernel, Thin-Shell Reconnect, DeliveryState, Unread-Dot 5 Guardrails, Anti-Cross-Talk & ReadOnly WAL")
 struct GDDEngineAndDaemonClientTests {
     private func makeTempDir(_ prefix: String) throws -> URL {
         let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -150,8 +214,8 @@ struct GDDEngineAndDaemonClientTests {
         _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: dir)
     }
 
-    @Test("GDDEngine enforces strict multi-client session_id namespace isolation across Antigravity & Codex RPCs and serves dual-protocol wire frames")
-    func multiClientSessionNamespaceIsolationAndDualWireProtocol() async throws {
+    @Test("GDDEngine enforces strict multi-client session_id namespace isolation across Antigravity & Codex RPCs and serves single-protocol DaemonRPC wire frames")
+    func multiClientSessionNamespaceIsolationAndSingleWireProtocol() async throws {
         let root = try makeTempDir("gdd-v5-iso")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
@@ -169,7 +233,6 @@ struct GDDEngineAndDaemonClientTests {
             ledger: ledger,
             workspace: ws,
             stageController: stageCtrl,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 0.5,
             profileStateDir: stateDir,
@@ -180,7 +243,6 @@ struct GDDEngineAndDaemonClientTests {
         let antigravityClient = DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-antigravity-A", clientPID: 1001)
         let codexClient = DaemonClientIdentity(clientKind: .codex, sessionId: "sess-codex-B", clientPID: 2002)
 
-        // 1. Concurrent dispatches from Antigravity and Codex into the same resident GDDEngine.
         async let agDispatch = engine.handleRPC(DaemonRPCRequest(
             method: .dispatch,
             identity: antigravityClient,
@@ -212,7 +274,6 @@ struct GDDEngineAndDaemonClientTests {
         #expect(ledger.getRun(agJobId)?.sessionId == "sess-antigravity-A")
         #expect(ledger.getRun(cxJobId)?.sessionId == "sess-codex-B")
 
-        // Put Antigravity's run into `.needsApproval` and mark a background-completed run for Antigravity.
         _ = try ledger.mutateRun(agJobId) {
             $0.status = .needsApproval
             $0.approvalPrompt = "Antigravity confidential approval?"
@@ -225,13 +286,10 @@ struct GDDEngineAndDaemonClientTests {
             mode: .task,
             strategy: .slotPack,
             status: .done,
-            markdown: "AG private harvest",
-            harvested: true,
-            notifiedStop: false,
-            backgroundCompleted: true
+            deliveryState: .pendingDelivery,
+            markdown: "AG private harvest"
         ))
 
-        // 2. Codex `inspect(summary)` MUST NOT see Antigravity's runs, approvals, background-completed count, or slot lease run_id!
         let cxSummaryResp = await engine.handleRPC(DaemonRPCRequest(
             method: .inspect,
             identity: codexClient,
@@ -244,19 +302,16 @@ struct GDDEngineAndDaemonClientTests {
         #expect(cxPayload["client_session"]?["session_id"]?.stringValue == "sess-codex-B")
         #expect(cxPayload["counts"]?["total"]?.intValue == 1)
         #expect(cxPayload["counts"]?["needs_approval"]?.intValue == 0)
-        #expect(cxPayload["counts"]?["background_completed"]?.intValue == 0)
-        let cxApprovals = cxPayload["needs_approval_tasks"]?.arrayValue ?? []
-        #expect(cxApprovals.isEmpty)
+        #expect(cxPayload["counts"]?["pending_delivery"]?.intValue == 0)
+        #expect((cxPayload["needs_approval_tasks"]?.arrayValue ?? []).isEmpty == true)
         let cxRecentIds = (cxPayload["recent_runs"]?.arrayValue ?? []).compactMap { $0["job_id"]?.stringValue }
         #expect(cxRecentIds == [cxJobId])
-        // Slot leased by Antigravity has `run_id` and `lease_id` redacted in Codex's view!
         let agSlotId = try #require(ledger.getRun(agJobId)?.slotId)
         let cxSlotEntries = cxPayload["slots"]?["slots"]?.arrayValue ?? []
         let agSlotInCxView = try #require(cxSlotEntries.first(where: { $0["slot_id"]?.stringValue == agSlotId }))
         #expect(agSlotInCxView["run_id"] == .null)
         #expect(agSlotInCxView["lease_id"] == .null)
 
-        // Meanwhile Antigravity sees its own approval & background-completed run!
         let agSummaryResp = await engine.handleRPC(DaemonRPCRequest(
             method: .inspect,
             identity: antigravityClient,
@@ -266,9 +321,8 @@ struct GDDEngineAndDaemonClientTests {
         let agPayload = try #require(agSummaryResp.toolPayload)
         #expect(agPayload["counts"]?["total"]?.intValue == 2)
         #expect(agPayload["counts"]?["needs_approval"]?.intValue == 1)
-        #expect(agPayload["counts"]?["background_completed"]?.intValue == 1)
+        #expect(agPayload["counts"]?["pending_delivery"]?.intValue == 1)
 
-        // 3. Cross-session hijacking attempts (spoofed dispatch session_id, cross-session cancel/approve/wait, cross-session slot release) are ALL blocked!
         let spoofDispatch = await engine.handleRPC(DaemonRPCRequest(
             method: .dispatch,
             identity: codexClient,
@@ -315,10 +369,9 @@ struct GDDEngineAndDaemonClientTests {
             arguments: .object(["action": .string("harvest")])
         ))
         #expect(cxHarvest.ok == true)
-        #expect(ledger.getRun("job-ag-bgdone")?.backgroundCompleted == true)
-        #expect(ledger.getRun("job-ag-bgdone")?.notifiedStop == false)
+        #expect(ledger.getRun("job-ag-bgdone")?.deliveryState == .pendingDelivery)
 
-        // 4. Dual-protocol `handleWireFrame`: serves BOTH `DaemonRPCRequest` and legacy `StageIPCRequest` on the same socket!
+        // Single-protocol `handleWireFrame`: serves `DaemonRPCRequest` (.ping & .stage) cleanly on `gdd.sock`.
         let pingFrame = try JSONEncoder().encode(DaemonRPCRequest(method: .ping, identity: antigravityClient))
         let (pingWireOut, pingStop) = await engine.handleWireFrame(pingFrame)
         #expect(pingStop == false)
@@ -327,20 +380,23 @@ struct GDDEngineAndDaemonClientTests {
         #expect(decodedPing.health?.activeSessionCount == 2)
         #expect(decodedPing.health?.stageStatus?.activeMode == .virtualStage)
 
-        let legacyStageFrame = try JSONEncoder().encode(StageIPCRequest.park(respectRecallHold: false))
-        let (stageWireOut, stageStop) = await engine.handleWireFrame(legacyStageFrame)
+        let stageFrame = try JSONEncoder().encode(DaemonRPCRequest(
+            method: .stage,
+            identity: antigravityClient,
+            stageDirective: .park(respectRecallHold: false)
+        ))
+        let (stageWireOut, stageStop) = await engine.handleWireFrame(stageFrame)
         #expect(stageStop == false)
-        let decodedLegacyStage = try JSONDecoder().decode(StageIPCResponse.self, from: stageWireOut)
-        #expect(decodedLegacyStage.ok == true)
-        #expect(decodedLegacyStage.status?.isGeminiParked == true)
+        let decodedStage = try JSONDecoder().decode(DaemonRPCResponse.self, from: stageWireOut)
+        #expect(decodedStage.ok == true)
+        #expect(decodedStage.stageOutcome?.status?.isGeminiParked == true)
     }
 
-    @Test("DaemonClient validates 0600 socket security, auto-bootstraps on ENOENT/ECONNREFUSED with 15ms retry, exchanges over AF_UNIX socketpair, and reconnects across drainingForUpgrade")
+    @Test("DaemonClient validates 0600 socket security, auto-bootstraps on ENOENT/ECONNREFUSED <150ms, exchanges over AF_UNIX socketpair, and reconnects <1s across drainingForUpgrade")
     func daemonClientSecurityBootstrapSocketpairAndUpgradeReconnect() async throws {
         let root = try makeTempDir("gdd-v5-client")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        // 1. 0600 socket permission & type security checks on `sendOverFilesystemSocket`.
         let missingPath = root.appendingPathComponent("missing.sock").path
         let probeReq = DaemonRPCRequest(
             method: .ping,
@@ -359,7 +415,6 @@ struct GDDEngineAndDaemonClientTests {
             Issue.record("Expected .securityViolation for regular file masquerading as socket, got \(nonSockRes)")
         }
 
-        // Also test real filesystem AF_UNIX socket permission enforcement (0644 rejected, 0600 accepted) when sandbox permits bind.
         let realSockPath = root.appendingPathComponent("gdd.sock").path
         let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if listenFD >= 0 {
@@ -367,7 +422,7 @@ struct GDDEngineAndDaemonClientTests {
                 _ = Darwin.close(listenFD)
                 _ = Darwin.unlink(realSockPath)
             }
-            if var addr = StageClient.makeUnixSockAddr(path: realSockPath) {
+            if var addr = UnixSocketIO.makeSockAddr(path: realSockPath) {
                 let bindRC = withUnsafePointer(to: &addr) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                         Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -385,14 +440,12 @@ struct GDDEngineAndDaemonClientTests {
             }
         }
 
-        // 2. Real kernel `AF_UNIX` `socketpair` wire exchange between `DaemonClient.exchange` and `GDDEngine.handleWireFrame`.
         let driver = V5MockDriver()
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let engine = try GDDEngine(
             driver: driver,
             ledger: try LedgerStore.persistent(stateDir: stateDir),
             stageController: MockStageController(),
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             profileStateDir: stateDir,
             slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
@@ -405,13 +458,11 @@ struct GDDEngineAndDaemonClientTests {
         let serverFD = fds[1]
         let serverTask = Task.detached {
             defer { _ = Darwin.close(serverFD) }
-            StageClient.configureNoSigPipe(serverFD)
-            let flags = Darwin.fcntl(serverFD, F_GETFL, 0)
-            if flags >= 0 { _ = Darwin.fcntl(serverFD, F_SETFL, flags | O_NONBLOCK) }
+            UnixSocketIO.setNonBlocking(serverFD)
             let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
             let reqSlice = DaemonClient.readLargeLineFrame(from: serverFD, deadlineNs: deadline) ?? Data()
             let (respData, _) = await engine.handleWireFrame(reqSlice)
-            _ = StageClient.writeLineFrame(respData, to: serverFD, deadlineNs: deadline)
+            _ = UnixSocketIO.writeLineFrame(respData, to: serverFD, deadlineNs: deadline)
         }
         let pairExchange = DaemonClient.exchange(probeReq, overConnectedFD: clientFD, timeoutMilliseconds: 2_000)
         _ = Darwin.close(clientFD)
@@ -420,7 +471,7 @@ struct GDDEngineAndDaemonClientTests {
         #expect(pairResp.ok == true)
         #expect(pairResp.health?.pid == 8888)
 
-        // 3. Cold-start on-demand silent bootstrap (`ENOENT` -> invokes bootstrap closure once -> retries every 15ms -> succeeds <150ms!).
+        // Cold-start silent bootstrap (<150ms!)
         struct BootSimState {
             var bootstrapCalls = 0
             var daemonOnline = false
@@ -435,7 +486,7 @@ struct GDDEngineAndDaemonClientTests {
             bootstrapLauncher: {
                 bootSim.withLock { $0.bootstrapCalls += 1 }
                 Task.detached {
-                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    try? await Task.sleep(nanoseconds: 20_000_000)
                     bootSim.withLock { $0.daemonOnline = true }
                 }
             },
@@ -450,14 +501,15 @@ struct GDDEngineAndDaemonClientTests {
                 return .success(await engine.handleRPC(req))
             }
         )
+        let bootStart = Date()
         let bootedHealth = try await bootClient.ping()
         #expect(bootedHealth.ok == true)
+        #expect(Date().timeIntervalSince(bootStart) < 0.15)
         let finalBootSim = bootSim.withLock { $0 }
         #expect(finalBootSim.bootstrapCalls == 1)
         #expect(finalBootSim.attempts >= 2)
 
-        // 4. Upgrade drain & transient flash-disconnect auto-reconnect (<1.0s):
-        //    Even a `dispatch` rejected pre-execution with `DAEMON_DRAINING_FOR_UPGRADE` has zero side effects and retries cleanly once respawned!
+        // Upgrade drain & flash-disconnect auto-reconnect (<1.0s!)
         let reconnectAttempts = OSAllocatedUnfairLock(initialState: 0)
         let reconnectClient = DaemonClient(
             socketPath: missingPath,
@@ -482,6 +534,7 @@ struct GDDEngineAndDaemonClientTests {
                 return .success(await engine.handleRPC(req))
             }
         )
+        let reconnStart = Date()
         let retriedDispatch = await reconnectClient.executeTool(
             name: "dispatch",
             arguments: .object([
@@ -491,16 +544,19 @@ struct GDDEngineAndDaemonClientTests {
             ])
         )
         #expect(retriedDispatch.isError == false)
-        #expect(retriedDispatch.payload["daemon_proxied"]?.boolValue == true)
+        #expect(Date().timeIntervalSince(reconnStart) < 1.0)
+        #expect(retriedDispatch.payload["job_id"]?.stringValue != nil)
         #expect(reconnectAttempts.withLock { $0 } == 3)
     }
 
-    @Test("DaemonUpgradeWatcher detects settled inode/mtime binary changes, GDDEngine drains in-flight operations before exit, and recovers SQLite WAL runs on startup")
+    @Test("DaemonUpgradeWatcher 5s check interval detects settled inode/mtime binary changes, GDDEngine drains in-flight operations, and recovers SQLite WAL runs on startup")
     func drainingForUpgradeInFlightCompletionAndStartupWALRecovery() async throws {
         let root = try makeTempDir("gdd-v5-drain")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+
+        #expect(DaemonUpgradeWatcher.defaultCheckIntervalNanoseconds == 5_000_000_000)
 
         @Sendable func makeStat(ino: UInt64, mtimeSec: Int, size: off_t, mode: mode_t = mode_t(S_IFREG | 0o755)) -> Darwin.stat {
             var st = Darwin.stat()
@@ -524,20 +580,16 @@ struct GDDEngineAndDaemonClientTests {
         )
         #expect(watcher.probeUpgradedBinary() == nil)
 
-        // Group-writable binary (0o775) MUST be rejected!
         liveStatBox.withLock { $0 = makeStat(ino: 202, mtimeSec: 1_002, size: 9000, mode: mode_t(S_IFREG | 0o775)) }
         #expect(watcher.probeUpgradedBinary() == nil)
 
-        // Newly written binary < 250ms old defers until settled.
         liveStatBox.withLock { $0 = makeStat(ino: 202, mtimeSec: 1_005, size: 9000) }
-        clockNsBox.withLock { $0 = 1_005_100_000_000 } // only 100ms old
+        clockNsBox.withLock { $0 = 1_005_100_000_000 }
         #expect(watcher.probeUpgradedBinary() == nil)
 
-        // Once >= 250ms settled, `probeUpgradedBinary` returns the upgraded fingerprint!
         clockNsBox.withLock { $0 = 1_005_400_000_000 }
         #expect(watcher.probeUpgradedBinary()?.ino == 202)
 
-        // Reset to bootStat to test `GDDEngine` in-flight drain!
         liveStatBox.withLock { $0 = bootStat }
         let driver = V5MockDriver()
         await driver.setSubmitDelay(nanoseconds: 120_000_000)
@@ -551,7 +603,6 @@ struct GDDEngineAndDaemonClientTests {
             ledger: ledger,
             workspace: ws,
             stageController: MockStageController(),
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             upgradeWatcher: watcher,
             pollIntervalNanoseconds: 5_000_000,
             profileStateDir: stateDir,
@@ -559,7 +610,6 @@ struct GDDEngineAndDaemonClientTests {
         )
 
         let idA = DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-drain-1")
-        // Launch an in-flight dispatch taking ~120ms.
         let inFlightDispatch = Task {
             await engine.handleRPC(DaemonRPCRequest(
                 method: .dispatch,
@@ -573,7 +623,6 @@ struct GDDEngineAndDaemonClientTests {
             ))
         }
 
-        // Wait until `inFlightOperationCount == 1`, then simulate upgraded binary landing on disk!
         for _ in 0..<40 {
             if engine.inFlightOperationCount > 0 { break }
             try await Task.sleep(nanoseconds: 5_000_000)
@@ -585,11 +634,9 @@ struct GDDEngineAndDaemonClientTests {
         #expect(detected?.ino == 303)
         #expect(engine.lifecycleState == .drainingForUpgrade)
 
-        // While draining:
-        // 1) Background QueueKeeper immediately stops dequeuing new tasks!
         let keeperDuringDrain = await engine.tickBackgroundKeeper()
         #expect(keeperDuringDrain.shortCircuited == true)
-        // 2) Brand-new dispatches are rejected cleanly with `DAEMON_DRAINING_FOR_UPGRADE`!
+
         let rejectedNewDispatch = await engine.handleRPC(DaemonRPCRequest(
             method: .dispatch,
             identity: idA,
@@ -598,7 +645,7 @@ struct GDDEngineAndDaemonClientTests {
         ))
         #expect(rejectedNewDispatch.ok == false)
         #expect(rejectedNewDispatch.errorCode == GDDEngine.drainingErrorCode)
-        // 3) Read-only `inspect(summary)` remains allowed during drain, and `waitForInFlightDrain` waits for the 120ms submit to finish!
+
         let drainedCleanly = await engine.waitForInFlightDrain(timeoutNanoseconds: 2_000_000_000)
         #expect(drainedCleanly == true)
         #expect(engine.inFlightOperationCount == 0)
@@ -607,10 +654,9 @@ struct GDDEngineAndDaemonClientTests {
         await driver.setSubmitDelay(nanoseconds: 0)
 
         // Startup SQLite WAL self-healing & continuation in a fresh `GDDEngine` generation:
-        // Seed a stranded `"claiming"` queued task and a stranded `"finalizing"` slot run with a completed `STATUS.json`!
         let acq = try await ws.acquireSlot(
             mode: "pack",
-            runId: "job-wal-fin",
+            runId: "job-wal-run",
             runNonce: "nonce-wal-1",
             brief: "Interrupted right before harvest",
             authorizedFolders: slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
@@ -626,13 +672,12 @@ struct GDDEngineAndDaemonClientTests {
             encoding: .utf8
         )
         try ledger.upsertRun(RunRecord(
-            runId: "job-wal-fin",
+            runId: "job-wal-run",
             conversationId: "c_wal_fin",
             sessionId: "sess-wal",
             mode: .task,
             strategy: .slotPack,
             status: .running,
-            stage: "finalizing",
             slotId: acq.slotId,
             leaseId: acq.leaseId,
             folder: acq.slotPath,
@@ -654,26 +699,24 @@ struct GDDEngineAndDaemonClientTests {
             ledger: ledger,
             workspace: ws,
             stageController: MockStageController(),
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
         )
         let recoveredCount = await respawnedEngine.recoverInFlightRunsOnStartup(triggerContinuation: true)
         #expect(recoveredCount >= 2)
-        // Stranded `"finalizing"` run harvested to `.done`, and stranded `"claiming"` queued run promoted to `.running`!
-        #expect(ledger.getRun("job-wal-fin")?.status == .done)
+        #expect(ledger.getRun("job-wal-run")?.status == .done)
+        #expect(ledger.getRun("job-wal-run")?.deliveryState == .pendingDelivery)
         #expect(ledger.getRun("job-wal-queued")?.status == .running)
     }
 
-    @Test("GDD_DAEMON_PROXY=1 switches MCPServer & ToolExecutor between direct fallback and thin DaemonClient proxy, while HookEngine stays 100% SQLITE_OPEN_READONLY zero-socket")
-    func daemonProxyFeatureFlagSwitchAndReadOnlyZeroSocketHook() async throws {
-        let root = try makeTempDir("gdd-v5-proxy")
+    @Test("MCPServer forwards 100% of tool calls unconditionally through DaemonClient -> GDDEngine, while HookEngine stays strictly SQLITE_OPEN_READONLY with missing -shm self-heal & zero SQLite writes")
+    func unconditionalThinMCPClientAndZeroWriteReadOnlyHookWithShmHeal() async throws {
+        let root = try makeTempDir("gdd-v5-thin-mcp")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
 
-        let directDriver = V5MockDriver()
         let daemonDriver = V5MockDriver()
         let sharedLedger = try LedgerStore.persistent(stateDir: stateDir)
         let sharedWS = WorkspaceEngine(ledger: sharedLedger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
@@ -683,13 +726,11 @@ struct GDDEngineAndDaemonClientTests {
             ledger: sharedLedger,
             workspace: sharedWS,
             stageController: MockStageController(),
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-daemon.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
         )
 
-        let proxyEnabledBox = OSAllocatedUnfairLock(initialState: false)
         let rpcCallCount = OSAllocatedUnfairLock(initialState: 0)
         let injectedClient = DaemonClient(
             stateDir: stateDir,
@@ -699,74 +740,248 @@ struct GDDEngineAndDaemonClientTests {
                 return .success(await daemonEngine.handleRPC(req))
             }
         )
-
-        let executor = try ToolExecutor(
-            driver: directDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-direct.lock").path),
-            ledger: sharedLedger,
-            workspace: sharedWS,
-            pollIntervalNanoseconds: 5_000_000,
-            profileStateDir: stateDir,
-            slotsRoot: slotsRoot,
-            daemonClient: injectedClient,
-            environmentProvider: {
-                let on = proxyEnabledBox.withLock { $0 }
-                return [
-                    "GDD_DAEMON_PROXY": on ? "1" : "0",
-                    "CODEX_SESSION_ID": "codex-mcp-sess-9",
-                ]
-            }
+        let mcp = MCPServer(
+            client: injectedClient,
+            environmentProvider: { ["CODEX_SESSION_ID": "codex-mcp-sess-9"] }
         )
-        let mcp = MCPServer(executor: executor)
 
-        // 1. MCP `initialize` negotiates clientInfo ("codex-cli").
         _ = await mcp.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-cli"}}}"#)
         #expect(mcp.currentClientIdentity.clientKind == .codex)
         #expect(mcp.currentClientIdentity.sessionId == "codex-mcp-sess-9")
 
-        // 2. Flag OFF (`GDD_DAEMON_PROXY=0`): runs directly in-process, zero RPCs to `daemonEngine`!
-        let directInspectLine = try #require(await mcp.handleLine(
-            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"scope":"summary"}}}"#
-        ))
-        #expect(rpcCallCount.withLock { $0 } == 0)
-        #expect(directInspectLine.contains(#"\"execution_mode\" : \"direct\""#))
-        #expect(directInspectLine.contains(#"\"daemon_proxy_enabled\" : false"#))
-
-        // 3. Flag ON (`GDD_DAEMON_PROXY=1`): forwards transparently via `DaemonClient` -> `GDDEngine`!
-        proxyEnabledBox.withLock { $0 = true }
-        let proxiedDispatchLine = try #require(await mcp.handleLine(
-            #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"prompt":"Proxied quick ping","intent":"quick","detach":true}}}"#
+        let dispatchLine = try #require(await mcp.handleLine(
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"prompt":"Thin shell ping","intent":"quick","detach":true}}}"#
         ))
         #expect(rpcCallCount.withLock { $0 } == 1)
-        #expect(proxiedDispatchLine.contains(#"\"daemon_proxied\" : true"#))
-        #expect(await directDriver.submitted.count == 0)
         #expect(await daemonDriver.submitted.count == 1)
+        #expect(dispatchLine.contains(#"\"delivery_state\" : \"running\""#))
 
-        let proxiedInspectLine = try #require(await mcp.handleLine(
-            #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect","arguments":{"scope":"summary"}}}"#
+        let inspectLine = try #require(await mcp.handleLine(
+            #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{"scope":"summary"}}}"#
         ))
         #expect(rpcCallCount.withLock { $0 } == 2)
-        #expect(proxiedInspectLine.contains(#"\"daemon_proxied\" : true"#))
-        #expect(proxiedInspectLine.contains(#"\"execution_mode\" : \"daemon\""#))
+        #expect(inspectLine.contains(#"\"execution_mode\" : \"daemon\""#))
 
-        // 4. `gdd hook` read-only fast path redline:
-        //    - Missing DB directory -> `openReadOnlyIfPresent` returns `nil` and creates ZERO files!
+        // `gdd hook` read-only WAL verification:
+        // 1. Missing DB directory -> returns nil, creates ZERO files.
         let emptyHookDir = root.appendingPathComponent("empty-hook-state", isDirectory: true)
         #expect(LedgerStore.openReadOnlyIfPresent(stateDir: emptyHookDir) == nil)
         #expect(!FileManager.default.fileExists(atPath: emptyHookDir.path))
 
-        //    - Existing WAL DB -> `openReadOnlyIfPresent` opens with `isReadOnly == true` and `PRAGMA query_only=ON` (blocks writes),
-        //      and `HookEngine.handleEvent` completes in milliseconds without touching any socket!
-        let roStore = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: stateDir))
-        #expect(roStore.isReadOnly == true)
-        #expect((try? roStore.upsertRun(RunRecord(runId: "job-illegal-write"))) == nil)
+        // 2. Existing WAL DB -> record `gdd.sqlite3` and `gdd.sqlite3-wal` size/mtime, run PreInvocation + Stop + codex-prompt hooks,
+        //    and prove ZERO writes occurred on SQLite files (dedup & intents stored strictly in `hook_state.json`)!
+        let dbPath = stateDir.appendingPathComponent("gdd.sqlite3").path
+        let walPath = dbPath + "-wal"
+        var beforeDBStat = Darwin.stat(), beforeWALStat = Darwin.stat()
+        #expect(Darwin.lstat(dbPath, &beforeDBStat) == 0)
+        let hadWAL = (Darwin.lstat(walPath, &beforeWALStat) == 0)
 
-        let stopInput = Data(#"{"hookEventName":"Stop","conversationId":"codex-mcp-sess-9","continuationActive":false}"#.utf8)
-        let stopOut = HookEngine.handleEvent(eventName: "Stop", stdinData: stopInput, stateDir: stateDir)
+        let preIn = Data(#"{"hookEventName":"PreInvocation","conversationId":"codex-mcp-sess-9","invocationNum":0,"lastUserInput":"@g[hydrogen low] 快速测试"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preIn, stateDir: stateDir, slotsRoot: slotsRoot)
+        let stopIn = Data(#"{"hookEventName":"Stop","conversationId":"codex-mcp-sess-9","continuationActive":false}"#.utf8)
+        let stopOut = HookEngine.handleEvent(eventName: "Stop", stdinData: stopIn, stateDir: stateDir, slotsRoot: slotsRoot)
         #expect(String(decoding: stopOut, as: UTF8.self).contains(#""stop""#))
-        let roSummary = HookEngine.inspectReadOnlySummary(stateDir: stateDir, sessionId: "codex-mcp-sess-9")
-        #expect(roSummary.unharvestedDoneRuns == 0)
-        #expect(roStore.summary(sessionId: "codex-mcp-sess-9").totalRuns == 1)
+
+        var afterDBStat = Darwin.stat(), afterWALStat = Darwin.stat()
+        #expect(Darwin.lstat(dbPath, &afterDBStat) == 0)
+        #expect(afterDBStat.st_mtimespec.tv_sec == beforeDBStat.st_mtimespec.tv_sec)
+        #expect(afterDBStat.st_mtimespec.tv_nsec == beforeDBStat.st_mtimespec.tv_nsec)
+        if hadWAL && Darwin.lstat(walPath, &afterWALStat) == 0 {
+            #expect(afterWALStat.st_size == beforeWALStat.st_size)
+        }
+        #expect(FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("hook_state.json").path))
+        #expect(sharedLedger.latestActiveTurnIntent(conversationId: "codex-mcp-sess-9")?.allowDowngrade == true)
+
+        // 3. Missing `-shm` sidecar self-heal while `-wal` exists (simulating fresh `gdd hook` process opening WAL DB missing `-shm`):
+        let healDir = root.appendingPathComponent("hook-shm-heal", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(healDir)
+        try FileManager.default.copyItem(atPath: dbPath, toPath: healDir.appendingPathComponent("gdd.sqlite3").path)
+        if FileManager.default.fileExists(atPath: walPath) {
+            try FileManager.default.copyItem(atPath: walPath, toPath: healDir.appendingPathComponent("gdd.sqlite3-wal").path)
+        }
+        #expect(!FileManager.default.fileExists(atPath: healDir.appendingPathComponent("gdd.sqlite3-shm").path))
+        let healedRO = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: healDir))
+        #expect(healedRO.isReadOnly == true)
+        #expect((try? healedRO.upsertRun(RunRecord(runId: "job-illegal-write"))) == nil)
+        #expect(healedRO.summary(sessionId: "codex-mcp-sess-9").totalRuns == 1)
+    }
+
+    @Test("M2 Auto-Clear Sidebar Unread Blue Dot: covers all 5 hard guardrails (managed+done only, frontmost/approval defer & idle flush, AXDescription ready check & batch coalesce, self-verify + bounded 1x bounce fallback, and GDD_KEEP_UNREAD_DOT=1)")
+    func autoClearUnreadDotAllFiveHardGuardrails() async throws {
+        let root = try makeTempDir("gdd-v5-unread")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+
+        let driver = V5MockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let envBox = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+        let uiActor = UIActor()
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            uiActor: uiActor,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            unreadVerifyDelayNanoseconds: 0,
+            environmentProvider: { envBox.withLock { $0 } }
+        )
+
+        // Seed conversations in ledger:
+        // - `c_done_1`, `c_done_2`: gdd-managed completed non-temporary conversations (eligible)
+        // - `c_already_read`: gdd-managed completed non-temporary conversation WITHOUT unread suffix (must skip click!)
+        // - `c_running`: gdd-managed STILL RUNNING conversation (Guardrail 1: must ignore!)
+        // - `c_temp`: gdd-managed temporary conversation (Guardrail 1: must ignore!)
+        // - `c_personal`: user's personal chat NOT in ledger (Guardrail 1: must ignore!)
+        try ledger.upsertRun(RunRecord(runId: "job-u1", conversationId: "c_done_1", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-u2", conversationId: "c_done_2", mode: .ask, strategy: .ephemeralAsk, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-read", conversationId: "c_already_read", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-run", conversationId: "c_running", mode: .task, strategy: .slotPack, status: .running, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-tmp", conversationId: "c_temp", mode: .ask, strategy: .ephemeralAsk, status: .done, keepHistory: false, isTemporary: true))
+
+        await driver.configureSidebar(descriptions: [
+            "c_done_1": "“任务一报告”，准备就绪",
+            "c_done_2": "\"Blind Review 2\", ready",
+            "c_already_read": "“已读历史任务”",
+            "c_running": "“运行中任务”，准备就绪",
+            "c_temp": "“临时会话”，准备就绪",
+            "c_personal": "“我的私人笔记”，准备就绪",
+        ])
+
+        // Guardrail 5: `GDD_KEEP_UNREAD_DOT=1` completely disables unread clearing!
+        envBox.withLock { $0["GDD_KEEP_UNREAD_DOT"] = "1" }
+        await pipeline.clearUnreadDot("c_done_1")
+        #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        envBox.withLock { $0.removeAll() }
+
+        // Guardrail 1: Personal chat, running chat, and temporary chat are all strictly rejected!
+        await pipeline.clearUnreadDot("c_personal")
+        await pipeline.clearUnreadDot("c_running")
+        await pipeline.clearUnreadDot("c_temp")
+        #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+
+        // Guardrail 2 (Part A - Frontmost yield): While user has Gemini.app frontmost, `clearUnreadDot` defers into pending queue with ZERO clicks!
+        await driver.setFrontmost(true)
+        await pipeline.clearUnreadDot("c_done_1")
+        await pipeline.clearUnreadDot("c_done_2")
+        await pipeline.clearUnreadDot("c_already_read")
+        #expect(await uiActor.pendingUnreadConversationIds() == ["c_done_1", "c_done_2", "c_already_read"])
+        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+
+        // Guardrail 2 (Part B - `needs_approval` recall hold yield): Even after user leaves frontmost, an active `.needsApproval` run blocks clearing!
+        await driver.setFrontmost(false)
+        try ledger.upsertRun(RunRecord(runId: "job-hold-appr", conversationId: "c_appr", mode: .task, strategy: .slotPack, status: .needsApproval, keepHistory: true, isTemporary: false))
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        #expect(await uiActor.pendingUnreadConversationIds() == ["c_done_1", "c_done_2", "c_already_read"])
+        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+
+        // Clear approval -> Guardrail 3 coalesced batch flush runs once: clicks ONLY `c_done_1` (`准备就绪`) & `c_done_2` (`ready`), skipping `c_already_read`!
+        _ = try ledger.mutateRun("job-hold-appr") { $0.status = .cancelled }
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        let snapAfterBatch = await driver.sidebarInteractionSnapshot()
+        #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
+        #expect(snapAfterBatch.pressed == ["c_done_1", "c_done_2"])
+        #expect(snapAfterBatch.descriptions["c_done_1"] == "“任务一报告”")
+        #expect(snapAfterBatch.descriptions["c_done_2"] == "\"Blind Review 2\"")
+        #expect(snapAfterBatch.descriptions["c_personal"] == "“我的私人笔记”，准备就绪")
+
+        // Guardrail 4: Closed-loop self-verification + bounded 1x bounce fallback (both sticky-selected recovery AND stubborn non-loop termination)!
+        try ledger.upsertRun(RunRecord(runId: "job-sticky", conversationId: "c_sticky_sel", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-stubborn", conversationId: "c_stubborn", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        await driver.configureSidebar(
+            descriptions: [
+                "c_sticky_sel": "“当前已选中会话”，准备就绪",
+                "c_stubborn": "“异常固执蓝点”，准备就绪",
+            ],
+            stickySelected: ["c_sticky_sel"],
+            stubbornUnread: ["c_stubborn"]
+        )
+        await pipeline.clearUnreadDot("c_sticky_sel")
+        await pipeline.clearUnreadDot("c_stubborn")
+        let snapFallback = await driver.sidebarInteractionSnapshot()
+        // Each conversation pressed initially once + bounced once + re-pressed once = 2 presses max, zero infinite loop!
+        #expect(snapFallback.bounced == ["c_sticky_sel", "c_stubborn"])
+        #expect(snapFallback.pressed == ["c_sticky_sel", "c_sticky_sel", "c_stubborn", "c_stubborn"])
+        #expect(snapFallback.descriptions["c_sticky_sel"] == "“当前已选中会话”")
+    }
+
+    @Test("M2 Anti-Cross-Talk & Optional GDD_AUTO_DELETE_MANAGED_ASK=1: forces persistent sidebar chat on review_gate or active runs, preserves solo Ask temp chat, and supports optional managed Ask auto-deletion")
+    func antiCrossTalkPersistentAskEnforcementAndOptionalManagedAskAutoDelete() async throws {
+        let root = try makeTempDir("gdd-v5-antixtalk-ask")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+
+        // 1. RouteCompiler deterministic rules:
+        //    - Solo Ask with 0 active runs & reviewGate == false -> `keepHistory == false` (Temporary Chat allowed).
+        let soloPlan = try RouteCompiler.compile(prompt: "Quick solo question", requestedIntent: .quick, hasActiveRuns: false, reviewGate: false)
+        #expect(soloPlan.tracks.count == 1)
+        #expect(soloPlan.tracks[0].keepHistory == false)
+
+        //    - Solo Ask when `reviewGate == true` -> FORCED `keepHistory == true`!
+        let reviewGateAskPlan = try RouteCompiler.compile(prompt: "Audit this diff", requestedIntent: .quick, hasActiveRuns: false, reviewGate: true)
+        #expect(reviewGateAskPlan.tracks[0].keepHistory == true)
+
+        //    - Solo Ask when `hasActiveRuns == true` (another slot/Ask task is running/queued/needsApproval) -> FORCED `keepHistory == true`!
+        let concurrentAskPlan = try RouteCompiler.compile(prompt: "Quick question while slot builds", requestedIntent: .quick, hasActiveRuns: true, reviewGate: false)
+        #expect(concurrentAskPlan.tracks[0].keepHistory == true)
+
+        // 2. End-to-end ExecutionPipeline enforcement + `GDD_AUTO_DELETE_MANAGED_ASK=1` optional cleanup hook:
+        let driver = V5MockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let slots = try ws.initSlots(count: 1)
+        await driver.setAuthorizedFolders(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+
+        // Seed an active slot run in the ledger, then launch a single-track Ask even if caller passed `keepHistory: false`!
+        try ledger.upsertRun(RunRecord(runId: "job-active-bg", conversationId: "c_slot_bg", mode: .task, strategy: .slotPack, status: .running, keepHistory: true, isTemporary: false))
+
+        let envBox = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            unreadVerifyDelayNanoseconds: 0,
+            environmentProvider: { envBox.withLock { $0 } }
+        )
+
+        let (launchedForced, _) = try await pipeline.launchPlan(
+            tracks: [CompiledTrack(roleLabel: nil, prompt: "Interleaved Ask", strategy: .ephemeralAsk, mode: .ask, model: "carbon", level: "medium", keepHistory: false, attachDiff: false, downgradeBlocked: false)],
+            detach: true
+        )
+        let forcedAskRun = try #require(launchedForced.first)
+        #expect(forcedAskRun.keepHistory == true)
+        #expect(forcedAskRun.isTemporary == false)
+
+        // Default (`GDD_AUTO_DELETE_MANAGED_ASK` unset): completing managed Ask clears unread dot and NEVER deletes history!
+        await driver.configureSidebar(descriptions: [forcedAskRun.conversationId: "“并发问答”，准备就绪"])
+        await driver.setTurnState(.done(markdown: "Safe persistent answer", steps: []), for: forcedAskRun.conversationId)
+        _ = try await pipeline.awaitRuns(runIds: [forcedAskRun.runId], waitMode: "all", waitSeconds: 15)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        let snapDefault = await driver.sidebarInteractionSnapshot()
+        #expect(snapDefault.deleted.isEmpty)
+        #expect(snapDefault.descriptions[forcedAskRun.conversationId] == "“并发问答”")
+
+        // Optional `GDD_AUTO_DELETE_MANAGED_ASK=1`: completing managed Ask deletes the managed Ask row (while NEVER deleting slot Task conversations!).
+        envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
+        let (launchedAutoDel, _) = try await pipeline.launchPlan(
+            tracks: [CompiledTrack(roleLabel: nil, prompt: "Auto-clean Ask", strategy: .ephemeralAsk, mode: .ask, model: "carbon", level: "medium", keepHistory: true, attachDiff: false, downgradeBlocked: false)],
+            detach: true
+        )
+        let autoDelAsk = try #require(launchedAutoDel.first)
+        await driver.configureSidebar(descriptions: [autoDelAsk.conversationId: "“待自动清理问答”，准备就绪"])
+        let completedAutoDel = try #require(try ledger.mutateRun(autoDelAsk.runId) {
+            $0.status = .done
+            $0.deliveryState = .pendingDelivery
+            $0.markdown = "Done"
+        })
+        await pipeline.schedulePostCompletionSidebarCleanup(for: completedAutoDel, synchronousForTesting: true)
+        #expect(await driver.sidebarInteractionSnapshot().deleted == [autoDelAsk.conversationId])
     }
 
     @Test("Anti-cross-conversation false completion: interleaved Ask / mismatched run_nonce / pending conv_id / 0-change slot_git NEVER falsely completes or releases slot")
@@ -778,7 +993,6 @@ struct GDDEngineAndDaemonClientTests {
         let sourceRepo = root.appendingPathComponent("repo", isDirectory: true)
         try await initSampleGitRepo(at: sourceRepo)
 
-        // 1. Direct unit check on `ExecutionPipeline.containsMismatchedRunNonce`.
         let expectedNonce = "714364b7-7440-4dc3-9522-3b17300905a5"
         let oldConversationMarkdown = """
         已完成历史任务，写入了校验令牌 `run_nonce`: `0f08d3e7-1723-4ecb-94ab-a28d7a90fdfe` 的 `STATUS.json`。
@@ -787,8 +1001,6 @@ struct GDDEngineAndDaemonClientTests {
         #expect(ExecutionPipeline.containsMismatchedRunNonce(in: "已完成当前任务 `run_nonce`: `\(expectedNonce)`", expectedNonce: expectedNonce) == false)
         #expect(ExecutionPipeline.containsMismatchedRunNonce(in: "普通临时问答回复，不含任何令牌字样", expectedNonce: expectedNonce) == false)
 
-        // 2. End-to-end `slot_git` run with 0 git changes & missing `STATUS.json`:
-        //    Simulate an interleaved `Ask` switching Gemini.app to another finished conversation (both plain Ask reply AND historical mismatched-nonce reply).
         let driver = V5MockDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
@@ -798,7 +1010,6 @@ struct GDDEngineAndDaemonClientTests {
 
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -809,7 +1020,7 @@ struct GDDEngineAndDaemonClientTests {
             tracks: [
                 CompiledTrack(
                     roleLabel: "Slot Git Build",
-                    prompt: "Implement V5 M1 engine",
+                    prompt: "Implement V5 M2 engine",
                     strategy: .slotGit,
                     mode: .task,
                     model: "carbon",
@@ -827,18 +1038,14 @@ struct GDDEngineAndDaemonClientTests {
         let slotFolder = try #require(slotRun.folder)
         let confirmedConvId = slotRun.conversationId
 
-        // Scenario A: Visible DOM returns `.done` from an interleaved Ask reply while `STATUS.json` is missing and `slot_git` has 0 edits!
         await driver.setTurnState(.done(markdown: "Here is the quick Ask answer you requested!", steps: []), for: confirmedConvId)
         let pollAsk = try await pipeline.awaitRuns(runIds: [slotRun.runId], waitMode: "all", waitSeconds: 15)
         let afterAskPoll = try #require(pollAsk.runs.first)
         #expect(afterAskPoll.status == .running)
-        #expect(afterAskPoll.harvested == false)
+        #expect(afterAskPoll.deliveryState == .running)
         #expect(afterAskPoll.note == "ignored_dom_done_without_status_beacon")
-        // Slot MUST remain leased (never released prematurely!).
         #expect(ws.slotStatus().first(where: { $0.slotId == slotRun.slotId })?.status == "leased")
 
-        // Scenario B: Even after the slot agent writes an early 20-min staged checkpoint file into `outputs/`,
-        // if visible DOM carries a DIFFERENT historical conversation's `run_nonce`, it STILL refuses false completion!
         try "Stage 1 partial checkpoint\n".write(
             to: URL(fileURLWithPath: slotFolder).appendingPathComponent("outputs/PARTIAL.md"),
             atomically: true,
@@ -848,12 +1055,10 @@ struct GDDEngineAndDaemonClientTests {
         let pollMismatchedNonce = try await pipeline.awaitRuns(runIds: [slotRun.runId], waitMode: "all", waitSeconds: 15)
         let afterMismatchPoll = try #require(pollMismatchedNonce.runs.first)
         #expect(afterMismatchPoll.status == .running)
-        #expect(afterMismatchPoll.harvested == false)
+        #expect(afterMismatchPoll.deliveryState == .running)
         #expect(afterMismatchPoll.note == "ignored_cross_conversation_mismatched_run_nonce")
         #expect(ws.slotStatus().first(where: { $0.slotId == slotRun.slotId })?.status == "leased")
 
-        // Scenario B2: Even with `outputs/PARTIAL.md` on disk and a generic `.done` DOM, an unconfirmed `"pending-..."`
-        // conversationId skips DOM completion entirely and stays `.running`!
         _ = try ledger.mutateRun(slotRun.runId) { $0.conversationId = "pending-unconfirmed-sidebar" }
         await driver.setTurnState(.done(markdown: "Unrelated Ask reply with no nonce", steps: []), for: "pending-unconfirmed-sidebar")
         let pollPending = try await pipeline.awaitRuns(runIds: [slotRun.runId], waitMode: "all", waitSeconds: 15)
@@ -861,13 +1066,12 @@ struct GDDEngineAndDaemonClientTests {
         #expect(ws.slotStatus().first(where: { $0.slotId == slotRun.slotId })?.status == "leased")
         _ = try ledger.mutateRun(slotRun.runId) { $0.conversationId = confirmedConvId }
 
-        // Scenario C: Once the real agent writes `STATUS.json` with the matching `run_nonce`, it harvests & releases the slot immediately!
         let validBeacon = """
         {
           "schema": "gdd-slot-pack/v1",
           "run_nonce": "\(slotRun.runNonce)",
           "status": "done",
-          "summary": "Completed M1 cleanly",
+          "summary": "Completed M2 cleanly",
           "outputs": ["outputs/PARTIAL.md"]
         }
         """
@@ -879,7 +1083,7 @@ struct GDDEngineAndDaemonClientTests {
         let pollValid = try await pipeline.awaitRuns(runIds: [slotRun.runId], waitMode: "all", waitSeconds: 15)
         let finished = try #require(pollValid.runs.first)
         #expect(finished.status == .done)
-        #expect(finished.harvested == true)
+        #expect(finished.deliveryState == .delivered)
         #expect(ws.slotStatus().first(where: { $0.slotId == slotRun.slotId })?.status == "idle")
     }
 }

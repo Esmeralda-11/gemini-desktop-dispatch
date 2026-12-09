@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import GDDCore
 
-@Suite("SQLite WAL Ledger, UILock & Lifecycle HookEngine")
+@Suite("SQLite WAL Ledger, UIActor & Pure Read-Only Lifecycle HookEngine")
 struct LedgerAndHookTests {
     private func makeTempDir(_ prefix: String = "gdd-v4-ledger") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -42,9 +42,9 @@ struct LedgerAndHookTests {
             strategy: .slotPack,
             model: "carbon",
             status: .done,
+            deliveryState: .pendingDelivery,
             slotId: "slot-2",
             markdown: "Implemented feature X",
-            harvested: false,
             createdAt: now + 1,
             updatedAt: now + 1
         )
@@ -66,7 +66,7 @@ struct LedgerAndHookTests {
         #expect(summary.totalRuns == 2)
         #expect(summary.approvalRuns.count == 1)
         #expect(summary.approvalRuns.first?.runId == "run-appr-1")
-        #expect(summary.unharvestedDoneRuns == 1)
+        #expect(summary.pendingDeliveryRuns == 1)
 
         let intent = ledger2.latestActiveTurnIntent(conversationId: "conv-a")
         #expect(intent?.allowDowngrade == true)
@@ -77,10 +77,11 @@ struct LedgerAndHookTests {
 
         // Backward-compatible decoding of legacy pre-v4.1 RunRecord JSON (missing queue & auto-resume fields).
         let legacyRunJSON = #"""
-        {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"harvested":true,"notifiedStop":false,"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
+        {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
         """#
         let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: Data(legacyRunJSON.utf8))
         #expect(decodedLegacy.runId == "legacy-job-1")
+        #expect(decodedLegacy.deliveryState == .pendingDelivery)
         #expect(decodedLegacy.queuedSpecJSON == nil)
         #expect(decodedLegacy.autoResumeCount == 0)
         #expect(decodedLegacy.maxAutoResume == 2)
@@ -286,7 +287,7 @@ struct LedgerAndHookTests {
         let resRunning = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopPayload, stateDir: dir))
         #expect(resRunning["decision"]?.stringValue == "stop")
 
-        // 2. Needs approval -> intercepts ONCE with decision: "continue", then marks notifiedStop = true!
+        // 2. Needs approval -> intercepts ONCE with decision: "continue", deduplicated via read-only HookStateStore!
         try ledger.upsertRun(RunRecord(
             runId: "run-appr",
             mode: .task,
@@ -307,15 +308,15 @@ struct LedgerAndHookTests {
         let resSecond = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopPayload, stateDir: dir))
         #expect(resSecond["decision"]?.stringValue == "stop")
 
-        // 4. Even with another new unharvested run, continuationActive == true MUST return "stop"!
+        // 4. Even with another new pendingDelivery run, continuationActive == true MUST return "stop"!
         try ledger.upsertRun(RunRecord(
             runId: "run-done-2",
             mode: .task,
             strategy: .slotPack,
             model: "carbon",
             status: .done,
+            deliveryState: .pendingDelivery,
             slotId: "slot-2",
-            harvested: false,
             createdAt: now + 2,
             updatedAt: now + 2
         ))
@@ -374,10 +375,10 @@ struct LedgerAndHookTests {
         let allowWhileBothRunning = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
         #expect(allowWhileBothRunning["decision"] == nil)
 
-        // 3. Once track 1 completes & is harvested while sibling track 2 is STILL running, Codex Stop MUST return decision="block" with job-codex-r2!
+        // 3. Once track 1 completes & is delivered while sibling track 2 is STILL running, Codex Stop MUST return decision="block" with job-codex-r2!
         _ = try ledger.mutateRun("job-codex-r1") {
             $0.status = .done
-            $0.harvested = true
+            $0.deliveryState = .delivered
         }
         let blockPartial = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
         #expect(blockPartial["decision"]?.stringValue == "block")
@@ -417,7 +418,7 @@ struct LedgerAndHookTests {
             strategy: .ephemeralAsk,
             model: "carbon",
             status: .done,
-            harvested: true,
+            deliveryState: .delivered,
             createdAt: now - 10,
             updatedAt: now - 5
         ))
@@ -425,43 +426,44 @@ struct LedgerAndHookTests {
         #expect(sepRes["decision"] == nil)
     }
 
-    @Test("UILock serializes concurrent async callers without overlapping critical sections")
-    func uiLockMutualExclusion() async throws {
-        let dir = try makeTempDir("gdd-uilock")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let lock = UILock(lockFilePath: dir.appendingPathComponent("ui.lock").path)
+    @Test("UIActor serializes concurrent async callers in FIFO order across suspension points and deduplicates harvest claims")
+    func uiActorMutualExclusionAndHarvestClaim() async throws {
+        let uiActor = UIActor()
 
         actor Counter {
             var active = 0
             var maxObserved = 0
-            func enter() { active += 1; if active > maxObserved { maxObserved = active } }
+            var order: [Int] = []
+            func enter(_ idx: Int) {
+                active += 1
+                if active > maxObserved { maxObserved = active }
+                order.append(idx)
+            }
             func leave() { active -= 1 }
         }
         let counter = Counter()
 
         await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<5 {
+            for idx in 0..<5 {
                 group.addTask {
-                    try? await lock.withLock {
-                        await counter.enter()
-                        try? await Task.sleep(nanoseconds: 15_000_000)
+                    await uiActor.withSerialUI {
+                        await counter.enter(idx)
+                        try? await Task.sleep(nanoseconds: 10_000_000)
                         await counter.leave()
                     }
                 }
             }
         }
         #expect(await counter.maxObserved == 1)
+        #expect(await counter.order.count == 5)
 
-        // Verify bounded timeout prevents infinite hang when lock is held, and lock file is 0600.
-        let lockPath = dir.appendingPathComponent("ui.lock").path
-        let lockPerms = (try? FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? NSNumber)?.intValue
-        #expect((lockPerms ?? 0) & 0o777 == 0o600)
-
-        try await lock.acquire()
-        defer { Task { await lock.release() } }
-        await #expect(throws: UILockError.self) {
-            try await lock.acquire(timeoutSeconds: 0.08)
-        }
+        #expect(await uiActor.tryClaimHarvest("job-h1") == true)
+        #expect(await uiActor.isHarvestInFlight("job-h1") == true)
+        #expect(await uiActor.tryClaimHarvest("job-h1") == false)
+        await uiActor.releaseHarvest("job-h1")
+        #expect(await uiActor.isHarvestInFlight("job-h1") == false)
+        #expect(await uiActor.tryClaimHarvest("job-h1") == true)
+        await uiActor.releaseHarvest("job-h1")
     }
 
     @Test("LedgerStore scrubs markdown/queuedSpecJSON secrets and prunes >7d orphaned runs/ artifact directories")

@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 
 public struct StagePoint: Codable, Sendable, Equatable {
     public var x, y: Double
@@ -34,6 +36,158 @@ public struct StageRect: Codable, Sendable, Equatable {
     }
 }
 
+public enum AutomationGateState: String, Codable, Sendable, Equatable {
+    case active = "active", tailDebounce = "tail_debounce", idle = "idle"
+}
+
+/// Lightweight in-process shared automation state coordinating active AX work and stage tail debounce.
+public final class StageAutomationState: Sendable {
+    public static let shared = StageAutomationState()
+    public static let defaultTailDebounceMs: Int64 = 350
+
+    private struct Inner: Sendable {
+        var activeDepth: Int = 0
+        var lastReleasedMs: Int64?
+        var latestHumanSummonMs: Int64?
+    }
+
+    private let lock = OSAllocatedUnfairLock<Inner>(initialState: Inner())
+    public init() {}
+
+    public static func currentEpochMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1_000.0).rounded()) }
+
+    public func begin(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
+        _ = nowMs
+        lock.withLock { $0.activeDepth += 1 }
+    }
+
+    public func end(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
+        lock.withLock {
+            $0.activeDepth = max(0, $0.activeDepth - 1)
+            $0.lastReleasedMs = nowMs
+        }
+    }
+
+    public func withAutomation<T>(_ body: () async throws -> T) async rethrows -> T {
+        begin()
+        defer { end() }
+        return try await body()
+    }
+
+    public func probeState(
+        nowMs: Int64 = StageAutomationState.currentEpochMs(),
+        tailDebounceMs: Int64 = StageAutomationState.defaultTailDebounceMs
+    ) -> AutomationGateState {
+        lock.withLock { s in
+            if s.activeDepth > 0 { return .active }
+            guard tailDebounceMs > 0, let released = s.lastReleasedMs else { return .idle }
+            let elapsed = nowMs - released
+            return (elapsed >= -1_000 && elapsed <= tailDebounceMs) ? .tailDebounce : .idle
+        }
+    }
+
+    public func recordHumanSummon(atMs: Int64 = StageAutomationState.currentEpochMs()) {
+        lock.withLock { $0.latestHumanSummonMs = atMs }
+    }
+
+    public func latestHumanSummonMs() -> Int64? {
+        lock.withLock { $0.latestHumanSummonMs }
+    }
+}
+
+/// Shared POSIX `AF_UNIX` framing helpers used by `DaemonClient` and `GDDDaemon` (`gdd.sock`).
+public enum UnixSocketIO {
+    public static func makeSockAddr(path: String) -> sockaddr_un? {
+        let utf8 = Array(path.utf8)
+        var addr = sockaddr_un()
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard !utf8.isEmpty, !utf8.contains(0), utf8.count < capacity else { return nil }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for i in 0..<capacity { buf[i] = 0 }
+            for (i, b) in utf8.enumerated() { buf[i] = b }
+        }
+        return addr
+    }
+
+    public static func configureNoSigPipe(_ fd: Int32) {
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    public static func setNonBlocking(_ fd: Int32) {
+        configureNoSigPipe(fd)
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+    }
+
+    public static func waitForReady(fd: Int32, events: Int16, deadlineNs: UInt64) -> Bool {
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadlineNs else { return false }
+            let remainMs = Int32(min(UInt64(Int32.max), max(1, (deadlineNs - now) / 1_000_000)))
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
+            let rc = Darwin.poll(&pfd, 1, remainMs)
+            if rc > 0 { return (pfd.revents & (events | Int16(POLLHUP | POLLERR))) != 0 }
+            if rc == 0 { return false }
+            if errno != EINTR { return false }
+        }
+    }
+
+    @discardableResult
+    public static func writeLineFrame(_ data: Data, to fd: Int32, deadlineNs: UInt64) -> Bool {
+        var payload = data
+        if payload.last != 0x0A { payload.append(0x0A) }
+        var offset = 0
+        while offset < payload.count {
+            let written = payload.withUnsafeBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                return Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+            }
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                guard waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    public enum FrameReadOutcome: Sendable {
+        case frame(Data), timedOut, eofEmpty, malformedOrOversized, ioError(Int32)
+    }
+
+    public static func readLineFrame(from fd: Int32, maxBytes: Int, deadlineNs: UInt64) -> FrameReadOutcome {
+        var buffer = Data(), chunk = [UInt8](repeating: 0, count: 65_536)
+        while buffer.count <= maxBytes {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                if let nl = chunk[0..<n].firstIndex(of: 0x0A) {
+                    if buffer.count + nl > maxBytes { return .malformedOrOversized }
+                    if nl > 0 { buffer.append(chunk, count: nl) }
+                    return .frame(buffer)
+                }
+                if buffer.count + n > maxBytes { return .malformedOrOversized }
+                buffer.append(chunk, count: n)
+            } else if n == 0 {
+                return buffer.isEmpty ? .eofEmpty : .malformedOrOversized
+            } else if errno == EINTR {
+                continue
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                guard waitForReady(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs) else { return .timedOut }
+            } else {
+                return .ioError(errno)
+            }
+        }
+        return .malformedOrOversized
+    }
+}
+
 public struct StageWindowPrefs: Codable, Sendable, Equatable {
     public var lastMainScreenFrame: StageRect
     public var updatedAtMs: Int64
@@ -51,7 +205,7 @@ public struct StageWindowPrefsStore: Sendable {
             && frame.width >= minimumValidWidth && frame.height >= minimumValidHeight
     }
     @discardableResult
-    public func saveLastMainScreenFrame(_ frame: StageRect, updatedAtMs: Int64 = StageAutomationGate.currentEpochMs()) -> Bool {
+    public func saveLastMainScreenFrame(_ frame: StageRect, updatedAtMs: Int64 = StageAutomationState.currentEpochMs()) -> Bool {
         guard Self.isValidMainScreenFrame(frame),
               let data = try? JSONEncoder().encode(StageWindowPrefs(lastMainScreenFrame: frame, updatedAtMs: updatedAtMs)),
               (try? GDDPaths.atomicWritePrivate(data, to: fileURL)) != nil else { return false }
@@ -151,33 +305,33 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-public enum StageIPCAction: String, Codable, Sendable, Equatable {
+public enum StageAction: String, Codable, Sendable, Equatable {
     case status, ensure, park, recall, summon, stop, releaseHold = "release_hold"
 }
 
-public struct StageIPCRequest: Codable, Sendable, Equatable {
-    public var action: StageIPCAction
+public struct StageDirective: Codable, Sendable, Equatable {
+    public var action: StageAction
     public var windowSize: StageSize?
     public var reason: String?
     public var respectRecallHold: Bool?
     public var visibleAreaRatio: Double?
     public var source: String?
 
-    public init(action: StageIPCAction, windowSize: StageSize? = nil, reason: String? = nil, respectRecallHold: Bool? = nil, visibleAreaRatio: Double? = nil, source: String? = nil) {
+    public init(action: StageAction, windowSize: StageSize? = nil, reason: String? = nil, respectRecallHold: Bool? = nil, visibleAreaRatio: Double? = nil, source: String? = nil) {
         (self.action, self.windowSize, self.reason) = (action, windowSize, reason)
         (self.respectRecallHold, self.visibleAreaRatio, self.source) = (respectRecallHold, visibleAreaRatio, source)
     }
 
-    public static let status = StageIPCRequest(action: .status), park = StageIPCRequest(action: .park), stop = StageIPCRequest(action: .stop)
-    public static func ensure(windowSize: StageSize? = nil) -> StageIPCRequest { StageIPCRequest(action: .ensure, windowSize: windowSize) }
-    public static func park(respectRecallHold: Bool, visibleAreaRatio: Double? = nil) -> StageIPCRequest { StageIPCRequest(action: .park, respectRecallHold: respectRecallHold, visibleAreaRatio: visibleAreaRatio) }
-    public static func park(visibleAreaRatio: Double?) -> StageIPCRequest { StageIPCRequest(action: .park, visibleAreaRatio: visibleAreaRatio) }
-    public static func recall(reason: String? = nil) -> StageIPCRequest { StageIPCRequest(action: .recall, reason: reason) }
-    public static func releaseHold(reason: String? = nil) -> StageIPCRequest { StageIPCRequest(action: .releaseHold, reason: reason) }
-    public static func summon(source: String? = nil) -> StageIPCRequest { StageIPCRequest(action: .summon, reason: source, source: source) }
+    public static let status = StageDirective(action: .status), park = StageDirective(action: .park), stop = StageDirective(action: .stop)
+    public static func ensure(windowSize: StageSize? = nil) -> StageDirective { StageDirective(action: .ensure, windowSize: windowSize) }
+    public static func park(respectRecallHold: Bool, visibleAreaRatio: Double? = nil) -> StageDirective { StageDirective(action: .park, respectRecallHold: respectRecallHold, visibleAreaRatio: visibleAreaRatio) }
+    public static func park(visibleAreaRatio: Double?) -> StageDirective { StageDirective(action: .park, visibleAreaRatio: visibleAreaRatio) }
+    public static func recall(reason: String? = nil) -> StageDirective { StageDirective(action: .recall, reason: reason) }
+    public static func releaseHold(reason: String? = nil) -> StageDirective { StageDirective(action: .releaseHold, reason: reason) }
+    public static func summon(source: String? = nil) -> StageDirective { StageDirective(action: .summon, reason: source, source: source) }
 }
 
-public struct StageIPCResponse: Codable, Sendable, Equatable {
+public struct StageOutcome: Codable, Sendable, Equatable {
     public var ok: Bool
     public var status: StageStatusSnapshot?
     public var message, errorCode: String?
@@ -186,104 +340,53 @@ public struct StageIPCResponse: Codable, Sendable, Equatable {
     }
 }
 
-/// Pure AppKit-free protocol abstracting virtual stage lifecycle and window parking/recall
-/// so `GDDEngine` and `GeminiDriver` can run deterministically in memory without real sockets or CGVirtualDisplay.
+/// Pure AppKit-free protocol abstracting virtual stage lifecycle and window parking/recall in memory.
 public protocol StageControlling: Sendable {
-    func handle(_ request: StageIPCRequest) async -> StageIPCResponse
+    func handle(_ directive: StageDirective) async -> StageOutcome
     func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot
 }
 
 public enum StageTopologyPlanner {
     public static let safeWindowInset: Double = 24.0
-
     private static let headlessNameMarkers = ["headless", "dummy", "placeholder", "offline", "unplugged", "virtual framebuffer", "none"]
     private static let reusableVirtualDisplayNameMarkers = ["crisp", "geministage", "gdd virtual stage", "virtual stage", "virtual display", "virtual", "deskpad", "fluffydisplay", "betterdisplay virtual"]
     private static func finite(_ v: Double, fallback: Double = 0.0, min minV: Double = 0.0) -> Double { v.isFinite ? max(minV, v) : fallback }
 
-    public static func isWindowFullyContained(
-        _ windowFrame: StageRect,
-        within displayFrame: StageRect,
-        inset: Double = 0.0,
-        tolerance: Double = 2.0
-    ) -> Bool {
-        guard windowFrame.x.isFinite, windowFrame.y.isFinite,
-              windowFrame.width.isFinite, windowFrame.height.isFinite,
+    public static func isWindowFullyContained(_ windowFrame: StageRect, within displayFrame: StageRect, inset: Double = 0.0, tolerance: Double = 2.0) -> Bool {
+        guard windowFrame.x.isFinite, windowFrame.y.isFinite, windowFrame.width.isFinite, windowFrame.height.isFinite,
               windowFrame.width > 0, windowFrame.height > 0,
-              displayFrame.x.isFinite, displayFrame.y.isFinite,
-              displayFrame.width.isFinite, displayFrame.height.isFinite,
-              displayFrame.width > 0, displayFrame.height > 0 else {
-            return false
-        }
+              displayFrame.x.isFinite, displayFrame.y.isFinite, displayFrame.width.isFinite, displayFrame.height.isFinite,
+              displayFrame.width > 0, displayFrame.height > 0 else { return false }
         let cleanInset = (inset.isFinite && inset > 0) ? inset : 0.0
         let cleanTol = (tolerance.isFinite && tolerance >= 0) ? tolerance : 0.0
 
-        let okX: Bool
-        if windowFrame.width <= displayFrame.width {
-            let effInsetX = (displayFrame.width >= windowFrame.width + cleanInset * 2.0)
-                ? cleanInset
-                : max(0.0, floor((displayFrame.width - windowFrame.width) / 2.0))
-            okX = windowFrame.minX >= displayFrame.minX + effInsetX - cleanTol
-                && windowFrame.maxX <= displayFrame.maxX - effInsetX + cleanTol
-        } else {
-            let maxAllowedMinX = max(displayFrame.minX, displayFrame.maxX - windowFrame.width)
-            okX = windowFrame.minX >= displayFrame.minX - cleanTol
-                && windowFrame.minX <= maxAllowedMinX + cleanTol
+        func axisContained(wMin: Double, wMax: Double, wLen: Double, dMin: Double, dMax: Double, dLen: Double) -> Bool {
+            if wLen <= dLen {
+                let effInset = (dLen >= wLen + cleanInset * 2.0) ? cleanInset : max(0.0, floor((dLen - wLen) / 2.0))
+                return wMin >= dMin + effInset - cleanTol && wMax <= dMax - effInset + cleanTol
+            }
+            let maxAllowedMin = max(dMin, dMax - wLen)
+            return wMin >= dMin - cleanTol && wMin <= maxAllowedMin + cleanTol
         }
-
-        let okY: Bool
-        if windowFrame.height <= displayFrame.height {
-            let effInsetY = (displayFrame.height >= windowFrame.height + cleanInset * 2.0)
-                ? cleanInset
-                : max(0.0, floor((displayFrame.height - windowFrame.height) / 2.0))
-            okY = windowFrame.minY >= displayFrame.minY + effInsetY - cleanTol
-                && windowFrame.maxY <= displayFrame.maxY - effInsetY + cleanTol
-        } else {
-            let maxAllowedMinY = max(displayFrame.minY, displayFrame.maxY - windowFrame.height)
-            okY = windowFrame.minY >= displayFrame.minY - cleanTol
-                && windowFrame.minY <= maxAllowedMinY + cleanTol
-        }
-
-        return okX && okY
+        return axisContained(wMin: windowFrame.minX, wMax: windowFrame.maxX, wLen: windowFrame.width, dMin: displayFrame.minX, dMax: displayFrame.maxX, dLen: displayFrame.width)
+            && axisContained(wMin: windowFrame.minY, wMax: windowFrame.maxY, wLen: windowFrame.height, dMin: displayFrame.minY, dMax: displayFrame.maxY, dLen: displayFrame.height)
     }
 
-    public static func clampWindowOrigin(
-        _ windowSize: StageSize,
-        within displayFrame: StageRect,
-        preferredOrigin: StagePoint? = nil,
-        inset: Double = safeWindowInset
-    ) -> StagePoint {
+    public static func clampWindowOrigin(_ windowSize: StageSize, within displayFrame: StageRect, preferredOrigin: StagePoint? = nil, inset: Double = safeWindowInset) -> StagePoint {
         let w = finite(windowSize.width, fallback: StageDisplayConstants.defaultWindowSize.width, min: 1.0)
         let h = finite(windowSize.height, fallback: StageDisplayConstants.defaultWindowSize.height, min: 1.0)
-        guard displayFrame.x.isFinite, displayFrame.y.isFinite,
-              displayFrame.width.isFinite, displayFrame.height.isFinite,
+        guard displayFrame.x.isFinite, displayFrame.y.isFinite, displayFrame.width.isFinite, displayFrame.height.isFinite,
               displayFrame.width > 0, displayFrame.height > 0 else {
-            if let preferredOrigin, preferredOrigin.x.isFinite, preferredOrigin.y.isFinite {
-                return preferredOrigin
-            }
-            return StagePoint(x: 0.0, y: 0.0)
+            return (preferredOrigin?.x.isFinite == true && preferredOrigin?.y.isFinite == true) ? preferredOrigin! : StagePoint(x: 0.0, y: 0.0)
         }
         let cleanInset = (inset.isFinite && inset > 0) ? inset : 0.0
-        let effInsetX: Double = (w <= displayFrame.width)
-            ? ((displayFrame.width >= w + cleanInset * 2.0) ? cleanInset : max(0.0, floor((displayFrame.width - w) / 2.0)))
-            : 0.0
-        let effInsetY: Double = (h <= displayFrame.height)
-            ? ((displayFrame.height >= h + cleanInset * 2.0) ? cleanInset : max(0.0, floor((displayFrame.height - h) / 2.0)))
-            : 0.0
-
-        let minAllowedX = displayFrame.minX + effInsetX
-        let maxAllowedX = max(minAllowedX, displayFrame.maxX - effInsetX - w)
-        let minAllowedY = displayFrame.minY + effInsetY
-        let maxAllowedY = max(minAllowedY, displayFrame.maxY - effInsetY - h)
-
-        let centeredX = displayFrame.minX + max(0.0, floor((displayFrame.width - w) / 2.0))
-        let centeredY = displayFrame.minY + max(0.0, floor((displayFrame.height - h) / 2.0))
-        let desiredX = (preferredOrigin?.x.isFinite == true) ? preferredOrigin!.x : centeredX
-        let desiredY = (preferredOrigin?.y.isFinite == true) ? preferredOrigin!.y : centeredY
-
-        return StagePoint(
-            x: min(max(desiredX, minAllowedX), maxAllowedX),
-            y: min(max(desiredY, minAllowedY), maxAllowedY)
-        )
+        let effInsetX = (w <= displayFrame.width) ? ((displayFrame.width >= w + cleanInset * 2.0) ? cleanInset : max(0.0, floor((displayFrame.width - w) / 2.0))) : 0.0
+        let effInsetY = (h <= displayFrame.height) ? ((displayFrame.height >= h + cleanInset * 2.0) ? cleanInset : max(0.0, floor((displayFrame.height - h) / 2.0))) : 0.0
+        let minAllowedX = displayFrame.minX + effInsetX, maxAllowedX = max(minAllowedX, displayFrame.maxX - effInsetX - w)
+        let minAllowedY = displayFrame.minY + effInsetY, maxAllowedY = max(minAllowedY, displayFrame.maxY - effInsetY - h)
+        let desiredX = (preferredOrigin?.x.isFinite == true) ? preferredOrigin!.x : (displayFrame.minX + max(0.0, floor((displayFrame.width - w) / 2.0)))
+        let desiredY = (preferredOrigin?.y.isFinite == true) ? preferredOrigin!.y : (displayFrame.minY + max(0.0, floor((displayFrame.height - h) / 2.0)))
+        return StagePoint(x: min(max(desiredX, minAllowedX), maxAllowedX), y: min(max(desiredY, minAllowedY), maxAllowedY))
     }
 
     public static func isHeadlessEnvironment(displays: [DisplayInfo]) -> Bool {
@@ -328,13 +431,9 @@ public enum StageTopologyPlanner {
     }
 
     public static func isWindowOffscreen(windowFrame: StageRect, onlineDisplayFrames: [StageRect]) -> Bool {
-        guard windowFrame.x.isFinite, windowFrame.y.isFinite,
-              windowFrame.width.isFinite, windowFrame.height.isFinite,
-              windowFrame.width > 0, windowFrame.height > 0,
-              !onlineDisplayFrames.isEmpty else { return true }
-        return !onlineDisplayFrames.contains {
-            isWindowFullyContained(windowFrame, within: $0, inset: 0.0, tolerance: 2.0)
-        }
+        guard windowFrame.x.isFinite, windowFrame.y.isFinite, windowFrame.width.isFinite, windowFrame.height.isFinite,
+              windowFrame.width > 0, windowFrame.height > 0, !onlineDisplayFrames.isEmpty else { return true }
+        return !onlineDisplayFrames.contains { isWindowFullyContained(windowFrame, within: $0, inset: 0.0, tolerance: 2.0) }
     }
 
     public static func findReusableExternalStage(displays: [DisplayInfo], minSize: StageSize) -> DisplayInfo? {
@@ -390,10 +489,7 @@ public enum StageTopologyPlanner {
         for ix in 0..<(xs.count - 1) where xs[ix + 1] > xs[ix] {
             let cellW = xs[ix + 1] - xs[ix], midX = (xs[ix] + xs[ix + 1]) * 0.5
             let activeX = clipped.filter { midX >= $0.minX && midX < $0.maxX }
-            if activeX.isEmpty {
-                visibleArea += cellW * base.height
-                continue
-            }
+            if activeX.isEmpty { visibleArea += cellW * base.height; continue }
             for iy in 0..<(ys.count - 1) where ys[iy + 1] > ys[iy] {
                 let midY = (ys[iy] + ys[iy + 1]) * 0.5
                 if !activeX.contains(where: { midY >= $0.minY && midY < $0.maxY }) { visibleArea += cellW * (ys[iy + 1] - ys[iy]) }

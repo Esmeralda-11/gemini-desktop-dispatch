@@ -454,6 +454,8 @@ public enum RouteCompiler {
         apiCommand: String? = nil,
         explicitTasks: [String]? = nil,
         keepHistory: Bool? = nil,
+        hasActiveRuns: Bool = false,
+        reviewGate: Bool = false,
         availableModels: [String] = [],
         availableLevelsByModel: [String: [String]] = [:]
     ) throws -> CompiledPlan {
@@ -535,7 +537,7 @@ public enum RouteCompiler {
         }
         let reqModelClean = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reqLevelClean = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveKeepHistory = (keepHistory ?? false) || mode == .task || seeds.count > 1
+        let effectiveKeepHistory = (keepHistory ?? false) || mode == .task || seeds.count > 1 || reviewGate || hasActiveRuns
         let attachDiff = hasDiff || resolvedIntent == .review
 
         var tracks: [CompiledTrack] = []

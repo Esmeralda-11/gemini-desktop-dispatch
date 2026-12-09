@@ -30,6 +30,7 @@ public enum StageActivationClassifier {
         }
         return .ignoreAndScheduleRecheck(afterMilliseconds: max(1, deferredRecheckMilliseconds))
     }
+
     public static func shouldSummonOnDeferredRecheck(gateState: AutomationGateState, isGeminiFrontmost: Bool, isGeminiParkedOnStage: Bool) -> Bool {
         gateState == .idle && isGeminiFrontmost && isGeminiParkedOnStage
     }
@@ -67,7 +68,7 @@ public final class StageEventMonitor {
         kAXWindowCreatedNotification, kAXMainWindowChangedNotification,
         kAXWindowDeminiaturizedNotification, kAXMovedNotification, kAXResizedNotification,
     ]
-    private let manager: VirtualStageManager, automationGate: StageAutomationGate, axClient: AXClient
+    private let manager: VirtualStageManager, automationState: StageAutomationState, axClient: AXClient
     private let displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning
     private let deferredRecheckScheduleMilliseconds: [Int], cursorFenceDebounceNanoseconds: UInt64
     private let environmentProvider: @Sendable () -> [String: String]
@@ -78,16 +79,18 @@ public final class StageEventMonitor {
     private nonisolated let cursorFenceState = OSAllocatedUnfairLock<CursorFenceRuntimeState>(initialState: CursorFenceRuntimeState())
 
     public init(
-        manager: VirtualStageManager, automationGate: StageAutomationGate = StageAutomationGate(),
-        displayController: any SystemDisplayControlling = LiveSystemDisplayController(), windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
-        axClient: AXClient = AXClient(), deferredRecheckScheduleMilliseconds: [Int] = StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds,
+        manager: VirtualStageManager, automationState: StageAutomationState = .shared,
+        displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
+        windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
+        axClient: AXClient = AXClient(),
+        deferredRecheckScheduleMilliseconds: [Int] = StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         cursorLocationProvider: @escaping @Sendable () -> StagePoint? = { CGEvent(source: nil).map { StagePoint($0.location) } },
         cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = { _ = CGWarpMouseCursorPosition($0.cgPoint); _ = CGAssociateMouseAndMouseCursorPosition(1) },
         uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor.defaultCursorFenceDebounceNanoseconds
     ) {
-        (self.manager, self.automationGate, self.deferredRecheckScheduleMilliseconds) = (manager, automationGate, deferredRecheckScheduleMilliseconds)
+        (self.manager, self.automationState, self.deferredRecheckScheduleMilliseconds) = (manager, automationState, deferredRecheckScheduleMilliseconds)
         (self.displayController, self.windowPositioner, self.axClient) = (displayController, windowPositioner, axClient)
         (self.environmentProvider, self.cursorLocationProvider, self.cursorWarpHandler) = (environmentProvider, cursorLocationProvider, cursorWarpHandler)
         (self.uptimeNanosecondsProvider, self.cursorFenceDebounceNanoseconds) = (uptimeNanosecondsProvider, cursorFenceDebounceNanoseconds)
@@ -95,14 +98,10 @@ public final class StageEventMonitor {
 
     deinit {
         cursorFenceState.withLock { $0 = CursorFenceRuntimeState() }
-        let extracted = cleanupState.withLock { s -> CleanupState in
-            let old = s; s = CleanupState(); return old
-        }
+        let extracted = cleanupState.withLock { s -> CleanupState in let old = s; s = CleanupState(); return old }
         if let fenceObsID = extracted.fenceObserverToken { manager.removeCursorFenceObserver(fenceObsID) }
         [extracted.deferredRecheckTask, extracted.frameDebounceTask, extracted.topologyDebounceTask].forEach { $0?.cancel() }
-        if let ptr = extracted.axCallbackBoxPtr {
-            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil
-        }
+        if let ptr = extracted.axCallbackBoxPtr { Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil }
         guard !extracted.workspaceTokens.isEmpty || !extracted.appCenterTokens.isEmpty || extracted.globalMouseMonitorToken != nil
             || extracted.axObserver != nil || extracted.axCallbackBoxPtr != nil else { return }
         let mainCleanup: @Sendable () -> Void = {
@@ -115,19 +114,13 @@ public final class StageEventMonitor {
                 }
                 CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
             }
-            if let ptr = extracted.axCallbackBoxPtr {
-                _ = Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue()
-            }
+            if let ptr = extracted.axCallbackBoxPtr { _ = Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue() }
         }
         if Thread.isMainThread { mainCleanup() } else { DispatchQueue.main.async(execute: mainCleanup) }
     }
 
     public func start() {
-        let alreadyStarted = cleanupState.withLock { s -> Bool in
-            if s.isStarted { return true }
-            s.isStarted = true
-            return false
-        }
+        let alreadyStarted = cleanupState.withLock { s -> Bool in if s.isStarted { return true }; s.isStarted = true; return false }
         guard !alreadyStarted else { return }
         LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
         LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
@@ -211,8 +204,7 @@ public final class StageEventMonitor {
         let nowNs = uptimeNanosecondsProvider()
         let shouldWarp = cursorFenceState.withLock { s -> Bool in
             if let lastNs = s.lastWarpUptimeNs, cursorFenceDebounceNanoseconds > 0, nowNs >= lastNs, nowNs - lastNs < cursorFenceDebounceNanoseconds { return false }
-            s.lastWarpUptimeNs = nowNs
-            return true
+            s.lastWarpUptimeNs = nowNs; return true
         }
         guard shouldWarp else { return nil }
         cursorWarpHandler(clamped)
@@ -224,34 +216,34 @@ public final class StageEventMonitor {
     }
 
     private func cancelDeferredRecheck() {
-        cleanupState.withLock { s -> Task<Void, Never>? in
-            defer { s.deferredRecheckTask = nil }
-            return s.deferredRecheckTask
-        }?.cancel()
+        cleanupState.withLock { s -> Task<Void, Never>? in defer { s.deferredRecheckTask = nil }; return s.deferredRecheckTask }?.cancel()
     }
 
     private func cancelFrameDebounce() {
-        cleanupState.withLock { s -> Task<Void, Never>? in
-            defer { s.frameDebounceTask = nil }
-            return s.frameDebounceTask
-        }?.cancel()
+        cleanupState.withLock { s -> Task<Void, Never>? in defer { s.frameDebounceTask = nil }; return s.frameDebounceTask }?.cancel()
     }
 
     internal func evaluateGeminiActivation(secondsSinceLastLeftClickOverride: Double? = nil, cursorLocationOverride: StagePoint? = nil) {
-        let clickAge = secondsSinceLastLeftClickOverride ?? min(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown), CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp))
+        let clickAge = secondsSinceLastLeftClickOverride ?? min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp)
+        )
         let cursor = cursorLocationOverride ?? CGEvent(source: nil).map { StagePoint($0.location) }
         let displays = displayController.onlineDisplays(), mainFrame = (displays.first(where: \.isMain) ?? displays.first)?.frame
         let overSystem = (cursorLocationOverride != nil) ? true : (cursor.map(Self.isCursorOverDockOrNotificationWindow) ?? false)
         cancelDeferredRecheck()
-        switch StageActivationClassifier.classify(gateState: automationGate.probeState(), secondsSinceLastLeftClick: clickAge, cursorLocation: cursor, mainFrame: mainFrame, mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame, isCursorOverSystemSummonSurface: overSystem) {
+        switch StageActivationClassifier.classify(
+            gateState: automationState.probeState(), secondsSinceLastLeftClick: clickAge, cursorLocation: cursor,
+            mainFrame: mainFrame, mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame, isCursorOverSystemSummonSurface: overSystem
+        ) {
         case .summonImmediately(let source, let recordSummon):
-            if recordSummon { automationGate.recordHumanSummon() }
+            if recordSummon { automationState.recordHumanSummon() }
             let mgr = manager
             Task.detached(priority: .userInitiated) { _ = await mgr.summonToMainDisplay(source: source) }
         case .ignoreAndScheduleRecheck(let delayMs):
             var ladder = deferredRecheckScheduleMilliseconds.isEmpty ? [max(1, delayMs)] : deferredRecheckScheduleMilliseconds
             if deferredRecheckScheduleMilliseconds == StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds { ladder[0] = max(1, delayMs) }
-            let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
+            let (mgr, gate, positioner) = (manager, automationState, windowPositioner)
             let task = Task.detached(priority: .userInitiated) {
                 for stepMs in ladder {
                     try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
@@ -260,11 +252,7 @@ public final class StageEventMonitor {
                         let snap = await mgr.statusSnapshot()
                         guard !Task.isCancelled else { return }
                         let liveGate = gate.probeState()
-                        if StageActivationClassifier.shouldSummonOnDeferredRecheck(
-                            gateState: liveGate,
-                            isGeminiFrontmost: positioner.isGeminiFrontmost(),
-                            isGeminiParkedOnStage: snap.isGeminiParked
-                        ) {
+                        if StageActivationClassifier.shouldSummonOnDeferredRecheck(gateState: liveGate, isGeminiFrontmost: positioner.isGeminiFrontmost(), isGeminiParkedOnStage: snap.isGeminiParked) {
                             _ = await mgr.summonToMainDisplay(source: "deferred_cmd_tab")
                             return
                         }
@@ -290,10 +278,10 @@ public final class StageEventMonitor {
 
     internal func handleAXNotification(_ notification: String) {
         if notification == kAXWindowDeminiaturizedNotification {
-            let (mgr, gate) = (manager, automationGate)
+            let (mgr, gate) = (manager, automationState)
             Task.detached(priority: .userInitiated) { if gate.probeState() == .idle { _ = await mgr.summonToMainDisplay(source: "window_deminiaturized") } }
         } else if notification == kAXWindowCreatedNotification || notification == kAXMainWindowChangedNotification {
-            let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
+            let (mgr, gate, positioner) = (manager, automationState, windowPositioner)
             Task.detached(priority: .userInitiated) { [weak self] in
                 var landedOnStage = false
                 if gate.probeState() == .idle, positioner.isGeminiFrontmost() {
@@ -314,18 +302,16 @@ public final class StageEventMonitor {
 
     private func scheduleDebouncedFrameRecord() {
         cancelFrameDebounce()
-        let (mgr, gate, positioner) = (manager, automationGate, windowPositioner)
+        let (mgr, gate, positioner) = (manager, automationState, windowPositioner)
         let task = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if !Task.isCancelled, gate.probeState() == .idle, let frame = positioner.readGeminiWindowFrame() { _ = await mgr.recordMainScreenWindowFrameIfValid(frame) }
         }
         cleanupState.withLock { $0.frameDebounceTask = task }
     }
+
     private func scheduleTopologyReconcile(reason: String) {
-        cleanupState.withLock { s -> Task<Void, Never>? in
-            defer { s.topologyDebounceTask = nil }
-            return s.topologyDebounceTask
-        }?.cancel()
+        cleanupState.withLock { s -> Task<Void, Never>? in defer { s.topologyDebounceTask = nil }; return s.topologyDebounceTask }?.cancel()
         let mgr = manager
         let task = Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -334,9 +320,7 @@ public final class StageEventMonitor {
         cleanupState.withLock { $0.topologyDebounceTask = task }
     }
 
-    internal var hasAttachedAXObserverForTesting: Bool {
-        cleanupState.withLock { $0.axObserver != nil }
-    }
+    internal var hasAttachedAXObserverForTesting: Bool { cleanupState.withLock { $0.axObserver != nil } }
 
     private func attachAXObserverIfNeeded(pid: pid_t) {
         let alreadyAttached = cleanupState.withLock { $0.axObservedPID == pid && $0.axObserver != nil }
@@ -346,15 +330,13 @@ public final class StageEventMonitor {
         let err = AXObserverCreate(pid, { _, _, notification, refcon in
             guard let refcon else { return }
             let name = notification as String, box = Unmanaged<WeakCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
-            if Thread.isMainThread { MainActor.assumeIsolated { box.monitor?.handleAXNotification(name) } } else { Task { @MainActor in box.monitor?.handleAXNotification(name) } }
+            if Thread.isMainThread { MainActor.assumeIsolated { box.monitor?.handleAXNotification(name) } }
+            else { Task { @MainActor in box.monitor?.handleAXNotification(name) } }
         }, &created)
         guard err == .success, let observer = created else { return }
         let rawPtr = Unmanaged.passRetained(WeakCallbackBox(self)).toOpaque(), appEl = AXUIElementCreateApplication(pid)
         let registered = Self.watchedAXNotifications.filter { [AXError.success, .notificationAlreadyRegistered].contains(AXObserverAddNotification(observer, appEl, $0 as CFString, rawPtr)) }
-        guard !registered.isEmpty else {
-            Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).takeRetainedValue().monitor = nil
-            return
-        }
+        guard !registered.isEmpty else { Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).takeRetainedValue().monitor = nil; return }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         cleanupState.withLockUnchecked {
             ($0.axObserver, $0.axObservedPID, $0.axObservedAppHandle, $0.axRegisteredNames, $0.axCallbackBoxPtr) = (observer, pid, AXElementHandle(appEl), registered, rawPtr)

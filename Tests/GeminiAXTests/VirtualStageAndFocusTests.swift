@@ -11,6 +11,24 @@ import Testing
 @_silgen_name("flock")
 private func testPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
+private actor StageTestStubDriver: GeminiDriving {
+    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+        DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true, focusPreserved: true)
+    }
+    func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        SubmitResult(
+            conversation: ConversationRef(id: "c_stage_stub", title: "StageStub", isTemporary: true),
+            appliedModel: request.model,
+            appliedLevel: request.level,
+            appliedMode: request.mode,
+            appliedFolder: request.folder
+        )
+    }
+    func read(_ conversation: ConversationRef) async throws -> TurnState {
+        .done(markdown: "ok", steps: [])
+    }
+}
+
 // MARK: - Deterministic Test Doubles for SystemDisplayControlling & GeminiWindowPositioning
 
 private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPositioning, Sendable {
@@ -166,7 +184,6 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
                 case .none:
                     s.mainID = intendedMainID
                 case .recoverAfterCorrection, .persistentUsurpation:
-                    // Simulate rogue WindowServer promoting the newly attached virtual display to main!
                     s.mainID = latestStageID
                 }
             } else {
@@ -213,7 +230,6 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
                 return true
             case .silentRejectFirst(let rejectCount):
                 if attempt <= rejectCount {
-                    // Simulate macOS AXUIElementSetAttributeValue returning .success while WindowServer clamps/ignores move!
                     return true
                 }
                 frame.x = origin.x
@@ -232,7 +248,6 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
                 s.windowFrame = frame
                 return true
             case .alwaysSilentlyRejected:
-                // Always lies with `true` (AXError.success) without moving the window off the primary screen.
                 return true
             }
         }
@@ -270,7 +285,7 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
     }
 }
 
-@Suite("VirtualStageManager Anti-Usurpation, 30ms Move Verification, Daemon IPC & Multi-Display FocusGuard", .serialized)
+@Suite("VirtualStageManager Anti-Usurpation, 30ms Move Verification, Unified GDDDaemon RPC & Multi-Display FocusGuard", .serialized)
 struct VirtualStageAndFocusTests {
     private func makePrimaryMacBookDisplay() -> DisplayInfo {
         DisplayInfo(
@@ -284,12 +299,33 @@ struct VirtualStageAndFocusTests {
         )
     }
 
+    private func makeTestDaemon(
+        stateDir: URL,
+        socketPath: String? = nil,
+        lockPath: String? = nil,
+        manager: VirtualStageManager,
+        autoEnsureOnStart: Bool = false
+    ) throws -> GDDDaemon {
+        try GDDDaemon(
+            stateDir: stateDir,
+            slotsRoot: stateDir.appendingPathComponent("slots", isDirectory: true),
+            socketPath: socketPath,
+            lockPath: lockPath,
+            manager: manager,
+            driver: StageTestStubDriver(),
+            upgradeWatcher: nil,
+            enableBackgroundKeeper: false,
+            autoEnsureOnStart: autoEnsureOnStart,
+            recoverOnStart: false
+        )
+    }
+
     /// Probes whether the current test runner Seatbelt profile allows filesystem `bind()` on `AF_UNIX`.
     private func isFilesystemUnixBindAllowed(in dir: URL) -> Bool {
         try? GDDPaths.ensurePrivateDirectory(dir)
         let probePath = dir.appendingPathComponent("probe.sock").path
         _ = Darwin.unlink(probePath)
-        guard var addr = StageClient.makeUnixSockAddr(path: probePath) else { return false }
+        guard var addr = UnixSocketIO.makeSockAddr(path: probePath) else { return false }
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer {
@@ -304,23 +340,25 @@ struct VirtualStageAndFocusTests {
         return rc == 0
     }
 
-    /// Sends one `StageIPCRequest` through a real kernel `AF_UNIX` `socketpair` into `daemon.handleClientConnection`.
+    /// Sends one `StageDirective` wrapped in a `DaemonRPCRequest(.stage)` through a real kernel `AF_UNIX` `socketpair` into `daemon.handleClientConnection`.
     private func sendOverUnixSocketPair(
-        _ request: StageIPCRequest,
-        to daemon: VirtualStageDaemon
-    ) async throws -> StageIPCResponse {
+        _ directive: StageDirective,
+        to daemon: GDDDaemon
+    ) async throws -> StageOutcome {
         var fds: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
         let clientFD = fds[0]
         let serverFD = fds[1]
         defer { _ = Darwin.close(clientFD) }
 
+        let rpc = DaemonRPCRequest(method: .stage, identity: .resolved(), stageDirective: directive)
         async let serverDone: Void = daemon.handleClientConnection(clientFD: serverFD)
         let clientResult = await Task.detached(priority: .userInitiated) {
-            StageClient.exchange(request, overConnectedFD: clientFD, timeoutMilliseconds: 1_500)
+            DaemonClient.exchange(rpc, overConnectedFD: clientFD, timeoutMilliseconds: 1_500)
         }.value
         await serverDone
-        return try #require(clientResult.ipcResponse)
+        let resp = try clientResult.get()
+        return try #require(resp.stageOutcome)
     }
 
     @Test("CVirtualDisplayBridge safe null/dimension guards and runtime probe do not crash or leak")
@@ -331,7 +369,6 @@ struct VirtualStageAndFocusTests {
         #expect(gdd_vd_display_id(nil) == kCGNullDirectDisplay)
         gdd_vd_destroy(nil)
 
-        // Verify lower/upper dimension bounds (320..7680 x 240..4320) & null out-pointer safety.
         for (badW, badH) in [(0 as UInt32, 0 as UInt32), (319, 240), (320, 239), (7681, 1080), (1920, 4321)] {
             var outID: CGDirectDisplayID = 99
             var rawErr: UnsafePointer<CChar>? = nil
@@ -342,7 +379,6 @@ struct VirtualStageAndFocusTests {
         }
         #expect(gdd_vd_create("NullOutPtrs", 100, 100, -10.0, false, 1, 1, 1, nil, nil) == nil)
 
-        // Reconfigure boundary checks reject invalid dimensions without dereferencing handle.
         if let dummyPtr = OpaquePointer(bitPattern: 0x1) {
             var reconfigErr: UnsafePointer<CChar>? = nil
             #expect(gdd_vd_reconfigure(dummyPtr, 319, 240, 60.0, false, &reconfigErr) == false)
@@ -355,7 +391,6 @@ struct VirtualStageAndFocusTests {
 
     @Test("Dual-display anti-usurpation guard recovers within 2 retries and rolls back virtual display immediately on persistent usurpation")
     func antiUsurpationRecoveryAndRollback() async {
-        // 1. Recoverable usurpation on 2nd corrective transaction -> keeps virtual stage online & mainID == 1.
         let recoverableHarness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
             mainID: 1,
@@ -377,7 +412,6 @@ struct VirtualStageAndFocusTests {
         #expect(recoverableHarness.state.withLock { $0.correctionCalls } == 2)
         #expect(recoverableHarness.state.withLock { $0.activeTokens.count } == 1)
 
-        // 2. Persistent usurpation across all 2 corrective retries -> immediately destroys virtual screen & degrades to keep_behind!
         let persistentHarness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
             mainID: 1,
@@ -399,7 +433,6 @@ struct VirtualStageAndFocusTests {
         #expect(persistentHarness.state.withLock { $0.activeTokens.isEmpty } == true)
         #expect(persistentHarness.mainDisplayID() == 1)
 
-        // 3. Headless Mac builds primary (1920x1080 @ 0,0) + diagonal stage pair and dynamically resizes stage when window grows to 1600px!
         let headlessHarness = MockStageHarness(
             displays: [],
             mainID: 0,
@@ -416,7 +449,6 @@ struct VirtualStageAndFocusTests {
         #expect(pairResp.status?.onlineDisplayCount == 2)
         #expect(pairResp.status?.stageDisplay?.frame == StageRect(x: 1920, y: 1080, width: 1440, height: 900))
 
-        // Widen Gemini.app window to 1600x900 -> parkGeminiWindow dynamically reconfigures stage to 1760x1024 and parks!
         headlessHarness.state.withLock { $0.windowFrame = StageRect(x: 40, y: 40, width: 1600, height: 900) }
         let resizedPark = await headlessManager.parkGeminiWindow()
         #expect(resizedPark.ok == true)
@@ -427,7 +459,6 @@ struct VirtualStageAndFocusTests {
 
     @Test("Post-move strong verification catches silent AXError.success rejection, retries to success, and fails explicitly when permanently clamped")
     func postMoveStrongCoordinateVerificationAndRetry() async {
-        // 1. First 2 AX position writes return true while WindowServer silently ignores them; 3rd attempt lands on stage!
         let flakyMoveHarness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
             mainID: 1,
@@ -446,7 +477,6 @@ struct VirtualStageAndFocusTests {
         #expect(parkOK.status?.isGeminiParked == true)
         #expect(flakyMoveHarness.state.withLock { $0.setOriginCallCount } == 3)
 
-        // 2. Permanent silent rejection: setGeminiWindowOrigin always returns true, but read-back stays at (80, 80).
         let clampedHarness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
             mainID: 1,
@@ -467,7 +497,7 @@ struct VirtualStageAndFocusTests {
         #expect(clampedHarness.state.withLock { $0.setOriginCallCount } == 3)
     }
 
-    @Test("VirtualStageDaemon enforces 0600 lock/socket, single-instance guard, and recalls Gemini.app onto primary display BEFORE destroying virtual stage")
+    @Test("GDDDaemon enforces 0600 lock/socket, single-instance guard, and recalls Gemini.app onto primary display BEFORE destroying virtual stage")
     func daemonUnixSocketIPCSingleInstanceAndRecallBeforeDestroyOrder() async throws {
         let tempRoot = URL(
             fileURLWithPath: "/tmp/gdd-stage-\(UUID().uuidString.prefix(8))",
@@ -487,18 +517,17 @@ struct VirtualStageAndFocusTests {
             topologySettleDelayNanoseconds: 0,
             daemonPID: Darwin.getpid()
         )
-        let daemon = VirtualStageDaemon(stateDir: tempRoot, manager: manager)
+        let daemon = try makeTestDaemon(stateDir: tempRoot, manager: manager)
 
         let createdStageID: UInt32
         if isFilesystemUnixBindAllowed(in: tempRoot) {
-            // Full filesystem bind + StageClient path (runs on host VerifyGate & unsandboxed environments).
             let daemonTask = Task {
                 try await daemon.run(installSignalHandlers: false)
             }
-            let client = StageClient(stateDir: tempRoot, timeoutMilliseconds: 1_000)
+            let client = DaemonClient(stateDir: tempRoot, timeoutMilliseconds: 1_000, enableAutoBootstrap: false)
             var ready = false
             for _ in 0..<40 {
-                if !client.status().isUnavailable {
+                if (try? await client.ping()) != nil {
                     ready = true
                     break
                 }
@@ -514,8 +543,7 @@ struct VirtualStageAndFocusTests {
             #expect(Darwin.lstat(daemon.lockPath, &lockStat) == 0)
             #expect((lockStat.st_mode & 0o777) == 0o600)
 
-            // Duplicate daemon instance on same stateDir MUST fail immediately via stage.lock!
-            let duplicateDaemon = VirtualStageDaemon(stateDir: tempRoot, manager: manager)
+            let duplicateDaemon = try makeTestDaemon(stateDir: tempRoot, manager: manager)
             do {
                 try await duplicateDaemon.run(installSignalHandlers: false)
                 Issue.record("Expected VirtualStageError.daemonAlreadyRunning")
@@ -525,19 +553,17 @@ struct VirtualStageAndFocusTests {
                 }
             }
 
-            let parkResp = try #require(client.park().ipcResponse)
+            let parkResp = try await client.stage(.park)
             #expect(parkResp.ok == true)
             #expect(parkResp.status?.isGeminiParked == true)
             createdStageID = try #require(parkResp.status?.stageDisplay?.id)
 
             harness.state.withLock { $0.eventLog.removeAll() }
 
-            let stopResp = try #require(client.stop().ipcResponse)
-            #expect(stopResp.ok == true)
+            let shutdownResp = try await client.call(DaemonRPCRequest(method: .shutdown, identity: .resolved()))
+            #expect(shutdownResp.ok == true)
             try await daemonTask.value
         } else {
-            // Seatbelt `(deny network*)` sandbox fallback: verify 0600 stage.lock mutual exclusion on disk
-            // and drive the exact StageClient <-> VirtualStageDaemon wire framing over a kernel AF_UNIX socketpair!
             try daemon.acquireSingleInstanceLock()
             defer { daemon.cleanupDescriptors() }
 
@@ -545,7 +571,7 @@ struct VirtualStageAndFocusTests {
             #expect(Darwin.lstat(daemon.lockPath, &lockStat) == 0)
             #expect((lockStat.st_mode & 0o777) == 0o600)
 
-            let duplicateDaemon = VirtualStageDaemon(stateDir: tempRoot, manager: manager)
+            let duplicateDaemon = try makeTestDaemon(stateDir: tempRoot, manager: manager)
             #expect(throws: VirtualStageError.self) {
                 try duplicateDaemon.acquireSingleInstanceLock()
             }
@@ -579,7 +605,6 @@ struct VirtualStageAndFocusTests {
 
     @Test("FocusGuard multi-display upgrade: zero primary raise on cross-screen virtual stage coexistence vs immediate raise on same-screen occlusion")
     func focusGuardMultiDisplayCoexistenceVsSameScreenOcclusion() async {
-        // 1. GDD_STAGE_MODE environment resolution & full backward compatibility with GDD_BACKGROUND_HIDE / GDD_AUTO_HIDE.
         #expect(FocusGuard.backgroundWindowStrategy(environment: [:]) == .keepBehind)
         #expect(FocusGuard.backgroundWindowStrategy(environment: [:], virtualStageActive: true) == .virtualStage)
         #expect(FocusGuard.backgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto"], virtualStageActive: false) == .keepBehind)
@@ -591,7 +616,6 @@ struct VirtualStageAndFocusTests {
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_STAGE_MODE": "virtual_stage"]) == false)
         #expect(FocusGuard.isAutoHideEnabled(environment: ["GDD_BACKGROUND_HIDE": "1"]) == true)
 
-        // 2. Pure spatial Z-order overlap check (`isGeminiOverlappingAbovePreviousWindow`).
         let userPrimaryEntry = LayerZeroWindowEntry(
             pid: 4242,
             frame: CGRect(x: 60, y: 60, width: 1440, height: 900),
@@ -618,7 +642,6 @@ struct VirtualStageAndFocusTests {
             displayID: 500
         )
 
-        // Cross-display coexistence (even when Gemini is topmost index 0 in CGWindowList!): returns FALSE -> zero raises!
         #expect(
             FocusGuard.isGeminiOverlappingAbovePreviousWindow(
                 entries: [geminiOnVirtualStageEntry, userPrimaryEntry],
@@ -626,8 +649,6 @@ struct VirtualStageAndFocusTests {
                 geminiPID: 9999
             ) == false
         )
-
-        // Same-display overlapping + Gemini above -> TRUE!
         #expect(
             FocusGuard.isGeminiOverlappingAbovePreviousWindow(
                 entries: [geminiOnPrimaryOverlappingEntry, userPrimaryEntry],
@@ -635,8 +656,6 @@ struct VirtualStageAndFocusTests {
                 geminiPID: 9999
             ) == true
         )
-
-        // Same-display non-overlapping + Gemini above -> TRUE (same display rule)!
         #expect(
             FocusGuard.isGeminiOverlappingAbovePreviousWindow(
                 entries: [geminiOnPrimarySideBySideEntry, userPrimaryEntry],
@@ -644,8 +663,6 @@ struct VirtualStageAndFocusTests {
                 geminiPID: 9999
             ) == true
         )
-
-        // Different display IDs, but window physically straddles screen border and intersects user's window -> TRUE!
         #expect(
             FocusGuard.isGeminiOverlappingAbovePreviousWindow(
                 entries: [geminiStraddlingBoundaryEntry, userPrimaryEntry],
@@ -653,8 +670,6 @@ struct VirtualStageAndFocusTests {
                 geminiPID: 9999
             ) == true
         )
-
-        // Same-display, but Gemini is BEHIND user's window -> FALSE!
         #expect(
             FocusGuard.isGeminiOverlappingAbovePreviousWindow(
                 entries: [userPrimaryEntry, geminiOnPrimaryOverlappingEntry],
@@ -663,7 +678,6 @@ struct VirtualStageAndFocusTests {
             ) == false
         )
 
-        // 3. End-to-end FocusGuard runtime simulation with multi-display `layerZeroWindowEntries`.
         struct MultiScreenSim {
             var frontmost: FocusGuard.AppIdentity?
             var entries: [LayerZeroWindowEntry]
@@ -702,7 +716,6 @@ struct VirtualStageAndFocusTests {
             #expect(snap.previousWindowFrame == userPrimaryEntry.frame)
             #expect(snap.previousWindowDisplayID == 1)
 
-            // Gemini sits at index 0 in global window list, but on virtual stage display 500 -> ZERO kAXRaiseAction!
             await FocusGuard.restoreIfStolenAsync(
                 snap,
                 geminiApp: nil,
@@ -712,7 +725,6 @@ struct VirtualStageAndFocusTests {
             #expect(sim.withLock { $0.raisedPIDs.isEmpty } == true)
             #expect(sim.withLock { $0.restoredFrontmostPIDs.isEmpty } == true)
 
-            // Move Gemini onto primary display 1 above user's window -> FocusGuard raises user's window!
             sim.withLock { $0.entries = [geminiOnPrimaryOverlappingEntry, userPrimaryEntry] }
             await FocusGuard.restoreIfStolenAsync(
                 snap,
@@ -748,25 +760,21 @@ struct VirtualStageAndFocusTests {
             }
         )
 
-        // 1. Cold cache + visible unambiguous badge "slot-3" resolves and warms cache for PID 1001.
         let expectedSlot3 = BookmarkReader.normalizePath("/tmp/gdd-pid-cache/slot-3")
         let hint1 = await driver.currentAttachedFolderHint()
         #expect(hint1 == expectedSlot3)
         #expect(sim.withLock { $0.passiveProbeCount } == 1)
 
-        // 2. Subsequent call on same PID 1001 hits in-memory cache (0 passive AX probes!).
         sim.withLock { $0.passiveChipName = "slot-1" }
         let hint2 = await driver.currentAttachedFolderHint()
         #expect(hint2 == expectedSlot3)
         #expect(sim.withLock { $0.passiveProbeCount } == 1)
 
-        // 3. Explicit mount update on PID 1001 overwrites cache cleanly.
         let expectedSlot1 = BookmarkReader.normalizePath("/tmp/gdd-pid-cache/slot-1")
         await driver.recordAttachedFolderForTesting(expectedSlot1, pid: 1001)
         #expect(await driver.currentAttachedFolderHint() == expectedSlot1)
         #expect(await driver.cachedAttachedFolder(for: 1001) == expectedSlot1)
 
-        // 4. Gemini.app restarts under new PID 2002 -> PID 1001 cache invalidates automatically!
         sim.withLock {
             $0.activePID = 2002
             $0.passiveChipName = nil
@@ -775,7 +783,6 @@ struct VirtualStageAndFocusTests {
         #expect(await driver.cachedAttachedFolder(for: 1001) == nil)
         #expect(await driver.cachedAttachedFolder(for: 2002) == nil)
 
-        // 5. Ambiguous badge name (two authorized folders sharing basename) never guesses -> returns nil.
         sim.withLock {
             $0.authorized = [
                 AuthorizedFolderEntry(path: "/tmp/gdd-a/slot-3", name: "slot-3"),
@@ -790,7 +797,7 @@ struct VirtualStageAndFocusTests {
     func geminiDriverStageParkRecallAndOffscreenRescueSemantics() async throws {
         defer { FocusGuard.clearVirtualStageActiveCache() }
 
-        let mainDisplay = makePrimaryMacBookDisplay() // (0, 0, 1920, 1080)
+        let mainDisplay = makePrimaryMacBookDisplay()
         let secondaryStage = DisplayInfo(
             id: 500,
             frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
@@ -802,16 +809,16 @@ struct VirtualStageAndFocusTests {
             name: StageDisplayConstants.stageDisplayName
         )
 
-        struct StageIPCStub {
+        struct StageDirectiveStub {
             var daemonOnline: Bool = false
             var activeMode: StageMode = .virtualStage
             var isGeminiParked: Bool = false
             var env: [String: String] = [:]
-            var sentActions: [StageIPCAction] = []
+            var sentActions: [StageAction] = []
             var recallReasons: [String?] = []
         }
 
-        let ipcStub = OSAllocatedUnfairLock<StageIPCStub>(initialState: StageIPCStub())
+        let ipcStub = OSAllocatedUnfairLock<StageDirectiveStub>(initialState: StageDirectiveStub())
         let harness = MockStageHarness(
             displays: [mainDisplay],
             mainID: 1,
@@ -821,12 +828,10 @@ struct VirtualStageAndFocusTests {
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageClientOverride: { req, _ in
+            stageDirectiveOverride: { req in
                 ipcStub.withLock { stub in
                     stub.sentActions.append(req.action)
-                    guard stub.daemonOnline else {
-                        return .unavailable("Stage daemon offline.")
-                    }
+                    guard stub.daemonOnline else { return nil }
                     if req.action == .park {
                         stub.isGeminiParked = true
                         stub.activeMode = .virtualStage
@@ -845,18 +850,18 @@ struct VirtualStageAndFocusTests {
                         isGeminiParked: stub.isGeminiParked,
                         onlineDisplayCount: 2
                     )
-                    return .response(StageIPCResponse(ok: true, status: snap))
+                    return StageOutcome(ok: true, status: snap)
                 }
             },
             environmentProvider: { ipcStub.withLock { $0.env } },
             stageMoveVerifyDelayNanoseconds: 0
         )
 
-        // 1. Daemon offline: parkWindowOnStageIfEnabled exits immediately after status check (0 park calls).
+        // 1. Stage controller offline: parkWindowOnStageIfEnabled exits immediately after status check (0 park calls).
         await driver.parkWindowOnStageIfEnabled()
         #expect(ipcStub.withLock { $0.sentActions } == [.status])
 
-        // 2. Daemon online + virtualStage active + window currently unparked -> sends .park!
+        // 2. Stage controller online + virtualStage active + window currently unparked -> sends .park!
         ipcStub.withLock {
             $0.sentActions.removeAll()
             $0.daemonOnline = true
@@ -866,7 +871,7 @@ struct VirtualStageAndFocusTests {
         await driver.parkWindowOnStageIfEnabled()
         #expect(ipcStub.withLock { $0.sentActions } == [.status, .park])
 
-        // Already parked on stage -> skips redundant .park IPC!
+        // Already parked on stage -> skips redundant .park!
         ipcStub.withLock { $0.sentActions.removeAll() }
         await driver.parkWindowOnStageIfEnabled()
         #expect(ipcStub.withLock { $0.sentActions } == [.status])
@@ -881,14 +886,14 @@ struct VirtualStageAndFocusTests {
         #expect(ipcStub.withLock { $0.sentActions } == [.status])
         ipcStub.withLock { $0.env = [:] }
 
-        // 3. recallWindowToMainDisplay while daemon online -> delegates via IPC .recall(reason:)!
+        // 3. recallWindowToMainDisplay while online -> delegates via .recall(reason:)!
         ipcStub.withLock { $0.sentActions.removeAll() }
         await driver.recallWindowToMainDisplay(reason: "needs_approval")
         #expect(ipcStub.withLock { $0.sentActions } == [.recall])
         #expect(ipcStub.withLock { $0.recallReasons } == ["needs_approval"])
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        // 4. Daemon offline + single-screen user (window already on main display) -> ZERO local move calls!
+        // 4. Offline + single-screen user (window already on main display) -> ZERO local move calls!
         ipcStub.withLock {
             $0.daemonOnline = false
             $0.sentActions.removeAll()
@@ -896,7 +901,7 @@ struct VirtualStageAndFocusTests {
         await driver.recallWindowToMainDisplay(reason: "setup")
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        // Daemon offline + window parked on secondary screen -> local VirtualStageManager fallback recalls to main display!
+        // Offline + window parked on secondary screen -> local VirtualStageManager fallback recalls to main display!
         harness.state.withLock {
             $0.displays = [mainDisplay, secondaryStage]
             $0.windowFrame = StageRect(x: 2000, y: 1150, width: 1280, height: 800)
@@ -907,12 +912,10 @@ struct VirtualStageAndFocusTests {
         #expect(mainDisplay.frame.contains(recalledFrame.center) == true)
 
         // 5. rescueWindowIfOffscreen:
-        //    (a) Window on main display -> strictly NO-OP (0 moves)!
         harness.state.withLock { $0.setOriginCallCount = 0 }
         await driver.rescueWindowIfOffscreen()
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        //    (b) Window on an ONLINE secondary stage display -> strictly NO-OP (0 moves)!
         harness.state.withLock {
             $0.displays = [mainDisplay, secondaryStage]
             $0.windowFrame = StageRect(x: 2000, y: 1150, width: 1280, height: 800)
@@ -921,7 +924,6 @@ struct VirtualStageAndFocusTests {
         await driver.rescueWindowIfOffscreen()
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        //    (c) Secondary display unplugged / destroyed, leaving window stranded at (2000, 1150) off all online screens -> rescues to main display!
         harness.state.withLock {
             $0.displays = [mainDisplay]
             $0.setOriginCallCount = 0
@@ -940,7 +942,6 @@ struct VirtualStageAndFocusTests {
         let probeCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
         let stageFlag = OSAllocatedUnfairLock<Bool>(initialState: true)
 
-        // 1. Direct probeOverride + cache update verifies short-TTL hit without re-probing on hot path.
         let direct = FocusGuard.isVirtualStageCurrentlyActive(probeOverride: {
             probeCalls.withLock { $0 += 1 }
             return stageFlag.withLock { $0 }
@@ -955,7 +956,6 @@ struct VirtualStageAndFocusTests {
         #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "keep_behind"]) == .keepBehind)
         #expect(FocusGuard.liveBackgroundWindowStrategy(environment: ["GDD_STAGE_MODE": "auto_hide"]) == .autoHide)
 
-        // 2. Inside active virtual-stage runtime: 0 hide() calls and 0 redundant cross-screen raises!
         struct StageFocusSim {
             var frontmost: FocusGuard.AppIdentity? = FocusGuard.AppIdentity(
                 pid: 4242,
@@ -999,8 +999,6 @@ struct VirtualStageAndFocusTests {
             #expect(sim.withLock { $0.restoredFrontPIDs.isEmpty } == true)
         }
 
-        // 3. Host isolation regression: even while shared stage cache / live host stage.sock is active,
-        //    RuntimeHooks with `virtualStageActive == nil` MUST stay isolated in `.keepBehind` (never leaking host stage state).
         var defaultHooks = hooks
         defaultHooks.virtualStageActive = nil
         defaultHooks.environmentOverride = nil
@@ -1021,7 +1019,6 @@ struct VirtualStageAndFocusTests {
 
     @Test("Blind-review P0/P1 regressions: external Crisp shutdown recalls window, recallHold blocks passive re-park, and degrade clears activeStageDisplayID")
     func blindReviewP0P1StageHardeningRegressions() async throws {
-        // 1. P0-3: Reusing external Crisp virtual stage (vendor 0xEEEE, 1440x900) -> shutdown() MUST recall Gemini.app back to main display!
         let mainDisp = DisplayInfo(
             id: 20,
             frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
@@ -1056,7 +1053,6 @@ struct VirtualStageAndFocusTests {
         #expect(parkResp.status?.reusedExternalDisplay == true)
         #expect(parkResp.status?.isGeminiParked == true)
 
-        // 2. P0-2: Recalling for needs_approval activates recallHoldReason; passive auto-park MUST NOT kick window back to stage!
         let recallResp = await manager.recallGeminiWindow(reason: "needs_approval")
         #expect(recallResp.ok == true)
         #expect(recallResp.status?.recallHoldReason == "needs_approval")
@@ -1067,21 +1063,17 @@ struct VirtualStageAndFocusTests {
         #expect(passivePark.status?.isGeminiParked == false)
         #expect(passivePark.status?.recallHoldReason == "needs_approval")
 
-        // Explicit park clears recallHoldReason and parks again.
         let explicitPark = await manager.parkGeminiWindow(respectRecallHold: false)
         #expect(explicitPark.ok == true)
         #expect(explicitPark.status?.isGeminiParked == true)
         #expect(explicitPark.status?.recallHoldReason == nil)
 
-        // Now shutdown while parked on reused external Crisp stage -> MUST move window back to mainDisplay (id=20)!
         let stopResp = await manager.shutdown(reason: "ipc_stop")
         #expect(stopResp.ok == true)
         let finalFrame = try #require(harness.readGeminiWindowFrame())
         #expect(mainDisp.frame.contains(finalFrame.center) == true)
         #expect(crispStage.frame.contains(finalFrame.center) == false)
 
-        // 3. P1-3: When existing reused stage becomes too small and fallback to keepBehind happens,
-        // activeStageDisplayID MUST be cleared so statusSnapshot never falsely reports .virtualStage.
         let tinyHarness = MockStageHarness(
             displays: [mainDisp, crispStage],
             mainID: 20,
@@ -1099,7 +1091,6 @@ struct VirtualStageAndFocusTests {
         #expect(initialReuse.ok == true)
         #expect(initialReuse.status?.activeMode == StageMode.virtualStage)
 
-        // Window grows wider than reused 1440px stage while CGVirtualDisplay is unavailable -> degrades cleanly to keepBehind!
         let degraded = await manager2.ensureStage(requestedWindowSize: StageSize(width: 1800, height: 900))
         #expect(degraded.ok == false)
         #expect(degraded.status?.activeMode == StageMode.keepBehind)
@@ -1107,11 +1098,10 @@ struct VirtualStageAndFocusTests {
     }
 
     @Test("StageActivationClassifier truth table covers idle summon, locked bounce + 150ms deferred Cmd+Tab, locked Dock passthrough, and 349ms vs 351ms tail window")
-    func stageActivationClassifierFourWayTruthTableAnd349vs351TailWindow() throws {
+    func stageActivationClassifierFourWayTruthTableAnd349vs351TailWindow() {
         let mainFrame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
-        let visibleMain = StageRect(x: 0, y: 38, width: 1920, height: 972) // 70pt bottom Dock
+        let visibleMain = StageRect(x: 0, y: 38, width: 1920, height: 972)
 
-        // 1. Idle gate -> immediate human summon without passthrough beacon.
         let idleDecision = StageActivationClassifier.classify(
             gateState: .idle,
             secondsSinceLastLeftClick: 4.5,
@@ -1121,7 +1111,6 @@ struct VirtualStageAndFocusTests {
         )
         #expect(idleDecision == .summonImmediately(source: "human_activate", recordHumanSummon: false))
 
-        // 2. Active lock + non-hotzone / stale click -> ignore automation bounce & schedule 150ms recheck.
         let lockedBounce = StageActivationClassifier.classify(
             gateState: .active,
             secondsSinceLastLeftClick: 0.05,
@@ -1131,7 +1120,6 @@ struct VirtualStageAndFocusTests {
         )
         #expect(lockedBounce == .ignoreAndScheduleRecheck(afterMilliseconds: 150))
 
-        // Stale click (>= 0.30s) even while cursor rests over Dock -> NOT treated as live click.
         let staleDockHover = StageActivationClassifier.classify(
             gateState: .active,
             secondsSinceLastLeftClick: 0.35,
@@ -1141,13 +1129,11 @@ struct VirtualStageAndFocusTests {
         )
         #expect(staleDockHover == .ignoreAndScheduleRecheck(afterMilliseconds: 150))
 
-        // 150ms deferred recheck truth table: only summons when lock cleared AND Gemini stayed AX-frontmost while still parked.
         #expect(StageActivationClassifier.shouldSummonOnDeferredRecheck(gateState: .active, isGeminiFrontmost: true, isGeminiParkedOnStage: true) == false)
         #expect(StageActivationClassifier.shouldSummonOnDeferredRecheck(gateState: .idle, isGeminiFrontmost: false, isGeminiParkedOnStage: true) == false)
         #expect(StageActivationClassifier.shouldSummonOnDeferredRecheck(gateState: .idle, isGeminiFrontmost: true, isGeminiParkedOnStage: false) == false)
         #expect(StageActivationClassifier.shouldSummonOnDeferredRecheck(gateState: .idle, isGeminiFrontmost: true, isGeminiParkedOnStage: true) == true)
 
-        // 3. Active lock (and tail debounce) + fresh left click (< 0.30s) in Dock or notification banner -> passthrough summon!
         let dockPassthrough = StageActivationClassifier.classify(
             gateState: .active,
             secondsSinceLastLeftClick: 0.08,
@@ -1166,14 +1152,11 @@ struct VirtualStageAndFocusTests {
         )
         #expect(bannerPassthrough == .summonImmediately(source: "human_passthrough_dock", recordHumanSummon: true))
 
-        // 4. End-to-end 349ms vs 351ms tail window boundary with StageAutomationGate.
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-tail-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let gate = StageAutomationGate(stateDir: tempDir)
-        let lease = try #require(gate.beginAutomation(op: "ax_menu", nowMs: 50_000))
-        gate.endAutomation(lease, nowMs: 50_100)
+        // End-to-end 349ms vs 351ms tail window boundary with in-process `StageAutomationState`.
+        let gate = StageAutomationState()
+        gate.begin(nowMs: 50_000)
+        gate.end(nowMs: 50_100)
 
-        // At +349ms (50_449ms): still in .tailDebounce -> suppresses late AppKit activation bounce!
         let stateAt349 = gate.probeState(nowMs: 50_449, tailDebounceMs: 350)
         #expect(stateAt349 == .tailDebounce)
         #expect(
@@ -1186,7 +1169,6 @@ struct VirtualStageAndFocusTests {
             ) == .ignoreAndScheduleRecheck(afterMilliseconds: 150)
         )
 
-        // At +351ms (50_451ms): tail window expired -> .idle -> immediate human_activate summon!
         let stateAt351 = gate.probeState(nowMs: 50_451, tailDebounceMs: 350)
         #expect(stateAt351 == .idle)
         #expect(
@@ -1223,13 +1205,11 @@ struct VirtualStageAndFocusTests {
             topologySettleDelayNanoseconds: 0,
             daemonPID: 8888
         )
-        let daemon = VirtualStageDaemon(stateDir: tempDir, manager: manager)
+        let daemon = try makeTestDaemon(stateDir: tempDir, manager: manager)
 
-        // Initial state on primary display is .backgroundMain.
         let initSnap = await manager.statusSnapshot()
         #expect(initSnap.windowState == .backgroundMain)
 
-        // 1. Frontmost human anti-steal: respectRecallHold=true while Gemini.app is frontmost MUST NOT snatch window!
         harness.state.withLock { $0.isFrontmost = true }
         let antiStealResp = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 1.0)
         #expect(antiStealResp.ok == true)
@@ -1239,7 +1219,6 @@ struct VirtualStageAndFocusTests {
         #expect(prefsStore.loadLastMainScreenFrame() == preferredMainFrame)
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        // 2. Side-by-side >= 0.40 protection: background on main screen with 70% and 40% exposure skips park & stays .backgroundMain!
         harness.state.withLock { $0.isFrontmost = false }
         let sideBySide70 = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.70)
         #expect(sideBySide70.ok == true)
@@ -1252,15 +1231,12 @@ struct VirtualStageAndFocusTests {
         #expect(sideBySide40.status?.windowState == .backgroundMain)
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
-        // 3. Heavily occluded (15% < 40%) proceeds to park onto diagonal virtual stage -> .cloakedOnStage!
         let parkedResp = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.15)
         #expect(parkedResp.ok == true)
         #expect(parkedResp.status?.isGeminiParked == true)
         #expect(parkedResp.status?.windowState == .cloakedOnStage)
-        // Stage coordinates MUST NEVER overwrite remembered primary-screen preference!
         #expect(prefsStore.loadLastMainScreenFrame() == preferredMainFrame)
 
-        // 4. Approval recall -> .pinnedForHuman, followed by releaseRecallHold over Unix socket IPC -> .backgroundMain WITHOUT moving!
         let recallResp = await manager.recallGeminiWindow(reason: "needs_approval")
         #expect(recallResp.ok == true)
         #expect(recallResp.status?.windowState == .pinnedForHuman)
@@ -1268,13 +1244,11 @@ struct VirtualStageAndFocusTests {
         #expect(recallResp.status?.geminiWindowFrame == preferredMainFrame)
 
         let movesBeforeRelease = harness.state.withLock { $0.setOriginCallCount }
-        // Mismatched release reason retains the hold.
         let mismatchRelease = try await sendOverUnixSocketPair(.releaseHold(reason: "setup"), to: daemon)
         #expect(mismatchRelease.ok == true)
         #expect(mismatchRelease.status?.recallHoldReason == "needs_approval")
         #expect(mismatchRelease.status?.windowState == .pinnedForHuman)
 
-        // Matching release reason clears hold and switches to .backgroundMain while leaving window untouched on main screen!
         let matchedRelease = try await sendOverUnixSocketPair(.releaseHold(reason: "needs_approval"), to: daemon)
         #expect(matchedRelease.ok == true)
         #expect(matchedRelease.status?.recallHoldReason == nil)
@@ -1282,8 +1256,6 @@ struct VirtualStageAndFocusTests {
         #expect(matchedRelease.status?.isGeminiParked == false)
         #expect(harness.state.withLock { $0.setOriginCallCount } == movesBeforeRelease)
 
-        // 5. Park again, then simulate switching to a compact 1280x800 screen (visible height 700 < remembered 820)
-        //    and summon via Unix socket IPC -> clamps size & origin, raises window, sets .foregroundMain!
         let repark = await manager.parkGeminiWindow(respectRecallHold: false)
         #expect(repark.status?.windowState == .cloakedOnStage)
 
@@ -1301,13 +1273,10 @@ struct VirtualStageAndFocusTests {
         #expect(harness.state.withLock { $0.revealAndRaiseCallCount } >= 1)
         #expect(harness.state.withLock { $0.isFrontmost } == true)
 
-        // User switches away -> .foregroundMain transitions to .backgroundMain.
         await manager.noteGeminiDeactivated()
         harness.state.withLock { $0.isFrontmost = false }
         #expect(await manager.statusSnapshot().windowState == .backgroundMain)
 
-        // 6. Sleep-wake topology reconciliation: restore 1920x1080 primary, park on stage, then drop virtual stage display
-        //    so window is stranded offscreen -> reconcileTopologyAfterSystemEvent rescues back to preferredMainFrame!
         harness.state.withLock { s in
             s.displays[0].frame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
             s.visibleMainFrame = StageRect(x: 0, y: 38, width: 1920, height: 972)
@@ -1316,7 +1285,6 @@ struct VirtualStageAndFocusTests {
         #expect(parkedBeforeSleep.status?.isGeminiParked == true)
         let stageIDBeforeSleep = try #require(parkedBeforeSleep.status?.stageDisplay?.id)
 
-        // Simulate macOS wake losing the virtual display while leaving window coordinates stranded at ~(2000, 1140).
         harness.state.withLock { s in
             s.displays.removeAll { $0.id == stageIDBeforeSleep }
             s.activeTokens.removeAll()
@@ -1327,7 +1295,6 @@ struct VirtualStageAndFocusTests {
         #expect(wakeResp.status?.geminiWindowFrame == preferredMainFrame)
         #expect(wakeResp.status?.windowState == .backgroundMain)
 
-        // 7. Hotplug physical right-side monitor overlapping active owned stage -> relocates stage diagonally & re-parks!
         let reparked = await manager.parkGeminiWindow(respectRecallHold: false)
         #expect(reparked.ok == true)
         #expect(reparked.status?.stageDisplay?.frame.origin == StagePoint(x: 1920, y: 1080))
@@ -1403,7 +1370,6 @@ struct VirtualStageAndFocusTests {
         )
 
         await FocusGuard.$testHooks.withValue(hooks) {
-            // 1. Exact boundary summonMs == capturedAtMs (50_000 >= 50_000): FocusGuard strictly yields foreground!
             await FocusGuard.restoreIfStolenAsync(
                 snapAt50000,
                 geminiApp: nil,
@@ -1414,7 +1380,6 @@ struct VirtualStageAndFocusTests {
             #expect(sim.withLock { $0.raisedPIDs.isEmpty } == true)
             #expect(sim.withLock { $0.hideCalls } == 0)
 
-            // 2. Later passthrough click summonMs > capturedAtMs (50_180 >= 50_000): still strictly yields!
             sim.withLock { $0.summonMs = 50_180 }
             await FocusGuard.restoreIfStolenAsync(
                 snapAt50000,
@@ -1426,7 +1391,6 @@ struct VirtualStageAndFocusTests {
             #expect(sim.withLock { $0.raisedPIDs.isEmpty } == true)
             #expect(sim.withLock { $0.hideCalls } == 0)
 
-            // 3. Stale summonMs < capturedAtMs (49_999 < 50_000): normal anti-focus-steal restoration runs!
             sim.withLock { $0.summonMs = 49_999 }
             await FocusGuard.restoreIfStolenAsync(
                 snapAt50000,
@@ -1445,19 +1409,16 @@ struct VirtualStageAndFocusTests {
         defer { FocusGuard.clearVirtualStageActiveCache() }
 
         let mainCGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        // Gemini window (1000x800) at x=660..1660 on 1920x1080 main display.
         let geminiEntry = LayerZeroWindowEntry(
             pid: 9999,
             frame: CGRect(x: 660, y: 100, width: 1000, height: 800),
             displayID: 1
         )
-        // Left-half IDE window x=0..960 overlaps x=660..960 (300px), leaving 700/1000 = 70% unoccluded.
         let sideBySideIDE = LayerZeroWindowEntry(
             pid: 4242,
             frame: CGRect(x: 0, y: 0, width: 960, height: 1080),
             displayID: 1
         )
-        // Wide IDE window x=0..1510 overlaps x=660..1510 (850px), leaving 150/1000 = 15% unoccluded.
         let coveringIDE = LayerZeroWindowEntry(
             pid: 4242,
             frame: CGRect(x: 0, y: 0, width: 1510, height: 1080),
@@ -1478,7 +1439,6 @@ struct VirtualStageAndFocusTests {
         )
         #expect(abs(ratio15 - 0.15) < 0.0001)
 
-        // End-to-end linkage: GeminiDriver.parkWindowOnStageIfEnabled() -> VirtualStageDaemon -> VirtualStageManager
         let tempDir = URL(fileURLWithPath: "/tmp/gdd-vis-link-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -1499,34 +1459,16 @@ struct VirtualStageAndFocusTests {
         let entriesLock = OSAllocatedUnfairLock<[LayerZeroWindowEntry]>(initialState: [sideBySideIDE, geminiEntry])
         let forwardedParkRatios = OSAllocatedUnfairLock<[Double?]>(initialState: [])
 
-        // Bridge StageClientHook directly to `VirtualStageDaemon` over a real Unix socketpair!
-        let daemon = VirtualStageDaemon(stateDir: tempDir, manager: manager)
+        // Bridge `stageDirectiveOverride` through `GDDDaemon` over a real Unix socketpair!
+        let daemon = try makeTestDaemon(stateDir: tempDir, manager: manager)
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageClientOverride: { req, _ in
-                if req.action == .park {
-                    forwardedParkRatios.withLock { $0.append(req.visibleAreaRatio) }
+            stageDirectiveOverride: { directive in
+                if directive.action == .park {
+                    forwardedParkRatios.withLock { $0.append(directive.visibleAreaRatio) }
                 }
-                let sem = DispatchSemaphore(value: 0)
-                let box = OSAllocatedUnfairLock<StageClientResult>(initialState: .unavailable)
-                Task.detached {
-                    var fds: [Int32] = [-1, -1]
-                    guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
-                        sem.signal()
-                        return
-                    }
-                    let cfd = fds[0]
-                    let sfd = fds[1]
-                    defer { _ = Darwin.close(cfd) }
-                    async let srv: Void = daemon.handleClientConnection(clientFD: sfd)
-                    let res = StageClient.exchange(req, overConnectedFD: cfd, timeoutMilliseconds: 1_500)
-                    await srv
-                    box.withLock { $0 = res }
-                    sem.signal()
-                }
-                sem.wait()
-                return box.withLock { $0 }
+                return try? await self.sendOverUnixSocketPair(directive, to: daemon)
             },
             environmentProvider: { ["GDD_STAGE_MODE": "auto"] },
             runningPIDOverride: { 9999 },
@@ -1544,7 +1486,6 @@ struct VirtualStageAndFocusTests {
         )
 
         await FocusGuard.$testHooks.withValue(hooks) {
-            // 1. 70% exposure (>= 40%) -> forwards ~0.70, VirtualStageManager skips park and stays .backgroundMain!
             await driver.parkWindowOnStageIfEnabled()
             let snap70 = await manager.statusSnapshot()
             #expect(snap70.isGeminiParked == false)
@@ -1552,7 +1493,6 @@ struct VirtualStageAndFocusTests {
             let firstRatio = try? #require(forwardedParkRatios.withLock { $0.first } ?? nil)
             #expect(abs((firstRatio ?? 0.0) - 0.70) < 0.0001)
 
-            // 2. 15% exposure (< 40%) -> forwards ~0.15, VirtualStageManager parks onto virtual stage (.cloakedOnStage)!
             entriesLock.withLock { $0 = [coveringIDE, geminiEntry] }
             await driver.parkWindowOnStageIfEnabled()
             let snap15 = await manager.statusSnapshot()
@@ -1562,7 +1502,6 @@ struct VirtualStageAndFocusTests {
             #expect(abs((secondRatio ?? 0.0) - 0.15) < 0.0001)
         }
 
-        // 3. Recall for needs_approval, then release via driver.releaseRecallHold(reason: "needs_approval").
         _ = await manager.recallGeminiWindow(reason: "needs_approval")
         #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
         await driver.releaseRecallHold(reason: "needs_approval")
@@ -1591,31 +1530,27 @@ struct VirtualStageAndFocusTests {
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageClientOverride: { _, _ in
+            stageDirectiveOverride: { _ in
                 sim.withLock { $0.ipcCalls += 1 }
-                return .unavailable
+                return nil
             },
             hidIdleSecondsProvider: { sim.withLock { $0.hidIdleSeconds } },
             composerHasDraftOverride: { sim.withLock { $0.hasDraft } }
         )
 
-        // 1. Frontmost + recent HID input (< 20s) -> true, and parkWindowOnStageIfEnabled skips without touching IPC!
         #expect(await driver.isUserActivelyUsingGeminiForeground() == true)
         await driver.parkWindowOnStageIfEnabled()
         #expect(sim.withLock { $0.ipcCalls } == 0)
 
-        // 2. Frontmost + HID idle >= 20s + unsent composer draft -> STILL true!
         sim.withLock {
             $0.hidIdleSeconds = 35.0
             $0.hasDraft = true
         }
         #expect(await driver.isUserActivelyUsingGeminiForeground() == true)
 
-        // 3. Frontmost + HID idle >= 20s + empty composer -> false.
         sim.withLock { $0.hasDraft = false }
         #expect(await driver.isUserActivelyUsingGeminiForeground() == false)
 
-        // 4. User switches away from Gemini.app -> false even with fresh HID activity & draft text!
         harness.state.withLock { $0.isFrontmost = false }
         sim.withLock {
             $0.hidIdleSeconds = 0.2
@@ -1623,34 +1558,27 @@ struct VirtualStageAndFocusTests {
         }
         #expect(await driver.isUserActivelyUsingGeminiForeground() == false)
 
-        // 5. Pure draft selector distinguishes user text from placeholder labels.
         #expect(GeminiSelectors.hasUnsentComposerDraft(AXNode(role: "AXTextArea", description: "Ask Gemini", value: "")) == false)
         #expect(GeminiSelectors.hasUnsentComposerDraft(AXNode(role: "AXTextArea", description: "Ask Gemini", value: "Ask Gemini")) == false)
         #expect(GeminiSelectors.hasUnsentComposerDraft(AXNode(role: "AXTextArea", description: "问问 Gemini", value: "   \n ")) == false)
         #expect(GeminiSelectors.hasUnsentComposerDraft(AXNode(role: "AXTextArea", description: "Ask Gemini", value: "帮我检查这段并发逻辑")) == true)
 
-        // 6. Injected StageAutomationGate critical section holds .active mid-flight and enters .tailDebounce on normal/error exit.
-        let gateDir = URL(fileURLWithPath: "/tmp/gdd-drv-gate-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: gateDir) }
-        let injectedGate = StageAutomationGate(stateDir: gateDir)
+        let injectedState = StageAutomationState()
         let gatedDriver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            automationGate: injectedGate
+            automationState: injectedState
         )
-        #expect(injectedGate.probeState() == .idle)
+        #expect(injectedState.probeState() == .idle)
         await gatedDriver.withAutomationCriticalSection(op: "submit_task") {
-            #expect(injectedGate.probeState() == .active)
+            #expect(injectedState.probeState() == .active)
         }
-        #expect(injectedGate.probeState() == .tailDebounce)
+        #expect(injectedState.probeState() == .tailDebounce)
     }
 
     @Test("StageEventMonitor summons window recreated on virtual stage while frontmost and runs 3-step deferred Cmd+Tab ladder")
     @MainActor
     func stageEventMonitorWindowCreatedOnStageAndThreeStepDeferredLadder() async throws {
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-mon-wave2-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
         let mainDisplay = makePrimaryMacBookDisplay()
         let rememberedFrame = StageRect(x: 160, y: 90, width: 1280, height: 800)
         let harness = MockStageHarness(
@@ -1660,7 +1588,7 @@ struct VirtualStageAndFocusTests {
         )
         harness.state.withLock { $0.visibleMainFrame = StageRect(x: 0, y: 38, width: 1920, height: 972) }
 
-        let gate = StageAutomationGate(stateDir: tempDir)
+        let gate = StageAutomationState()
         let manager = VirtualStageManager(
             displayController: harness,
             windowPositioner: harness,
@@ -1673,15 +1601,13 @@ struct VirtualStageAndFocusTests {
 
         let monitor = StageEventMonitor(
             manager: manager,
-            automationGate: gate,
+            automationState: gate,
             displayController: harness,
             windowPositioner: harness,
             deferredRecheckScheduleMilliseconds: [20, 40, 60]
         )
         defer { monitor.stop() }
 
-        // 1. User closed window with Cmd+W and clicked Dock -> new window recreated at stage coordinates while idle & frontmost:
-        //    kAXWindowCreatedNotification & kAXMainWindowChangedNotification immediately trigger summonToMainDisplay(source: "window_created_on_stage")!
         harness.state.withLock { $0.isFrontmost = true }
         monitor.handleAXNotification(kAXWindowCreatedNotification)
         for _ in 0..<25 {
@@ -1704,23 +1630,20 @@ struct VirtualStageAndFocusTests {
         }
         #expect(await manager.statusSnapshot().isGeminiParked == false)
 
-        // 2. Three-step deferred Cmd+Tab ladder (step 1 still locked -> step 2 cleared -> summons on step 2/3):
         harness.state.withLock { $0.isFrontmost = false }
         _ = await manager.parkGeminiWindow()
         #expect(await manager.statusSnapshot().isGeminiParked == true)
 
-        let lease = try #require(gate.beginAutomation(op: "submit_task"))
+        gate.begin()
         harness.state.withLock { $0.isFrontmost = true }
-        // Non-hotzone cursor + active gate -> schedules 3-step ladder [20ms, 40ms, 60ms].
         monitor.evaluateGeminiActivation(
             secondsSinceLastLeftClickOverride: 2.0,
             cursorLocationOverride: StagePoint(x: 700, y: 500)
         )
 
-        // Keep lock held past step 1 (25ms > 20ms), then release with older timestamp so tailDebounce clears before step 2/3!
         try await Task.sleep(nanoseconds: 28_000_000)
         #expect(await manager.statusSnapshot().isGeminiParked == true)
-        gate.endAutomation(lease, nowMs: StageAutomationGate.currentEpochMs() - 1_000)
+        gate.end(nowMs: StageAutomationState.currentEpochMs() - 1_000)
 
         for _ in 0..<30 {
             if await manager.statusSnapshot().isGeminiParked == false { break }
@@ -1731,15 +1654,14 @@ struct VirtualStageAndFocusTests {
         #expect(ladderSummoned.windowState == .foregroundMain)
     }
 
-    @Test("Wave 1 & Daemon P0/P1 regressions: background screen-name cache, rescue-before-destroy on reconfigure/reconcile error, placeholder rollback, frontmost-on-stage state, concurrent IPC non-blocking, QueueKeeper.stopAndWait, and StageClient stop verification")
+    @Test("Wave 1 & GDDDaemon P0/P1 regressions: background screen-name cache, rescue-before-destroy on reconfigure/reconcile error, placeholder rollback, frontmost-on-stage state, concurrent RPC non-blocking, in-flight drain, and lock verification")
     @MainActor
     func wave1ScreenNameCacheRescueBeforeDestroyPlaceholderRollbackConcurrentIPCAndStopVerify() async throws {
         let tempDir = URL(fileURLWithPath: "/tmp/gdd-wave1-reg-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. [P0] Background thread `LiveSystemDisplayController.currentScreenNamesByID()` reads main-thread cached names,
-        //    preventing vendor-0 third-party virtual screens ("BetterDisplay Virtual") from losing their name and being misclassified as headless placeholders.
+        // 1. [P0] Background thread `LiveSystemDisplayController.currentScreenNamesByID()` reads main-thread cached names.
         LiveSystemDisplayController.seedCachedScreenNamesForTesting([777: "BetterDisplay Virtual"])
         let bgNames = await Task.detached { LiveSystemDisplayController.currentScreenNamesByID() }.value
         #expect(bgNames[777] == "BetterDisplay Virtual")
@@ -1755,8 +1677,7 @@ struct VirtualStageAndFocusTests {
         #expect(StageTopologyPlanner.isHeadlessPlaceholderDisplay(vendorZeroNamed) == false)
         #expect(StageTopologyPlanner.isReusableVirtualStageDisplay(vendorZeroNamed) == true)
 
-        // 2. [P0] `ensureStage` reconfigure failure & `reconcileTopologyAfterSystemEvent` relocation failure
-        //    MUST rescue parked window onto surviving main display BEFORE `destroyVirtualDisplay`!
+        // 2. [P0] `ensureStage` reconfigure failure & `reconcileTopologyAfterSystemEvent` relocation failure rescue BEFORE `destroyVirtualDisplay`!
         let mainDisp = makePrimaryMacBookDisplay()
         let rescueHarness = MockStageHarness(
             displays: [mainDisp],
@@ -1774,7 +1695,6 @@ struct VirtualStageAndFocusTests {
         #expect(parked1.ok == true && parked1.status?.isGeminiParked == true)
         let stageID1 = try #require(parked1.status?.stageDisplay?.id)
 
-        // Trigger reconfigure failure while window is parked on stageID1 (and disable fallback creation to verify degrade) -> rescues to main BEFORE destroy!
         rescueHarness.state.withLock {
             $0.eventLog.removeAll()
             $0.failNextReconfigure = true
@@ -1789,7 +1709,6 @@ struct VirtualStageAndFocusTests {
         #expect(rescueMoveIdx1 < destroyIdx1)
         #expect(mainDisp.frame.contains(try #require(rescueHarness.readGeminiWindowFrame()).center) == true)
 
-        // Re-enable virtual display creation, re-park on fresh owned stage, then trigger `reconcileTopologyAfterSystemEvent` relocation failure -> rescues BEFORE destroy!
         rescueHarness.state.withLock { $0.virtualDisplayAvailable = true }
         let parked2 = await rescueMgr.parkGeminiWindow()
         #expect(parked2.ok == true && parked2.status?.isGeminiParked == true)
@@ -1818,8 +1737,7 @@ struct VirtualStageAndFocusTests {
         #expect(rescueMoveIdx2 < destroyIdx2)
         #expect(mainDisp.frame.contains(try #require(rescueHarness.readGeminiWindowFrame()).center) == true)
 
-        // 3. [P1] Headless placeholder origin rollback on `createAndActivateDisplays` persistent usurpation
-        //    + `parkGeminiWindow` frontmost-on-stage preserving `.cloakedOnStage`.
+        // 3. [P1] Headless placeholder origin rollback + `parkGeminiWindow` frontmost-on-stage preserving `.cloakedOnStage`.
         let dummyPlaceholder = DisplayInfo(
             id: 90,
             frame: StageRect(x: 320, y: 240, width: 1024, height: 768),
@@ -1847,7 +1765,6 @@ struct VirtualStageAndFocusTests {
         let restoredPlaceholder = try #require(placeholderHarness.onlineDisplays().first { $0.id == 90 })
         #expect(restoredPlaceholder.frame.origin == StagePoint(x: 320, y: 240))
 
-        // Frontmost skip while window is STILL parked on stage keeps `.cloakedOnStage` (not `.foregroundMain`).
         rescueHarness.state.withLock { $0.displays.removeAll { $0.id == 88 } }
         let parked3 = await rescueMgr.parkGeminiWindow()
         #expect(parked3.status?.windowState == .cloakedOnStage)
@@ -1860,19 +1777,18 @@ struct VirtualStageAndFocusTests {
         do {
             let ephemeralMonitor = StageEventMonitor(
                 manager: rescueMgr,
-                automationGate: StageAutomationGate(stateDir: tempDir),
+                automationState: StageAutomationState(),
                 displayController: rescueHarness,
                 windowPositioner: rescueHarness
             )
             ephemeralMonitor.start()
         }
 
-        // 5. [P1] `VirtualStageDaemon` concurrent client connections: a stalled half-open socket (300ms timeout)
-        //    MUST NOT head-of-line block a concurrent `.status` IPC request!
-        let daemon = VirtualStageDaemon(stateDir: tempDir, manager: rescueMgr)
+        // 5. [P1] `GDDDaemon` concurrent client connections: a stalled half-open socket MUST NOT head-of-line block a concurrent `.status` RPC!
+        let daemon = try makeTestDaemon(stateDir: tempDir, manager: rescueMgr)
         var stalledPair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &stalledPair) == 0)
-        defer { _ = Darwin.close(stalledPair[0]) }
+        let stalledClientFD = stalledPair[0]
         let stalledServerFD = stalledPair[1]
         let slowConnTask = Task.detached { await daemon.handleClientConnection(clientFD: stalledServerFD) }
         try await Task.sleep(nanoseconds: 15_000_000)
@@ -1882,58 +1798,25 @@ struct VirtualStageAndFocusTests {
         let fastElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - fastStartNs) / 1_000_000.0
         #expect(fastStatus.ok == true)
         #expect(fastElapsedMs < 200.0)
+        _ = Darwin.close(stalledClientFD)
         await slowConnTask.value
 
-        // 6. [P0-4] `QueueKeeper.stopAndWait` awaits in-flight tick completion before returning.
-        let tickState = OSAllocatedUnfairLock<(started: Bool, finished: Bool)>(initialState: (false, false))
-        let keeper = QueueKeeper(pollIntervalSeconds: 10.0) {
-            tickState.withLock { $0.started = true }
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            tickState.withLock { $0.finished = true }
-        }
-        keeper.start()
-        for _ in 0..<40 {
-            if tickState.withLock({ $0.started }) { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        await keeper.stopAndWait(timeoutSeconds: 2.0)
-        #expect(tickState.withLock { $0.finished } == true)
+        // 6. [P0-4] Single-engine `GDDEngine` background keeper tick + `waitForInFlightDrain` clean drain semantics.
+        let keeperResult = await daemon.engine.tickBackgroundKeeper()
+        #expect(keeperResult.harvestedIds.isEmpty == true)
+        #expect(await daemon.engine.waitForInFlightDrain(timeoutNanoseconds: 100_000_000) == true)
 
-        // 7. [P0/P1] `StageClient.derivedStateDir`, `waitUntilReady` early exit, and `stopAndAwaitRelease` verification.
-        #expect(StageClient.derivedStateDir(socketPath: "/tmp/isolated-stage/stage.sock", lockPath: nil)?.path == "/tmp/isolated-stage")
-        #expect(StageClient.derivedStateDir(socketPath: nil, lockPath: "/tmp/isolated-lock/stage.lock")?.path == "/tmp/isolated-lock")
+        // 7. [P0/P1] `DaemonClient.buildBootstrapDaemonArguments` isolation & `GDDDaemon.isLockHeld` symlink/flock verification.
+        let customArgs = DaemonClient.buildBootstrapDaemonArguments(stateDir: tempDir, socketPath: tempDir.appendingPathComponent("custom.sock").path)
+        #expect(customArgs.contains("--state-dir"))
+        #expect(customArgs.contains("--socket"))
 
-        let client = StageClient(stateDir: tempDir)
-        let readinessProbes = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let isReady = await client.waitUntilReady(maxAttempts: 40, intervalNanoseconds: 1_000_000) {
-            let attempt = readinessProbes.withLock { count -> Int in
-                count += 1
-                return count
-            }
-            if attempt < 2 { return .unavailable("starting") }
-            return .response(StageIPCResponse(ok: true, status: nil))
-        }
-        #expect(isReady == true)
-        #expect(readinessProbes.withLock { $0 } == 2)
-
-        // Symlink lock path -> immediate fast security error (no 5.5s spin!).
         let realLockTarget = tempDir.appendingPathComponent("target.lock")
         let symlinkLock = tempDir.appendingPathComponent("symlink.lock")
         try Data().write(to: realLockTarget)
         try FileManager.default.createSymbolicLink(at: symlinkLock, withDestinationURL: realLockTarget)
-        let symlinkClient = StageClient(stateDir: tempDir, lockPath: symlinkLock.path)
-        let symStartNs = DispatchTime.now().uptimeNanoseconds
-        let symOutcome = await symlinkClient.stopAndAwaitRelease(
-            timeoutNanoseconds: 2_000_000_000,
-            pollNanoseconds: 10_000_000,
-            stopProbe: { .unavailable }
-        )
-        if case .error = symOutcome {} else {
-            Issue.record("Expected .error on symlink lock path, got \(symOutcome)")
-        }
-        #expect((DispatchTime.now().uptimeNanoseconds - symStartNs) < 500_000_000)
+        #expect(GDDDaemon.isLockHeld(at: symlinkLock.path) == false)
 
-        // Actively held `flock(LOCK_EX)` past timeout -> explicit `.error` outcome (never lies `ok: true`!).
         let heldLockPath = tempDir.appendingPathComponent("held.lock").path
         let heldFD = Darwin.open(heldLockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         #expect(heldFD >= 0)
@@ -1942,33 +1825,13 @@ struct VirtualStageAndFocusTests {
             _ = Darwin.close(heldFD)
         }
         #expect(testPosixFlock(heldFD, LOCK_EX | LOCK_NB) == 0)
-        let heldClient = StageClient(stateDir: tempDir, lockPath: heldLockPath)
-        let heldOutcome = await heldClient.stopAndAwaitRelease(
-            timeoutNanoseconds: 80_000_000,
-            pollNanoseconds: 20_000_000,
-            stopProbe: { .response(StageIPCResponse(ok: true, status: nil)) }
-        )
-        if case .error(let msg) = heldOutcome {
-            #expect(msg.contains("Timed out"))
-        } else {
-            Issue.record("Expected .error when stage lock stays held, got \(heldOutcome)")
-        }
+        #expect(GDDDaemon.isLockHeld(at: heldLockPath) == true)
 
-        // Once lock is released and socket does not exist -> `stopAndAwaitRelease` succeeds cleanly!
         _ = testPosixFlock(heldFD, LOCK_UN)
-        let cleanOutcome = await heldClient.stopAndAwaitRelease(
-            timeoutNanoseconds: 200_000_000,
-            pollNanoseconds: 10_000_000,
-            stopProbe: { .response(StageIPCResponse(ok: true, status: nil, message: "Stopped")) }
-        )
-        if case .stopped(let stoppedResp) = cleanOutcome {
-            #expect(stoppedResp.ok == true)
-        } else {
-            Issue.record("Expected .stopped on clean lock/socket release, got \(cleanOutcome)")
-        }
+        #expect(GDDDaemon.isLockHeld(at: heldLockPath) == false)
     }
 
-    @Test("VirtualStageDaemon autoEnsureOnStart activates virtual stage and parks background Gemini window automatically on boot")
+    @Test("GDDDaemon autoEnsureOnStart activates virtual stage and parks background Gemini window automatically on boot")
     func testDaemonAutoEnsureOnStartActivatesStage() async throws {
         let tempDir = URL(fileURLWithPath: "/tmp/gdd-ae-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1996,14 +1859,13 @@ struct VirtualStageAndFocusTests {
             moveVerifyDelayNanoseconds: 0,
             topologySettleDelayNanoseconds: 0
         )
-        let sockPath = tempDir.appendingPathComponent("stage.sock").path
-        let lockPath = tempDir.appendingPathComponent("stage.lock").path
-        let daemon = VirtualStageDaemon(
+        let sockPath = tempDir.appendingPathComponent("gdd.sock").path
+        let lockPath = tempDir.appendingPathComponent("gdd.lock").path
+        let daemon = try makeTestDaemon(
             stateDir: tempDir,
             socketPath: sockPath,
             lockPath: lockPath,
             manager: mgr,
-            queueKeeper: nil,
             autoEnsureOnStart: true
         )
         #expect(daemon.autoEnsureOnStart == true)
@@ -2015,10 +1877,10 @@ struct VirtualStageAndFocusTests {
                 runTask.cancel()
             }
 
-            let client = StageClient(stateDir: tempDir, socketPath: sockPath, lockPath: lockPath, timeoutMilliseconds: 500)
+            let client = DaemonClient(stateDir: tempDir, socketPath: sockPath, timeoutMilliseconds: 500, enableAutoBootstrap: false)
             var activated = false
             for _ in 0..<40 {
-                if case .response(let r) = client.status(),
+                if let r = try? await client.stage(.status),
                    r.status?.activeMode == .virtualStage,
                    r.status?.isGeminiParked == true {
                     activated = true
@@ -2028,7 +1890,7 @@ struct VirtualStageAndFocusTests {
             }
             #expect(activated == true)
 
-            _ = client.stop()
+            _ = try? await client.call(DaemonRPCRequest(method: .shutdown, identity: .resolved()))
             try await runTask.value
         } else {
             try daemon.acquireSingleInstanceLock()
@@ -2064,8 +1926,6 @@ struct VirtualStageAndFocusTests {
             name: "GeminiStage"
         )
 
-        // 1. Window starts already half-hanging at x=1498 (center (2141, 1530) is inside crispStage, left 422px hangs offscreen):
-        //    statusSnapshot MUST report isGeminiParked=false, and parkGeminiWindow MUST NOT short-circuit!
         let halfHangingFrame = StageRect(x: 1498, y: 1154, width: 1286, height: 752)
         let harness = MockStageHarness(
             displays: [mainDisp, crispStage],
@@ -2100,13 +1960,11 @@ struct VirtualStageAndFocusTests {
         )
         #expect(await manager.statusSnapshot().isGeminiParked == true)
 
-        // Subsequent parkGeminiWindow DOES short-circuit cleanly once inside 24px safe inset.
         let alreadyParkedResp = await manager.parkGeminiWindow()
         #expect(alreadyParkedResp.ok == true)
         #expect(alreadyParkedResp.message == "Gemini.app window is already parked on virtual stage.")
         #expect(harness.state.withLock { $0.setOriginCallCount } == 1)
 
-        // 2. First cross-diagonal move clamped by WindowServer to x=1498 -> retry loop catches half-hanging state and lands on attempt #2!
         let firstClampHarness = MockStageHarness(
             displays: [mainDisp, crispStage],
             mainID: 20,
@@ -2134,7 +1992,6 @@ struct VirtualStageAndFocusTests {
             ) == true
         )
 
-        // 3. Offline GeminiDriver.rescueWindowIfOffscreen rescues x=1498 half-hanging window onto primary display!
         firstClampHarness.state.withLock {
             $0.moveBehavior = .immediateSuccess
             $0.windowFrame = halfHangingFrame
@@ -2143,7 +2000,7 @@ struct VirtualStageAndFocusTests {
         let offlineDriver = GeminiDriver(
             displayController: firstClampHarness,
             windowPositioner: firstClampHarness,
-            stageClientOverride: { _, _ in .unavailable("offline") },
+            stageDirectiveOverride: { _ in nil },
             stageMoveVerifyDelayNanoseconds: 0
         )
         await offlineDriver.rescueWindowIfOffscreen()
@@ -2155,9 +2012,6 @@ struct VirtualStageAndFocusTests {
     @Test("StageEventMonitor Cursor Electronic Fence auto-syncs with VirtualStageManager, warps corner crossings to (1919, 1079), honors 12ms debounce & reused/env bypass, and cleans up on stop/deinit")
     @MainActor
     func stageEventMonitorCursorElectronicFenceLifecycleWarpDebounceAndTeardown() async throws {
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-fence-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
         struct FenceSim {
             var cursor = StagePoint(x: 960, y: 540)
             var nowNs: UInt64 = 100_000_000
@@ -2166,7 +2020,7 @@ struct VirtualStageAndFocusTests {
         }
 
         let sim = OSAllocatedUnfairLock<FenceSim>(initialState: FenceSim())
-        let mainDisplay = makePrimaryMacBookDisplay() // 1920x1080 @ (0, 0)
+        let mainDisplay = makePrimaryMacBookDisplay()
         let harness = MockStageHarness(
             displays: [mainDisplay],
             mainID: 1,
@@ -2179,10 +2033,10 @@ struct VirtualStageAndFocusTests {
             topologySettleDelayNanoseconds: 0,
             daemonPID: 8282
         )
-        let gate = StageAutomationGate(stateDir: tempDir)
+        let gate = StageAutomationState()
         let monitor = StageEventMonitor(
             manager: manager,
-            automationGate: gate,
+            automationState: gate,
             displayController: harness,
             windowPositioner: harness,
             environmentProvider: { sim.withLock { $0.env } },
@@ -2194,13 +2048,11 @@ struct VirtualStageAndFocusTests {
         monitor.start()
         #expect(manager.cursorFenceObserverCountForTesting == 1)
 
-        // 1. Before virtual stage is active: fence geometry is nil -> zero warps anywhere!
         #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
         sim.withLock { $0.cursor = StagePoint(x: 1925, y: 1085) }
         #expect(monitor.evaluateCursorFence() == nil)
         #expect(sim.withLock { $0.warpedPoints.isEmpty } == true)
 
-        // 2. Activate GDD-owned virtual stage -> fence geometry syncs synchronously before ensureStage returns!
         let ensureResp = await manager.ensureStage()
         #expect(ensureResp.ok == true)
         let geom = try #require(monitor.cachedCursorFenceGeometryForTesting)
@@ -2208,7 +2060,6 @@ struct VirtualStageAndFocusTests {
         #expect(geom.stageFrame == StageRect(x: 1920, y: 1080, width: 1456, height: 944))
         #expect(geom.otherPhysicalFrames.isEmpty == true)
 
-        // 3. Primary display interior, edges, and all 4 macOS hot corners (including (1919, 1079)) -> 0 warps!
         for pt in [
             StagePoint(x: 0, y: 0),
             StagePoint(x: 1919, y: 0),
@@ -2222,7 +2073,6 @@ struct VirtualStageAndFocusTests {
         }
         #expect(sim.withLock { $0.warpedPoints.isEmpty } == true)
 
-        // 4. Diagonal corner fling into (1920, 1080) -> instantaneous bounce back to (1919, 1079)!
         sim.withLock {
             $0.cursor = StagePoint(x: 1920, y: 1080)
             $0.nowNs = 200_000_000
@@ -2230,19 +2080,17 @@ struct VirtualStageAndFocusTests {
         #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
         #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079)])
 
-        // 5. 12ms anti-oscillation deduplication: +5ms (< 12ms) suppresses duplicate warp; +13ms (>= 12ms) warps cleanly!
         sim.withLock {
             $0.cursor = StagePoint(x: 1955, y: 1120)
-            $0.nowNs = 205_000_000 // +5ms < 12ms
+            $0.nowNs = 205_000_000
         }
         #expect(monitor.evaluateCursorFence() == nil)
         #expect(sim.withLock { $0.warpedPoints.count } == 1)
 
-        sim.withLock { $0.nowNs = 213_000_000 } // +13ms >= 12ms
+        sim.withLock { $0.nowNs = 213_000_000 }
         #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
         #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079), StagePoint(x: 1919, y: 1079)])
 
-        // 6. Hotplug real external monitor + topology reconcile -> updates otherPhysicalFrames & relocated stageFrame!
         let externalDell = DisplayInfo(
             id: 77,
             frame: StageRect(x: 1920, y: 0, width: 2560, height: 1440),
@@ -2257,7 +2105,6 @@ struct VirtualStageAndFocusTests {
         #expect(dualGeom.otherPhysicalFrames == [externalDell.frame])
         #expect(dualGeom.stageFrame.origin == StagePoint(x: 4480, y: 1440))
 
-        // Moving onto the real external monitor triggers 0 warps!
         sim.withLock {
             $0.cursor = StagePoint(x: 2400, y: 600)
             $0.nowNs = 300_000_000
@@ -2265,7 +2112,6 @@ struct VirtualStageAndFocusTests {
         #expect(monitor.evaluateCursorFence() == nil)
         #expect(sim.withLock { $0.warpedPoints.count } == 2)
 
-        // 7. Shutting down virtual stage disables fence immediately (0 warps).
         _ = await manager.shutdown(reason: "ipc_stop")
         #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
         sim.withLock {
@@ -2275,7 +2121,6 @@ struct VirtualStageAndFocusTests {
         #expect(monitor.evaluateCursorFence() == nil)
         #expect(sim.withLock { $0.warpedPoints.count } == 2)
 
-        // 8. Reused external virtual display (e.g. Crisp 0xEEEE) keeps fence disabled (`nil`) so external screen stays usable!
         let crispStage = DisplayInfo(
             id: 88,
             frame: StageRect(x: 1920, y: 1080, width: 1600, height: 1000),
@@ -2296,7 +2141,6 @@ struct VirtualStageAndFocusTests {
         #expect(monitor.evaluateCursorFence() == nil)
         #expect(sim.withLock { $0.warpedPoints.count } == 2)
 
-        // 9. stop() tears down global monitor & observer cleanly; GDD_DISABLE_CURSOR_FENCE=1 bypasses monitoring; deinit leaks 0 observers!
         monitor.stop()
         #expect(manager.cursorFenceObserverCountForTesting == 0)
         #expect(monitor.cachedCursorFenceGeometryForTesting == nil)
@@ -2305,14 +2149,13 @@ struct VirtualStageAndFocusTests {
         harness.state.withLock { $0.displays = [mainDisplay] }
         _ = await manager.ensureStage()
 
-        // Escape hatch GDD_DISABLE_CURSOR_FENCE=1:
         #expect(StageEventMonitor.isCursorFenceEnabled(environment: [:]) == true)
         #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "0"]) == true)
         #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "1"]) == false)
 
         let disabledMonitor = StageEventMonitor(
             manager: manager,
-            automationGate: gate,
+            automationState: gate,
             displayController: harness,
             windowPositioner: harness,
             environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
@@ -2325,11 +2168,10 @@ struct VirtualStageAndFocusTests {
         #expect(disabledMonitor.evaluateCursorFence() == nil)
         disabledMonitor.stop()
 
-        // Ephemeral monitor started when stage is ALREADY active syncs immediately on start(), and deinit without stop() cleans up 100%!
         do {
             let ephemeral = StageEventMonitor(
                 manager: manager,
-                automationGate: gate,
+                automationState: gate,
                 displayController: harness,
                 windowPositioner: harness,
                 cursorLocationProvider: { StagePoint(x: 1930, y: 1090) },

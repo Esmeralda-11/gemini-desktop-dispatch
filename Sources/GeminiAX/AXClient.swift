@@ -606,7 +606,7 @@ public struct AXClient: Sendable {
     }
 
     /// Dispatches `kAXPressAction` asynchronously on a background `DispatchQueue` so modal menus
-    /// (`ConnectedFolderNSMenu` / `CarbonMenuTrack`) NEVER block Swift concurrency or `UILock`.
+    /// (`ConnectedFolderNSMenu` / `CarbonMenuTrack`) NEVER block Swift concurrency or `UIActor`.
     @discardableResult
     public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
         let token = AXAsyncPressToken()

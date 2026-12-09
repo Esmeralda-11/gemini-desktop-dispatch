@@ -174,7 +174,7 @@ struct V5BlindReviewDaemonAndDriverTests {
             manager: manager,
             driver: DaemonWaitStubDriver(),
             upgradeWatcher: nil,
-            enableDefaultQueueKeeper: false,
+            enableBackgroundKeeper: false,
             autoEnsureOnStart: false,
             recoverOnStart: false
         )
@@ -184,10 +184,9 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(GDDDaemon.reservedControlPlaneConnections == 16)
         #expect(GDDDaemon.clientRequestReadTimeoutNanoseconds == 10_000_000_000)
 
-        // 7A. `acquireSingleInstanceLock()` holds BOTH `gdd.lock` and `stage.lock` simultaneously!
+        // 7A. `acquireSingleInstanceLock()` holds exclusive `gdd.lock` with 0600 permissions!
         try daemon.acquireSingleInstanceLock()
-        #expect(StageClient.isLockHeld(at: daemon.lockPath) == true)
-        #expect(StageClient.isLockHeld(at: daemon.legacyStageLockPath) == true)
+        #expect(GDDDaemon.isLockHeld(at: daemon.lockPath) == true)
 
         // 9A. `withPrivateSocketUmask` creates files/inodes atomically with `0600` (`(st_mode & 0o077) == 0`)
         //     even when process default `umask` is `0o022`, and restores `0o022` cleanly afterwards!
@@ -215,7 +214,7 @@ struct V5BlindReviewDaemonAndDriverTests {
                 _ = Darwin.close(probeListenFD)
                 _ = Darwin.unlink(probeSockPath)
             }
-            if var addr = StageClient.makeUnixSockAddr(path: probeSockPath) {
+            if var addr = UnixSocketIO.makeSockAddr(path: probeSockPath) {
                 let brc = GDDDaemon.withPrivateSocketUmask {
                     withUnsafePointer(to: &addr) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -257,7 +256,7 @@ struct V5BlindReviewDaemonAndDriverTests {
             toolName: "continue",
             arguments: .object(["action": .string("wait"), "job_id": .string(jobId), "wait_seconds": .int(120)])
         ))
-        _ = StageClient.writeLineFrame(waitFrame, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+        _ = UnixSocketIO.writeLineFrame(waitFrame, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
         _ = Darwin.shutdown(cfd, SHUT_WR)
 
         for _ in 0..<80 {
@@ -288,8 +287,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(mainDisp.frame.contains(recalledFrame.center))
 
         daemon.cleanupDescriptors()
-        #expect(StageClient.isLockHeld(at: daemon.lockPath) == false)
-        #expect(StageClient.isLockHeld(at: daemon.legacyStageLockPath) == false)
+        #expect(GDDDaemon.isLockHeld(at: daemon.lockPath) == false)
     }
 
     // MARK: - Group 10: 24px Clamp Stage Lock Priority, Move-Before-Resize, Visible Main Bounds & Sidebar Selection Merge

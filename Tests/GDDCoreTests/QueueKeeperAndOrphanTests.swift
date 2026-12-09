@@ -47,7 +47,7 @@ private actor KeeperMockDriver: GeminiDriving {
     func recallWindowToMainDisplay(reason: String) async { recallReasons.append(reason) }
 }
 
-@Suite("QueueKeeper Zero-AX Background Harvest, Foreground Yield & 4-Step Orphan Healing")
+@Suite("Single-Engine Background Keeper Zero-AX Harvest, Foreground Yield & 4-Step Orphan Healing")
 struct QueueKeeperAndOrphanTests {
     private func makeTempRoot(_ prefix: String) throws -> URL {
         let url = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -68,13 +68,12 @@ struct QueueKeeperAndOrphanTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws
         )
 
         // Seed only terminal runs -> activeRunningAndQueuedCounts() == (0, 0).
-        try ledger.upsertRun(RunRecord(runId: "job-done-old", mode: .task, strategy: .slotPack, status: .done, harvested: true))
+        try ledger.upsertRun(RunRecord(runId: "job-done-old", mode: .task, strategy: .slotPack, status: .done, deliveryState: .delivered))
         let report = await pipeline.tickBackgroundKeeper()
         #expect(report.shortCircuited == true)
         let stats = await driver.counts()
@@ -83,8 +82,8 @@ struct QueueKeeperAndOrphanTests {
         #expect(!FileManager.default.fileExists(atPath: slotsRoot.path))
     }
 
-    @Test("Zero-AX File Bus harvest sets backgroundCompleted=true, yields to foreground user, promotes FIFO queue when clear, and clears flag on continue()")
-    func backgroundHarvestForegroundYieldQueueDrainAndContinueClear() async throws {
+    @Test("Zero-AX File Bus harvest transitions deliveryState to .pendingDelivery, yields to foreground user, promotes FIFO queue when clear, and marks .delivered on continue()")
+    func backgroundHarvestForegroundYieldQueueDrainAndContinueDelivery() async throws {
         let root = try makeTempRoot("gdd-keeper-flow")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
@@ -94,7 +93,6 @@ struct QueueKeeperAndOrphanTests {
         let driver = KeeperMockDriver()
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
@@ -115,6 +113,7 @@ struct QueueKeeperAndOrphanTests {
         let job2 = try #require(results[1]["job_id"]?.stringValue)
         let rec1 = try #require(exec.pipeline.ledger.getRun(job1))
         #expect(rec1.status == .running)
+        #expect(rec1.deliveryState == .running)
         #expect(exec.pipeline.ledger.getRun(job2)?.status == .queued)
 
         // Simulate agent finishing job1 while Antigravity is closed (`Cmd+Q`) and user is actively typing in Gemini.app foreground!
@@ -136,9 +135,7 @@ struct QueueKeeperAndOrphanTests {
         #expect(await driver.counts().read == 0)
         let harvested1 = try #require(exec.pipeline.ledger.getRun(job1))
         #expect(harvested1.status == .done)
-        #expect(harvested1.harvested == true)
-        #expect(harvested1.backgroundCompleted == true)
-        #expect(harvested1.notifiedStop == false)
+        #expect(harvested1.deliveryState == .pendingDelivery)
         #expect(exec.pipeline.workspace.idleSlotCount(authorizedFolders: authOne) == 1)
         #expect(exec.pipeline.ledger.getRun(job2)?.status == .queued)
 
@@ -162,18 +159,18 @@ struct QueueKeeperAndOrphanTests {
         #expect(exec.pipeline.ledger.getRun(job2)?.status == .needsApproval)
         #expect(await driver.counts().recalls.contains("needs_approval"))
 
-        // When host agent reconnects and calls `continue(job_id: job1)`, `backgroundCompleted` is cleared to false!
+        // When host agent reconnects and calls `continue(job_id: job1)`, `deliveryState` transitions to `.delivered`!
         let contOut = await exec.execute(name: "continue", arguments: .object([
             "action": .string("wait"),
             "job_id": .string(job1),
         ]))
         #expect(contOut.isError == false)
         #expect(contOut.payload["markdown"]?.stringValue?.contains("Offline Report 1") == true)
-        #expect(exec.pipeline.ledger.getRun(job1)?.backgroundCompleted == false)
+        #expect(exec.pipeline.ledger.getRun(job1)?.deliveryState == .delivered)
     }
 
-    @Test("4-step conservative orphan healing + finalizing atomic lock & >180s crash recovery")
-    func fourStepOrphanHealingAndFinalizingAtomicity() async throws {
+    @Test("4-step conservative orphan healing + in-memory UIActor harvest claim mutual exclusion")
+    func fourStepOrphanHealingAndUIActorHarvestExclusivity() async throws {
         let root = try makeTempRoot("gdd-keeper-orphans")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
@@ -184,21 +181,21 @@ struct QueueKeeperAndOrphanTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
         let slots = try ws.initSlots(count: 5)
         await driver.setAuthorized(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+        let uiActor = UIActor()
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
+            uiActor: uiActor,
             ledger: ledger,
             workspace: ws
         )
 
         let baseNow = Date().timeIntervalSince1970
 
-        // Acquire all 5 slots first while leases are fresh so `acquireSlot` setup never prematurely sweeps backdated leases!
         let acq1 = try await ws.acquireSlot(mode: "pack", runId: "job-rescue-1", runNonce: "nonce-rescue-1", brief: "Rescue me", preferredSlot: "slot-1")
         let acq2New = try await ws.acquireSlot(mode: "pack", runId: "job-live-2", runNonce: "nonce-live-2", brief: "Current owner", preferredSlot: "slot-2")
         let acq3 = try await ws.acquireSlot(mode: "pack", runId: "job-expired-inactive", runNonce: "nonce-exp-3", brief: "Stale task", preferredSlot: "slot-3")
         let acq4 = try await ws.acquireSlot(mode: "pack", runId: "job-expired-active", runNonce: "nonce-act-4", brief: "Long active writer", preferredSlot: "slot-4")
-        let acq5 = try await ws.acquireSlot(mode: "pack", runId: "job-finalizing-lock", runNonce: "nonce-fin-5", brief: "Finalizing", preferredSlot: "slot-5")
+        let acq5 = try await ws.acquireSlot(mode: "pack", runId: "job-inflight-harvest", runNonce: "nonce-fin-5", brief: "In-flight harvest", preferredSlot: "slot-5")
 
         // Slot-1: Step 1 (Rescue valid beacon FIRST even if lease expired long ago!).
         try ledger.withSlotTransaction { map in map["slot-1"]?.expiresAt = baseNow - 3600 }
@@ -256,22 +253,23 @@ struct QueueKeeperAndOrphanTests {
             createdAt: baseNow - 3700, updatedAt: baseNow - 3700, lastProgressAt: baseNow - 3700
         ))
 
-        // Slot-5: Active `stage == "finalizing"` (<900s) -> atomic guard MUST skip double-harvest AND skip orphan cancellation!
-        try #"{"schema":"gdd-slot-pack/v1","run_nonce":"nonce-fin-5","status":"done","summary":"Finalizing test"}"#.write(
+        // Slot-5: Active `uiActor` in-flight harvest claim -> background keeper MUST skip double-harvest & skip orphan cancellation!
+        try #"{"schema":"gdd-slot-pack/v1","run_nonce":"nonce-fin-5","status":"done","summary":"In-flight test"}"#.write(
             to: URL(fileURLWithPath: acq5.slotPath).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8
         )
         try ledger.upsertRun(RunRecord(
-            runId: "job-finalizing-lock", mode: .task, strategy: .slotPack, status: .running, stage: "finalizing",
+            runId: "job-inflight-harvest", mode: .task, strategy: .slotPack, status: .running,
             slotId: "slot-5", leaseId: acq5.leaseId, folder: acq5.slotPath, runNonce: "nonce-fin-5",
             createdAt: baseNow - 50, updatedAt: baseNow - 20
         ))
+        #expect(await uiActor.tryClaimHarvest("job-inflight-harvest") == true)
 
         let report1 = await pipeline.tickBackgroundKeeper(now: baseNow)
 
         // Check Step 1: rescued!
         #expect(report1.harvestedIds.contains("job-rescue-1"))
         #expect(ledger.getRun("job-rescue-1")?.status == .done)
-        #expect(ledger.getRun("job-rescue-1")?.backgroundCompleted == true)
+        #expect(ledger.getRun("job-rescue-1")?.deliveryState == .pendingDelivery)
 
         // Check Step 2: reassigned orphan cancelled, live slot-2 lease untouched!
         #expect(report1.reapedOrphanIds.contains("job-orphan-reassigned"))
@@ -302,28 +300,20 @@ struct QueueKeeperAndOrphanTests {
         #expect(report1.reapedOrphanIds.contains("job-stale-ask"))
         #expect(ledger.getRun("job-stale-ask")?.status == .cancelled)
 
-        // Check active finalizing at +200s (<900s default threshold): still protected while VerifyGate runs!
-        let reportAt200 = await pipeline.tickBackgroundKeeper(now: baseNow + 200)
-        #expect(!reportAt200.unstuckFinalizingIds.contains("job-finalizing-lock"))
-        #expect(!reportAt200.harvestedIds.contains("job-finalizing-lock"))
-        #expect(ledger.getRun("job-finalizing-lock")?.status == .running)
-        #expect(ledger.getRun("job-finalizing-lock")?.stage == "finalizing")
+        // While `uiActor` holds the harvest claim on `job-inflight-harvest`, keeper skipped it cleanly:
+        #expect(!report1.harvestedIds.contains("job-inflight-harvest"))
+        #expect(ledger.getRun("job-inflight-harvest")?.status == .running)
 
-        // Advance clock >900s (`baseNow + 950`): unsticks back to `"primary"` WITHOUT double-entering harvest in the same tick!
-        let report2 = await pipeline.tickBackgroundKeeper(now: baseNow + 950)
-        #expect(report2.unstuckFinalizingIds == ["job-finalizing-lock"])
-        #expect(report2.harvestedIds.isEmpty)
-        #expect(ledger.getRun("job-finalizing-lock")?.stage == "primary")
-
-        // Next tick harvests the unstuck run cleanly!
-        let report3 = await pipeline.tickBackgroundKeeper(now: baseNow + 955)
-        #expect(report3.harvestedIds == ["job-finalizing-lock"])
-        #expect(ledger.getRun("job-finalizing-lock")?.status == .done)
-        #expect(ledger.getRun("job-finalizing-lock")?.backgroundCompleted == true)
+        // Once the in-flight harvest claim releases (e.g. cancelled waiter), next tick harvests `job-inflight-harvest` cleanly!
+        await uiActor.releaseHarvest("job-inflight-harvest")
+        let report2 = await pipeline.tickBackgroundKeeper(now: baseNow + 5)
+        #expect(report2.harvestedIds == ["job-inflight-harvest"])
+        #expect(ledger.getRun("job-inflight-harvest")?.status == .done)
+        #expect(ledger.getRun("job-inflight-harvest")?.deliveryState == .pendingDelivery)
     }
 
-    @Test("Wave 2 regressions: offline grace lease renewal prevents queue hijack, depth<=10 & .git/index scan, slot_git orphan snapshot, reviewGate finalizing->build, and awaitRuns clear")
-    func wave2OfflineLeaseRenewalDeepGitScanSlotGitSnapshotReviewGateStageAndAwaitClear() async throws {
+    @Test("Wave 2 regressions: offline grace lease renewal prevents queue hijack, depth<=10 & .git/index scan, slot_git orphan snapshot, reviewGate persistent blind review, and awaitRuns marks .delivered")
+    func wave2OfflineLeaseRenewalDeepGitScanSlotGitSnapshotReviewGateAndAwaitDelivered() async throws {
         let root = try makeTempRoot("gdd-keeper-wave2")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
@@ -332,7 +322,6 @@ struct QueueKeeperAndOrphanTests {
         try FileManager.default.createDirectory(at: repoRoot.appendingPathComponent("Sources"), withIntermediateDirectories: true)
         try "let v = 1\n".write(to: repoRoot.appendingPathComponent("Sources/App.swift"), atomically: true, encoding: .utf8)
 
-        // Initialize a real local git repository so `slot_git` mode clones cleanly.
         for args in [["init", "-q"], ["config", "user.email", "test@example.com"], ["config", "user.name", "Test"], ["add", "."], ["commit", "-q", "-m", "init"]] {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -350,11 +339,9 @@ struct QueueKeeperAndOrphanTests {
         await driver.setAuthorized(auth)
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
-            pollIntervalNanoseconds: 10_000_000,
-            staleFinalizingSeconds: 60
+            pollIntervalNanoseconds: 10_000_000
         )
 
         let baseNow = Date().timeIntervalSince1970
@@ -385,20 +372,17 @@ struct QueueKeeperAndOrphanTests {
         ] {
             try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url.path)
         }
-        // Fresh `.build` artifact MUST be ignored -> false.
         #expect(ExecutionPipeline.hasRecentSlotDiskActivity(slotPath: probeSlot.path, withinSeconds: 600, now: baseNow) == false)
 
-        // Touch depth-5 file only (keeping parent directories old) -> true!
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: baseNow - 30)], ofItemAtPath: deepFile.path)
         try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: deepDir.path)
         #expect(ExecutionPipeline.hasRecentSlotDiskActivity(slotPath: probeSlot.path, withinSeconds: 600, now: baseNow) == true)
 
-        // Backdate depth-5 file, touch `workspace/.git/index` -> true!
         try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: deepFile.path)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: baseNow - 20)], ofItemAtPath: gitIndex.path)
         #expect(ExecutionPipeline.hasRecentSlotDiskActivity(slotPath: probeSlot.path, withinSeconds: 600, now: baseNow) == true)
 
-        // 2. [P0-1] Offline lease expired inside +600s grace window (`expiresAt = baseNow - 120`) + queued task waiting:
+        // 2. Offline lease expired inside +600s grace window (`expiresAt = baseNow - 120`) + queued task waiting:
         //    BOTH `drainQueueIfPossible()` and `tickBackgroundKeeper()` MUST renew lease and NEVER hijack `slot-1`!
         let acq1 = try await ws.acquireSlot(mode: "pack", runId: "job-grace-1", runNonce: "nonce-grace-1", brief: "Grace task", preferredSlot: "slot-1")
         let acq2 = try await ws.acquireSlot(mode: "git", runId: "job-git-orphan", runNonce: "nonce-git-2", brief: "Git task", sourceRepo: repoRoot.path, preferredSlot: "slot-2")
@@ -408,7 +392,6 @@ struct QueueKeeperAndOrphanTests {
             slotId: "slot-1", leaseId: acq1.leaseId, folder: acq1.slotPath, runNonce: "nonce-grace-1",
             createdAt: baseNow - 1920, updatedAt: baseNow - 1920
         ))
-        // Uncommitted code in `slot-2/workspace` (`outputs/` completely empty!).
         let uncommittedURL = URL(fileURLWithPath: acq2.slotPath).appendingPathComponent("workspace/Sources/Unfinished.swift")
         try "public let salvaged = 42\n".write(to: uncommittedURL, atomically: true, encoding: .utf8)
         try ledger.upsertRun(RunRecord(
@@ -418,11 +401,9 @@ struct QueueKeeperAndOrphanTests {
             createdAt: baseNow, updatedAt: baseNow
         ))
 
-        // Enqueue a waiting FIFO job.
         let qSpec = String(decoding: try JSONEncoder().encode(QueuedTaskSpec(prompt: "Queued waiter", slotMode: "pack", strategy: .slotPack)), as: UTF8.self)
         try ledger.upsertRun(RunRecord(runId: "job-fifo-waiter", mode: .task, strategy: .slotPack, status: .queued, queuedSpecJSON: qSpec))
 
-        // Expire slot-1 by 120s (inside 600s grace window) while slot-2 is still fresh -> direct `drainQueueIfPossible` MUST NOT hijack slot-1!
         try ledger.withSlotTransaction { map in map["slot-1"]?.expiresAt = baseNow - 120 }
         let prematureDrain = await pipeline.drainQueueIfPossible()
         #expect(prematureDrain.isEmpty)
@@ -430,8 +411,7 @@ struct QueueKeeperAndOrphanTests {
         #expect((ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.expiresAt ?? 0) > baseNow + 1500)
         #expect(FileManager.default.fileExists(atPath: URL(fileURLWithPath: acq1.slotPath).appendingPathComponent("outputs/draft.md").path))
 
-        // 3. [P0-2b] Advance clock to `futureNow = baseNow + 2600` so `slot-2` (`slot_git` with empty `outputs/`) is expired >600s & inactive >600s,
-        //    while keeping `slot-1` alive with recent disk activity at `futureNow - 60`!
+        // 3. Advance clock to `futureNow = baseNow + 2600` so `slot-2` (`slot_git` with empty `outputs/`) is expired >600s & inactive >600s!
         let futureNow = baseNow + 2600
         try FileManager.default.setAttributes(
             [.modificationDate: Date(timeIntervalSince1970: futureNow - 60)],
@@ -451,8 +431,8 @@ struct QueueKeeperAndOrphanTests {
         let salvagedFile = URL(fileURLWithPath: savedSnap).appendingPathComponent("workspace/Sources/Unfinished.swift")
         #expect(try String(contentsOf: salvagedFile, encoding: .utf8).contains("salvaged = 42"))
 
-        // 4. [P0-3 & P1] `reviewGate: true` stuck in `"finalizing"` unsticks to `"build"` (not `"primary"`),
-        //    dispatches blind review upon harvest, and `awaitRuns` clears `backgroundCompleted = false` + `notifiedStop = true`!
+        // 4. `reviewGate: true` build run dispatches persistent blind review (`keepHistory: true, isTemporary: false`),
+        //    sets `deliveryState == .pendingDelivery`, and `awaitRuns` transitions `deliveryState` to `.delivered`!
         _ = try? pipeline.cancelRun("job-fifo-waiter")
         let acqRev = try await ws.acquireSlot(mode: "pack", runId: "job-review-fin", runNonce: "nonce-rev-1", brief: "Review gated", preferredSlot: "slot-2")
         try "# Deliverable\nClean output.\n".write(
@@ -466,28 +446,21 @@ struct QueueKeeperAndOrphanTests {
             encoding: .utf8
         )
         try ledger.upsertRun(RunRecord(
-            runId: "job-review-fin", mode: .task, strategy: .slotPack, status: .running, stage: "finalizing",
+            runId: "job-review-fin", mode: .task, strategy: .slotPack, status: .running, stage: "build",
             reviewGate: true, slotId: "slot-2", leaseId: acqRev.leaseId, folder: acqRev.slotPath, runNonce: "nonce-rev-1",
             createdAt: baseNow - 100, updatedAt: baseNow - 100
         ))
 
-        let unstickRev = await pipeline.tickBackgroundKeeper(now: baseNow, staleFinalizingSeconds: 60)
-        #expect(unstickRev.unstuckFinalizingIds == ["job-review-fin"])
-        #expect(unstickRev.harvestedIds.isEmpty)
-        #expect(ledger.getRun("job-review-fin")?.stage == "build")
-
-        let harvestRev = await pipeline.tickBackgroundKeeper(now: baseNow + 5, staleFinalizingSeconds: 60)
+        let harvestRev = await pipeline.tickBackgroundKeeper(now: baseNow + 5)
         #expect(harvestRev.harvestedIds == ["job-review-fin"])
         let doneRev = try #require(ledger.getRun("job-review-fin"))
         #expect(doneRev.status == .done)
-        #expect(doneRev.backgroundCompleted == true)
+        #expect(doneRev.deliveryState == .pendingDelivery)
         #expect(doneRev.reviewJSON?.contains("\"dispatched\"") == true)
 
-        // Direct `ExecutionPipeline.awaitRuns` (used by CLI `gdd wait` and sync `dispatch(detach: false)`) MUST clear `backgroundCompleted`!
         let waited = try await pipeline.awaitRuns(runIds: ["job-review-fin"], waitMode: "all", waitSeconds: 15)
         #expect(waited.completedIds == ["job-review-fin"])
-        #expect(waited.runs.first?.backgroundCompleted == false)
-        #expect(ledger.getRun("job-review-fin")?.backgroundCompleted == false)
-        #expect(ledger.getRun("job-review-fin")?.notifiedStop == true)
+        #expect(waited.runs.first?.deliveryState == .delivered)
+        #expect(ledger.getRun("job-review-fin")?.deliveryState == .delivered)
     }
 }

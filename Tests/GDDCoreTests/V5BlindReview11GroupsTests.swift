@@ -86,17 +86,17 @@ private actor Review11MockStageController: StageControlling {
     var activeMode: StageMode = .virtualStage
     var isParked: Bool = true
 
-    func handle(_ request: StageIPCRequest) async -> StageIPCResponse {
-        switch request.action {
+    func handle(_ directive: StageDirective) async -> StageOutcome {
+        switch directive.action {
         case .stop:
             activeMode = .keepBehind
             isParked = false
-            return StageIPCResponse(ok: true, status: makeSnapshot(running: false), message: "stage disabled")
+            return StageOutcome(ok: true, status: makeSnapshot(running: false), message: "stage disabled")
         case .ensure:
             activeMode = .virtualStage
-            return StageIPCResponse(ok: true, status: makeSnapshot(running: true), message: "stage ensured")
+            return StageOutcome(ok: true, status: makeSnapshot(running: true), message: "stage ensured")
         default:
-            return StageIPCResponse(ok: true, status: makeSnapshot(running: true), message: "ok")
+            return StageOutcome(ok: true, status: makeSnapshot(running: true), message: "ok")
         }
     }
 
@@ -177,7 +177,6 @@ struct V5BlindReview11GroupsTests {
 
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -207,7 +206,7 @@ struct V5BlindReview11GroupsTests {
         await driver.setTurnState(.done(markdown: "Read-only architecture audit findings.", steps: ["Inspected files"]), for: roRun.conversationId)
         let roFinished = try #require(try await pipeline.awaitRuns(runIds: [roRun.runId], waitSeconds: 15).runs.first)
         #expect(roFinished.status == .done)
-        #expect(roFinished.harvested == true)
+        #expect(roFinished.deliveryState == .delivered)
         #expect(roFinished.markdown?.contains("Read-only architecture audit findings.") == true)
         #expect(ws.slotStatus().first(where: { $0.slotId == roRun.slotId })?.status == "idle")
 
@@ -238,7 +237,7 @@ struct V5BlindReview11GroupsTests {
         )
         let gitFinished = try #require(try await pipeline.awaitRuns(runIds: [gitRun.runId], waitSeconds: 15).runs.first)
         #expect(gitFinished.status == .done)
-        #expect(gitFinished.harvested == true)
+        #expect(gitFinished.deliveryState == .delivered)
         #expect(ws.slotStatus().first(where: { $0.slotId == gitRun.slotId })?.status == "idle")
 
         // 1D. Bounded `maxIgnoredDomDoneChecks` (no infinite lease renewal or `lastProgressAt` refresh!):
@@ -455,13 +454,11 @@ struct V5BlindReview11GroupsTests {
         var largePair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &largePair) == 0)
         let rFD = largePair[0], wFD = largePair[1]
-        StageClient.configureNoSigPipe(rFD)
-        StageClient.configureNoSigPipe(wFD)
-        _ = Darwin.fcntl(rFD, F_SETFL, Darwin.fcntl(rFD, F_GETFL, 0) | O_NONBLOCK)
-        _ = Darwin.fcntl(wFD, F_SETFL, Darwin.fcntl(wFD, F_GETFL, 0) | O_NONBLOCK)
+        UnixSocketIO.setNonBlocking(rFD)
+        UnixSocketIO.setNonBlocking(wFD)
         let writerTask = Task.detached {
             let dl = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-            _ = StageClient.writeLineFrame(largePayload, to: wFD, deadlineNs: dl)
+            _ = UnixSocketIO.writeLineFrame(largePayload, to: wFD, deadlineNs: dl)
             _ = Darwin.close(wFD)
         }
         let readSlice = DaemonClient.readLargeLineFrame(
@@ -489,7 +486,7 @@ struct V5BlindReview11GroupsTests {
 
     // MARK: - Group 3 (Engine) & Group 7 (Stage Off & Zombie Stage Fallback)
 
-    @Test("Group 3 & 7: beginDrainingForUpgrade immediately wakes active continue(wait) in <200ms without blocking waitForInFlightDrain, gdd stage off preserves gdd daemon, and StageClient skips zombie stage.sock")
+    @Test("Group 3 & 7: beginDrainingForUpgrade immediately wakes active continue(wait) in <200ms without blocking waitForInFlightDrain, and stage(.stop) preserves running gdd daemon")
     func group3ImmediateWaiterDrainAndGroup7StageOffPreservation() async throws {
         let root = try makeTempDir("gdd-grp3-7")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -505,7 +502,6 @@ struct V5BlindReview11GroupsTests {
             ledger: ledger,
             workspace: ws,
             stageController: stageCtrl,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 50_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot,
@@ -566,45 +562,33 @@ struct V5BlindReview11GroupsTests {
         #expect(rejectedWait.ok == false)
         #expect(rejectedWait.errorCode == GDDEngine.drainingErrorCode)
 
-        // Group 7A: Fresh running engine receiving legacy `StageIPCRequest.stop` (`gdd stage off`)
-        //           degrades stage to `.keepBehind` WITHOUT stopping the daemon (`shouldStopDaemon == false`)!
+        // Group 7: Fresh running engine receiving `DaemonRPCRequest(method: .stage, stageDirective: .stop)` (`gdd daemon stage-off`)
+        //          degrades stage to `.keepBehind` WITHOUT stopping the daemon (`shouldStopDaemon == false`)!
         let engine2 = try GDDEngine(
             driver: driver,
             ledger: ledger,
             workspace: ws,
             stageController: stageCtrl,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot,
             daemonPID: 6161
         )
-        let stageStopFrame = try JSONEncoder().encode(StageIPCRequest.stop)
+        let stageStopFrame = try JSONEncoder().encode(DaemonRPCRequest(method: .stage, identity: clientID, stageDirective: .stop))
         let (stageStopData, shouldStopDaemon) = await engine2.handleWireFrame(stageStopFrame)
         #expect(shouldStopDaemon == false)
         #expect(engine2.lifecycleState == .running)
-        let decodedStageStop = try JSONDecoder().decode(StageIPCResponse.self, from: stageStopData)
+        let decodedStageStop = try JSONDecoder().decode(DaemonRPCResponse.self, from: stageStopData)
         #expect(decodedStageStop.ok == true)
-        #expect(decodedStageStop.status?.activeMode == .keepBehind)
-        #expect(decodedStageStop.status?.daemonRunning == true)
+        #expect(decodedStageStop.stageOutcome?.status?.activeMode == .keepBehind)
+        #expect(decodedStageStop.stageOutcome?.status?.daemonRunning == true)
 
         // Contrast: `DaemonRPCRequest(method: .shutdown)` DOES set `shouldStopDaemon == true`!
         let shutdownFrame = try JSONEncoder().encode(DaemonRPCRequest(method: .shutdown, identity: clientID))
         let (_, shouldStopOnShutdown) = await engine2.handleWireFrame(shutdownFrame)
         #expect(shouldStopOnShutdown == true)
         #expect(engine2.lifecycleState == .stopped)
-
-        // Group 7B: `StageClient.resolveActiveSocketAndLock()` skips an unheld/zombie `stage.sock` when `gdd.sock` is present!
-        let sockDir = root.appendingPathComponent("ipc", isDirectory: true)
-        try GDDPaths.ensurePrivateDirectory(sockDir)
-        let zombieStageSock = sockDir.appendingPathComponent("stage.sock").path
-        let healthyDaemonSock = sockDir.appendingPathComponent("gdd.sock").path
-        FileManager.default.createFile(atPath: zombieStageSock, contents: Data())
-        FileManager.default.createFile(atPath: healthyDaemonSock, contents: Data())
-        // `stage.lock` is NOT held -> `resolveActiveSocketAndLock` routes directly to `gdd.sock`!
-        let stageClient = StageClient(stateDir: sockDir)
-        let resolvedEndpoint = stageClient.resolveActiveSocketAndLock()
-        #expect(resolvedEndpoint.socket == healthyDaemonSock)
+        #expect(GDDPaths.daemonSocketPath(stateDir: stateDir).hasSuffix("/gdd.sock"))
     }
 
     // MARK: - Group 4 & Group 10 (Symlink Watcher) & Group 11 (install.sh)
@@ -675,7 +659,7 @@ struct V5BlindReview11GroupsTests {
 
         let resolvedV1 = DaemonUpgradeWatcher.resolveCanonicalExecutablePath(symURL.path)
         #expect(resolvedV1 == binV1.resolvingSymlinksInPath().standardizedFileURL.path)
-        guard case .stat(let st1) = BinaryHotReloader.liveStat(resolvedV1) else {
+        guard case .stat(let st1) = DaemonUpgradeWatcher.liveStat(resolvedV1) else {
             Issue.record("Expected liveStat on resolved symlink target binV1")
             return
         }
@@ -690,7 +674,7 @@ struct V5BlindReview11GroupsTests {
         try FileManager.default.createSymbolicLink(at: tmpSym, withDestinationURL: binV2)
         #expect(Darwin.rename(tmpSym.path, symURL.path) == 0)
         let upgradedFP = symWatcher.probeUpgradedBinary()
-        guard case .stat(let st2) = BinaryHotReloader.liveStat(binV2.path) else {
+        guard case .stat(let st2) = DaemonUpgradeWatcher.liveStat(binV2.path) else {
             Issue.record("Expected liveStat on binV2")
             return
         }
@@ -734,7 +718,6 @@ struct V5BlindReview11GroupsTests {
             ledger: ledger,
             workspace: ws,
             stageController: Review11MockStageController(),
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 0.2,
             profileStateDir: stateDir,
@@ -793,18 +776,7 @@ struct V5BlindReview11GroupsTests {
             enableAutoBootstrap: false,
             transportOverride: { req, _ in .success(await engine.handleRPC(req)) }
         )
-        let mcpExec = try ToolExecutor(
-            driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-mcp.lock").path),
-            ledger: ledger,
-            workspace: ws,
-            pollIntervalNanoseconds: 5_000_000,
-            profileStateDir: stateDir,
-            slotsRoot: slotsRoot,
-            daemonClient: daemonClient,
-            environmentProvider: { ["GDD_DAEMON_PROXY": "1"] } // Note: NO ANTIGRAVITY_SESSION_ID in env!
-        )
-        let mcp = MCPServer(executor: mcpExec)
+        let mcp = MCPServer(client: daemonClient, environmentProvider: { [:] }) // Note: NO ANTIGRAVITY_SESSION_ID in env!
         _ = await mcp.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"antigravity"}}}"#)
         #expect(mcp.currentClientIdentity.clientKind == .antigravity)
         #expect(mcp.currentClientIdentity.isSyntheticSession == true)
@@ -812,13 +784,12 @@ struct V5BlindReview11GroupsTests {
         let mcpDispLine = try #require(await mcp.handleLine(
             #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"prompt":"Slot task linked to hook","intent":"build","slot_mode":"pack","detach":true}}}"#
         ))
-        #expect(mcpDispLine.contains(#"\"daemon_proxied\" : true"#))
+        #expect(mcpDispLine.contains(#"\"delivery_state\" : \"running\""#))
         let linkedRun = try #require(ledger.listRuns(limit: 10).first(where: { $0.sessionId == "conv-human-live-88" }))
         _ = try ledger.mutateRun(linkedRun.runId) {
             $0.status = .needsApproval
             $0.approvalPrompt = "Approve file edit?"
             $0.approvalButtons = ["Allow", "Deny"]
-            $0.notifiedStop = false
         }
         let stopHookOut = HookEngine.handleEvent(
             eventName: "Stop",
@@ -910,8 +881,7 @@ struct V5BlindReview11GroupsTests {
             strategy: .slotPack,
             status: .needsApproval,
             approvalPrompt: "Recovered from WAL after -shm loss!",
-            approvalButtons: ["Allow"],
-            notifiedStop: false
+            approvalButtons: ["Allow"]
         ))
 
         let noShmDir = root.appendingPathComponent("wal-no-shm", isDirectory: true)
@@ -961,8 +931,9 @@ struct V5BlindReview11GroupsTests {
         #expect(healedRO.isReadOnly == true)
         #expect(healedRO.getRun("job-wal-uncheckpointed")?.approvalPrompt == "Recovered from WAL after -shm loss!")
 
-        // 6C. `Stop` and `CodexStop` MUST fail-open when `upsertStickySession` hits a 50ms SQLite write lock (`SQLITE_BUSY`),
-        //     preventing stateless repeated block loops, and intercept normally once the lock releases!
+        // 6C. V5.0 M2 Pure Read-Only WAL: `Stop` and `CodexStop` perform ZERO SQLite writes (deduplicating via `hook_state.json`),
+        //     so even while a concurrent writer holds `BEGIN IMMEDIATE` on `dstDB`, `Stop` reads the WAL snapshot with zero contention,
+        //     emits `"continue"` once, and deduplicates subsequent `Stop` / `CodexStop` calls cleanly!
         var rawHolder: OpaquePointer?
         #expect(sqlite3_open_v2(dstDB.path, &rawHolder, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK)
         defer {
@@ -973,14 +944,23 @@ struct V5BlindReview11GroupsTests {
         }
         #expect(sqlite3_exec(rawHolder, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK)
 
+        let t0 = Date()
         let lockedStopOut = HookEngine.handleEvent(
             eventName: "Stop",
             stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
             stateDir: noShmDir
         )
+        #expect(Date().timeIntervalSince(t0) < 0.05)
         let lockedStopStr = String(decoding: lockedStopOut, as: UTF8.self)
-        #expect(lockedStopStr.contains(#""stop""#))
-        #expect(!lockedStopStr.contains(#""continue""#))
+        #expect(lockedStopStr.contains(#""continue""#))
+
+        // Second `Stop` and `CodexStop` with same digest deduplicate immediately via `hook_state.json` even while write lock stays held!
+        let dedupStopOut = HookEngine.handleEvent(
+            eventName: "Stop",
+            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
+            stateDir: noShmDir
+        )
+        #expect(String(decoding: dedupStopOut, as: UTF8.self).contains(#""stop""#))
 
         let lockedCodexStopOut = HookEngine.handleEvent(
             eventName: "CodexStop",
@@ -989,14 +969,5 @@ struct V5BlindReview11GroupsTests {
         )
         let lockedCodexStopStr = String(decoding: lockedCodexStopOut, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(lockedCodexStopStr == "{}")
-
-        // Release write lock -> `Stop` now persists `upsertStickySession` and emits `"continue"` intercept once!
-        #expect(sqlite3_exec(rawHolder, "ROLLBACK;", nil, nil, nil) == SQLITE_OK)
-        let unlockedStopOut = HookEngine.handleEvent(
-            eventName: "Stop",
-            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
-            stateDir: noShmDir
-        )
-        #expect(String(decoding: unlockedStopOut, as: UTF8.self).contains(#""continue""#))
     }
 }

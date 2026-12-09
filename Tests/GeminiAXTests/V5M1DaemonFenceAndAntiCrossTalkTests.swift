@@ -147,7 +147,7 @@ private actor DaemonStubDriver: GeminiDriving {
     }
 }
 
-@Suite("V5.0 M1: GDDDaemon Resident Host, Cursor Electronic Fence Consolidation, Direct Stage Clamp & Sidebar Selection Verification")
+@Suite("V5.0 M2: GDDDaemon Unified Host, Cursor Electronic Fence Consolidation, Direct Stage Clamp & Anti-Cross-Talk View Guards")
 struct V5M1DaemonFenceAndAntiCrossTalkTests {
     private func makeTempDir(_ prefix: String) throws -> URL {
         let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -156,7 +156,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         return dir
     }
 
-    @Test("GDDDaemon hosts GDDEngine + VirtualStageManager over AF_UNIX connections, serves StageClient fallback on gdd.sock, and StageEventMonitor consolidates Cursor Electronic Fence with zero leaks")
+    @Test("GDDDaemon hosts GDDEngine + VirtualStageManager over AF_UNIX connections on gdd.sock and StageEventMonitor consolidates Cursor Electronic Fence with zero leaks")
     func gddDaemonWireHostingAndCursorElectronicFenceLifecycle() async throws {
         let root = try makeTempDir("gdd-v5-daemon")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -196,12 +196,12 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             manager: manager,
             driver: DaemonStubDriver(),
             upgradeWatcher: nil,
-            enableDefaultQueueKeeper: false,
+            enableBackgroundKeeper: false,
             autoEnsureOnStart: false,
             recoverOnStart: false
         )
 
-        // 1. Test `GDDDaemon.handleClientConnection` over real kernel `AF_UNIX` `socketpair` for both `DaemonRPCRequest` and legacy `StageIPCRequest`.
+        // 1. Test `GDDDaemon.handleClientConnection` over real kernel `AF_UNIX` `socketpair` for unified `DaemonRPCRequest(.stage)`.
         func roundTrip(_ writeClient: (Int32) -> Void) async -> Data {
             var pair: [Int32] = [-1, -1]
             _ = Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
@@ -209,7 +209,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             let serverTask = Task {
                 await daemon.handleClientConnection(clientFD: sfd)
             }
-            StageClient.configureNoSigPipe(cfd)
+            UnixSocketIO.configureNoSigPipe(cfd)
             writeClient(cfd)
             _ = Darwin.shutdown(cfd, SHUT_WR)
             let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
@@ -219,33 +219,31 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             return out
         }
 
-        // Send `stage(.ensure)` via unified `DaemonRPCRequest`
         let ensureRPC = try JSONEncoder().encode(DaemonRPCRequest(
             method: .stage,
             identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-stage-1"),
-            stageRequest: .ensure(windowSize: StageSize(width: 1280, height: 760))
+            stageDirective: .ensure(windowSize: StageSize(width: 1280, height: 760))
         ))
         let ensureRaw = await roundTrip { fd in
-            _ = StageClient.writeLineFrame(ensureRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
+            _ = UnixSocketIO.writeLineFrame(ensureRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
         }
         let ensureResp = try JSONDecoder().decode(DaemonRPCResponse.self, from: ensureRaw)
         #expect(ensureResp.ok == true)
-        #expect(ensureResp.stageResponse?.status?.activeMode == .virtualStage)
+        #expect(ensureResp.stageOutcome?.status?.activeMode == .virtualStage)
 
-        // Send legacy `StageIPCRequest.park` frame directly onto `GDDDaemon` (verifying 100% `StageClient` wire compatibility!).
-        let legacyPark = try JSONEncoder().encode(StageIPCRequest.park(respectRecallHold: false))
-        let legacyParkRaw = await roundTrip { fd in
-            _ = StageClient.writeLineFrame(legacyPark, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
+        let parkRPC = try JSONEncoder().encode(DaemonRPCRequest(
+            method: .stage,
+            identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-stage-1"),
+            stageDirective: .park(respectRecallHold: false)
+        ))
+        let parkRaw = await roundTrip { fd in
+            _ = UnixSocketIO.writeLineFrame(parkRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
         }
-        let legacyParkResp = try JSONDecoder().decode(StageIPCResponse.self, from: legacyParkRaw)
-        #expect(legacyParkResp.ok == true)
-        #expect(legacyParkResp.status?.isGeminiParked == true)
+        let parkResp = try JSONDecoder().decode(DaemonRPCResponse.self, from: parkRaw)
+        #expect(parkResp.ok == true)
+        #expect(parkResp.stageOutcome?.status?.isGeminiParked == true)
 
-        // 2. Consolidate Cursor Electronic Fence inside single main-thread `StageEventMonitor` bound to `daemon.manager`:
-        //    - Idempotent `start()` registers exactly 1 observer (`cursorFenceObserverCountForTesting == 1`);
-        //    - Preserves all 4 main-screen hot corners & real left external display `(-1920..0, 0..1080)`;
-        //    - Warps diagonal bottom-right fling `(1926, 1086)` inside virtual stage `(1920, 1080, ...)` back to `(1919, 1079)`;
-        //    - Survives display hotplug `reconcileTopologyAfterSystemEvent`, honors `GDD_DISABLE_CURSOR_FENCE=1`, and leaves 0 observers after `stop()`.
+        // 2. Consolidate Cursor Electronic Fence inside single main-thread `StageEventMonitor` bound to `daemon.manager`.
         let cursorPos = OSAllocatedUnfairLock(initialState: StagePoint(x: 500, y: 500))
         let warpedPoints = OSAllocatedUnfairLock<[StagePoint]>(initialState: [])
         let clockNs = OSAllocatedUnfairLock<UInt64>(initialState: 1_000_000_000)
@@ -253,7 +251,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         let monitor = await MainActor.run {
             let mon = StageEventMonitor(
                 manager: daemon.manager,
-                automationGate: StageAutomationGate(stateDir: stateDir),
+                automationState: StageAutomationState(),
                 displayController: harness,
                 windowPositioner: harness,
                 environmentProvider: { [:] },
@@ -298,7 +296,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         let disabledMonitor = await MainActor.run {
             let mon = StageEventMonitor(
                 manager: daemon.manager,
-                automationGate: StageAutomationGate(stateDir: stateDir),
+                automationState: StageAutomationState(),
                 displayController: harness,
                 windowPositioner: harness,
                 environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
@@ -318,8 +316,8 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         #expect(daemon.manager.cursorFenceObserverCountForTesting == 0)
     }
 
-    @Test("Direct in-memory stageController path enforces 24px full-rect containment clamp (oversized window fit + partial-move retry) and strict sidebar conv_id selection guard")
-    func directStageController24pxClampAndStrictSidebarSelectionGuard() async throws {
+    @Test("Direct in-memory stageController path enforces 24px full-rect containment clamp, strict persistent sidebar conv_id selection, and temporary chat view anti-blind-read guard")
+    func directStageController24pxClampAndStrictSidebarAndTempViewGuards() async throws {
         let mainDisp = DisplayInfo(
             id: 1,
             frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
@@ -354,8 +352,6 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
 
         // 1. Simulate window drifting to `x=1498` with an oversized width (`stageWidth - 20`, violating 24px*2=48px safe interior)
         //    AND WindowServer partially clamping the 1st `setGeminiWindowOrigin` back to `x=1498`!
-        //    `clampWindowForPopupMenuIfNeeded` MUST fit the size down inside 24px margins, detect read-back failure after move #1,
-        //    and issue move #2 so the final frame is 100% contained within 24px inset before `NSMenu` opens!
         harness.state.withLock { s in
             s.windowFrame = StageRect(
                 x: 1498,
@@ -380,9 +376,6 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         #expect(harness.state.withLock { $0.setOriginCalls.count } == 2)
 
         // 2. Strict `GeminiDriver.verifyAndSelectSidebarConversation` anti-cross-conversation guard:
-        //    - Rejects empty or `"pending-..."` IDs immediately with `DriverError.transientWindowLost`;
-        //    - Exits active Temporary Chat (`Ask`) when switching back to a persistent slot conversation `c_slot_2` and verifies `selected == true`;
-        //    - Throws `DriverError.transientWindowLost` (NEVER reading the wrong DOM!) if `c_slot_2` fails to become `selected == true`!
         do {
             try await GeminiDriver.verifyAndSelectSidebarConversation(
                 convID: "pending-unconfirmed-id",
@@ -397,7 +390,6 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             #expect(err.isRecoverableTransient == true)
         }
 
-        // Interleaved Temporary Chat (`tempChatActive == true`) -> exits temp chat, clicks `c_slot_2`, confirms `selected == true && !tempChatActive`!
         struct SidebarSim {
             var tempChatActive = true
             var selectedId: String? = "c_other_ask"
@@ -456,7 +448,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
                 },
                 expandSidebar: {},
                 exitTemporaryChatIfActive: {},
-                pressTargetButton: { true } // Pressed, yet SwiftUI kept `c_other_ask` selected!
+                pressTargetButton: { true }
             )
             Issue.record("Expected transientWindowLost when target convID never becomes selected")
         } catch let err as DriverError {
@@ -465,6 +457,56 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             } else {
                 Issue.record("Expected transientWindowLost, got \(err)")
             }
+        }
+
+        // 3. Explicit Temporary Chat (`isTemporary == true`) anti-cross-talk DOM read guard (`validateTemporaryConversationView`):
+        //    - Active matching Temporary Chat with no selected sidebar conversation -> succeeds cleanly.
+        try GeminiDriver.validateTemporaryConversationView(
+            requestedConvId: "ephemeral-ask-1",
+            trackedActiveTempConvId: "ephemeral-ask-1",
+            isTempChatUIActive: true,
+            selectedSidebarConvId: nil
+        )
+
+        //    - View switched away from Temporary Chat (`isTempChatUIActive == false`) -> refuses blind DOM read!
+        do {
+            try GeminiDriver.validateTemporaryConversationView(
+                requestedConvId: "ephemeral-ask-1",
+                trackedActiveTempConvId: "ephemeral-ask-1",
+                isTempChatUIActive: false,
+                selectedSidebarConvId: nil
+            )
+            Issue.record("Expected conversationNotFound when Temporary Chat UI is no longer active")
+        } catch let DriverError.conversationNotFound(msg) {
+            #expect(msg.contains("refusing blind DOM read"))
+        }
+
+        //    - Persistent sidebar conversation selected (`selectedSidebarConvId != nil`) -> refuses blind DOM read!
+        do {
+            try GeminiDriver.validateTemporaryConversationView(
+                requestedConvId: "ephemeral-ask-1",
+                trackedActiveTempConvId: "ephemeral-ask-1",
+                isTempChatUIActive: true,
+                selectedSidebarConvId: "c_slot_1"
+            )
+            Issue.record("Expected conversationNotFound when sidebar conversation stole view focus")
+        } catch let DriverError.conversationNotFound(msg) {
+            #expect(msg.contains("c_slot_1"))
+            #expect(msg.contains("refusing blind DOM read"))
+        }
+
+        //    - Superseded by a newer Temporary Chat (`trackedActiveTempConvId != requestedConvId`) -> refuses blind DOM read!
+        do {
+            try GeminiDriver.validateTemporaryConversationView(
+                requestedConvId: "ephemeral-ask-1",
+                trackedActiveTempConvId: "ephemeral-ask-2",
+                isTempChatUIActive: true,
+                selectedSidebarConvId: nil
+            )
+            Issue.record("Expected conversationNotFound when Temporary Chat was superseded")
+        } catch let DriverError.conversationNotFound(msg) {
+            #expect(msg.contains("ephemeral-ask-2"))
+            #expect(msg.contains("refusing blind DOM read"))
         }
     }
 }

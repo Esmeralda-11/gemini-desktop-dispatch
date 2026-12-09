@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import GDDCore
 
-@Suite("Cross-Session Cmd+Q Reconnect PreInvocation Broadcast & Stop Isolation")
+@Suite("Cross-Session Cmd+Q Reconnect PreInvocation Broadcast, Pure Read-Only WAL & Stop Isolation")
 struct HookReconnectTests {
     private func makeTempDir(_ prefix: String = "gdd-hook-reconnect") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -16,7 +16,7 @@ struct HookReconnectTests {
         return json["injectSteps"]?.arrayValue?.first?["systemMessage"]?["systemMessage"]?.stringValue
     }
 
-    @Test("Cmd+Q new conversationId receives 1-line PreInvocation broadcast for offline backgroundCompleted runs, deduplicates via sticky.lastDigest, and silences after continue() consumption")
+    @Test("Cmd+Q new conversationId receives 1-line PreInvocation broadcast for offline pendingDelivery runs, deduplicates via HookStateStore, and silences after continue() marks delivered")
     func crossSessionOfflineCompletedBroadcastDedupAndClear() async throws {
         let dir = try makeTempDir("gdd-reconnect-done")
         let slots = dir.appendingPathComponent("slots", isDirectory: true)
@@ -25,7 +25,7 @@ struct HookReconnectTests {
         let ledger = try LedgerStore.persistent(stateDir: dir)
         let now = Date().timeIntervalSince1970
 
-        // 1. Seed offline background-completed slot runs from `sess-before-quit`, plus a normal Ask run and a >24h old run (both must be ignored!).
+        // 1. Seed offline pendingDelivery runs from `sess-before-quit`, plus an already-delivered Ask run and a >24h old run (both must be ignored!).
         try ledger.upsertRun(RunRecord(
             runId: "job-offline-1",
             conversationId: "conv-1",
@@ -33,12 +33,10 @@ struct HookReconnectTests {
             mode: .task,
             strategy: .slotPack,
             status: .done,
+            deliveryState: .pendingDelivery,
             markdown: "Report 1 ready",
-            harvested: true,
-            notifiedStop: false,
             createdAt: now - 300,
-            updatedAt: now - 120,
-            backgroundCompleted: true
+            updatedAt: now - 120
         ))
         try ledger.upsertRun(RunRecord(
             runId: "job-offline-2",
@@ -47,14 +45,12 @@ struct HookReconnectTests {
             mode: .task,
             strategy: .slotGit,
             status: .done,
+            deliveryState: .pendingDelivery,
             markdown: "Patch 2 ready",
-            harvested: true,
-            notifiedStop: false,
             createdAt: now - 280,
-            updatedAt: now - 60,
-            backgroundCompleted: true
+            updatedAt: now - 60
         ))
-        // Normal Ask run (harvested == false, backgroundCompleted == false) MUST NOT trigger slot broadcast!
+        // Already-delivered Ask run (`deliveryState == .delivered`) MUST NOT trigger pending broadcast!
         try ledger.upsertRun(RunRecord(
             runId: "job-normal-ask",
             conversationId: "conv-ask",
@@ -62,13 +58,12 @@ struct HookReconnectTests {
             mode: .ask,
             strategy: .ephemeralAsk,
             status: .done,
+            deliveryState: .delivered,
             markdown: "Quick answer",
-            harvested: false,
-            notifiedStop: false,
             createdAt: now - 50,
             updatedAt: now - 40
         ))
-        // Stale >24h background run MUST NOT trigger 24h fallback broadcast!
+        // Stale >24h pendingDelivery run MUST NOT trigger 24h fallback broadcast!
         try ledger.upsertRun(RunRecord(
             runId: "job-stale-48h",
             conversationId: "conv-old",
@@ -76,11 +71,9 @@ struct HookReconnectTests {
             mode: .task,
             strategy: .slotPack,
             status: .done,
-            harvested: true,
-            notifiedStop: false,
+            deliveryState: .pendingDelivery,
             createdAt: now - 172_800,
-            updatedAt: now - 172_800,
-            backgroundCompleted: true
+            updatedAt: now - 172_800
         ))
 
         // 2. Reopen Antigravity with brand-new `conversationId: "sess-after-reopen"` -> Turn 1 emits exact 1-line notice!
@@ -90,14 +83,14 @@ struct HookReconnectTests {
         )
         let msg1 = try #require(rawMsg1)
         #expect(!msg1.contains("\n"))
-        #expect(msg1.contains("[gdd] 离线期间后台已完成 2 个槽位任务"))
+        #expect(msg1.contains("[gdd] 离线期间后台已完成 2 个任务"))
         #expect(msg1.contains("job-offline-2"))
         #expect(msg1.contains("job-offline-1"))
         #expect(!msg1.contains("job-normal-ask"))
         #expect(!msg1.contains("job-stale-48h"))
         #expect(ledger.getStickySession("sess-after-reopen")?.lastDigest == "global-done:job-offline-2,job-offline-1")
 
-        // 3. Turn 2 in the SAME session (`sess-after-reopen`) MUST NOT repeat the broadcast (`sticky.lastDigest` dedup!).
+        // 3. Turn 2 in the SAME session (`sess-after-reopen`) MUST NOT repeat the broadcast (`HookStateStore` dedup!).
         let preTurn2 = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-after-reopen","invocationNum":0,"lastUserInput":"顺便聊个普通小问题"}"#.utf8)
         let msg2 = try extractInjectedMessage(
             HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preTurn2, stateDir: dir, slotsRoot: slots)
@@ -112,7 +105,7 @@ struct HookReconnectTests {
         )
         #expect(stopNewJSON["decision"]?.stringValue == "stop")
 
-        // 5. Host agent consumes results via `ToolExecutor.execute(name: "continue", ...)` -> clears `backgroundCompleted` so a 3rd fresh session stays silent!
+        // 5. Host agent consumes results via `ToolExecutor.execute(name: "continue", ...)` -> transitions `deliveryState` to `.delivered` so a 3rd fresh session stays silent!
         actor NoopDriver: GeminiDriving {
             func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
                 DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true)
@@ -122,7 +115,6 @@ struct HookReconnectTests {
         }
         let exec = try ToolExecutor(
             driver: NoopDriver(),
-            uiLock: UILock(lockFilePath: dir.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             profileStateDir: dir,
             slotsRoot: slots
@@ -132,8 +124,8 @@ struct HookReconnectTests {
             "job_ids": .array([.string("job-offline-1"), .string("job-offline-2")]),
         ]))
         #expect(consumed.isError == false)
-        #expect(ledger.getRun("job-offline-1")?.backgroundCompleted == false)
-        #expect(ledger.getRun("job-offline-2")?.backgroundCompleted == false)
+        #expect(ledger.getRun("job-offline-1")?.deliveryState == .delivered)
+        #expect(ledger.getRun("job-offline-2")?.deliveryState == .delivered)
 
         let preSess3 = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-third-clean","invocationNum":0,"lastUserInput":"你好"}"#.utf8)
         let msg3 = try extractInjectedMessage(
@@ -160,7 +152,6 @@ struct HookReconnectTests {
             slotId: "slot-2",
             approvalPrompt: "Allow network access?",
             approvalButtons: ["允许一次", "拒绝"],
-            notifiedStop: false,
             createdAt: now - 90,
             updatedAt: now - 30
         ))
@@ -196,7 +187,7 @@ struct HookReconnectTests {
         #expect(stopOwnerRes["reason"]?.stringValue?.contains("job-bg-appr-9") == true)
     }
 
-    @Test("QueueKeeper-harvested Stop interception, sticky finalize preserving parallel globalHint, zero ping-pong via lastGlobalDigest, and inspect/no-arg continue clear")
+    @Test("Background-harvested pendingDelivery Stop interception, sticky finalize preserving parallel globalHint, zero ping-pong via lastGlobalDigest, and inspect/no-arg continue delivery")
     func sameSessionStopAfterKeeperHarvestStickyFinalizeParallelGlobalHintAndNoPingPong() async throws {
         let dir = try makeTempDir("gdd-reconnect-wave2")
         let slots = dir.appendingPathComponent("slots", isDirectory: true)
@@ -205,7 +196,7 @@ struct HookReconnectTests {
         let ledger = try LedgerStore.persistent(stateDir: dir)
         let now = Date().timeIntervalSince1970
 
-        // 1. [P0] Same-session Stop hook (Antigravity & Codex) MUST intercept QueueKeeper-harvested runs (`harvested=true, backgroundCompleted=true`)!
+        // 1. Same-session Stop hook (Antigravity & Codex) intercepts background-harvested `.pendingDelivery` runs once via `lastStopDigest`!
         try ledger.upsertRun(RunRecord(
             runId: "job-same-sess-keeper",
             conversationId: "conv-same-1",
@@ -213,15 +204,13 @@ struct HookReconnectTests {
             mode: .task,
             strategy: .slotPack,
             status: .done,
+            deliveryState: .pendingDelivery,
             markdown: "Keeper harvested result",
-            harvested: true,
-            notifiedStop: false,
             createdAt: now - 120,
-            updatedAt: now - 10,
-            backgroundCompleted: true
+            updatedAt: now - 10
         ))
-        #expect(ledger.quickAttentionSummary(sessionId: "sess-active-owner").unharvestedDoneRuns == 1)
-        #expect(ledger.unnotifiedAttentionRuns(sessionId: "sess-active-owner").map(\.runId) == ["job-same-sess-keeper"])
+        #expect(ledger.quickAttentionSummary(sessionId: "sess-active-owner").pendingDeliveryRuns == 1)
+        #expect(ledger.pendingAttentionRuns(sessionId: "sess-active-owner").pendingDeliveryRuns.map(\.runId) == ["job-same-sess-keeper"])
 
         let stopSame = Data(#"{"hookEventName":"Stop","conversationId":"sess-active-owner","continuationActive":false,"terminationReason":"COMPLETED"}"#.utf8)
         let stopSameJSON = try JSONDecoder().decode(
@@ -230,9 +219,14 @@ struct HookReconnectTests {
         )
         #expect(stopSameJSON["decision"]?.stringValue == "continue")
         #expect(stopSameJSON["reason"]?.stringValue?.contains("job-same-sess-keeper") == true)
-        #expect(ledger.getRun("job-same-sess-keeper")?.notifiedStop == true)
+        // Deduplicated on immediate second Stop without modifying SQLite!
+        let stopSameDup = try JSONDecoder().decode(
+            JSONValue.self,
+            from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopSame, stateDir: dir, slotsRoot: slots)
+        )
+        #expect(stopSameDup["decision"]?.stringValue == "stop")
 
-        // Codex Stop hook partial-batch check also recognizes `harvested=true, backgroundCompleted=true` sibling!
+        // Codex Stop hook intercepts `.pendingDelivery` run first, then blocks partial-batch sibling once delivered!
         try ledger.upsertRun(RunRecord(
             runId: "job-codex-bg-done",
             conversationId: "conv-cx-1",
@@ -241,11 +235,9 @@ struct HookReconnectTests {
             mode: .task,
             strategy: .slotGit,
             status: .done,
-            harvested: true,
-            notifiedStop: false,
+            deliveryState: .pendingDelivery,
             createdAt: now - 90,
-            updatedAt: now - 15,
-            backgroundCompleted: true
+            updatedAt: now - 15
         ))
         try ledger.upsertRun(RunRecord(
             runId: "job-codex-still-running",
@@ -266,10 +258,10 @@ struct HookReconnectTests {
         #expect(codexStopJSON["decision"]?.stringValue == "block")
         #expect(codexStopJSON["reason"]?.stringValue?.contains("job-codex-bg-done") == true)
 
-        // 2. [P0 & P1] Sticky finalize reply ("好的") MUST NOT swallow globalHint; parallel approval + done notice;
-        //    already-notified approvals excluded; and `lastGlobalDigest` prevents Turn-3 ping-pong after Turn-2 `@g` hint!
-        _ = try ledger.mutateRun("job-codex-bg-done") { $0.notifiedStop = true; $0.backgroundCompleted = false }
-        _ = try ledger.mutateRun("job-same-sess-keeper") { $0.backgroundCompleted = false }
+        // 2. Sticky finalize reply ("好的") preserves globalHint; parallel approval + pendingDelivery notice;
+        //    and `lastGlobalDigest` prevents Turn-3 ping-pong after Turn-2 `@g` hint!
+        _ = try ledger.mutateRun("job-codex-bg-done") { $0.deliveryState = .delivered }
+        _ = try ledger.mutateRun("job-same-sess-keeper") { $0.deliveryState = .delivered }
 
         try ledger.upsertRun(RunRecord(
             runId: "job-global-appr-live",
@@ -280,22 +272,8 @@ struct HookReconnectTests {
             status: .needsApproval,
             approvalPrompt: "Confirm deploy?",
             approvalButtons: ["确认", "取消"],
-            notifiedStop: false,
             createdAt: now - 60,
             updatedAt: now - 20
-        ))
-        try ledger.upsertRun(RunRecord(
-            runId: "job-global-appr-notified",
-            conversationId: "conv-ga-2",
-            sessionId: "sess-remote-2",
-            mode: .task,
-            strategy: .slotPack,
-            status: .needsApproval,
-            approvalPrompt: "Already notified in owning session",
-            approvalButtons: ["允许"],
-            notifiedStop: true,
-            createdAt: now - 70,
-            updatedAt: now - 25
         ))
         try ledger.upsertRun(RunRecord(
             runId: "job-global-done-live",
@@ -304,12 +282,10 @@ struct HookReconnectTests {
             mode: .task,
             strategy: .slotPack,
             status: .done,
+            deliveryState: .pendingDelivery,
             markdown: "Remote report done",
-            harvested: true,
-            notifiedStop: false,
             createdAt: now - 80,
-            updatedAt: now - 12,
-            backgroundCompleted: true
+            updatedAt: now - 12
         ))
         try ledger.upsertStickySession(SessionStickyRecord(
             conversationId: "sess-sticky-pingpong",
@@ -330,7 +306,6 @@ struct HookReconnectTests {
         #expect(ledger.getStickySession("sess-sticky-pingpong")?.phase == "finalize")
         #expect(stickyMsg1.contains("job-global-appr-live"))
         #expect(stickyMsg1.contains("job-global-done-live"))
-        #expect(!stickyMsg1.contains("job-global-appr-notified"))
 
         // Turn 2: Local `@g` routing prompt overwrites `sticky.lastDigest` with `"atg:..."` while preserving `lastGlobalDigest`.
         let preSticky2 = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-sticky-pingpong","invocationNum":0,"lastUserInput":"@g 帮我快速看下这段配置"}"#.utf8)
@@ -349,8 +324,8 @@ struct HookReconnectTests {
         )
         #expect(stickyMsg3 == nil)
 
-        // 3. [P1] `inspect(scope: "summary")` exposes `background_completed` and no-arg `continue()` consumes `job-global-done-live`
-        //    immediately even while `job-codex-still-running` is still active!
+        // 3. `inspect(scope: "summary")` exposes `pending_delivery` and no-arg `continue()` consumes `job-global-done-live`
+        //    to `.delivered` immediately even while `job-codex-still-running` is still active!
         actor FastNoopDriver: GeminiDriving {
             func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
                 DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true)
@@ -360,7 +335,6 @@ struct HookReconnectTests {
         }
         let exec = try ToolExecutor(
             driver: FastNoopDriver(),
-            uiLock: UILock(lockFilePath: dir.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: dir,
@@ -368,14 +342,15 @@ struct HookReconnectTests {
         )
         let summaryRes = await exec.execute(name: "inspect", arguments: .object(["scope": .string("summary")]))
         #expect(summaryRes.isError == false)
-        #expect(summaryRes.payload["counts"]?["background_completed"]?.intValue == 1)
+        #expect(summaryRes.payload["counts"]?["pending_delivery"]?.intValue == 1)
         let recentEntry = summaryRes.payload["recent_runs"]?.arrayValue?.first { $0["job_id"]?.stringValue == "job-global-done-live" }
-        #expect(recentEntry?["background_completed"]?.boolValue == true)
+        #expect(recentEntry?["delivery_state"]?.stringValue == "pending_delivery")
 
         let noArgContinue = await exec.execute(name: "continue", arguments: .object([:]))
         #expect(noArgContinue.isError == false)
         #expect(noArgContinue.payload["job_id"]?.stringValue == "job-global-done-live")
-        #expect(ledger.getRun("job-global-done-live")?.backgroundCompleted == false)
-        #expect(ledger.summary().backgroundCompletedRuns == 0)
+        #expect(noArgContinue.payload["delivery_state"]?.stringValue == "delivered")
+        #expect(ledger.getRun("job-global-done-live")?.deliveryState == .delivered)
+        #expect(ledger.summary().pendingDeliveryRuns == 0)
     }
 }
