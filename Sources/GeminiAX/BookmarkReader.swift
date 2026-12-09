@@ -145,7 +145,7 @@ public enum BookmarkReader {
             let pNorm = normalizePath($0.path).lowercased()
             return normTarget.hasPrefix(pNorm == "/" ? "/" : (pNorm + "/"))
         } : nil
-        let parentHint = parent.map { " Hint: path is inside authorized folder '\($0.path)'; mount that parent folder and reference the subpath in your prompt." } ?? ""
+        let parentHint = parent.map { Security.isIsolatedSlotPath($0.path) ? " Hint: path is inside authorized folder '\($0.path)'; mount that parent folder and reference the subpath in your prompt." : " Hint: path is inside authorized folder (private path omitted for privacy); mount that parent folder and reference the subpath in your prompt." } ?? ""
         throw DriverError.unauthorizedFolder(
             "Folder '\(trimmed)' is not authorized in Gemini.app (exact normalized path match required; basename match is forbidden). Authorized slots/folders: \(availSummary).\(parentHint) Authorize it once via Gemini.app Task mode -> Folder -> Add new folder."
         )

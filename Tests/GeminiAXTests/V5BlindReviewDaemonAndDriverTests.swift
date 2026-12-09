@@ -494,4 +494,157 @@ struct V5BlindReviewDaemonAndDriverTests {
         _ = await oldTask.value
         _ = await newTask.value
     }
+
+    @Test("M3 Round-1 Pack 3 Driver, Daemon, Selector, FocusGuard & Bookmark Privacy Regressions: migrateConversationId preserves active temp chat, fail-closed temp chat cleanup blocks on AX error, serveLoop reaps TaskGroup tasks, whitespace buttonCandidateLabel, and private parentHint redaction")
+    func m3Round1Pack3DriverDaemonSelectorFocusAndPrivacyRegressions() async throws {
+        let mainDisp = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true, isBuiltin: true, name: "Main")
+        let harness = ReviewDaemonDisplayHarness(displays: [mainDisp], windowFrame: StageRect(x: 120, y: 120, width: 1280, height: 760))
+        let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 9090)
+        let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
+
+        // 1. [Neon P1-5] migrateConversationId MUST NOT tombstone an active temporary conversation, while preserving promptPrefix:
+        await driver.recordSubmissionForTesting(conversationId: "pending-bg-task", isTemporary: false, promptPrefix: "Audit VirtualStageManager", folder: "/tmp/gemini-slots/slot-3", pid: 7001, beforeSidebarIDs: ["c_old"])
+        await driver.recordSubmissionForTesting(conversationId: "ephemeral-live-42", isTemporary: true, promptPrefix: "Quick temp question", pid: 7001)
+        #expect(await driver.currentTemporaryTrackingStateForTesting() == .active("ephemeral-live-42"))
+
+        await driver.migrateConversationIdForTesting(from: "pending-bg-task", to: "c_confirmed_bg_task")
+        #expect(await driver.currentTemporaryTrackingStateForTesting() == .active("ephemeral-live-42"))
+        #expect(await driver.metaPromptPrefixForTesting("c_confirmed_bg_task") == "Audit VirtualStageManager")
+        try GeminiDriver.validateTemporaryConversationView(
+            requestedConvId: "ephemeral-live-42",
+            trackedState: await driver.currentTemporaryTrackingStateForTesting(),
+            isTempChatUIActive: true,
+            selectedSidebarConvId: nil
+        )
+
+        // 2. [Neon P1-4] Fail-closed temp-chat guard: when AX probe throws, cleanup is BLOCKED (false) and hasActiveTemporaryConversation assumes TRUE!
+        let freshDriver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
+        #expect(await freshDriver.currentTemporaryTrackingStateForTesting() == .unknownAfterRestart)
+        let cleanupOnThrow = await freshDriver.evaluateBackgroundSidebarCleanupAllowed {
+            throw DriverError.unavailable("Simulated AX timeout during temp-chat detection")
+        }
+        #expect(cleanupOnThrow == false)
+        let hasTempOnThrow = await freshDriver.evaluateHasActiveTemporaryConversation {
+            throw DriverError.unavailable("Simulated AX timeout during temp-chat detection")
+        }
+        #expect(hasTempOnThrow == true)
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed { true } == false)
+        #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed { false } == true)
+        #expect(await freshDriver.evaluateHasActiveTemporaryConversation { false } == false)
+
+        // 3. [Carbon P1-2 & Pack3 P2] Whitespace-only title falls back cleanly to trimmed description in buttonCandidateLabel & findApprovalInfo,
+        //    and isPressAccepted accepts both .success and .cannotComplete (-25204):
+        let whitespaceTitleApprovalBtn = AXNode(role: "AXButton", title: "   \n  ", description: "  Allow, keyboard shortcut ⌘↩  ", enabled: true)
+        #expect(GeminiSelectors.buttonCandidateLabel(whitespaceTitleApprovalBtn) == "Allow, keyboard shortcut ⌘↩")
+        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: GeminiSelectors.buttonCandidateLabel(whitespaceTitleApprovalBtn), requestedLabel: "Allow") == true)
+        let deepRow = AXNode(role: "AXRow", children: [AXNode(role: "AXGroup", children: [whitespaceTitleApprovalBtn])])
+        #expect(GeminiSelectors.findApprovalInfo(in: [deepRow])?.buttons == ["Allow"])
+        #expect(GeminiDriver.isPressAccepted(.success) == true)
+        #expect(GeminiDriver.isPressAccepted(.cannotComplete) == true)
+        #expect(GeminiDriver.isPressAccepted(.invalidUIElement) == false)
+
+        // 4. [Pack3 P2] BookmarkReader.validateAuthorizedFolder redacts private non-slot parent paths while showing concrete isolated slot parent paths:
+        let authFolders = [
+            AuthorizedFolderEntry(path: "/Users/alice/gemini-slots/slot-3", name: "slot-3"),
+            AuthorizedFolderEntry(path: "/Users/alice/SecretClientRepo", name: "SecretClientRepo"),
+        ]
+        do {
+            _ = try BookmarkReader.validateAuthorizedFolder("/Users/alice/SecretClientRepo/subpkg", authorizedFolders: authFolders)
+            Issue.record("Expected unauthorizedFolder for private child path")
+        } catch let err as DriverError {
+            let msg = err.localizedDescription
+            #expect(msg.contains("Hint: path is inside authorized folder"))
+            #expect(!msg.contains("SecretClientRepo'"))
+            #expect(!msg.contains("'/Users/alice/SecretClientRepo'"))
+        }
+        do {
+            _ = try BookmarkReader.validateAuthorizedFolder("/Users/alice/gemini-slots/slot-3/workspace", authorizedFolders: authFolders)
+            Issue.record("Expected unauthorizedFolder for slot child path")
+        } catch let err as DriverError {
+            #expect(err.localizedDescription.contains("'/Users/alice/gemini-slots/slot-3'"))
+        }
+
+        // 5. [Carbon P1-3] GDDDaemon serveLoop reaps finished client connection tasks immediately without waiting for 64 connections:
+        let root = try makeTempDir("gdd-reap")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probePath = root.appendingPathComponent("probe.sock").path
+        var canBind = false
+        if var addr = UnixSocketIO.makeSockAddr(path: probePath) {
+            let pfd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            if pfd >= 0 {
+                canBind = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(pfd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0
+                _ = Darwin.close(pfd)
+                _ = Darwin.unlink(probePath)
+            }
+        }
+        let daemon = try GDDDaemon(stateDir: root, manager: manager, driver: DaemonWaitStubDriver(), upgradeWatcher: nil, enableBackgroundKeeper: false, autoEnsureOnStart: false, recoverOnStart: false)
+        if canBind {
+            let serveTask = Task { try await daemon.run(installSignalHandlers: false) }
+            defer {
+                daemon.requestStop()
+                serveTask.cancel()
+            }
+            let client = DaemonClient(stateDir: root, timeoutMilliseconds: 1_000, enableAutoBootstrap: false)
+            var ready = false
+            for _ in 0..<60 {
+                if (try? await client.ping())?.ok == true {
+                    ready = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            #expect(ready == true)
+            for _ in 0..<10 {
+                let pong = try await client.ping()
+                #expect(pong.ok == true)
+            }
+            for _ in 0..<60 {
+                if daemon.activeClientConnectionCount == 0 && daemon.unreapedServeTaskCountForTesting == 0 { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            #expect(daemon.activeClientConnectionCount == 0)
+            #expect(daemon.unreapedServeTaskCountForTesting == 0)
+            _ = try? await client.call(DaemonRPCRequest(method: .shutdown, identity: .resolved()))
+            try await serveTask.value
+        } else {
+            let pendingServerFDs = OSAllocatedUnfairLock<[Int32]>(initialState: [])
+            var clientFDs: [Int32] = []
+            for _ in 0..<10 {
+                var fds: [Int32] = [-1, -1]
+                #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+                let sfd = fds[1]
+                clientFDs.append(fds[0])
+                pendingServerFDs.withLock { $0.append(sfd) }
+            }
+            let loopTask = Task {
+                await daemon.serveLoop {
+                    if let nextFD = pendingServerFDs.withLock({ $0.isEmpty ? nil : $0.removeFirst() }) {
+                        return nextFD
+                    }
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                    return -1
+                }
+            }
+            defer {
+                daemon.requestStop()
+                loopTask.cancel()
+            }
+            let pingReq = DaemonRPCRequest(method: .ping, identity: .resolved())
+            for cfd in clientFDs {
+                let resp = try await Task.detached {
+                    defer { _ = Darwin.close(cfd) }
+                    return DaemonClient.exchange(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 1_000)
+                }.value.get()
+                #expect(resp.ok == true)
+            }
+            for _ in 0..<60 {
+                if daemon.activeClientConnectionCount == 0 && daemon.unreapedServeTaskCountForTesting == 0 { break }
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            #expect(daemon.activeClientConnectionCount == 0)
+            #expect(daemon.unreapedServeTaskCountForTesting == 0)
+            daemon.requestStop()
+            await loopTask.value
+        }
+    }
 }

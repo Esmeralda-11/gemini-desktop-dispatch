@@ -36,9 +36,7 @@ public enum UnixSocketIO {
         }
     }
     private static func waitForIOAsync<S: DispatchSourceProtocol & Sendable>(makeSource: @escaping @Sendable () -> S, deadlineNs: UInt64, queue: DispatchQueue) async -> (ready: Bool, cancelled: Bool) {
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now < deadlineNs else { return (false, false) }
-        let remainMs = Int(min(UInt64(Int32.max), max(1, (deadlineNs - now) / 1_000_000)))
+        guard DispatchTime.now().uptimeNanoseconds < deadlineNs else { return (false, false) }
         let box = OSAllocatedUnfairLock<(cancel: (@Sendable () -> Void)?, ready: Bool, cancelled: Bool)>(initialState: (nil, false, false))
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
@@ -50,7 +48,7 @@ public enum UnixSocketIO {
                         src.cancel()
                     }
                     src.setEventHandler { finish(true) }
-                    tm.schedule(deadline: .now() + .milliseconds(remainMs))
+                    tm.schedule(deadline: DispatchTime(uptimeNanoseconds: deadlineNs))
                     tm.setEventHandler { finish(false) }
                     src.setCancelHandler {
                         let out = box.withLock { s -> (Bool, Bool) in
@@ -185,7 +183,7 @@ public struct DaemonClient: Sendable {
     private let bootstrapLauncher: BootstrapLauncher?, transportOverride: SingleAttemptTransport?
 
     public init(stateDir: URL? = nil, socketPath: String? = nil, identity: DaemonClientIdentity = .resolved(), timeoutMilliseconds: Int32 = 30_000, bootstrapIntervalNanoseconds: UInt64 = DaemonClient.defaultBootstrapIntervalNanoseconds, bootstrapBudgetNanoseconds: UInt64 = DaemonClient.defaultBootstrapBudgetNanoseconds, reconnectBudgetNanoseconds: UInt64 = DaemonClient.defaultReconnectBudgetNanoseconds, enableAutoBootstrap: Bool = true, bootstrapLauncher: BootstrapLauncher? = nil, transportOverride: SingleAttemptTransport? = nil) {
-        let sock = socketPath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
+        let sock = socketPath.map { NSString(string: $0).expandingTildeInPath } ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         (self.stateDir, self.socketPath, self.identity, self.timeoutMilliseconds) = (stateDir, sock, identity, max(50, timeoutMilliseconds))
         self.bootstrapIntervalNanoseconds = max(1_000_000, bootstrapIntervalNanoseconds)
         self.bootstrapBudgetNanoseconds = max(self.bootstrapIntervalNanoseconds, bootstrapBudgetNanoseconds)
@@ -214,7 +212,7 @@ public struct DaemonClient: Sendable {
         let daemonArgs = buildBootstrapDaemonArguments(stateDir: stateDir, socketPath: socketPath), appURL = GDDPaths.canonicalAppBundleURL
         let hasApp = FileManager.default.isExecutableFile(atPath: appURL.appendingPathComponent("Contents/MacOS/gdd").path)
         let curExec = DaemonUpgradeWatcher.resolveExecutablePath().flatMap { URL(fileURLWithPath: $0).lastPathComponent == "gdd" && FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
-        let useApp = hasApp && ((stateDir == nil && (socketPath == nil || socketPath == GDDPaths.defaultDaemonSocketFilePath)) || curExec == nil)
+        let useApp = hasApp && ((stateDir == nil && (socketPath == nil || socketPath == GDDPaths.defaultDaemonSocketFilePath || socketPath.map(GDDPaths.isShortSocketFallbackPath) == true)) || curExec == nil)
         guard useApp || curExec != nil else { throw DaemonTransportError.bootstrapFailed("Unable to locate ~/Applications/gdd.app or current gdd binary.") }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: useApp ? "/usr/bin/open" : curExec!)
@@ -286,7 +284,7 @@ public struct DaemonClient: Sendable {
                         StderrLog.write("Failed to auto-bootstrap gdd daemon: \(error.localizedDescription)")
                         throw DaemonTransportError.bootstrapFailed("Failed to auto-bootstrap gdd daemon: \(error.localizedDescription)")
                     }
-                } else if firstAttempt, case .socketAbsent = err { throw err }
+                } else if firstAttempt, err.isBootstrapEligible { throw err }
                 guard err.isTransientReconnectable && (request.isIdempotent || zeroSideEffects || (didBootstrap && err.isBootstrapEligible)) else { throw err }
                 if deadline == nil {
                     let budget = (didBootstrap && !(request.isIdempotent || zeroSideEffects)) ? bootstrapBudgetNanoseconds : max(bootstrapBudgetNanoseconds, reconnectBudgetNanoseconds)

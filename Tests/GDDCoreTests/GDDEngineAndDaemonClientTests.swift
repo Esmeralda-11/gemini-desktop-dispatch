@@ -518,7 +518,10 @@ struct GDDEngineAndDaemonClientTests {
             reconnectBudgetNanoseconds: 600_000_000,
             enableAutoBootstrap: false,
             transportOverride: { req, _ in
-                let n = reconnectAttempts.withLock { $0 += 1; return $0 }
+                let n = reconnectAttempts.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
                 if n == 1 {
                     return .success(DaemonRPCResponse(
                         requestId: req.requestId,
@@ -1258,5 +1261,260 @@ struct GDDEngineAndDaemonClientTests {
         #expect(engine.executor.pipeline.shouldAutoDrainProvider() == false)
         engine.markStopped()
         #expect(engine.executor.pipeline.shouldAutoDrainProvider() == false)
+    }
+
+    @Test("M3 Round-1 Pack 2: Codex synthetic session isolation, live-PID custom session_id preservation, ECONNREFUSED fast-fail when auto-bootstrap disabled, MCPServer >32MB line discard & synchronous initialize ordering, bracket priority & P2 guards")
+    func testM3Pack2SessionIsolationFastFailMCPOversizedAndInitOrdering() async throws {
+        let root = try makeTempDir("gdd-m3-pack2")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+
+        // 1. [Pack2 P2] `DaemonCLIParser.parse` expands `~` on `--socket` and `--lock`:
+        if case .options(let tildeOpts) = DaemonCLIParser.parse(args: ["--socket", "~/gdd-test.sock", "--lock=~/gdd-test.lock"]) {
+            #expect(tildeOpts.socketPath?.hasPrefix("/") == true)
+            #expect(tildeOpts.socketPath?.contains("~") == false)
+            #expect(tildeOpts.lockPath?.hasPrefix("/") == true)
+            #expect(tildeOpts.lockPath?.contains("~") == false)
+        } else {
+            Issue.record("Expected DaemonCLIParser to parse tilde paths cleanly")
+        }
+
+        // 2. [Carbon P1-1 + Neon P1-1] Cross-client synthetic session isolation & live-PID custom `session_id` preservation:
+        let driver = V5MockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let slots = try ws.initSlots(count: 2)
+        await driver.setAuthorizedFolders(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+
+        // Seed active Antigravity human conversation turn intent in `hook_state.json`:
+        let preHook = Data(#"{"hookEventName":"PreInvocation","conversationId":"ag-human-conv-777","invocationNum":0,"lastUserInput":"@g check status"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preHook, stateDir: stateDir, slotsRoot: slotsRoot)
+
+        let livePID: Int32 = 42_001
+        let deadPID: Int32 = 99_999
+        let exec = try ToolExecutor(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 0.3,
+            profileStateDir: stateDir,
+            slotsRoot: slotsRoot,
+            isProcessAlive: { $0 == livePID }
+        )
+        let engine = GDDEngine(executor: exec, stageController: MockStageController(), daemonPID: 9191)
+
+        // 2A. Antigravity synthetic session inherits `"ag-human-conv-777"`, while Codex synthetic session stays strictly on `"mcp-42001-codexsyn"`
+        //     and `.cli` global admin without explicit session stays global `nil`:
+        let agSynth = DaemonClientIdentity(clientKind: .antigravity, sessionId: "mcp-42001-agsyn123", clientPID: livePID, isSyntheticSession: true)
+        let cxSynth = DaemonClientIdentity(clientKind: .codex, sessionId: "mcp-42001-codexsyn", clientPID: livePID, isSyntheticSession: true)
+        let cliGlobal = DaemonClientIdentity(clientKind: .cli, sessionId: "global", clientPID: livePID, isSyntheticSession: false)
+
+        let agDisp = await engine.handleRPC(DaemonRPCRequest(
+            method: .dispatch,
+            identity: agSynth,
+            toolName: "dispatch",
+            arguments: .object(["prompt": .string("AG task"), "intent": .string("quick"), "detach": .bool(true)])
+        ))
+        let agRunId = try #require(agDisp.toolPayload?["job_id"]?.stringValue)
+        #expect(ledger.getRun(agRunId)?.sessionId == "ag-human-conv-777")
+
+        let cxDisp = await engine.handleRPC(DaemonRPCRequest(
+            method: .dispatch,
+            identity: cxSynth,
+            toolName: "dispatch",
+            arguments: .object(["prompt": .string("Codex synthetic task"), "intent": .string("quick"), "detach": .bool(true)])
+        ))
+        let cxRunId = try #require(cxDisp.toolPayload?["job_id"]?.stringValue)
+        #expect(ledger.getRun(cxRunId)?.sessionId == "mcp-42001-codexsyn")
+
+        // Codex synthetic `inspect(summary)` MUST NOT see Antigravity's `"ag-human-conv-777"` run!
+        let cxSum = await engine.handleRPC(DaemonRPCRequest(
+            method: .inspect,
+            identity: cxSynth,
+            toolName: "inspect",
+            arguments: .object(["scope": .string("summary")])
+        ))
+        #expect(cxSum.toolPayload?["counts"]?["total"]?.intValue == 1)
+
+        let cliDisp = await engine.handleRPC(DaemonRPCRequest(
+            method: .dispatch,
+            identity: cliGlobal,
+            toolName: "dispatch",
+            arguments: .object(["prompt": .string("CLI unscoped task"), "intent": .string("quick"), "detach": .bool(true)])
+        ))
+        let cliRunId = try #require(cliDisp.toolPayload?["job_id"]?.stringValue)
+        #expect(ledger.getRun(cliRunId)?.sessionId == nil)
+
+        // 2B. Live-PID synthetic caller passing explicit custom `session_id` on `dispatch` keeps that custom `session_id` across `continue`,
+        //     whereas dead-PID takeover rebinds `sessionId` to the new owner's `scopedSid`:
+        let customDisp = await engine.handleRPC(DaemonRPCRequest(
+            method: .dispatch,
+            identity: cxSynth,
+            toolName: "dispatch",
+            arguments: .object([
+                "prompt": .string("Custom room job"),
+                "intent": .string("quick"),
+                "session_id": .string("codex-custom-room-1"),
+                "detach": .bool(true),
+            ])
+        ))
+        let customJobId = try #require(customDisp.toolPayload?["job_id"]?.stringValue)
+        let customConvId = try #require(ledger.getRun(customJobId)?.conversationId)
+        await driver.setTurnState(.done(markdown: "Custom room done", steps: []), for: customConvId)
+
+        let liveWait = await engine.handleRPC(DaemonRPCRequest(
+            method: .continueTool,
+            identity: cxSynth,
+            toolName: "continue",
+            arguments: .object(["action": .string("wait"), "conv_id": .string(customConvId), "wait_seconds": .int(15)])
+        ))
+        #expect(liveWait.ok == true)
+        #expect(ledger.getRun(customJobId)?.sessionId == "codex-custom-room-1")
+
+        try ledger.upsertRun(RunRecord(
+            runId: "job-dead-codex",
+            conversationId: "c_dead_cx",
+            sessionId: "old-codex-room",
+            mode: .ask,
+            strategy: .ephemeralAsk,
+            status: .done,
+            deliveryState: .pendingDelivery,
+            markdown: "Takeover harvest",
+            ownerClientKind: "codex",
+            ownerClientPID: deadPID
+        ))
+        let takeoverWait = await engine.handleRPC(DaemonRPCRequest(
+            method: .continueTool,
+            identity: cxSynth,
+            toolName: "continue",
+            arguments: .object(["action": .string("wait"), "job_id": .string("job-dead-codex")])
+        ))
+        #expect(takeoverWait.ok == true)
+        #expect(ledger.getRun("job-dead-codex")?.sessionId == "mcp-42001-codexsyn")
+
+        // 2C. Bracket override in `ToolSurface` beats outer tool `model`/`level` AND `@g[high]` blocks outer `hydrogen` downgrade,
+        //     plus unknown `slot_action` is rejected:
+        try ProfileStore.save(.power, stateDir: stateDir)
+        let bracketPriorityDisp = await engine.handleRPC(DaemonRPCRequest(
+            method: .dispatch,
+            identity: cxSynth,
+            toolName: "dispatch",
+            arguments: .object([
+                "prompt": .string("@g[high] 深度分析分布式一致性"),
+                "model": .string("hydrogen"),
+                "level": .string("low"),
+                "detach": .bool(true),
+            ])
+        ))
+        #expect(bracketPriorityDisp.ok == true)
+        #expect(bracketPriorityDisp.toolPayload?["routing"]?["downgrade_blocked"]?.boolValue == true)
+        #expect(bracketPriorityDisp.toolPayload?["model"]?.stringValue == "neon")
+        #expect(bracketPriorityDisp.toolPayload?["level"]?.stringValue == "high")
+
+        let badSlotAct = await engine.handleRPC(DaemonRPCRequest(
+            method: .inspect,
+            identity: cliGlobal,
+            toolName: "inspect",
+            arguments: .object(["scope": .string("slots"), "slot_action": .string("bogus_action")])
+        ))
+        #expect(badSlotAct.ok == false)
+        #expect(badSlotAct.toolIsError == true)
+
+        // 2D. `recoverInFlightRunsOnStartup` resets `slotId = nil` for `.queued` run stuck in `"claiming"` when slot is expired or non-running:
+        var expiredLease = try #require(ledger.loadAllSlots().first)
+        expiredLease.status = "leased"
+        expiredLease.runId = "job-stuck-claiming"
+        expiredLease.expiresAt = Date().timeIntervalSince1970 - 60
+        try ledger.saveSlot(expiredLease)
+        try ledger.upsertRun(RunRecord(
+            runId: "job-stuck-claiming",
+            mode: .task,
+            strategy: .slotPack,
+            status: .queued,
+            slotId: "claiming"
+        ))
+        _ = await engine.recoverInFlightRunsOnStartup(triggerContinuation: false)
+        #expect(ledger.getRun("job-stuck-claiming")?.slotId == nil)
+
+        // 3. [Carbon P1-5 + Neon P1-6] `DaemonClient` fast-fails on `ECONNREFUSED` when `enableAutoBootstrap: false` (<100ms, 1 attempt):
+        let refusedAttempts = OSAllocatedUnfairLock(initialState: 0)
+        let noBootClient = DaemonClient(
+            socketPath: root.appendingPathComponent("stale.sock").path,
+            enableAutoBootstrap: false,
+            transportOverride: { _, _ in
+                refusedAttempts.withLock { $0 += 1 }
+                return .failure(.connectionRefused(ECONNREFUSED))
+            }
+        )
+        let fastFailStart = Date()
+        do {
+            _ = try await noBootClient.ping()
+            Issue.record("Expected fast-fail .connectionRefused when enableAutoBootstrap is false")
+        } catch let err as DaemonTransportError {
+            #expect(err == .connectionRefused(ECONNREFUSED))
+        }
+        #expect(refusedAttempts.withLock { $0 } == 1)
+        #expect(Date().timeIntervalSince(fastFailStart) < 0.2)
+
+        // 4. [Neon P1-3, P1-4, P1-5] `MCPServer.run` discards >32MB oversized lines cleanly until next `0x0A` without framing desync,
+        //    and handles pipelined `initialize` synchronously BEFORE dispatching `tools/call`:
+        let recordedIdentities = OSAllocatedUnfairLock<[DaemonClientIdentity]>(initialState: [])
+        let pipeClient = DaemonClient(
+            stateDir: stateDir,
+            enableAutoBootstrap: false,
+            transportOverride: { req, _ in
+                recordedIdentities.withLock { $0.append(req.identity) }
+                return .success(await engine.handleRPC(req))
+            }
+        )
+        let mcp = MCPServer(
+            client: pipeClient,
+            environmentProvider: { [:] },
+            pollTimeoutMs: 20
+        )
+        let inPipe = Pipe(), outPipe = Pipe()
+        let outCollector = Task.detached { () -> Data in
+            outPipe.fileHandleForReading.readDataToEndOfFile()
+        }
+        let runTask = Task {
+            await mcp.run(input: inPipe.fileHandleForReading, output: outPipe.fileHandleForWriting)
+            try? outPipe.fileHandleForWriting.close()
+        }
+
+        DispatchQueue(label: "test.mcp.pipe.writer").async {
+            // 4A. Write pipelined `initialize` (identifying as `codex-cli` with explicit `sessionId`) + `tools/call` in ONE single write:
+            let pipelinedBatch = Data((
+                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-cli","sessionId":"codex-pipelined-77"}}}"# + "\n" +
+                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"scope":"summary"}}}"# + "\n"
+            ).utf8)
+            try? inPipe.fileHandleForWriting.write(contentsOf: pipelinedBatch)
+
+            // 4B. Stream a 33MB oversized line (33 x 1MB chunks + trailing tail + `\n`), immediately followed by a valid `ping` (`id: 3`):
+            let oneMB = Data(repeating: 0x41, count: 1024 * 1024)
+            for _ in 0..<33 {
+                try? inPipe.fileHandleForWriting.write(contentsOf: oneMB)
+            }
+            try? inPipe.fileHandleForWriting.write(contentsOf: Data(("TAIL_AFTER_33MB\n" + #"{"jsonrpc":"2.0","id":3,"method":"ping"}"# + "\n").utf8))
+            try? inPipe.fileHandleForWriting.close()
+        }
+
+        await runTask.value
+        try? inPipe.fileHandleForReading.close()
+        let rawOut = String(decoding: await outCollector.value, as: UTF8.self)
+        let outLines = rawOut.split(separator: "\n").map(String.init)
+
+        // Verify `tools/call` received the negotiated `.codex` + `"codex-pipelined-77"` identity (zero race with `initialize`!):
+        let seenIds = recordedIdentities.withLock { $0 }
+        #expect(seenIds.count == 1)
+        #expect(seenIds.first?.clientKind == .codex)
+        #expect(seenIds.first?.sessionId == "codex-pipelined-77")
+
+        // Verify exactly 4 JSON-RPC responses: id=1 (initialize), id=2 (tools/call), 1x oversized error (-32600), and id=3 (ping) — zero -32700 desync!
+        #expect(outLines.count == 4)
+        #expect(outLines.filter { $0.contains("exceeds 32MB limit") }.count == 1)
+        #expect(outLines.contains { $0.contains("-32700") } == false)
+        #expect(outLines.contains { $0.contains(#""id":3"#) && $0.contains(#""result":{}"#) } == true)
     }
 }

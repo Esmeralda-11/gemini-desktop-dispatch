@@ -35,7 +35,7 @@ public enum QuickTurnProbeResult: Sendable, Equatable {
 
 /// Pure functions over `AXNode` snapshots encoding `Gemini.app`'s macOS Accessibility tree.
 public enum GeminiSelectors {
-    private static let modelKeywords = ["choose model", "select model", "选择模型", "当前模式为", "current mode is"]
+    internal static let modelKeywords = ["choose model", "select model", "选择模型", "当前模式为", "current mode is"]
     private static let thinkingLevelButtonLabels: Set<String> = ["thinking level", "思考等级"]
     private static let ignoredThinkingStepLabels: Set<String> = ["show thinking", "hide thinking", "显示思考过程", "隐藏思考过程"]
     private static let taskChromeLabels: Set<String> = ["info", "信息"]
@@ -117,6 +117,10 @@ public enum GeminiSelectors {
     }
     private static func isThinkingOrTaskStepNode(_ node: AXNode) -> Bool {
         node.identifier == "thinkingBubbleHeader" || (node.identifier?.hasPrefix("task-step") ?? false)
+    }
+    public static func buttonCandidateLabel(_ node: AXNode) -> String {
+        if let t = node.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        return node.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     private static func normalizeControlLabel(_ raw: String) -> String {
@@ -284,7 +288,7 @@ public enum GeminiSelectors {
 
     public static func findThinkingLevelButton(in modelPopover: AXNode) -> AXNode? {
         modelPopover.firstDescendant {
-            $0.role == "AXButton" && thinkingLevelButtonLabels.contains(($0.description ?? $0.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            $0.role == "AXButton" && (thinkingLevelButtonLabels.contains(buttonCandidateLabel($0).lowercased()) || thinkingLevelButtonLabels.contains(($0.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()))
         }
     }
 
@@ -457,7 +461,7 @@ public enum GeminiSelectors {
         return firstPrunedDescendant(in: root, skipRoles: ["AXRow"]) { node in
             if node.identifier == "chat.failedTurnErrorView" { return true }
             if node.role == "AXButton", node.enabled != false, node.identifier != "tab_stop_model_selector", !isStopGeneratingButton(node) {
-                let stripped = stripShortcutSuffix(node.title ?? node.description ?? "")
+                let stripped = stripShortcutSuffix(buttonCandidateLabel(node))
                 if stripped.lowercased() != attachedFolderLower && matchesApprovalLabel(stripped) { return true }
                 if checkCopyButton && isResponseCopyButton(node) { return true }
             }
@@ -604,7 +608,7 @@ public enum GeminiSelectors {
         var waitingTextFound = false
         for row in rows {
             for btn in row.descendants(where: { $0.role == "AXButton" && $0.enabled != false }) where btn.identifier != "tab_stop_model_selector" {
-                let stripped = stripShortcutSuffix(btn.title ?? btn.description ?? "")
+                let stripped = stripShortcutSuffix(buttonCandidateLabel(btn))
                 if matchesApprovalLabel(stripped) { appendUnique(stripped, to: &buttons) }
             }
             for textNode in row.descendants(where: { $0.role == "AXStaticText" || $0.role == "AXTextArea" || $0.role == "AXHeading" }) {
@@ -641,7 +645,7 @@ public enum GeminiSelectors {
               node.firstDescendant(where: { textContentRoles.contains($0.role) || isCodeWidgetButton($0) }) == nil else { return false }
         return node.firstDescendant { child in
             if isResponseCopyButton(child) { return true }
-            guard child.role == "AXButton", !tableCopyLabels.contains((child.description ?? child.title ?? "").lowercased()) else { return false }
+            guard child.role == "AXButton", !tableCopyLabels.contains(buttonCandidateLabel(child).lowercased()) else { return false }
             return (child.identifier ?? "").hasPrefix("thumb-up-") || (child.identifier ?? "").hasPrefix("thumb-down-")
         } != nil
     }

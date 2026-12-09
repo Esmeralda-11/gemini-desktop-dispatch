@@ -29,7 +29,7 @@ enum DaemonCommand {
         let parsed = parseOptions(args: args)
         guard let opts = parsed.opts else { return parsed.code }
         let action = (opts.subcommand ?? "serve").lowercased(), stateDir = opts.resolvedStateDirURL
-        let socketPath = opts.socketPath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
+        let socketPath = opts.socketPath.map { NSString(string: $0).expandingTildeInPath } ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         switch action {
         case "serve": return emitError("gdd daemon serve must run synchronously on the OS main thread.", outputJSON: opts.outputJSON)
         case "ping", "status", "health":
@@ -64,9 +64,9 @@ enum DaemonCommand {
     }
 
     private static func makeDaemon(_ opts: DaemonCLIOptions) throws -> GDDDaemon {
-        let stateDir = opts.resolvedStateDirURL
-        let canonical = (opts.socketPath == nil || opts.socketPath == GDDPaths.daemonSocketPath(stateDir: stateDir)) && (opts.lockPath == nil || opts.lockPath == GDDPaths.daemonLockPath(stateDir: stateDir)) && (stateDir == nil || stateDir?.standardizedFileURL.path == GDDPaths.stateDirectoryURL.standardizedFileURL.path)
-        return try GDDDaemon(stateDir: stateDir, socketPath: opts.socketPath, lockPath: opts.lockPath, enableBackgroundKeeper: canonical && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
+        let stateDir = opts.resolvedStateDirURL, sock = opts.socketPath.map { NSString(string: $0).expandingTildeInPath }, lock = opts.lockPath.map { NSString(string: $0).expandingTildeInPath }
+        let canonical = (sock == nil || sock == GDDPaths.daemonSocketPath(stateDir: stateDir)) && (lock == nil || lock == GDDPaths.daemonLockPath(stateDir: stateDir)) && (stateDir == nil || stateDir?.standardizedFileURL.path == GDDPaths.stateDirectoryURL.standardizedFileURL.path)
+        return try GDDDaemon(stateDir: stateDir, socketPath: sock, lockPath: lock, enableBackgroundKeeper: canonical && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
     }
 
     private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {

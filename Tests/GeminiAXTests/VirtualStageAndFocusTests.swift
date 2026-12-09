@@ -2177,4 +2177,156 @@ struct VirtualStageAndFocusTests {
         #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stageID))
         #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
     }
+
+    @Test("M3 Round-1 ToDesk Single-Display Protection: manualStageOff preserves ownedPrimary & daemonRunning, reconfigure/overlap/usurpation rollbacks preserve ownedPrimary with headless placeholder, foreground/pinnedForHuman window stays on primary, physical reconnect retires isMain ownedPrimary + clears transient degradedReason, and serialNumbers never collide")
+    func testM3Round1ToDeskSingleDisplayNoBlackScreenStateMachineAndPhysicalReconnect() async throws {
+        let physicalMain = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Built-in Retina Display")
+        let dummyPlaceholder = DisplayInfo(id: 90, frame: StageRect(x: -640, y: 0, width: 640, height: 480), isMain: false, isBuiltin: false, vendorNumber: 0, modelNumber: 0, name: "Headless Dummy")
+        let harness = MockStageHarness(displays: [physicalMain], mainID: 1, windowFrame: StageRect(x: 120, y: 100, width: 1200, height: 800))
+        let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, maxMainDisplayCorrections: 1, daemonPID: 4242)
+
+        // 1. Park onto initial virtual stage, then disconnect physical display while leaving a 640x480 headless placeholder online.
+        let initialPark = await manager.parkGeminiWindow()
+        #expect(initialPark.ok == true)
+        let promotedPrimary = try #require(initialPark.status?.stageDisplay)
+        #expect(promotedPrimary.serialNumber == StageDisplayConstants.gddStageSerialNumber)
+
+        harness.state.withLock { s in
+            s.displays = [
+                DisplayInfo(id: promotedPrimary.id, frame: StageRect(x: 0, y: 0, width: promotedPrimary.frame.width, height: promotedPrimary.frame.height), isMain: true, isBuiltin: false, vendorNumber: StageDisplayConstants.gddVendorID, modelNumber: StageDisplayConstants.gddStageProductID, serialNumber: StageDisplayConstants.gddStageSerialNumber, name: StageDisplayConstants.stageDisplayName),
+                dummyPlaceholder,
+            ]
+            s.mainID = promotedPrimary.id
+            s.windowFrame = StageRect(x: 40, y: 40, width: 1200, height: 800)
+        }
+
+        // Before reconcile: statusSnapshot reports effectiveWindowState == .degradedKeepBehind (never .cloakedOnStage when stageDisplay == nil).
+        let collidedSnap = await manager.statusSnapshot(daemonRunning: true)
+        #expect(collidedSnap.stageDisplay == nil)
+        #expect(collidedSnap.windowState == .degradedKeepBehind)
+
+        // Reconcile promotes sole non-placeholder stage to primary and creates 2nd stage with distinct serialNumber.
+        let promotedOut = await manager.reconcileTopologyAfterSystemEvent(reason: "todesk_disconnect_with_placeholder")
+        #expect(promotedOut.ok == true)
+        let stage2 = try #require(promotedOut.status?.stageDisplay)
+        #expect(stage2.id != promotedPrimary.id)
+        #expect(stage2.serialNumber == StageDisplayConstants.gddStageSerialNumber &+ 1)
+        #expect(stage2.serialNumber != promotedPrimary.serialNumber)
+        #expect(promotedOut.status?.isGeminiParked == true)
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(promotedPrimary.id))
+
+        // 2. shutdown(manualStageOff: true) via .stop MUST rescue window onto promotedPrimary, destroy ONLY stage2,
+        //    preserve promotedPrimary (no black screen!), and keep daemonRunning == true!
+        let manualStop = await manager.handle(.stop)
+        #expect(manualStop.ok == true)
+        #expect(manualStop.status?.daemonRunning == true)
+        #expect(manualStop.status?.degradedReason == "manual_stage_off")
+        #expect(manualStop.status?.activeMode == .keepBehind)
+        #expect(harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stage2.id))
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(promotedPrimary.id))
+        let rescuedAfterStop = try #require(harness.readGeminiWindowFrame())
+        #expect(StageRect(x: 0, y: 0, width: promotedPrimary.frame.width, height: promotedPrimary.frame.height).contains(rescuedAfterStop.center))
+
+        // 3. Re-enable stage on preserved promotedPrimary, park window, and verify ALL 3 rollbacks (reconfigure, overlap, usurpation)
+        //    preserve promotedPrimary even when dummyPlaceholder is online!
+        let reensured = await manager.ensureStage()
+        #expect(reensured.ok == true)
+        let stage3 = try #require(reensured.status?.stageDisplay)
+        #expect(stage3.serialNumber == StageDisplayConstants.gddStageSerialNumber &+ 1)
+        _ = await manager.parkGeminiWindow()
+
+        // 3a. Reconfigure failure + replacement creation failure rollback preserves promotedPrimary:
+        harness.state.withLock {
+            $0.failNextReconfigure = true
+            $0.failNextCreateVirtualDisplay = true
+        }
+        let reconfigRollback = await manager.ensureStage(requestedWindowSize: StageSize(width: 1700, height: 960))
+        #expect(reconfigRollback.ok == false)
+        #expect(harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stage3.id))
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(promotedPrimary.id))
+        #expect(StageRect(x: 0, y: 0, width: promotedPrimary.frame.width, height: promotedPrimary.frame.height).contains(try #require(harness.readGeminiWindowFrame()).center))
+
+        // 3b. Overlap-relocation failure rollback preserves promotedPrimary:
+        let stage4Park = await manager.parkGeminiWindow()
+        #expect(stage4Park.ok == true)
+        let stage4 = try #require(stage4Park.status?.stageDisplay)
+        harness.state.withLock { s in
+            if let idx = s.displays.firstIndex(where: { $0.id == stage4.id }) {
+                s.displays[idx].frame.x = 120
+                s.displays[idx].frame.y = 120
+            }
+            s.windowFrame = StageRect(x: 160, y: 160, width: 1200, height: 800)
+            s.failNextConfigureOrigins = true
+        }
+        let overlapRollback = await manager.reconcileTopologyAfterSystemEvent(reason: "overlap_relocate_fail")
+        #expect(overlapRollback.message?.contains("destroyed_unrelocatable_stage") == true)
+        #expect(harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stage4.id))
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(promotedPrimary.id))
+
+        // 3c. Usurpation rollback in resolveStageMainCollision preserves promotedPrimary:
+        let stage5Park = await manager.parkGeminiWindow()
+        #expect(stage5Park.ok == true)
+        let stage5 = try #require(stage5Park.status?.stageDisplay)
+        harness.state.withLock { s in
+            s.mainID = stage5.id
+            s.usurpation = .persistentUsurpation
+        }
+        let usurpRollback = await manager.reconcileTopologyAfterSystemEvent(reason: "stage_usurped_promoted_primary")
+        #expect(usurpRollback.message?.contains("destroyed_usurping_stage") == true)
+        #expect(usurpRollback.status?.degradedReason == StageFallbackReason.usurpedMainDisplayRollback.rawValue)
+        #expect(harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stage5.id))
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(promotedPrimary.id))
+        harness.state.withLock {
+            $0.usurpation = .none
+            $0.mainID = promotedPrimary.id
+        }
+
+        // 4. Physical display reconnect while promotedPrimary STILL holds isMain == true:
+        //    actively restores physicalMain to (0,0) main, rescues window, retires promotedPrimary, and clears transient degradedReason!
+        harness.state.withLock { s in
+            s.displays.removeAll { $0.id == dummyPlaceholder.id }
+            s.displays.append(DisplayInfo(id: physicalMain.id, frame: StageRect(x: 1440, y: 0, width: 1920, height: 1080), isMain: false, isBuiltin: true, vendorNumber: 0x0610, name: "Built-in Retina Display"))
+            s.mainID = promotedPrimary.id
+            s.windowFrame = StageRect(x: 80, y: 80, width: 1200, height: 800)
+        }
+        let reconnectOut = await manager.reconcileTopologyAfterSystemEvent(reason: "macbook_lid_opened")
+        #expect(reconnectOut.ok == true)
+        #expect(reconnectOut.message?.contains("retired_promoted_primary_after_physical_reconnect") == true)
+        #expect(harness.mainDisplayID() == physicalMain.id)
+        #expect(harness.state.withLock({ $0.destroyedDisplayIDs }).contains(promotedPrimary.id))
+        #expect(reconnectOut.status?.degradedReason == nil)
+        #expect(reconnectOut.status?.windowState == .backgroundMain)
+        let recoveredPark = await manager.parkGeminiWindow(respectRecallHold: true)
+        #expect(recoveredPark.ok == true)
+        #expect(recoveredPark.status?.activeMode == .virtualStage)
+        #expect(recoveredPark.status?.isGeminiParked == true)
+
+        // 5. Foreground / pinnedForHuman window is NEVER hidden onto newly created 2nd stage during physical disconnect:
+        for checkPinned in [true, false] {
+            let fgHarness = MockStageHarness(displays: [physicalMain], mainID: 1, windowFrame: StageRect(x: 100, y: 100, width: 1200, height: 800))
+            let fgManager = VirtualStageManager(displayController: fgHarness, windowPositioner: fgHarness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 5151)
+            let pOut = await fgManager.parkGeminiWindow()
+            let st1 = try #require(pOut.status?.stageDisplay)
+            if checkPinned {
+                _ = await fgManager.recallGeminiWindow(reason: "needs_approval")
+            } else {
+                _ = await fgManager.summonToMainDisplay(source: "human_activate")
+                fgHarness.state.withLock { $0.isFrontmost = true }
+            }
+            fgHarness.state.withLock { s in
+                s.displays = [DisplayInfo(id: st1.id, frame: StageRect(x: 0, y: 0, width: st1.frame.width, height: st1.frame.height), isMain: true, isBuiltin: false, vendorNumber: StageDisplayConstants.gddVendorID, modelNumber: StageDisplayConstants.gddStageProductID, serialNumber: StageDisplayConstants.gddStageSerialNumber, name: StageDisplayConstants.stageDisplayName)]
+                s.mainID = st1.id
+                s.windowFrame = StageRect(x: 60, y: 60, width: 1200, height: 800)
+            }
+            let fgRec = await fgManager.reconcileTopologyAfterSystemEvent(reason: "disconnect_human_visible")
+            #expect(fgRec.ok == true)
+            let st2 = try #require(fgRec.status?.stageDisplay)
+            #expect(st2.id != st1.id)
+            #expect(fgRec.status?.isGeminiParked == false)
+            #expect(fgRec.status?.windowState == (checkPinned ? .pinnedForHuman : .foregroundMain))
+            let humanWin = try #require(fgHarness.readGeminiWindowFrame())
+            #expect(StageRect(x: 0, y: 0, width: st1.frame.width, height: st1.frame.height).contains(humanWin.center))
+            #expect(!st2.frame.contains(humanWin.center))
+        }
+    }
 }

@@ -675,14 +675,14 @@ struct StageContractTests {
                 otherPhysicalFrames: [rightPhysicalDell]
             ) == nil
         )
-        // Crossing into the relocated virtual stage beyond both physical displays still clamps cleanly:
+        // Crossing into the relocated virtual stage beyond both physical displays clamps to nearest physical monitor (rightPhysicalDell):
         #expect(
             StageTopologyPlanner.clampCursorOutOfVirtualStage(
                 cursor: StagePoint(x: 4500, y: 1460),
                 stageFrame: dualStageFrame,
                 mainFrame: mainFrame,
                 otherPhysicalFrames: [rightPhysicalDell]
-            ) == StagePoint(x: 1919, y: 1079)
+            ) == StagePoint(x: 4479, y: 1439)
         )
 
         // 4. Multi-direction corner stage placements (top-left, top-right, bottom-left) clamp to nearest mainFrame pixel.

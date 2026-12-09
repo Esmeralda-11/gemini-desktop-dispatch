@@ -87,7 +87,8 @@ public enum DaemonCLIParser {
     public static func parse(args: [String]) -> DaemonCLIParseResult {
         var opts = DaemonCLIOptions(), i = 0
         func assign(_ k: String, _ v: String) -> Bool {
-            if k == "--socket" { opts.socketPath = v } else if k == "--lock" { opts.lockPath = v } else if k == "--state-dir" { opts.stateDirPath = v } else { return false }
+            let p = v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? v : NSString(string: v).expandingTildeInPath
+            if k == "--socket" { opts.socketPath = p } else if k == "--lock" { opts.lockPath = p } else if k == "--state-dir" { opts.stateDirPath = p } else { return false }
             return true
         }
         while i < args.count {
@@ -112,13 +113,11 @@ public enum DaemonCLIParser {
 public enum DaemonEngineLifecycleState: String, Codable, Sendable, Equatable {
     case running, draining, drainingForUpgrade = "draining_for_upgrade", stopped
 }
-
 public struct DaemonHealthSnapshot: Codable, Sendable, Equatable {
     public var ok: Bool, version: String = Tools.version, pid: Int32 = Darwin.getpid(), lifecycleState: DaemonEngineLifecycleState
     public var inFlightOperations, activeSessionCount, queuedRuns, runningRuns, needsApprovalRuns, recoveredInFlightCount: Int
     public var bootInode: UInt64?, stageStatus: StageStatusSnapshot?
 }
-
 public enum DaemonRPCMethod: String, Codable, Sendable, Equatable {
     case ping, health, stage, dispatch, inspect, shutdown, continueTool = "continue"
 }
@@ -149,7 +148,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
         guard method == .continueTool, isIdempotent else { return false }
         if (toolName ?? "continue").lowercased() == "wait" { return true }
         let obj = arguments?.objectValue ?? [:], act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return act == "wait" || (act == nil && ["job_id", "task_id", "job_ids", "conversation_id", "conv_id"].contains(where: { obj[$0] != nil }))
+        return act == "wait" || (act == nil && ["job_id", "job_ids", "conversation_id", "conv_id"].contains(where: { obj[$0] != nil }))
     }
 }
 
@@ -256,8 +255,9 @@ public final class GDDEngine: Sendable {
 
     @discardableResult
     public func recoverInFlightRunsOnStartup(triggerContinuation: Bool = true) async -> Int {
-        let ledger = executor.pipeline.ledger, activeIds = Set(executor.pipeline.workspace.slotStatus().compactMap { $0.status != "idle" ? $0.runId : nil })
-        for q in ledger.listQueuedRuns(limit: 64) where q.slotId == "claiming" && !activeIds.contains(q.runId) {
+        let ledger = executor.pipeline.ledger, now = Date().timeIntervalSince1970
+        let liveIds = Set(executor.pipeline.workspace.slotStatus().compactMap { s in (s.status != "idle" && !s.isExpired(at: now) && s.runId.flatMap { ledger.getRun($0)?.status == .running } == true) ? s.runId : nil })
+        for q in ledger.listQueuedRuns(limit: 64) where q.slotId == "claiming" && !liveIds.contains(q.runId) {
             _ = try? ledger.mutateRun(q.runId) { if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil } }
         }
         let counts = ledger.activeRunningAndQueuedCounts(), recovered = counts.running + counts.queued
@@ -357,8 +357,8 @@ public final class GDDEngine: Sendable {
         DaemonRPCResponse(requestId: requestId, ok: !outcome.isError, lifecycleState: lifecycleState, toolPayload: outcome.payload, toolIsError: outcome.isError, errorCode: outcome.isError ? outcome.payload["error_code"]?.stringValue : nil, errorMessage: outcome.isError ? outcome.payload["error"]?.stringValue : nil)
     }
     private func executeCancellableWaitRPC(_ request: DaemonRPCRequest) async -> DaemonRPCResponse {
-        let id = UUID()
-        let task = Task { [self] in await self.executor.execute(name: request.toolName ?? "continue", arguments: request.arguments ?? .object([:]), boundIdentity: request.identity) }
+        guard lifecycleState == .running else { return drainingRejectionResponse(for: request) }
+        let id = UUID(), task = Task { [self] in await self.executor.execute(name: request.toolName ?? "continue", arguments: request.arguments ?? .object([:]), boundIdentity: request.identity) }
         guard state.withLock({ s -> Bool in
             guard s.lifecycle == .running else { return false }
             s.waiterTasks[id] = task
@@ -369,7 +369,7 @@ public final class GDDEngine: Sendable {
         }
         let out = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         _ = state.withLock { $0.waiterTasks.removeValue(forKey: id) }
-        if lifecycleState != .running, (task.isCancelled || (out.isError && out.payload["error"]?.stringValue?.lowercased().contains("cancel") == true)) {
+        if lifecycleState != .running, out.isError, (task.isCancelled || out.payload["error_code"]?.stringValue == "cancelled" || out.payload["error"]?.stringValue?.lowercased().contains("cancel") == true) {
             return drainingRejectionResponse(for: request)
         }
         return makeToolResponse(request.requestId, out)

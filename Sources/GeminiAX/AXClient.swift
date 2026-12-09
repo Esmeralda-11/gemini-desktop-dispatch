@@ -432,7 +432,7 @@ public struct AXClient: Sendable {
     }
     private func buildNode(_ element: AXUIElement, depth: Int, maxDepth: Int, outlineRowLimit: Int, skipMessageListRows: Bool) -> AXNode? {
         let (attrs, err) = copyMultipleWithError(element, attributes: depth < maxDepth ? Self.nodeAttributes : Self.shallowNodeAttributes)
-        if depth == 0 && (err == .cannotComplete || err == .apiDisabled || err == .invalidUIElement) { return nil }
+        guard err == .success else { return nil }
         let role = attrs[kAXRoleAttribute] as? String ?? ""
         let children = traversableChildren(from: attrs, role: role, depth: depth, maxDepth: maxDepth, outlineRowLimit: outlineRowLimit, skipMessageListRows: skipMessageListRows)
             .compactMap { buildNode($0, depth: depth + 1, maxDepth: maxDepth, outlineRowLimit: outlineRowLimit, skipMessageListRows: skipMessageListRows) }

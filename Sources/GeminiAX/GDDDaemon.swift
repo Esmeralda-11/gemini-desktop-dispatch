@@ -21,7 +21,7 @@ public final class GDDDaemon: Sendable {
     private struct RuntimeState {
         var lockFD: Int32 = -1, listenFD: Int32 = -1, disconnectKq: Int32 = -1, nextDisconnectGen: UInt64 = 1
         var disconnectSource: (any DispatchSourceRead)?, disconnectTasks: [Int32: (gen: UInt64, task: Task<(Data, Bool), Never>)] = [:]
-        var activeClientConnections = 0, activeBlockingWaits = 0
+        var activeClientConnections = 0, activeBlockingWaits = 0, unreapedServeTasks = 0
         var stopRequested = false, signalDrainStarted = false, shutdownCompleted = false, appKitRunLoopActive = false
         var keeperTask, serveTask, upgradeWatchTask: Task<Void, Never>?
     }
@@ -45,7 +45,7 @@ public final class GDDDaemon: Sendable {
     deinit { cleanupDescriptors() }
     public var activeClientConnectionCount: Int { state.withLock { $0.activeClientConnections } }
     public var activeBlockingWaitCount: Int { state.withLock { $0.activeBlockingWaits } }
-
+    internal var unreapedServeTaskCountForTesting: Int { state.withLock { $0.unreapedServeTasks } }
     public func requestStop() {
         let (wake, watch, keeper, serve) = state.withLock { s -> (Bool, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             s.stopRequested = true
@@ -306,7 +306,7 @@ public final class GDDDaemon: Sendable {
         return req.method == .dispatch || (req.method == .continueTool && ["wait", "reply", "approve", "resume"].contains((obj["action"]?.stringValue ?? "wait").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()))
     }
     private func acceptNextClient(listenFD: Int32) async -> Int32 {
-        while !Task.isCancelled && !state.withLock({ $0.stopRequested || $0.listenFD < 0 }) {
+        while !Task.isCancelled && !state.withLock({ $0.stopRequested || $0.listenFD < 0 || $0.unreapedServeTasks > $0.activeClientConnections }) {
             var storage = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let acc = withUnsafeMutablePointer(to: &storage) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listenFD, $0, &len) } }
             if acc >= 0 {
@@ -315,22 +315,25 @@ public final class GDDDaemon: Sendable {
             }
             if errno == EINTR { continue }
             guard errno == EAGAIN || errno == EWOULDBLOCK else { return -1 }
-            if (await UnixSocketIO.waitForReadableAsync(fd: listenFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 80_000_000, queue: eventQueue)).cancelled { return -1 }
+            if (await UnixSocketIO.waitForReadableAsync(fd: listenFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 50_000_000, queue: eventQueue)).cancelled { return -1 }
         }
         return -1
     }
-    private func serveLoop() async {
+    internal func serveLoop(acceptOverride: (@Sendable () async -> Int32)? = nil) async {
         await withTaskGroup(of: Void.self) { group in
+            var unreapedTasks = 0
             while !Task.isCancelled {
-                while state.withLock({ !$0.stopRequested && $0.activeClientConnections >= Self.maxConcurrentClientConnections }) {
-                    if Task.isCancelled { break }
-                    if await group.next() == nil { break }
+                while !Task.isCancelled, state.withLock({ [unreapedTasks] in !$0.stopRequested && (unreapedTasks > $0.activeClientConnections || $0.activeClientConnections >= Self.maxConcurrentClientConnections) }) {
+                    guard await group.next() != nil else { break }
+                    unreapedTasks = max(0, unreapedTasks - 1)
+                    state.withLock { [unreapedTasks] in $0.unreapedServeTasks = unreapedTasks }
                 }
                 let snap = state.withLock { (stop: $0.stopRequested, fd: $0.listenFD) }
-                if snap.stop || snap.fd < 0 || Task.isCancelled { break }
-                let clientFD = await acceptNextClient(listenFD: snap.fd)
+                if snap.stop || (acceptOverride == nil && snap.fd < 0) || Task.isCancelled { break }
+                let clientFD = acceptOverride != nil ? await acceptOverride!() : await acceptNextClient(listenFD: snap.fd)
                 if clientFD >= 0 {
-                    state.withLock { $0.activeClientConnections += 1 }
+                    unreapedTasks += 1
+                    state.withLock { [unreapedTasks] in ($0.activeClientConnections, $0.unreapedServeTasks) = ($0.activeClientConnections + 1, unreapedTasks) }
                     group.addTask { [self] in
                         defer { self.state.withLock { $0.activeClientConnections = max(0, $0.activeClientConnections - 1) } }
                         await self.handleClientConnection(clientFD: clientFD)
@@ -339,9 +342,9 @@ public final class GDDDaemon: Sendable {
             }
             group.cancelAll()
             await group.waitForAll()
+            state.withLock { $0.unreapedServeTasks = 0 }
         }
     }
-
     internal func handleClientConnection(clientFD: Int32) async {
         defer { _ = Darwin.close(clientFD) }
         guard UnixSocketIO.verifyPeerUID(clientFD, expectedUID: Darwin.getuid()) else {
@@ -382,7 +385,6 @@ public final class GDDDaemon: Sendable {
         _ = await UnixSocketIO.writeLineFrameAsync(responseData, to: clientFD, deadlineNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000, queue: eventQueue)
         if shouldStop { requestStop() }
     }
-
     @discardableResult
     internal func performSafeShutdownOnce(reason: String) async -> StageOutcome {
         let alreadyDone = state.withLock { s -> Bool in
@@ -392,7 +394,6 @@ public final class GDDDaemon: Sendable {
         }
         return alreadyDone ? StageOutcome(ok: true, status: await manager.statusSnapshot(daemonRunning: false), message: "Virtual stage already shut down.") : await manager.shutdown(reason: reason)
     }
-
     internal func cleanupDescriptors() {
         let (lfd, kfd, dsrc) = state.withLock { s -> (Int32, Int32, (any DispatchSourceRead)?) in
             defer {

@@ -162,37 +162,38 @@ public actor VirtualStageManager: StageControlling {
         case .summon: await summonToMainDisplay(source: directive.source ?? directive.reason ?? "ipc_summon")
         case .stop: await shutdown(reason: directive.reason ?? "ipc_stop", manualStageOff: true) } }
     public func statusSnapshot(daemonRunning: Bool = true) -> StageStatusSnapshot {
-        let displays = displayController.onlineDisplays(), mainDisp = mainDisplay(in: displays), stageDisp = isolatedStage(in: displays), winFrame = windowPositioner.readGeminiWindowFrame(), effectiveMode: StageMode = (stageDisp != nil) ? .virtualStage : .keepBehind
+        let displays = displayController.onlineDisplays(), mainDisp = mainDisplay(in: displays), stageDisp = isolatedStage(in: displays), winFrame = windowPositioner.readGeminiWindowFrame()
+        let effectiveMode: StageMode = (stageDisp != nil) ? .virtualStage : .keepBehind, effectiveWindowState: StageWindowState = (stageDisp == nil && windowState == .cloakedOnStage) ? .degradedKeepBehind : windowState
         FocusGuard.updateVirtualStageActiveCache(daemonRunning && effectiveMode == .virtualStage)
-        return StageStatusSnapshot(daemonRunning: daemonRunning, daemonPID: daemonRunning ? (daemonPID ?? Darwin.getpid()) : nil, virtualDisplayAvailable: displayController.isVirtualDisplayAvailable, activeMode: effectiveMode, isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays), reusedExternalDisplay: reusedExternalDisplay && stageDisp != nil, mainDisplay: mainDisp, stageDisplay: stageDisp, geminiWindowFrame: winFrame, isGeminiParked: Self.isParked(winFrame, on: stageDisp), recallHoldReason: recallHoldReason, degradedReason: degradedReason, onlineDisplayCount: displays.count, windowState: windowState, lastMainScreenFrame: lastMainScreenFrame) }
+        return StageStatusSnapshot(daemonRunning: daemonRunning, daemonPID: daemonRunning ? (daemonPID ?? Darwin.getpid()) : nil, virtualDisplayAvailable: displayController.isVirtualDisplayAvailable, activeMode: effectiveMode, isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays), reusedExternalDisplay: reusedExternalDisplay && stageDisp != nil, mainDisplay: mainDisp, stageDisplay: stageDisp, geminiWindowFrame: winFrame, isGeminiParked: Self.isParked(winFrame, on: stageDisp), recallHoldReason: recallHoldReason, degradedReason: degradedReason, onlineDisplayCount: displays.count, windowState: effectiveWindowState, lastMainScreenFrame: lastMainScreenFrame) }
     @discardableResult public func recordMainScreenWindowFrameIfValid(_ frame: StageRect) -> Bool {
         guard !isWindowTransactionInFlight, StageWindowPrefsStore.isValidMainScreenFrame(frame) else { return false }
         let displays = displayController.onlineDisplays()
         guard let mainDisp = primaryOrRecallMain(in: displays), StageTopologyPlanner.isWindowFullyContained(frame, within: mainDisp.frame, inset: 0.0), !(isolatedStage(in: displays).map { $0.frame.contains(frame.center) || $0.frame.intersects(frame) } ?? false), !(lastMainScreenFrame != nil && ((transientClampedMainFrame.map { Self.approximatelyEqual($0, frame, tolerance: 2.0) } ?? false) || (lastWindowTransactionEndedAtUptimeNs.map { DispatchTime.now().uptimeNanoseconds &- $0 < 600_000_000 } ?? false))) else { return false }
         return saveMainFrame(frame) }
     public func noteGeminiDeactivated() { if windowState == .foregroundMain, recallHoldReason == nil { windowState = (degradedReason != nil) ? .degradedKeepBehind : .backgroundMain } }
+    private func hasUsableNonOwnedDisplay(in displays: [DisplayInfo]) -> Bool { displays.contains { $0.id != ownedStageAllocation?.displayID && $0.id != ownedPrimaryAllocation?.displayID && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) } }
+    private func shouldTreatWindowAsParked(winFrame: StageRect?, on stageDisp: DisplayInfo) -> Bool {
+        (recallHoldReason == nil && windowState != .pinnedForHuman && windowState != .foregroundMain && !windowPositioner.isGeminiFrontmost()) && (windowState == .cloakedOnStage || (winFrame.map { Self.isWindowOnDisplay($0, stageDisp) } ?? false)) }
     public func ensureStage(requestedWindowSize: StageSize? = nil) async -> StageOutcome {
         let targetSize = requestedWindowSize ?? windowPositioner.readGeminiWindowFrame()?.size ?? StageDisplayConstants.defaultWindowSize, requiredSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize), displays = displayController.onlineDisplays()
         if let existing = activeStage(in: displays) {
             if isolatedStage(in: displays) == nil {
-                let win = windowPositioner.readGeminiWindowFrame(), wasParked = windowState == .cloakedOnStage || (win.map { Self.isWindowOnDisplay($0, existing) } ?? false)
-                return await resolveStageMainCollision(stageDisp: existing, displays: displays, targetSize: targetSize, wasParked: wasParked, winBefore: win).outcome
-            }
+                let win = windowPositioner.readGeminiWindowFrame(), wasParked = shouldTreatWindowAsParked(winFrame: win, on: existing)
+                return await resolveStageMainCollision(stageDisp: existing, displays: displays, targetSize: targetSize, wasParked: wasParked, winBefore: win).outcome }
             let minSize = reusedExternalDisplay ? StageTopologyPlanner.minimumReusableStageSize(windowSize: targetSize) : requiredSize
             if existing.frame.width >= minSize.width, existing.frame.height >= minSize.height { return setStage(id: existing.id, mainID: expectedMainDisplayID, reused: reusedExternalDisplay, msg: "Virtual stage already active.") }
             if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
                 if (try? displayController.reconfigureVirtualDisplay(token: ownedStage.token, width: Int(requiredSize.width), height: Int(requiredSize.height), refreshRate: 60.0, hiDPI: false)) != nil {
                     await sleepIfNeeded(topologySettleDelayNanoseconds)
                     return setStage(id: existing.id, mainID: expectedMainDisplayID, msg: "Reconfigured virtual stage to \(Int(requiredSize.width))x\(Int(requiredSize.height)).") }
-                let win = windowPositioner.readGeminiWindowFrame()
-                await teardownOwned(mainID: expectedMainDisplayID, rescue: (win.map { Self.isWindowOnDisplay($0, existing) } ?? false, win, displays), settle: true) }
-        } else if let ownedPrimary = ownedPrimaryAllocation, displays.count == 1, displays[0].id == ownedPrimary.displayID {
-            if let staleStage = ownedStageAllocation {
-                displayController.destroyVirtualDisplay(token: staleStage.token)
-                ownedStageAllocation = nil
-            }
-            return await createStageOnPromotedPrimary(displays[0], targetSize: targetSize, wasParked: false, winBefore: nil).outcome
-        } else if ownedStageAllocation != nil || ownedPrimaryAllocation != nil { await teardownOwned(mainID: expectedMainDisplayID) }
+                let win = windowPositioner.readGeminiWindowFrame(), preservePrimary = !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
+                await teardownOwned(mainID: expectedMainDisplayID, rescue: (win.map { Self.isWindowOnDisplay($0, existing) } ?? false, win, displays), settle: true, preserveOwnedPrimary: preservePrimary) }
+        } else if let ownedPrimary = ownedPrimaryAllocation, !hasUsableNonOwnedDisplay(in: displays), let primaryDisp = displays.first(where: { $0.id == ownedPrimary.displayID }) {
+            if let staleStage = ownedStageAllocation { displayController.destroyVirtualDisplay(token: staleStage.token) }
+            ownedStageAllocation = nil
+            return await createStageOnPromotedPrimary(primaryDisp, targetSize: targetSize, wasParked: false, winBefore: nil).outcome
+        } else if ownedStageAllocation != nil || ownedPrimaryAllocation != nil { await teardownOwned(mainID: expectedMainDisplayID, preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil) }
         let refreshed = displayController.onlineDisplays(), existingMain: DisplayInfo?, primarySize: StageSize?, stageSize: StageSize, stageOrigin: StagePoint
         switch StageTopologyPlanner.planTopology(displays: refreshed, windowSize: targetSize, preferReuseExternal: true, virtualDisplayAvailable: displayController.isVirtualDisplayAvailable) {
         case .reuseExistingStage(let reusable, _): return setStage(id: reusable.id, mainID: refreshed.first(where: \.isMain)?.id, reused: true, msg: "Reused existing external virtual display '\(reusable.name ?? String(reusable.id))'.")
@@ -203,13 +204,14 @@ public actor VirtualStageManager: StageControlling {
         var fail: (StageFallbackReason, String)?
         do {
             if let primarySize { ownedPrimaryAllocation = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.primaryDisplayName, width: Int(primarySize.width), height: Int(primarySize.height), productID: StageDisplayConstants.gddPrimaryProductID, vendorID: StageDisplayConstants.gddVendorID, serialNumber: StageDisplayConstants.gddPrimarySerialNumber)) }
-            ownedStageAllocation = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width), height: Int(stageSize.height)))
+            let stageSerial = (existingMain?.serialNumber == StageDisplayConstants.gddStageSerialNumber) ? (StageDisplayConstants.gddStageSerialNumber &+ 1) : StageDisplayConstants.gddStageSerialNumber
+            ownedStageAllocation = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width), height: Int(stageSize.height), serialNumber: stageSerial))
             let mainID = existingMain?.id ?? ownedPrimaryAllocation!.displayID, mainOrigin = existingMain?.frame.origin ?? StagePoint(x: 0, y: 0), stageID = ownedStageAllocation!.displayID
             let origins = [(mainID, mainOrigin), (stageID, stageOrigin)] + displayController.onlineDisplays().filter { placeholderIDs.contains($0.id) && $0.id != mainID && $0.id != stageID }.enumerated().map { ($1.id, StagePoint(x: -($1.frame.width > 0 ? $1.frame.width : 1920) * Double($0 + 1), y: 0)) }
             fail = await configureAndProtectMain(origins, mainID: mainID, mainOrigin: mainOrigin, stageID: stageID, stageOrigin: stageOrigin)
             if fail == nil { return setStage(id: stageID, mainID: mainID, msg: ownedPrimaryAllocation != nil ? "Created headless primary + diagonal stage virtual display pair." : "Created diagonal virtual stage display (\(Int(stageSize.width))x\(Int(stageSize.height))) at (\(Int(stageOrigin.x)), \(Int(stageOrigin.y))).") }
         } catch { fail = (.displayConfigurationFailed, "Virtual display creation failed: \(error.localizedDescription)") }
-        return await teardownOwned(mainID: expectedMainDisplayID, degraded: fail!.0, restorePlaceholders: placeholders, settle: true, msg: fail!.1) }
+        return await teardownOwned(mainID: expectedMainDisplayID, degraded: fail!.0, restorePlaceholders: placeholders, settle: true, preserveOwnedPrimary: (primarySize == nil) && !hasUsableNonOwnedDisplay(in: refreshed) && ownedPrimaryAllocation != nil, msg: fail!.1) }
     public func parkGeminiWindow(respectRecallHold: Bool = false, visibleAreaRatio: Double? = nil) async -> StageOutcome {
         let initialFrame = windowPositioner.readGeminiWindowFrame()
         if let initialFrame { _ = recordMainScreenWindowFrameIfValid(initialFrame) }
@@ -224,8 +226,7 @@ public actor VirtualStageManager: StageControlling {
         guard let winFrame = windowPositioner.readGeminiWindowFrame() ?? initialFrame else { return outcome(ok: false, "Gemini.app has no accessible main window to park.", code: "GEMINI_WINDOW_UNAVAILABLE") }
         let liveDisplays = displayController.onlineDisplays(), liveMain = mainDisplay(in: liveDisplays)
         guard let stageDisplay = isolatedStage(in: liveDisplays), !stageDisplay.isMain, stageDisplay.id != liveMain?.id, liveDisplays.count >= 2 else {
-            return setStage(mainID: liveMain?.id ?? expectedMainDisplayID, degraded: .stageBecameMainDisplay, msg: "Virtual stage display collided with main display; degraded to keep_behind.")
-        }
+            return setStage(mainID: liveMain?.id ?? expectedMainDisplayID, degraded: .stageBecameMainDisplay, msg: "Virtual stage display collided with main display; degraded to keep_behind.") }
         if Self.isParked(winFrame, on: stageDisplay) { return outcome("Gemini.app window is already parked on virtual stage.", state: .cloakedOnStage) }
         let parked = await relocateWindow(initialFrame: winFrame, stageFrame: stageDisplay.frame)
         degradedReason = parked ? nil : StageFallbackReason.windowParkVerificationFailed.rawValue
@@ -239,64 +240,73 @@ public actor VirtualStageManager: StageControlling {
     @discardableResult public func reconcileTopologyAfterSystemEvent(reason: String) async -> StageOutcome {
         var actions: [String] = [], displays = displayController.onlineDisplays()
         if activeStageDisplayID != nil, activeStage(in: displays) == nil {
-            let preserveSolePrimary = ownedPrimaryAllocation.map { p in displays.count == 1 && displays[0].id == p.displayID } ?? false
-            if preserveSolePrimary {
-                if let staleStage = ownedStageAllocation {
-                    displayController.destroyVirtualDisplay(token: staleStage.token)
-                    ownedStageAllocation = nil
-                }
-                setStage(mainID: displays[0].id, degraded: .stageBecameMainDisplay)
-            } else {
-                await teardownOwned(mainID: expectedMainDisplayID)
-            }
+            if let ownedPrimary = ownedPrimaryAllocation, !hasUsableNonOwnedDisplay(in: displays), let pDisp = displays.first(where: { $0.id == ownedPrimary.displayID }) {
+                if let staleStage = ownedStageAllocation { displayController.destroyVirtualDisplay(token: staleStage.token) }
+                ownedStageAllocation = nil
+                setStage(mainID: pDisp.id, degraded: .stageBecameMainDisplay)
+            } else { await teardownOwned(mainID: expectedMainDisplayID, preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil) }
             (actions, displays) = (["invalidated_offline_stage"], displayController.onlineDisplays()) }
         if let stageDisp = activeStage(in: displays), isolatedStage(in: displays) == nil {
-            let winBefore = windowPositioner.readGeminiWindowFrame(), wasParked = windowState == .cloakedOnStage || (winBefore.map { Self.isWindowOnDisplay($0, stageDisp) } ?? false)
+            let winBefore = windowPositioner.readGeminiWindowFrame(), wasParked = shouldTreatWindowAsParked(winFrame: winBefore, on: stageDisp)
             let resolved = await resolveStageMainCollision(stageDisp: stageDisp, displays: displays, targetSize: winBefore?.size ?? StageDisplayConstants.defaultWindowSize, wasParked: wasParked, winBefore: winBefore)
             actions.append(resolved.action)
             displays = displayController.onlineDisplays() }
         if let ownedPrimary = ownedPrimaryAllocation {
-            let physicalOthers = displays.filter { $0.id != ownedPrimary.displayID && $0.id != activeStageDisplayID && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }
-            if !physicalOthers.isEmpty, displays.contains(where: { $0.id == ownedPrimary.displayID && !$0.isMain }) {
-                if let pDisp = displays.first(where: { $0.id == ownedPrimary.displayID }), let w = windowPositioner.readGeminiWindowFrame(), Self.isWindowOnDisplay(w, pDisp) {
-                    _ = await rescueToMainIfPossible(w, from: physicalOthers, excludingOwned: true)
-                }
-                displayController.destroyVirtualDisplay(token: ownedPrimary.token)
-                ownedPrimaryAllocation = nil
-                expectedMainDisplayID = physicalOthers.first(where: \.isMain)?.id ?? physicalOthers.first?.id
-                actions.append("retired_promoted_primary_after_physical_reconnect")
-                displays = displayController.onlineDisplays() } }
+            let physicalOthers = displays.filter { $0.id != ownedPrimary.displayID && $0.id != activeStageDisplayID && $0.id != ownedStageAllocation?.displayID && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }
+            if let preferredPhysical = physicalOthers.first(where: \.isMain) ?? physicalOthers.first(where: \.isBuiltin) ?? physicalOthers.first {
+                let pDispBefore = displays.first(where: { $0.id == ownedPrimary.displayID }), stageBefore = isolatedStage(in: displays), winBeforePromote = windowPositioner.readGeminiWindowFrame()
+                let wasOnOwnedPrimary = winBeforePromote.map { w in (pDispBefore.map { Self.isWindowOnDisplay(w, $0) } ?? false) && !(stageBefore.map { Self.isWindowOnDisplay(w, $0) } ?? false) } ?? false
+                if pDispBefore?.isMain == true || displayController.mainDisplayID() == ownedPrimary.displayID {
+                    let origins = [(preferredPhysical.id, StagePoint(x: 0, y: 0))] + (pDispBefore != nil ? [(ownedPrimary.displayID, StagePoint(x: max(1920.0, preferredPhysical.frame.width), y: 0))] : [])
+                    try? displayController.configureDisplayOrigins(origins)
+                    await sleepIfNeeded(topologySettleDelayNanoseconds)
+                    for _ in 0..<maxMainDisplayCorrections where displayController.mainDisplayID() == ownedPrimary.displayID {
+                        try? displayController.configureDisplayOrigins(origins)
+                        await sleepIfNeeded(topologySettleDelayNanoseconds) } }
+                let liveMainID = displayController.mainDisplayID()
+                if liveMainID != ownedPrimary.displayID {
+                    let postDisplays = displayController.onlineDisplays(), refreshedPhysical = postDisplays.filter { $0.id != ownedPrimary.displayID && $0.id != activeStageDisplayID && $0.id != ownedStageAllocation?.displayID && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }
+                    if let curWin = windowPositioner.readGeminiWindowFrame() ?? winBeforePromote, (wasOnOwnedPrimary || (postDisplays.first(where: { $0.id == ownedPrimary.displayID }).map { Self.isWindowOnDisplay(curWin, $0) } ?? false)), !refreshedPhysical.isEmpty { _ = await rescueToMainIfPossible(curWin, from: refreshedPhysical, excludingOwned: true) }
+                    displayController.destroyVirtualDisplay(token: ownedPrimary.token)
+                    let newMainID = refreshedPhysical.first(where: { $0.id == liveMainID })?.id ?? refreshedPhysical.first(where: \.isMain)?.id ?? refreshedPhysical.first?.id ?? preferredPhysical.id
+                    (ownedPrimaryAllocation, expectedMainDisplayID) = (nil, newMainID)
+                    cursorFenceSync.withLock { ($0.generation, $0.expectedMainDisplayID) = ($0.generation &+ 1, newMainID) }
+                    if degradedReason != nil, degradedReason != "manual_stage_off" {
+                        degradedReason = nil
+                        if windowState == .degradedKeepBehind { windowState = resolvedUnparkedState() } }
+                    actions.append("retired_promoted_primary_after_physical_reconnect")
+                    displays = displayController.onlineDisplays() } } }
         if let stageDisp = isolatedStage(in: displays), displays.contains(where: { $0.id != stageDisp.id && $0.frame.intersects(stageDisp.frame) }) {
-            let stageID = stageDisp.id, others = displays.filter { $0.id != stageID }, winBefore = windowPositioner.readGeminiWindowFrame(), wasParked = winBefore.map { Self.isWindowOnDisplay($0, stageDisp) } ?? false
+            let stageID = stageDisp.id, others = displays.filter { $0.id != stageID }, winBefore = windowPositioner.readGeminiWindowFrame()
+            let onStage = winBefore.map { Self.isWindowOnDisplay($0, stageDisp) } ?? false, wasParked = shouldTreatWindowAsParked(winFrame: winBefore, on: stageDisp) && onStage
             if ownedStageAllocation?.displayID == stageID, let mainDisp = others.first(where: \.isMain) ?? others.first {
                 let newOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(avoiding: others, fallbackMain: mainDisp.frame)
                 if let fail = await configureAndProtectMain([(mainDisp.id, mainDisp.frame.origin), (stageID, newOrigin)], mainID: mainDisp.id, mainOrigin: mainDisp.frame.origin, stageID: stageID, stageOrigin: newOrigin) {
-                    await teardownOwned(mainID: expectedMainDisplayID, degraded: fail.0, rescue: (wasParked, winBefore, others), settle: true)
+                    await teardownOwned(mainID: expectedMainDisplayID, degraded: fail.0, rescue: (onStage, winBefore, others), settle: true, preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
                     actions.append(fail.0 == .usurpedMainDisplayRollback ? "destroyed_usurping_stage" : "destroyed_unrelocatable_stage")
                 } else {
                     actions.append("relocated_overlapping_stage")
-                    if wasParked, let rel = activeStage(in: displayController.onlineDisplays()), let w = windowPositioner.readGeminiWindowFrame() { (_, windowState) = (await relocateWindow(initialFrame: w, stageFrame: rel.frame), .cloakedOnStage) } }
+                    if wasParked, let rel = activeStage(in: displayController.onlineDisplays()), let w = windowPositioner.readGeminiWindowFrame() {
+                        let moved = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
+                        if moved { windowState = .cloakedOnStage } else { (degradedReason, windowState) = (StageFallbackReason.windowParkVerificationFailed.rawValue, .degradedKeepBehind) } } }
             } else {
                 setStage(mainID: expectedMainDisplayID)
                 actions.append("detached_overlapping_external_stage")
-                if wasParked, await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) != nil {
-                    actions.append("rescued_from_overlapping_external_stage")
-                }
-            }
-            displays = displayController.onlineDisplays()
-        }
+                if onStage, await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) != nil { actions.append("rescued_from_overlapping_external_stage") } }
+            displays = displayController.onlineDisplays() }
         let onlineFrames = displays.map(\.frame).filter { $0.width > 0 && $0.height > 0 }
         if let w = windowPositioner.readGeminiWindowFrame(), !onlineFrames.isEmpty, StageTopologyPlanner.isWindowOffscreen(windowFrame: w, onlineDisplayFrames: onlineFrames), let ok = await rescueToMainIfPossible(w, from: displays, excludingOwned: false) { actions.append(ok ? "rescued_offscreen_window" : "offscreen_rescue_unverified") }
         refreshCursorFenceGeometry()
         return outcome("Reconciled stage topology after '\(reason)' (\(actions.isEmpty ? "no_change" : actions.joined(separator: ","))).") }
     public func shutdown(reason: String = "daemon_shutdown", manualStageOff: Bool = false) async -> StageOutcome {
-        let displays = displayController.onlineDisplays(), ownedStageID = ownedStageAllocation?.displayID, winFrame = windowPositioner.readGeminiWindowFrame()
-        let isOnStage = winFrame.flatMap { w in (activeStageDisplayID ?? ownedStageID).flatMap { id in displays.first(where: { $0.id == id }) }.map { Self.isWindowOnDisplay(w, $0) } } ?? false, surviving = displays.filter { $0.id != ownedStageID && $0.id != ownedPrimaryAllocation?.displayID }.map(\.frame)
+        let displays = displayController.onlineDisplays(), ownedStageID = ownedStageAllocation?.displayID, winFrame = windowPositioner.readGeminiWindowFrame(), preservePrimary = manualStageOff && !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
+        let isOnStage = winFrame.flatMap { w in (activeStageDisplayID ?? ownedStageID).flatMap { id in displays.first(where: { $0.id == id }) }.map { Self.isWindowOnDisplay(w, $0) } } ?? false
+        let surviving = displays.filter { $0.id != ownedStageID && (preservePrimary || $0.id != ownedPrimaryAllocation?.displayID) && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }.map(\.frame)
         var recalled = true
-        if isOnStage || (winFrame != nil && !surviving.isEmpty && StageTopologyPlanner.isWindowOffscreen(windowFrame: winFrame!, onlineDisplayFrames: surviving)), let ok = await rescueToMainIfPossible(winFrame, from: displays, excludingOwned: true) { recalled = ok }
-        await teardownOwned(mainID: nil, clearHold: true)
+        if isOnStage || (winFrame != nil && !surviving.isEmpty && StageTopologyPlanner.isWindowOffscreen(windowFrame: winFrame!, onlineDisplayFrames: surviving)), let ok = await rescueToMainIfPossible(winFrame, from: displays, excludingOwned: !preservePrimary) { recalled = ok }
+        await teardownOwned(mainID: preservePrimary ? ownedPrimaryAllocation?.displayID : nil, clearHold: true, preserveOwnedPrimary: preservePrimary)
         (degradedReason, windowState) = (manualStageOff ? "manual_stage_off" : nil, .backgroundMain)
-        return outcome(ok: recalled, recalled ? "Recalled Gemini.app window to primary display and stopped virtual stage (\(reason))." : "Stopped virtual stage (\(reason)), Gemini.app window recall could not be verified.", code: recalled ? nil : "WINDOW_RECALL_VERIFICATION_FAILED", running: false) }
+        return outcome(ok: recalled, recalled ? "Recalled Gemini.app window to primary display and stopped virtual stage (\(reason))." : "Stopped virtual stage (\(reason)), Gemini.app window recall could not be verified.", code: recalled ? nil : "WINDOW_RECALL_VERIFICATION_FAILED", running: manualStageOff ? nil : false) }
     nonisolated fileprivate func unregisterFenceSubscriber(_ id: UUID) { _ = cursorFenceSync.withLock { $0.subscribers.remove(id) } }
     nonisolated fileprivate var currentFenceGeometry: CursorFenceGeometry? { cursorFenceSync.withLock { $0.geometry } }
     nonisolated internal var cursorFenceObserverCountForTesting: Int { cursorFenceSync.withLock { $0.subscribers.count } }
@@ -316,60 +326,50 @@ public actor VirtualStageManager: StageControlling {
         guard displays.count >= 2, let stage = activeStage(in: displays), !stage.isMain, stage.id != mainDisplay(in: displays)?.id else { return nil }
         return stage }
     private func createStageOnPromotedPrimary(_ primaryDisp: DisplayInfo, targetSize: StageSize, wasParked: Bool, winBefore: StageRect?) async -> (created: Bool, outcome: StageOutcome) {
-        guard displayController.isVirtualDisplayAvailable else {
-            return (false, setStage(mainID: primaryDisp.id, degraded: .stageBecameMainDisplay, msg: "Virtual stage became sole main display and virtual display API is unavailable; preserved main display and degraded to keep_behind."))
-        }
+        guard displayController.isVirtualDisplayAvailable else { return (false, setStage(mainID: primaryDisp.id, degraded: .stageBecameMainDisplay, msg: "Virtual stage became sole main display and virtual display API is unavailable; preserved main display and degraded to keep_behind.")) }
         let stageSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize), stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(avoiding: [primaryDisp], fallbackMain: primaryDisp.frame)
+        let stageSerial = (primaryDisp.serialNumber == StageDisplayConstants.gddStageSerialNumber) ? (StageDisplayConstants.gddStageSerialNumber &+ 1) : StageDisplayConstants.gddStageSerialNumber
         var createdAlloc: VirtualDisplayAllocation?
         do {
-            let alloc = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width), height: Int(stageSize.height)))
+            let alloc = try displayController.createVirtualDisplay(VirtualDisplaySpec(name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width), height: Int(stageSize.height), serialNumber: stageSerial))
             createdAlloc = alloc
             if let fail = await configureAndProtectMain([(primaryDisp.id, primaryDisp.frame.origin), (alloc.displayID, stageOrigin)], mainID: primaryDisp.id, mainOrigin: primaryDisp.frame.origin, stageID: alloc.displayID, stageOrigin: stageOrigin) {
                 displayController.destroyVirtualDisplay(token: alloc.token)
                 await sleepIfNeeded(topologySettleDelayNanoseconds)
-                return (false, setStage(mainID: primaryDisp.id, degraded: fail.0 == .usurpedMainDisplayRollback ? .usurpedMainDisplayRollback : .stageBecameMainDisplay, msg: "Preserved sole main display after 2nd stage creation failed: \(fail.1)"))
-            }
+                return (false, setStage(mainID: primaryDisp.id, degraded: fail.0 == .usurpedMainDisplayRollback ? .usurpedMainDisplayRollback : .stageBecameMainDisplay, msg: "Preserved sole main display after 2nd stage creation failed: \(fail.1)")) }
             ownedStageAllocation = alloc
             let res = setStage(id: alloc.displayID, mainID: primaryDisp.id, msg: "Promoted sole display to primary and created isolated 2nd virtual stage display.")
             if wasParked, let newStage = isolatedStage(in: displayController.onlineDisplays()), let curWin = windowPositioner.readGeminiWindowFrame() ?? winBefore {
                 let moved = await relocateWindow(initialFrame: curWin, stageFrame: newStage.frame)
-                windowState = moved ? .cloakedOnStage : .degradedKeepBehind
-                return (true, outcome(ok: true, "Promoted sole display to primary and migrated Gemini window to new virtual stage."))
-            }
+                if moved { windowState = .cloakedOnStage } else { (degradedReason, windowState) = (StageFallbackReason.windowParkVerificationFailed.rawValue, .degradedKeepBehind) }
+                return (true, outcome(ok: moved, moved ? "Promoted sole display to primary and migrated Gemini window to new virtual stage." : "Promoted sole display to primary, but Gemini window migration to virtual stage failed verification.", code: moved ? nil : degradedReason)) }
             return (true, res)
         } catch {
             if let createdAlloc { displayController.destroyVirtualDisplay(token: createdAlloc.token) }
-            return (false, setStage(mainID: primaryDisp.id, degraded: .stageBecameMainDisplay, msg: "Preserved sole main display after 2nd virtual stage creation failed: \(error.localizedDescription)"))
-        }
-    }
+            return (false, setStage(mainID: primaryDisp.id, degraded: .stageBecameMainDisplay, msg: "Preserved sole main display after 2nd virtual stage creation failed: \(error.localizedDescription)")) } }
     private func resolveStageMainCollision(stageDisp: DisplayInfo, displays: [DisplayInfo], targetSize: StageSize, wasParked: Bool, winBefore: StageRect?) async -> (action: String, outcome: StageOutcome) {
-        let others = displays.filter { $0.id != stageDisp.id }
-        if others.isEmpty {
+        let others = displays.filter { $0.id != stageDisp.id }, hasSeparateOwnedPrimary = ownedPrimaryAllocation.map { p in others.contains(where: { $0.id == p.displayID }) } ?? false
+        if !hasUsableNonOwnedDisplay(in: others), !hasSeparateOwnedPrimary {
             if let owned = ownedStageAllocation, owned.displayID == stageDisp.id {
                 if let oldPrimary = ownedPrimaryAllocation, oldPrimary.displayID != owned.displayID { displayController.destroyVirtualDisplay(token: oldPrimary.token) }
-                (ownedPrimaryAllocation, ownedStageAllocation) = (owned, nil)
-            }
+                (ownedPrimaryAllocation, ownedStageAllocation) = (owned, nil) }
             setStage(mainID: stageDisp.id)
             let built = await createStageOnPromotedPrimary(stageDisp, targetSize: targetSize, wasParked: wasParked, winBefore: winBefore)
-            return (built.created ? "promoted_stage_to_primary_and_created_stage" : "preserved_sole_main_degraded_keep_behind", built.outcome)
-        }
-        let targetMain = expectedMainDisplayID.flatMap { id in others.first(where: { $0.id == id }) } ?? others.first(where: { !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }) ?? others.first!
+            return (built.created ? "promoted_stage_to_primary_and_created_stage" : "preserved_sole_main_degraded_keep_behind", built.outcome) }
+        let targetMain = expectedMainDisplayID.flatMap { id in others.first(where: { $0.id == id && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }) } ?? others.first(where: { !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }) ?? others.first!
         let stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(avoiding: others, fallbackMain: StageRect(origin: StagePoint(x: 0, y: 0), size: targetMain.frame.size))
         if await configureAndProtectMain([(targetMain.id, StagePoint(x: 0, y: 0)), (stageDisp.id, stageOrigin)], mainID: targetMain.id, mainOrigin: StagePoint(x: 0, y: 0), stageID: stageDisp.id, stageOrigin: stageOrigin) == nil {
-            let res = setStage(id: stageDisp.id, mainID: targetMain.id, reused: reusedExternalDisplay, msg: "Restored primary display and kept virtual stage isolated.")
+            var res = setStage(id: stageDisp.id, mainID: targetMain.id, reused: reusedExternalDisplay, msg: "Restored primary display and kept virtual stage isolated.")
             if wasParked, let newStage = isolatedStage(in: displayController.onlineDisplays()), let curWin = windowPositioner.readGeminiWindowFrame() ?? winBefore {
-                _ = await relocateWindow(initialFrame: curWin, stageFrame: newStage.frame)
-                windowState = .cloakedOnStage
-            }
-            return ("restored_non_stage_main_display", res)
-        }
+                let moved = await relocateWindow(initialFrame: curWin, stageFrame: newStage.frame)
+                if !moved { degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue }
+                res = outcome(ok: moved, moved ? "Restored primary display and kept Gemini window parked on virtual stage." : "Restored primary display, but Gemini window move onto virtual stage failed verification.", code: moved ? nil : degradedReason, state: moved ? .cloakedOnStage : .degradedKeepBehind) }
+            return ("restored_non_stage_main_display", res) }
         if ownedStageAllocation?.displayID == stageDisp.id {
-            let out = await teardownOwned(mainID: targetMain.id, degraded: .usurpedMainDisplayRollback, rescue: (wasParked, winBefore, others), settle: true, msg: "Stage usurped main display and could not restore primary; rolled back owned stage.")
-            return ("destroyed_usurping_stage", out)
-        }
+            let out = await teardownOwned(mainID: targetMain.id, degraded: .usurpedMainDisplayRollback, rescue: (wasParked, winBefore, others), settle: true, preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil, msg: "Stage usurped main display and could not restore primary; rolled back owned stage.")
+            return ("destroyed_usurping_stage", out) }
         if wasParked { _ = await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) }
-        return ("detached_main_colliding_external_stage", setStage(mainID: targetMain.id, degraded: .stageBecameMainDisplay, msg: "External stage became main display; detached and degraded to keep_behind."))
-    }
+        return ("detached_main_colliding_external_stage", setStage(mainID: targetMain.id, degraded: .stageBecameMainDisplay, msg: "External stage became main display; detached and degraded to keep_behind.")) }
     private func primaryOrRecallMain(in displays: [DisplayInfo]) -> DisplayInfo? { selectRecallTargetDisplay(from: displays, excludingOwnedForTeardown: false) ?? displays.first(where: \.isMain) }
     private static func isParked(_ win: StageRect?, on stage: DisplayInfo?) -> Bool { (win != nil && stage != nil) && StageTopologyPlanner.isWindowFullyContained(win!, within: stage!.frame, inset: StageTopologyPlanner.safeWindowInset) }
     private static func isWindowOnDisplay(_ win: StageRect, _ disp: DisplayInfo) -> Bool { StageTopologyPlanner.isWindowFullyContained(win, within: disp.frame, inset: StageTopologyPlanner.safeWindowInset) || disp.frame.intersects(win) }
@@ -384,8 +384,10 @@ public actor VirtualStageManager: StageControlling {
         let mode: StageMode = (id != nil) ? .virtualStage : .keepBehind, isReused = (id != nil && reused)
         (activeStageDisplayID, expectedMainDisplayID, reusedExternalDisplay, activeMode) = (id, mainID, isReused, mode)
         if id != nil { (degradedReason, windowState) = (nil, windowState == .degradedKeepBehind ? .backgroundMain : windowState) }
-        else if let degraded { (recallHoldReason, degradedReason, windowState) = (clearHold ? nil : recallHoldReason, degraded.rawValue, .degradedKeepBehind) }
-        else if clearHold { (recallHoldReason, degradedReason) = (nil, nil) }
+        else {
+            if let degraded { (recallHoldReason, degradedReason, windowState) = (clearHold ? nil : recallHoldReason, degraded.rawValue, .degradedKeepBehind) }
+            else if clearHold { (recallHoldReason, degradedReason) = (nil, nil) }
+            if windowState == .cloakedOnStage { windowState = (degraded != nil) ? .degradedKeepBehind : resolvedUnparkedState() } }
         FocusGuard.updateVirtualStageActiveCache(mode == .virtualStage)
         cursorFenceSync.withLock { ($0.generation, $0.activeMode, $0.reusedExternalDisplay, $0.stageDisplayID, $0.expectedMainDisplayID) = ($0.generation &+ 1, mode, isReused, id, mainID) }
         refreshCursorFenceGeometry()
@@ -441,13 +443,23 @@ public actor VirtualStageManager: StageControlling {
             try? displayController.configureDisplayOrigins([(mainID, StagePoint(x: 0, y: 0)), (stageID, StagePoint(x: stageOrigin.x - mainOrigin.x, y: stageOrigin.y - mainOrigin.y))])
             await sleepIfNeeded(topologySettleDelayNanoseconds) }
         return displayController.mainDisplayID() == mainID ? nil : (.usurpedMainDisplayRollback, "Virtual stage usurped main display, rolled back immediately.") }
-    @discardableResult private func teardownOwned(mainID: UInt32?, degraded: StageFallbackReason? = nil, clearHold: Bool = false, rescue: (wasParked: Bool, fallback: StageRect?, candidates: [DisplayInfo])? = nil, restorePlaceholders: [DisplayInfo] = [], settle: Bool = false, msg: String? = nil) async -> StageOutcome {
-        if let r = rescue, r.wasParked { _ = await rescueToMainIfPossible(windowPositioner.readGeminiWindowFrame() ?? r.fallback, from: r.candidates, excludingOwned: true) }
-        [ownedStageAllocation?.token, ownedPrimaryAllocation?.token].compactMap { $0 }.forEach { displayController.destroyVirtualDisplay(token: $0) }
-        (ownedStageAllocation, ownedPrimaryAllocation) = (nil, nil)
-        if !restorePlaceholders.isEmpty { try? displayController.configureDisplayOrigins(restorePlaceholders.map { ($0.id, $0.frame.origin) }) }
+    @discardableResult private func teardownOwned(mainID: UInt32?, degraded: StageFallbackReason? = nil, clearHold: Bool = false, rescue: (wasParked: Bool, fallback: StageRect?, candidates: [DisplayInfo])? = nil, restorePlaceholders: [DisplayInfo] = [], settle: Bool = false, preserveOwnedPrimary: Bool = false, msg: String? = nil) async -> StageOutcome {
+        let preservedID = preserveOwnedPrimary ? ownedPrimaryAllocation?.displayID : nil
+        if let r = rescue, r.wasParked {
+            let preferred = preservedID.flatMap { id in r.candidates.first(where: { $0.id == id }).map { [$0] } } ?? r.candidates
+            _ = await rescueToMainIfPossible(windowPositioner.readGeminiWindowFrame() ?? r.fallback, from: preferred, excludingOwned: !preserveOwnedPrimary)
+        }
+        if preserveOwnedPrimary {
+            if let stageToken = ownedStageAllocation?.token { displayController.destroyVirtualDisplay(token: stageToken) }
+            ownedStageAllocation = nil
+            if let preservedID, displayController.mainDisplayID() != preservedID { try? displayController.configureDisplayOrigins([(preservedID, StagePoint(x: 0, y: 0))]) }
+        } else {
+            [ownedStageAllocation?.token, ownedPrimaryAllocation?.token].compactMap { $0 }.forEach { displayController.destroyVirtualDisplay(token: $0) }
+            (ownedStageAllocation, ownedPrimaryAllocation) = (nil, nil)
+            if !restorePlaceholders.isEmpty { try? displayController.configureDisplayOrigins(restorePlaceholders.map { ($0.id, $0.frame.origin) }) }
+        }
         if settle { await sleepIfNeeded(topologySettleDelayNanoseconds) }
-        return setStage(mainID: mainID, degraded: degraded, clearHold: clearHold, msg: msg) }
+        return setStage(mainID: preservedID ?? mainID, degraded: degraded, clearHold: clearHold, msg: msg) }
     private func selectRecallTargetDisplay(from displays: [DisplayInfo], excludingOwnedForTeardown: Bool) -> DisplayInfo? {
         let excluded = Set([activeStageDisplayID, ownedStageAllocation?.displayID, excludingOwnedForTeardown ? ownedPrimaryAllocation?.displayID : nil].compactMap { $0 })
         if let expectedMain = expectedMainDisplayID, !excluded.contains(expectedMain), let hit = displays.first(where: { $0.id == expectedMain }) { return hit }
@@ -472,9 +484,13 @@ public enum StageActivationClassifier {
         _ = CGWarpMouseCursorPosition(point.cgPoint)
         _ = CGAssociateMouseAndMouseCursorPosition(1) }
     private enum TaskKey: Sendable { case recheck, frame, topology }
-    private final class WeakCallbackBox: @unchecked Sendable {
-        weak var monitor: StageEventMonitor?
-        init(_ monitor: StageEventMonitor) { self.monitor = monitor } }
+    private final class WeakCallbackBox: Sendable {
+        private struct WeakRef: @unchecked Sendable { weak var value: StageEventMonitor? }
+        private let lock: OSAllocatedUnfairLock<WeakRef>
+        init(_ monitor: StageEventMonitor) { lock = OSAllocatedUnfairLock(initialState: WeakRef(value: monitor)) }
+        var monitor: StageEventMonitor? {
+            get { lock.withLock { $0.value } }
+            set { lock.withLock { $0.value = newValue } } } }
     private struct CleanupState: @unchecked Sendable {
         var isStarted = false, workspaceTokens: [NSObjectProtocol] = [], appCenterTokens: [NSObjectProtocol] = [], globalMouseMonitorToken: Any?, fenceSubscriberID: UUID?
         var axRegisteredNames: [String] = [], axObserver: AXObserver?, axObservedPID: pid_t?, axObservedAppHandle: AXElementHandle?, axCallbackBoxPtr: UnsafeMutableRawPointer?, tasks: [TaskKey: Task<Void, Never>] = [:] }
@@ -586,8 +602,9 @@ public enum StageActivationClassifier {
         var created: AXObserver?
         guard AXObserverCreate(pid, { _, _, notification, refcon in
             guard let refcon else { return }
-            let name = notification as String, box = Unmanaged<WeakCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
-            if Thread.isMainThread { MainActor.assumeIsolated { box.monitor?.handleAXNotification(name) } } else { Task { @MainActor in box.monitor?.handleAXNotification(name) } }
+            let name = notification as String, mon = Unmanaged<WeakCallbackBox>.fromOpaque(refcon).takeUnretainedValue().monitor
+            guard let mon else { return }
+            if Thread.isMainThread { MainActor.assumeIsolated { mon.handleAXNotification(name) } } else { Task { @MainActor in mon.handleAXNotification(name) } }
         }, &created) == .success, let observer = created else { return }
         let rawPtr = Unmanaged.passRetained(WeakCallbackBox(self)).toOpaque(), appEl = AXUIElementCreateApplication(pid)
         let registered = Self.watchedAXNotifications.filter { [AXError.success, .notificationAlreadyRegistered].contains(AXObserverAddNotification(observer, appEl, $0 as CFString, rawPtr)) }

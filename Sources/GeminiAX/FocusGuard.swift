@@ -114,7 +114,7 @@ public enum FocusGuard {
     public static func withBatchScope<T>(geminiApp: NSRunningApplication? = nil, verifyDelayNanoseconds: UInt64 = defaultVerifyDelayNanoseconds, _ operation: () async throws -> T) async rethrows -> T {
         let candidate = isBatchScopeActive ? nil : captureFreshSnapshot(geminiApp: geminiApp ?? liveRunningGeminiApp())
         batchLock.withLock { state in
-            if state.depth == 0 { state.rootSnapshot = candidate }
+            if state.depth == 0 { state.rootSnapshot = candidate ?? captureFreshSnapshot(geminiApp: geminiApp ?? liveRunningGeminiApp()) }
             state.depth += 1
         }
         do {
@@ -151,7 +151,7 @@ public enum FocusGuard {
         performRestorePass(snapshot: snapshot, geminiApp: geminiApp, rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive, isBounceCheck: false)
         guard !isBatchScopeActive, snapshot.previousAppPID != nil, verifyDelayNanoseconds > 0 else { return }
         try? await Task.sleep(nanoseconds: verifyDelayNanoseconds)
-        performRestorePass(snapshot: snapshot, geminiApp: geminiApp ?? liveRunningGeminiApp(), rehideIfWasHidden: rehideIfWasHidden, isBounceCheck: true)
+        performRestorePass(snapshot: snapshot, geminiApp: geminiApp ?? liveRunningGeminiApp(), rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive, isBounceCheck: true)
     }
 
     private static func performRestorePass(snapshot: FocusSnapshot, geminiApp: NSRunningApplication?, rehideIfWasHidden: Bool, isBounceCheck: Bool) {

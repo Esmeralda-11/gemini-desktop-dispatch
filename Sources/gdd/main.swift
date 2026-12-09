@@ -109,7 +109,11 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
         if let bad = p.flags.first { return emitCLIError("Unknown option '\(bad)' for `gdd wait`.", json: true) }
         let ids = ((p.values["--job-id"] ?? []) + (p.values["--job-ids"] ?? []).flatMap { $0.split(separator: ",").map(String.init) }).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !ids.isEmpty else { return emitCLIError("Usage: gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>]", json: true) }
-        let waitSec = (p.last("--timeout") ?? p.last("--wait-seconds")).flatMap(Int.init).map { min(1800, max(1, $0)) } ?? 1200
+        var waitSec = 1200
+        if let rawT = p.last("--timeout") ?? p.last("--wait-seconds") {
+            guard let parsed = Int(rawT.trimmingCharacters(in: .whitespacesAndNewlines)), (1...1800).contains(parsed) else { return emitCLIError("Invalid timeout '\(rawT)'. Expected integer in 1..1800.", json: true) }
+            waitSec = parsed
+        }
         var toolArgs: [String: JSONValue] = ["action": .string("wait"), "wait_seconds": .int(waitSec), (ids.count == 1 ? "job_id" : "job_ids"): (ids.count == 1 ? .string(ids[0]) : .array(ids.map(JSONValue.string)))]
         if let wm = p.last("--wait-mode") { toolArgs["wait_mode"] = .string(wm) }
         if let of = p.last("--output-file") { toolArgs["output_file"] = .string(of) }
@@ -245,12 +249,18 @@ case "doctor": exit(await runDoctor(args: subArgs, client: client))
 case "wait": exit(await runWait(args: subArgs, client: client))
 case "ask":
     do {
-        let p = try ParsedCLIArgs(subArgs, valued: ["--model", "--level", "--preset", "--mode", "--folder", "--repo", "--diff", "--output-file", "--intent", "--wait-seconds"])
+        let p = try ParsedCLIArgs(subArgs, valued: ["--model", "--level", "--mode", "--folder", "--repo", "--diff", "--output-file", "--intent", "--wait-seconds"])
+        if let bad = p.flags.subtracting(["--detach", "--no-wait", "--review-gate"]).first { throw CommandParseError.invalidInput("Unknown option '\(bad)' for `gdd ask`.") }
         let prompt = p.positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { exit(emitCLIError("Missing prompt text for `gdd ask`.", json: false)) }
         var map: [String: JSONValue] = ["prompt": .string(prompt)]
-        for k in ["--model", "--level", "--preset", "--mode", "--folder", "--repo", "--diff", "--output-file", "--intent"] { if let v = p.last(k) { map[String(k.dropFirst(2)).replacingOccurrences(of: "-", with: "_")] = .string(v) } }
-        if let ws = p.last("--wait-seconds"), let n = Int(ws) { map["wait_seconds"] = .int(n) }
+        for k in ["--model", "--level", "--mode", "--folder", "--repo", "--diff", "--output-file", "--intent"] { if let v = p.last(k) { map[String(k.dropFirst(2)).replacingOccurrences(of: "-", with: "_")] = .string(v) } }
+        if let ws = p.last("--wait-seconds") {
+            guard let n = Int(ws.trimmingCharacters(in: .whitespacesAndNewlines)), (1...1800).contains(n) else {
+                exit(emitCLIError("Invalid --wait-seconds '\(ws)'. Expected integer in 1..1800.", json: false))
+            }
+            map["wait_seconds"] = .int(n)
+        }
         if p.flags.contains("--detach") || p.flags.contains("--no-wait") { map["detach"] = .bool(true) }
         if p.flags.contains("--review-gate") { map["review_gate"] = .bool(true) }
         let out = await client.executeTool(name: "dispatch", arguments: .object(map))

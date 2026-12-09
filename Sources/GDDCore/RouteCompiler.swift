@@ -208,7 +208,7 @@ public enum RouteCompiler {
         return [(.build, b), (.review, r), (.brainstorm, br), (.deep, d)].reduce((DispatchIntent.quick, 0)) { $1.1 > $0.1 ? $1 : $0 }.0
     }
 
-    public static func compile(prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power, quotaPolicy: QuotaPolicy = .desktopFirst, engine: String = "auto", explicitMode: GeminiMode? = nil, explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false, humanTurnIntent: TurnIntentRecord? = nil, parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil, slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil, isGitRepoDir: Bool = false, apiCommand: String? = nil, explicitTasks: [String]? = nil, keepHistory: Bool? = nil, hasActiveRuns: Bool = false, reviewGate: Bool = false, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]) throws -> CompiledPlan {
+    public static func compile(prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power, quotaPolicy: QuotaPolicy = .desktopFirst, engine: String = "auto", explicitMode: GeminiMode? = nil, explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false, bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil, parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil, slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil, isGitRepoDir: Bool = false, apiCommand: String? = nil, explicitTasks: [String]? = nil, keepHistory: Bool? = nil, hasActiveRuns: Bool = false, reviewGate: Bool = false, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]) throws -> CompiledPlan {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines), cleanedTasks = explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
         let resolvedIntent = requestedIntent == .auto ? classifyIntent(prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff, hasFiles: hasFiles) : requestedIntent
@@ -231,34 +231,41 @@ public enum RouteCompiler {
         }
 
         let mode: GeminiMode = (strategy.usesSlot || explicitFolder != nil || explicitMode == .task) ? .task : .ask
-        let seeds = buildSeeds(prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil, intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel, hasFolder: explicitFolder != nil, idleSlotCount: effIdle)
-        let allowDowngrade = humanTurnIntent?.allowDowngrade ?? fromBracketOverride
         let reqModel = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines), reqLevel = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
+        if strategy != .apiMedia {
+            if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil, (normAvail.isEmpty || !normAvail.contains(rm.lowercased())) { throw PresetError.unknownModel(rm) }
+            if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
+        }
+        let seeds = buildSeeds(prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil, intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel, hasFolder: explicitFolder != nil, idleSlotCount: effIdle)
+        let bm = bracketModel.flatMap(Presets.normalizeModel), bl = bracketLevel.flatMap(Presets.normalizeLevel), ex = CommandParser.extractHumanBracketOverride(from: prompt)
+        let (effBM, effBL): (String?, String?) = (bm != nil || bl != nil) ? (bm, bl) : (fromBracketOverride ? ((ex.model != nil || ex.level != nil) ? (ex.model, ex.level) : (reqModel.flatMap(Presets.normalizeModel), reqLevel.flatMap(Presets.normalizeLevel))) : (nil, nil))
+        let hm = humanTurnIntent?.explicitModel.flatMap(Presets.normalizeModel), hl = humanTurnIntent?.explicitLevel.flatMap(Presets.normalizeLevel)
+        let (allowModelDowngrade, allowLevelDowngrade): (Bool, Bool) = if let hti = humanTurnIntent {
+            hti.allowDowngrade ? ((hm == nil && hl == nil) ? (true, true) : (hm == "hydrogen" || hm == "auto", hl == "low")) : (false, false)
+        } else { fromBracketOverride ? (effBM == "hydrogen" || effBM == "auto", effBL == "low") : (false, false) }
         let effKeepHistory = (keepHistory ?? false) || mode == .task || seeds.count > 1 || reviewGate || hasActiveRuns, attachDiff = hasDiff || resolvedIntent == .review
 
         let tracks = try seeds.map { seed -> CompiledTrack in
             var notes: [String] = [], downgradeBlocked = false
             var chosenModel = (reqModel?.isEmpty == false) ? (Presets.normalizeModel(reqModel!) ?? reqModel!.lowercased()) : seed.model
             var chosenLevel = (reqLevel?.isEmpty == false) ? (Presets.normalizeLevel(reqLevel!) ?? reqLevel!.lowercased()) : seed.level
-            if profile != .fast && !allowDowngrade {
-                if ["carbon", "neon"].contains(seed.model) && ["hydrogen", "auto"].contains(chosenModel) {
+            if profile != .fast {
+                if !allowModelDowngrade && ["carbon", "neon"].contains(seed.model) && ["hydrogen", "auto"].contains(chosenModel) {
                     notes.append("Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' (\(profile.rawValue) profile)")
                     (chosenModel, downgradeBlocked) = (seed.model, true)
                 }
-                if mode == .ask && chosenLevel == "low" && ["medium", "high"].contains(seed.level) {
+                if !allowLevelDowngrade && mode == .ask && chosenLevel == "low" && ["medium", "high"].contains(seed.level) {
                     let floor = seed.level ?? "medium"
                     notes.append("Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' (\(profile.rawValue) profile)")
                     (chosenLevel, downgradeBlocked) = (floor, true)
                 }
             }
-            if !availableModels.isEmpty {
-                let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
-                if !normAvail.contains(chosenModel) {
-                    if fromBracketOverride { throw PresetError.unavailableModel(requested: chosenModel, available: normAvail) }
-                    let fb = ((chosenModel == "carbon" ? ["neon", "auto"] : (chosenModel == "neon" ? ["carbon", "auto"] : ["auto"])).first(where: normAvail.contains)) ?? normAvail.first ?? chosenModel
-                    notes.append("\(chosenModel) unavailable → \(fb)")
-                    chosenModel = fb
-                }
+            if !normAvail.isEmpty && !normAvail.contains(chosenModel) {
+                if fromBracketOverride && effBM != nil { throw PresetError.unavailableModel(requested: chosenModel, available: normAvail) }
+                let fb = ((chosenModel == "carbon" ? ["neon", "auto"] : (chosenModel == "neon" ? ["carbon", "auto"] : ["auto"])).first(where: normAvail.contains)) ?? normAvail.first ?? chosenModel
+                notes.append("\(chosenModel) unavailable → \(fb)")
+                chosenModel = fb
             }
             let finalLevel: String?
             if mode == .task {
@@ -268,7 +275,7 @@ public enum RouteCompiler {
             else if let reqL = chosenLevel, !availableLevelsByModel.isEmpty {
                 let avail = (availableLevelsByModel[chosenModel] ?? []).compactMap(Presets.normalizeLevel)
                 if !avail.isEmpty && !avail.contains(reqL) {
-                    if fromBracketOverride { throw PresetError.unavailableLevel(requested: reqL, available: avail) }
+                    if fromBracketOverride && effBL != nil { throw PresetError.unavailableLevel(requested: reqL, available: avail) }
                     let fb = avail.contains("high") ? "high" : (avail.contains("medium") ? "medium" : avail[0])
                     notes.append("\(reqL) unavailable → \(fb)")
                     finalLevel = fb

@@ -15,6 +15,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
         return ToolCallOutcome(payload: .object(obj), isError: true)
     }
     public static func fromError(_ err: Error) -> ToolCallOutcome {
+        if err is CancellationError { return .error("Operation cancelled.", errorCode: "cancelled", recoverable: true) }
         guard let d = err as? DriverError else { return .error(err.localizedDescription) }
         var msg = d.localizedDescription
         if case .unauthorizedFolder = d, !msg.contains("slot_mode") { msg += "\nRemediation: Omit 'folder' and pass slot_mode='git' with source_repo='<repo>' (or slot_mode='pack' with files/repo) to run inside pre-authorized isolated slots." }
@@ -24,13 +25,16 @@ public struct ToolCallOutcome: Sendable, Equatable {
 
 public enum Tools {
     public static let version = "5.0.0"
-    private static func p(_ type: String? = nil, _ desc: String, values: [String]? = nil, min: Int? = nil, max: Int? = nil, items: String? = nil) -> JSONValue {
+    private static let strOrObjItems: JSONValue = .object(["anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])])
+    private static let strOrBoolAnyOf: [JSONValue] = [.object(["type": .string("string")]), .object(["type": .string("boolean")])]
+    private static func p(_ type: String? = nil, _ desc: String, values: [String]? = nil, min: Int? = nil, max: Int? = nil, items: String? = nil, itemsSchema: JSONValue? = nil, anyOf: [JSONValue]? = nil) -> JSONValue {
         var d: [String: JSONValue] = ["description": .string(desc)]
         if let type { d["type"] = .string(type) }
         if let values { d["enum"] = .array(values.map(JSONValue.string)) }
         if let min { d[type == "array" ? "minItems" : "minimum"] = .int(min) }
         if let max { d[type == "array" ? "maxItems" : "maximum"] = .int(max) }
-        if let items { d["items"] = .object(["type": .string(items)]) }
+        if let itemsSchema { d["items"] = itemsSchema } else if let items { d["items"] = .object(["type": .string(items)]) }
+        if let anyOf { d["anyOf"] = .array(anyOf) }
         return .object(d)
     }
     private static func tool(_ name: String, _ desc: String, _ props: [String: JSONValue]) -> MCPToolDefinition {
@@ -38,14 +42,16 @@ public enum Tools {
     }
     public static let definitions: [MCPToolDefinition] = [
         tool("dispatch", "Unified desktop-first dispatch across macOS Gemini.app (Ask/Task with anti-downgrade & anti-cross-talk guards, 6-slot File Bus git/pack builds, >16KB escalation, 2x auto-resume, and optional review_gate) or official Gemini API for multimedia.", [
-            "prompt": p("string", "Prompt text or @g/@g2 command."), "tasks": p("array", "1-12 parallel prompts or {prompt} objects.", min: 1, max: 12), "intent": p("string", "Semantic intent.", values: ["auto", "quick", "deep", "brainstorm", "review", "build"]), "parallel": p("boolean", "Force/disable parallel tracks."),
+            "prompt": p("string", "Prompt text or @g/@g2 command."), "tasks": p("array", "1-12 parallel prompts or {prompt} objects.", min: 1, max: 12, itemsSchema: strOrObjItems), "intent": p("string", "Semantic intent.", values: ["auto", "quick", "deep", "brainstorm", "review", "build"]), "parallel": p("boolean", "Force/disable parallel tracks."),
             "mode": p("string", "Gemini.app mode.", values: ["ask", "task"]), "model": p("string", "Model override."), "level": p("string", "Ask thinking level: low | medium | high."), "folder": p("string", "Authorized Task folder."), "source_repo": p("string", "Local git repo for isolated slot clone."),
-            "slot_mode": p("string", "Isolated slot mode.", values: ["git", "pack", "none"]), "engine": p("string", "Engine (default auto).", values: ["auto", "desktop", "api"]), "verify": p("string", "Verification profile.", values: ["none", "auto", "build", "test", "html_check"]), "review_gate": p("boolean", "Run Neon High blind review after verify."),
-            "detach": p("boolean", "Run detached without waiting."), "files": p("array", "Context file paths or {path, start_line?, end_line?}."), "repo": p("string", "Local repo path."), "diff": p(nil, "Git diff selector."), "output_file": p("string", "Explicit atomic output path."), "session_id": p("string", "Optional host session ID."), "wait_seconds": p("integer", "Wait timeout (15..1500s).", min: 15, max: 1500),
+            "slot_mode": p("string", "Isolated slot mode.", values: ["git", "pack", "none"]), "engine": p("string", "Engine (default auto).", values: ["auto", "desktop", "api"]), "command": p("string", "API media command.", values: ["generate", "analyze", "image", "deep_research", "agent"]),
+            "input_files": p("array", "API media files or YouTube URLs.", items: "string"), "system": p("string", "API system instruction."), "dry_run": p("boolean", "Preview API argv only."), "keep_history": p("boolean", "Keep sidebar chat history."),
+            "verify": p("string", "Verification profile.", values: ["none", "auto", "build", "test", "html_check"]), "review_gate": p("boolean", "Run Neon High blind review after verify."), "detach": p("boolean", "Run detached without waiting."),
+            "files": p("array", "Context file paths or {path, start_line?, end_line?}.", itemsSchema: strOrObjItems), "repo": p("string", "Local repo path."), "diff": p(nil, "Git diff selector.", anyOf: strOrBoolAnyOf), "output_file": p("string", "Explicit atomic output path."), "session_id": p("string", "Optional host session ID."), "wait_seconds": p("integer", "Wait timeout (15..1800s).", min: 15, max: 1800),
         ]),
         tool("continue", "Continue active/queued/interrupted runs: single or batch wait (job_id / job_ids, wait_mode all|any, auto-drains FIFO queue), follow-up reply, exact human-approved button click, resume, harvest, or cancel.", [
             "action": p("string", "Inferred if omitted.", values: ["wait", "reply", "approve", "tick", "harvest", "cancel", "resume"]), "job_id": p("string", "Single job ID."), "job_ids": p("array", "Batch job IDs.", items: "string"), "wait_mode": p("string", "Batch wait wakeup mode.", values: ["all", "any"]),
-            "conversation_id": p("string", "Conversation ID."), "prompt": p("string", "Follow-up or resume text."), "approve_button": p("string", "Exact approval button label."), "files": p("array", "Context files."), "repo": p("string", "Local repo path."), "diff": p(nil, "Git diff selector."), "output_file": p("string", "Explicit output path."), "wait_seconds": p("integer", "Wait timeout (15..1500s).", min: 15, max: 1500),
+            "conversation_id": p("string", "Conversation ID."), "prompt": p("string", "Follow-up or resume text."), "approve_button": p("string", "Exact approval button label."), "files": p("array", "Context files.", itemsSchema: strOrObjItems), "repo": p("string", "Local repo path."), "diff": p(nil, "Git diff selector.", anyOf: strOrBoolAnyOf), "output_file": p("string", "Explicit output path."), "wait_seconds": p("integer", "Wait timeout (15..1800s).", min: 15, max: 1800),
         ]),
         tool("inspect", "Fast SQLite WAL summary, Gemini.app doctor diagnostics, 6-slot pool actions, API status, and routing profile configuration (balanced | power | fast).", [
             "scope": p("string", "Inspection scope.", values: ["summary", "doctor", "slots", "api", "profile"]), "include_models": p("boolean", "Include discovered models/levels."), "list_folders": p("boolean", "Read authorized folders zero-UI."),
@@ -103,11 +109,12 @@ public struct ApiMediaClient: Sendable {
         } catch { return .fromError(error) }
         let normM = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let mapped = (normM?.isEmpty == false) ? (["hydrogen": "gemini-4-hydrogen", "fast": "gemini-4-hydrogen", "neon": "gemini-4-neon", "deep": "gemini-4-neon", "carbon": "gemini-4-carbon", "code": "gemini-4-carbon"][normM!.lowercased()] ?? (normM!.lowercased() == "auto" ? nil : normM)) : nil
-        let model = mapped ?? (cmd == "image" ? Self.defaultImageModel : (cmd == "deep_research" ? Self.defaultDeepResearchAgent : Self.defaultModel)), bin = resolveTrustedBinary(), inFlags = validInputs.flatMap { ["-i", $0] }
+        let isAgentCmd = cmd == "deep_research" || cmd == "agent"
+        let model = mapped ?? (cmd == "image" ? Self.defaultImageModel : (isAgentCmd ? Self.defaultDeepResearchAgent : Self.defaultModel)), bin = resolveTrustedBinary(), inFlags = validInputs.flatMap { ["-i", $0] }
         let (argv, stdinData): ([String], Data?) = switch cmd {
         case "image": (["image", "--no-interactive", "-o", "json", "-m", model] + inFlags + (validatedOut.map { ["--out", $0] } ?? []) + ["--stdin"], prompt.data(using: .utf8))
         case "analyze": (["analyze", "--no-interactive", "-o", "json", "-m", model] + (system.map { ["--system", $0] } ?? []) + inFlags + (prompt.isEmpty ? [] : ["--", prompt]), nil)
-        case "deep_research": (["agent", "run", "--no-interactive", "-o", "json", "--agent", model, "--background"] + inFlags + ["--", prompt], nil)
+        case "deep_research", "agent": (["agent", "run", "--no-interactive", "-o", "json", "--agent", model, "--background"] + inFlags + ["--", prompt], nil)
         default: (["generate", "--no-interactive", "--stream=false", "-o", "json", "-m", model] + (system.map { ["--system", $0] } ?? []) + inFlags + ["--stdin"], prompt.data(using: .utf8))
         }
         if dryRun { return ToolCallOutcome(payload: .object(["ok": .bool(true), "engine": .string("api"), "command": .string(cmd), "model": .string(model), "dry_run": .bool(true), "argv": .array(([bin ?? "gemini-api"] + argv).map(JSONValue.string))])) }
@@ -158,7 +165,8 @@ public struct ToolExecutor: Sendable {
     private func resolveScopedSessionId(for identity: DaemonClientIdentity?) -> String? {
         guard let identity, !identity.isGlobalAdminScope else { return nil }
         let clean = identity.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.isEmpty ? nil : (identity.isSyntheticSession ? (pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800) ?? clean) : clean)
+        guard !clean.isEmpty else { return nil }
+        return (identity.isSyntheticSession && identity.clientKind == .antigravity) ? (pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800) ?? clean) : clean
     }
     private func canAccessRun(_ run: RunRecord, scopedSessionId: String?, callerIdentity: DaemonClientIdentity?, allowTakeover: Bool) -> Bool {
         guard let scopedSessionId else { return true }
@@ -189,9 +197,10 @@ public struct ToolExecutor: Sendable {
             let isSynth = boundIdentity?.isSyntheticSession == true, explicitScope = isSynth ? nil : resolveScopedSessionId(for: boundIdentity), reqSession = trim(args["session_id"]) ?? trim(args["conversation_id"])
             if let explicitScope, let reqSession, reqSession != explicitScope { return .error("Session namespace mismatch: client bound to session '\(explicitScope)' cannot dispatch into '\(reqSession)'.", errorCode: GDDEngine.sessionMismatchErrorCode) }
             let synthSid = isSynth ? boundIdentity?.sessionId.trimmingCharacters(in: .whitespacesAndNewlines) : nil
-            let sessionId = explicitScope ?? reqSession ?? pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800) ?? ((synthSid?.isEmpty == false) ? synthSid : nil)
+            let humanConv = (boundIdentity == nil || (isSynth && boundIdentity?.clientKind == .antigravity)) ? pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800) : nil
+            let sessionId = explicitScope ?? reqSession ?? humanConv ?? ((synthSid?.isEmpty == false) ? synthSid : nil)
 
-            var cleanedPrompt = trim(args["prompt"]) ?? "", effIntent = requestedIntent, effModel = trim(args["model"]), effLevel = trim(args["level"]), fromBracket = false, effDiff = diff, stringTasks: [String]?
+            var cleanedPrompt = trim(args["prompt"]) ?? "", effIntent = requestedIntent, effModel = trim(args["model"]), effLevel = trim(args["level"]), fromBracket = false, bModel: String?, bLevel: String?, effDiff = diff, stringTasks: [String]?
             if let rawTasks = args["tasks"]?.arrayValue, !rawTasks.isEmpty {
                 guard rawTasks.count <= 12 else { return .error("Maximum 12 parallel tasks allowed.") }
                 stringTasks = try rawTasks.map { item in
@@ -203,13 +212,14 @@ public struct ToolExecutor: Sendable {
                 if parsed.isStatusCommand { return await handleInspect(args: ["scope": .string("doctor"), "include_models": .bool(parsed.includeModels)], boundIdentity: boundIdentity) }
                 cleanedPrompt = parsed.cleanedPrompt
                 if effIntent == .auto, let ei = parsed.explicitIntent { effIntent = ei }
-                if parsed.fromBracketOverride { (fromBracket, effModel, effLevel) = (true, effModel ?? parsed.bracketModel, effLevel ?? parsed.bracketLevel) }
+                if parsed.fromBracketOverride { (fromBracket, bModel, bLevel, effModel, effLevel) = (true, parsed.bracketModel, parsed.bracketLevel, parsed.bracketModel ?? effModel, parsed.bracketLevel ?? effLevel) }
                 (effDiff, stringTasks) = (effDiff ?? parsed.diffSpec, parsed.compareTasks)
             } else { return .error("Tool 'dispatch' requires a non-empty 'prompt' or 'tasks' array (1-12 items).") }
 
             let est = WorkspaceEngine.estimateContext(files: files, repoDir: repoDir ?? sourceRepo), authFolders = await pipeline.currentAuthorizedFolders()
             let idleSlots = pipeline.workspace.idleSlotCount(authorizedFolders: authFolders), cools = Set(pipeline.ledger.activeCooldowns().keys.map { $0.lowercased() })
-            let plan = try RouteCompiler.compile(prompt: cleanedPrompt, requestedIntent: effIntent, profile: ProfileStore.load(stateDir: profileStateDir), quotaPolicy: .desktopFirst, engine: engine, explicitMode: explicitMode, explicitModel: effModel, explicitLevel: effLevel, fromBracketOverride: fromBracket, humanTurnIntent: pipeline.ledger.latestActiveTurnIntent(conversationId: explicitScope ?? sessionId), parallel: args["parallel"]?.boolValue, explicitFolder: folder, sourceRepo: sourceRepo, repoDir: repoDir, slotMode: slotMode, hasDiff: effDiff != nil, hasFiles: !files.isEmpty, estimatedContextBytes: est.bytes, hasIdleSlot: idleSlots > 0, idleSlotCount: idleSlots, isGitRepoDir: est.isGitRepo, apiCommand: trim(args["command"]), explicitTasks: stringTasks, keepHistory: args["keep_history"]?.boolValue, hasActiveRuns: pipeline.ledger.hasAnyActiveRuns(), reviewGate: reviewGate, availableModels: cools.isEmpty ? [] : ["carbon", "neon", "hydrogen", "auto"].filter { !cools.contains($0) })
+            let intentConvId = explicitScope ?? sessionId ?? (boundIdentity?.isGlobalAdminScope == true ? "global" : nil)
+            let plan = try RouteCompiler.compile(prompt: cleanedPrompt, requestedIntent: effIntent, profile: ProfileStore.load(stateDir: profileStateDir), quotaPolicy: .desktopFirst, engine: engine, explicitMode: explicitMode, explicitModel: effModel, explicitLevel: effLevel, fromBracketOverride: fromBracket, bracketModel: bModel, bracketLevel: bLevel, humanTurnIntent: pipeline.ledger.latestActiveTurnIntent(conversationId: intentConvId), parallel: args["parallel"]?.boolValue, explicitFolder: folder, sourceRepo: sourceRepo, repoDir: repoDir, slotMode: slotMode, hasDiff: effDiff != nil, hasFiles: !files.isEmpty, estimatedContextBytes: est.bytes, hasIdleSlot: idleSlots > 0, idleSlotCount: idleSlots, isGitRepoDir: est.isGitRepo, apiCommand: trim(args["command"]), explicitTasks: stringTasks, keepHistory: args["keep_history"]?.boolValue, hasActiveRuns: pipeline.ledger.hasAnyActiveRuns(), reviewGate: reviewGate, availableModels: cools.isEmpty ? [] : ["carbon", "neon", "hydrogen", "auto"].filter { !cools.contains($0) })
             if plan.tracks.first?.strategy == .apiMedia {
                 let packed = try await WorkspaceEngine.packSmallContext(basePrompt: cleanedPrompt, files: files, repoDir: repoDir, diff: effDiff)
                 return await pipeline.apiClient.run(command: trim(args["command"]) ?? "generate", prompt: packed.prompt, model: effModel, system: args["system"]?.stringValue, inputFiles: (args["input_files"]?.arrayValue ?? []).compactMap(\.stringValue), outputFile: outputFile, dryRun: args["dry_run"]?.boolValue ?? false)
@@ -227,13 +237,17 @@ public struct ToolExecutor: Sendable {
     private func handleContinue(args: [String: JSONValue], boundIdentity: DaemonClientIdentity?) async -> ToolCallOutcome {
         do {
             let scopedSid = resolveScopedSessionId(for: boundIdentity), jobId = trim(args["job_id"]), jobIds = (args["job_ids"]?.arrayValue ?? []).compactMap(trim)
-            let convId = trim(args["conversation_id"]), prompt = trim(args["prompt"]), approveBtn = trim(args["approve_button"]), waitMode = (trim(args["wait_mode"]) ?? "all").lowercased()
+            let convId = trim(args["conversation_id"]) ?? trim(args["conv_id"]), prompt = trim(args["prompt"]), approveBtn = trim(args["approve_button"]), waitMode = (trim(args["wait_mode"]) ?? "all").lowercased()
             let waitSec = min(1_800, max(15, DaemonClient.parseRequestedWaitSeconds(from: .object(args)) ?? 100)), outputFile = try trim(args["output_file"]).map(Security.validateOutputPath), noWait = (args["no_wait"]?.boolValue ?? false) || (args["detach"]?.boolValue ?? false)
 
             if let scopedSid {
                 for existing in ([jobId].compactMap { $0 } + jobIds).compactMap(pipeline.ledger.getRun) + (convId.flatMap(pipeline.ledger.findRun(byConversationId:)).map { [$0] } ?? []) {
                     if !canAccessRun(existing, scopedSessionId: scopedSid, callerIdentity: boundIdentity, allowTakeover: true) { return .error("Session namespace isolation: job '\(existing.runId)' belongs to another client session.", errorCode: GDDEngine.sessionMismatchErrorCode) }
-                    if existing.sessionId != scopedSid { _ = try? pipeline.ledger.mutateRun(existing.runId) { ($0.sessionId, $0.ownerClientKind, $0.ownerClientPID) = (scopedSid, boundIdentity?.clientKind.rawValue ?? $0.ownerClientKind, boundIdentity?.clientPID ?? $0.ownerClientPID) } }
+                    let curSid = existing.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let deadTakeover = (existing.ownerClientPID ?? 0) > 0 && !isProcessAlive(existing.ownerClientPID!)
+                    if curSid.isEmpty || (curSid != scopedSid && deadTakeover) {
+                        _ = try? pipeline.ledger.mutateRun(existing.runId) { ($0.sessionId, $0.ownerClientKind, $0.ownerClientPID) = (scopedSid, boundIdentity?.clientKind.rawValue ?? $0.ownerClientKind, boundIdentity?.clientPID ?? $0.ownerClientPID) }
+                    }
                 }
             }
             let action = trim(args["action"])?.lowercased() ?? (approveBtn != nil ? "approve" : (prompt != nil ? "reply" : ((jobId == nil && jobIds.isEmpty && convId == nil) ? "tick" : "wait")))
@@ -260,7 +274,7 @@ public struct ToolExecutor: Sendable {
             case "reply":
                 guard let prompt else { return .error("Action 'reply' requires non-empty 'prompt'.") }
                 var rec = try await pipeline.followup(runId: singleId, conversationId: convId, prompt: prompt, approveButton: nil, files: try parseFiles(args["files"]), repoDir: try trim(args["repo"]).map(Security.validateMountFolderPath), diff: try parseDiff(args["diff"]), outputFile: outputFile, waitSeconds: waitSec, noWait: noWait)
-                if let scopedSid, rec.sessionId == nil { rec = (try? pipeline.ledger.mutateRun(rec.runId) { $0.sessionId = scopedSid }) ?? rec }
+                if let scopedSid, (rec.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) { rec = (try? pipeline.ledger.mutateRun(rec.runId) { $0.sessionId = scopedSid }) ?? rec }
                 return consumeDeliveredRuns([rec], outputFile: outputFile)
             case "approve":
                 guard let approveBtn else { return .error("Action 'approve' requires explicit 'approve_button' label.") }
@@ -307,6 +321,7 @@ public struct ToolExecutor: Sendable {
             ]), isError: !doc.ok)
         case "slots":
             let act = (trim(args["slot_action"]) ?? "status").lowercased()
+            guard ["init", "release", "status"].contains(act) else { return .error("Unsupported slot_action '\(act)'. Expected: init, status, or release.") }
             do {
                 if act == "init" { return ToolCallOutcome(payload: .object(["ok": .bool(true), "version": .string(Tools.version), "action": .string("init"), "slots": .array(try pipeline.workspace.initSlots(count: args["count"]?.intValue ?? WorkspaceEngine.defaultSlotCount).map { slotToJSON($0, scopedSessionId: scopedSid) })])) }
                 if act == "release" {
@@ -340,6 +355,7 @@ public struct ToolExecutor: Sendable {
         return ["total": .int(slots.count), "idle": .int(idle), "expired": .int(exp), "available": .int(idle + exp), "busy": .int(slots.filter { $0.effectiveState(at: now) == "busy" }.count), "slots": .array(slots.map { slotToJSON($0, scopedSessionId: scopedSessionId) })]
     }
     private func consumeDeliveredRuns(_ runs: [RunRecord], outputFile: String?) -> ToolCallOutcome {
+        guard !Task.isCancelled else { return .error("Operation cancelled.", errorCode: "cancelled", recoverable: true) }
         var updated = runs
         for i in updated.indices where updated[i].status == .done && updated[i].deliveryState != .delivered {
             updated[i].deliveryState = .delivered
