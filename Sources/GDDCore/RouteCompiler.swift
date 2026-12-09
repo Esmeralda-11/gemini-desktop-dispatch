@@ -2,68 +2,116 @@ import Foundation
 
 public enum RoutingProfile: String, Codable, Sendable, CaseIterable, Equatable {
     case balanced, power, fast
-    public static func parse(_ raw: String) -> RoutingProfile? { RoutingProfile(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    public static func parse(_ raw: String) -> RoutingProfile? {
+        RoutingProfile(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
     public var defaultConcurrency: Int { self == .power ? 6 : 2 }
     public var defaultDesktopModel: String { self == .fast ? "hydrogen" : "carbon" }
 }
+
 public enum QuotaPolicy: String, Codable, Sendable, CaseIterable, Equatable { case desktopFirst = "desktop_first" }
 
 public enum ProfileStore {
     private struct StoredProfile: Codable, Sendable {
         var profile: RoutingProfile, updatedAt: String
+
         enum CodingKeys: String, CodingKey { case profile, updatedAt = "updated_at" }
     }
     public static let environmentKey = "GDD_PROFILE"
-    public static func profileFileURL(stateDir: URL? = nil) -> URL { (stateDir ?? GDDPaths.stateDirectoryURL).appendingPathComponent("profile.json") }
-    public static func load(stateDir: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) -> RoutingProfile {
+    public static func profileFileURL(stateDir: URL? = nil) -> URL {
+        (stateDir ?? GDDPaths.stateDirectoryURL).appendingPathComponent("profile.json")
+    }
+
+    public static func load(stateDir: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment)
+        -> RoutingProfile
+    {
         if let raw = environment[environmentKey], let p = RoutingProfile.parse(raw) { return p }
-        guard let data = try? Data(contentsOf: profileFileURL(stateDir: stateDir)), !data.isEmpty else { return .balanced }
+        guard let data = try? Data(contentsOf: profileFileURL(stateDir: stateDir)), !data.isEmpty else {
+            return .balanced
+        }
         if let s = try? JSONDecoder().decode(StoredProfile.self, from: data) { return s.profile }
         if let raw = try? JSONDecoder().decode(String.self, from: data), let p = RoutingProfile.parse(raw) { return p }
-        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let raw = dict["profile"] as? String, let p = RoutingProfile.parse(raw) { return p }
+        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let raw = dict["profile"] as? String, let p = RoutingProfile.parse(raw)
+        {
+            return p
+        }
         return .balanced
     }
+
     public static func save(_ profile: RoutingProfile, stateDir: URL? = nil) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try GDDPaths.atomicWritePrivate(try enc.encode(StoredProfile(profile: profile, updatedAt: ISO8601DateFormatter().string(from: Date()))), to: profileFileURL(stateDir: stateDir))
+        try GDDPaths.atomicWritePrivate(
+            try enc.encode(StoredProfile(profile: profile, updatedAt: ISO8601DateFormatter().string(from: Date()))),
+            to: profileFileURL(stateDir: stateDir))
     }
 }
 
 public enum DispatchIntent: String, Codable, Sendable, CaseIterable, Equatable {
     case auto, quick, deep, brainstorm, review, build
-    public static func parse(_ raw: String) -> DispatchIntent? { DispatchIntent(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    public static func parse(_ raw: String) -> DispatchIntent? {
+        DispatchIntent(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
 }
 
 public enum PresetError: Error, LocalizedError, Sendable, Equatable {
-    case unknownModel(String), unknownLevel(String), unavailableLevel(requested: String, available: [String]), unavailableModel(requested: String, available: [String])
+    case unknownModel(String)
+    case unknownLevel(String)
+    case unavailableLevel(requested: String, available: [String])
+    case unavailableModel(requested: String, available: [String])
     public var errorDescription: String? {
         switch self {
         case .unknownModel(let r): "Unknown model '\(r)'. Available: auto, hydrogen/fast, neon/deep, carbon/code."
         case .unknownLevel(let r): "Unknown level '\(r)'. Available: low/lo, medium/mid/standard, high/hi."
-        case .unavailableLevel(let r, let a): "Level '\(r)' unavailable. Options: \(a.isEmpty ? "none" : a.joined(separator: ", "))."
-        case .unavailableModel(let r, let a): "Model '\(r)' unavailable. Options: \(a.isEmpty ? "none" : a.joined(separator: ", "))."
+        case .unavailableLevel(let r, let a):
+            "Level '\(r)' unavailable. Options: \(a.isEmpty ? "none" : a.joined(separator: ", "))."
+        case .unavailableModel(let r, let a):
+            "Model '\(r)' unavailable. Options: \(a.isEmpty ? "none" : a.joined(separator: ", "))."
         }
     }
 }
 
 public enum Presets {
-    private static let modelAliases: [String: String] = ["auto": "auto", "自动": "auto", "hydrogen": "hydrogen", "fast": "hydrogen", "4 hydrogen": "hydrogen", "gemini-4-hydrogen": "hydrogen", "日常帮助": "hydrogen", "neon": "neon", "deep": "neon", "4 neon": "neon", "gemini-4-neon": "neon", "更深入的分析": "neon", "carbon": "carbon", "code": "carbon", "4 carbon": "carbon", "gemini-4-carbon": "carbon", "代码和复杂工作": "carbon"]
-    private static let levelAliases: [String: String] = ["low": "low", "lo": "low", "低": "low", "medium": "medium", "mid": "medium", "standard": "medium", "中": "medium", "high": "high", "hi": "high", "高": "high"]
-    public static func normalizeModel(_ raw: String) -> String? { modelAliases[raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] }
-    public static func normalizeLevel(_ raw: String) -> String? { levelAliases[raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] }
+    private static let modelAliases: [String: String] = [
+        "auto": "auto", "自动": "auto", "hydrogen": "hydrogen", "fast": "hydrogen", "4 hydrogen": "hydrogen",
+        "gemini-4-hydrogen": "hydrogen", "日常帮助": "hydrogen", "neon": "neon", "deep": "neon", "4 neon": "neon",
+        "gemini-4-neon": "neon", "更深入的分析": "neon", "carbon": "carbon", "code": "carbon", "4 carbon": "carbon",
+        "gemini-4-carbon": "carbon", "代码和复杂工作": "carbon",
+    ]
+    private static let levelAliases: [String: String] = [
+        "low": "low", "lo": "low", "低": "low", "medium": "medium", "mid": "medium", "standard": "medium", "中": "medium",
+        "high": "high", "hi": "high", "高": "high",
+    ]
+    public static func normalizeModel(_ raw: String) -> String? {
+        modelAliases[raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    }
+
+    public static func normalizeLevel(_ raw: String) -> String? {
+        levelAliases[raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    }
+
     public static func displayName(for value: String) -> String {
         let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? t : t.prefix(1).uppercased() + t.dropFirst().lowercased()
     }
-    public static func formatFooter(model: String, level: String?, elapsedSeconds: Double, isTemporary: Bool, mode: GeminiMode = .ask) -> String {
-        let l = (level?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? displayName(for: level!) : (mode == .task ? "Task" : "Auto")
-        return "— Gemini · \(displayName(for: model)) · \(l) · \(String(format: "%.1f", max(0, elapsedSeconds)))s · \(mode == .task ? "task" : (isTemporary ? "temporary chat" : "kept"))"
+
+    public static func formatFooter(
+        model: String, level: String?, elapsedSeconds: Double, isTemporary: Bool, mode: GeminiMode = .ask
+    ) -> String {
+        let l =
+            (level?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? displayName(for: level!) : (mode == .task ? "Task" : "Auto")
+        return
+            "— Gemini · \(displayName(for: model)) · \(l) · \(String(format: "%.1f", max(0, elapsedSeconds)))s · \(mode == .task ? "task" : (isTemporary ? "temporary chat" : "kept"))"
     }
 }
 
 public enum CommandParseError: Error, LocalizedError, Sendable, Equatable {
-    case emptyPrompt, invalidOverride(String), tooManyCompareTasks(Int), invalidInput(String)
+    case emptyPrompt
+    case invalidOverride(String)
+    case tooManyCompareTasks(Int)
+    case invalidInput(String)
     public var errorDescription: String? {
         switch self {
         case .emptyPrompt: "Prompt cannot be empty."
@@ -75,16 +123,31 @@ public enum CommandParseError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public struct ParsedPrompt: Sendable, Equatable {
-    public var isStatusCommand: Bool, includeModels: Bool, cleanedPrompt: String, explicitIntent: DispatchIntent?, bracketModel: String?, bracketLevel: String?, fromBracketOverride: Bool, compareTasks: [String]?, diffSpec: String?
-    public init(isStatusCommand: Bool = false, includeModels: Bool = false, cleanedPrompt: String, explicitIntent: DispatchIntent? = nil, bracketModel: String? = nil, bracketLevel: String? = nil, fromBracketOverride: Bool = false, compareTasks: [String]? = nil, diffSpec: String? = nil) {
-        (self.isStatusCommand, self.includeModels, self.cleanedPrompt, self.explicitIntent, self.bracketModel, self.bracketLevel, self.fromBracketOverride, self.compareTasks, self.diffSpec) = (isStatusCommand, includeModels, cleanedPrompt, explicitIntent, bracketModel, bracketLevel, fromBracketOverride, compareTasks, diffSpec)
+    public var isStatusCommand: Bool, includeModels: Bool, cleanedPrompt: String, explicitIntent: DispatchIntent?,
+        bracketModel: String?, bracketLevel: String?, fromBracketOverride: Bool, compareTasks: [String]?,
+        diffSpec: String?
+    public init(
+        isStatusCommand: Bool = false, includeModels: Bool = false, cleanedPrompt: String,
+        explicitIntent: DispatchIntent? = nil, bracketModel: String? = nil, bracketLevel: String? = nil,
+        fromBracketOverride: Bool = false, compareTasks: [String]? = nil, diffSpec: String? = nil
+    ) {
+        self.isStatusCommand = isStatusCommand
+        self.includeModels = includeModels
+        self.cleanedPrompt = cleanedPrompt
+        self.explicitIntent = explicitIntent
+        self.bracketModel = bracketModel
+        self.bracketLevel = bracketLevel
+        self.fromBracketOverride = fromBracketOverride
+        self.compareTasks = compareTasks
+        self.diffSpec = diffSpec
     }
 }
 
 public enum CommandParser {
     public static func parse(_ raw: String) throws -> ParsedPrompt {
         if raw.contains("\0") { throw CommandParseError.invalidInput("Input contains illegal NUL byte.") }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines), lower = trimmed.lowercased()
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
         guard !trimmed.isEmpty else { throw CommandParseError.emptyPrompt }
         for prefix in ["@g2", "@g"] {
             if lower == prefix { throw CommandParseError.emptyPrompt }
@@ -97,38 +160,76 @@ public enum CommandParser {
         }
         return ParsedPrompt(cleanedPrompt: trimmed)
     }
-    public static func extractHumanBracketOverride(from userText: String) -> (allowDowngrade: Bool, model: String?, level: String?) {
-        guard let re = try? NSRegularExpression(pattern: #"(?i)@g2?\[([^\]]{1,40})\]"#), let m = re.firstMatch(in: userText, range: NSRange(userText.startIndex..<userText.endIndex, in: userText)), m.numberOfRanges > 1, let range = Range(m.range(at: 1), in: userText) else { return (false, nil, nil) }
-        var mdl: String?, lvl: String?
-        for tok in String(userText[range]).replacingOccurrences(of: ",", with: " ").split(whereSeparator: \.isWhitespace).map(String.init) {
-            if mdl == nil, let m = Presets.normalizeModel(tok) { mdl = m } else if lvl == nil, let l = Presets.normalizeLevel(tok) { lvl = l }
+
+    public static func extractHumanBracketOverride(from userText: String) -> (
+        allowDowngrade: Bool, model: String?, level: String?
+    ) {
+        guard let re = try? NSRegularExpression(pattern: #"(?i)@g2?\[([^\]]{1,40})\]"#),
+            let m = re.firstMatch(in: userText, range: NSRange(userText.startIndex..<userText.endIndex, in: userText)),
+            m.numberOfRanges > 1, let range = Range(m.range(at: 1), in: userText)
+        else { return (false, nil, nil) }
+        var mdl: String?
+        var lvl: String?
+        for tok in String(userText[range]).replacingOccurrences(of: ",", with: " ").split(
+            whereSeparator: \.isWhitespace
+        ).map(String.init) {
+            if mdl == nil, let m = Presets.normalizeModel(tok) {
+                mdl = m
+            } else if lvl == nil, let l = Presets.normalizeLevel(tok) {
+                lvl = l
+            }
         }
         return (mdl == "hydrogen" || mdl == "auto" || lvl == "low", mdl, lvl)
     }
+
     private static func parseBracket(_ input: String, prefixLen: Int) throws -> ParsedPrompt {
         let after = input.dropFirst(prefixLen + 1)
-        guard let close = after.firstIndex(of: "]") else { throw CommandParseError.invalidOverride("Missing closing ']' in bracket override.") }
-        let spec = String(after[..<close]).trimmingCharacters(in: .whitespacesAndNewlines), rest = String(after[after.index(after: close)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let close = after.firstIndex(of: "]") else {
+            throw CommandParseError.invalidOverride("Missing closing ']' in bracket override.")
+        }
+        let spec = String(after[..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rest = String(after[after.index(after: close)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spec.isEmpty else { throw CommandParseError.invalidOverride("Empty bracket override.") }
         guard !rest.isEmpty else { throw CommandParseError.emptyPrompt }
         let toks = spec.replacingOccurrences(of: ",", with: " ").split(whereSeparator: \.isWhitespace).map(String.init)
-        guard (1...2).contains(toks.count) else { throw CommandParseError.invalidOverride("Expected [model] or [model level].") }
-        var mdl: String?, lvl: String?
+        guard (1...2).contains(toks.count) else {
+            throw CommandParseError.invalidOverride("Expected [model] or [model level].")
+        }
+        var mdl: String?
+        var lvl: String?
         if toks.count == 1 {
-            if let l = Presets.normalizeLevel(toks[0]) { lvl = l } else if let m = Presets.normalizeModel(toks[0]) { mdl = m } else { throw CommandParseError.invalidOverride("Unknown model or level '\(toks[0])'.") }
+            if let l = Presets.normalizeLevel(toks[0]) {
+                lvl = l
+            } else if let m = Presets.normalizeModel(toks[0]) {
+                mdl = m
+            } else {
+                throw CommandParseError.invalidOverride("Unknown model or level '\(toks[0])'.")
+            }
         } else {
-            guard let m = Presets.normalizeModel(toks[0]) else { throw CommandParseError.invalidOverride("Unknown model '\(toks[0])'.") }
-            guard let l = Presets.normalizeLevel(toks[1]) else { throw CommandParseError.invalidOverride("Unknown level '\(toks[1])'.") }
-            (mdl, lvl) = (m, l)
+            guard let m = Presets.normalizeModel(toks[0]) else {
+                throw CommandParseError.invalidOverride("Unknown model '\(toks[0])'.")
+            }
+            guard let l = Presets.normalizeLevel(toks[1]) else {
+                throw CommandParseError.invalidOverride("Unknown level '\(toks[1])'.")
+            }
+            mdl = m
+            lvl = l
         }
         var p = try parseBody(rest)
-        (p.bracketModel, p.bracketLevel, p.fromBracketOverride) = (mdl, lvl, true)
+        p.bracketModel = mdl
+        p.bracketLevel = lvl
+        p.fromBracketOverride = true
         return p
     }
+
     private static func parseBody(_ body: String) throws -> ParsedPrompt {
-        let parts = body.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init), first = (parts.first ?? "").lowercased(), rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let parts = body.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init)
+        let first = (parts.first ?? "").lowercased()
+        let rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
         switch first {
-        case "status", "状态", "看板": return ParsedPrompt(isStatusCommand: true, includeModels: rest.lowercased().contains("model"), cleanedPrompt: body)
+        case "status", "状态", "看板":
+            return ParsedPrompt(
+                isStatusCommand: true, includeModels: rest.lowercased().contains("model"), cleanedPrompt: body)
         case "think", "code", "build":
             guard !rest.isEmpty else { throw CommandParseError.emptyPrompt }
             return ParsedPrompt(cleanedPrompt: rest, explicitIntent: first == "think" ? .deep : .build)
@@ -138,24 +239,32 @@ public enum CommandParser {
         case "compare":
             guard !rest.isEmpty else { throw CommandParseError.emptyPrompt }
             let items = try splitCompare(rest)
-            return ParsedPrompt(cleanedPrompt: rest, explicitIntent: .brainstorm, compareTasks: items.count > 1 ? items : nil)
+            return ParsedPrompt(
+                cleanedPrompt: rest, explicitIntent: .brainstorm, compareTasks: items.count > 1 ? items : nil)
         default: return ParsedPrompt(cleanedPrompt: body)
         }
     }
+
     private static func parseReviewArgs(_ rest: String) -> (String, String) {
         let def = "Review the changes for bugs, edge cases, security issues, and regressions."
         guard !rest.isEmpty else { return ("working", def) }
-        let parts = rest.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init), f = parts[0].lowercased(), tail = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let parts = rest.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init)
+        let f = parts[0].lowercased()
+        let tail = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
         if f == "staged" || f == "cached" { return ("staged", tail.isEmpty ? def : tail) }
         if f == "working" || f == "worktree" { return ("working", tail.isEmpty ? def : tail) }
-        if (parts[0].contains("..") || parts[0].uppercased().hasPrefix("HEAD")) && Security.isValidGitRef(parts[0]) { return (parts[0], tail.isEmpty ? def : tail) }
+        if (parts[0].contains("..") || parts[0].uppercased().hasPrefix("HEAD")) && Security.isValidGitRef(parts[0]) {
+            return (parts[0], tail.isEmpty ? def : tail)
+        }
         return ("working", rest)
     }
+
     private static func splitCompare(_ body: String) throws -> [String] {
         guard let re = try? NSRegularExpression(pattern: #"(?i)\s+(?:vs\.?|versus)\s+"#) else { return [body] }
         let matches = re.matches(in: body, range: NSRange(body.startIndex..<body.endIndex, in: body))
         guard !matches.isEmpty else { return [body] }
-        var out: [String] = [], cur = body.startIndex
+        var out: [String] = []
+        var cur = body.startIndex
         for m in matches {
             if let r = Range(m.range, in: body) {
                 let seg = String(body[cur..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -171,144 +280,370 @@ public enum CommandParser {
 }
 
 public struct CompiledTrack: Sendable, Equatable {
-    public var roleLabel: String?, prompt: String, strategy: RunStrategyKind, mode: GeminiMode, model: String, level: String?, keepHistory: Bool, attachDiff: Bool, sourceRepo: String?, folder: String?, downgradeBlocked: Bool, note: String?
-    public init(roleLabel: String? = nil, prompt: String, strategy: RunStrategyKind, mode: GeminiMode, model: String, level: String? = nil, keepHistory: Bool, attachDiff: Bool, sourceRepo: String? = nil, folder: String? = nil, downgradeBlocked: Bool, note: String? = nil) {
-        (self.roleLabel, self.prompt, self.strategy, self.mode, self.model, self.level, self.keepHistory, self.attachDiff, self.sourceRepo, self.folder, self.downgradeBlocked, self.note) = (roleLabel, prompt, strategy, mode, model, level, keepHistory, attachDiff, sourceRepo, folder, downgradeBlocked, note)
+    public var roleLabel: String?, prompt: String, strategy: RunStrategyKind, mode: GeminiMode, model: String,
+        level: String?, keepHistory: Bool, attachDiff: Bool, sourceRepo: String?, folder: String?,
+        downgradeBlocked: Bool, note: String?
+    public init(
+        roleLabel: String? = nil, prompt: String, strategy: RunStrategyKind, mode: GeminiMode, model: String,
+        level: String? = nil, keepHistory: Bool, attachDiff: Bool, sourceRepo: String? = nil, folder: String? = nil,
+        downgradeBlocked: Bool, note: String? = nil
+    ) {
+        self.roleLabel = roleLabel
+        self.prompt = prompt
+        self.strategy = strategy
+        self.mode = mode
+        self.model = model
+        self.level = level
+        self.keepHistory = keepHistory
+        self.attachDiff = attachDiff
+        self.sourceRepo = sourceRepo
+        self.folder = folder
+        self.downgradeBlocked = downgradeBlocked
+        self.note = note
     }
 }
+
 public struct CompiledPlan: Sendable, Equatable {
-    public var resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy, tracks: [CompiledTrack], escalatedToSlot: Bool, escalationReason: String?
-    public init(resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy, tracks: [CompiledTrack], escalatedToSlot: Bool, escalationReason: String? = nil) {
-        (self.resolvedIntent, self.profile, self.quotaPolicy, self.tracks, self.escalatedToSlot, self.escalationReason) = (resolvedIntent, profile, quotaPolicy, tracks, escalatedToSlot, escalationReason)
+    public var resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy,
+        tracks: [CompiledTrack], escalatedToSlot: Bool, escalationReason: String?
+    public init(
+        resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy, tracks: [CompiledTrack],
+        escalatedToSlot: Bool, escalationReason: String? = nil
+    ) {
+        self.resolvedIntent = resolvedIntent
+        self.profile = profile
+        self.quotaPolicy = quotaPolicy
+        self.tracks = tracks
+        self.escalatedToSlot = escalatedToSlot
+        self.escalationReason = escalationReason
     }
 }
 
 public enum RouteCompiler {
     public static let autoSlotEscalationBytes = 16_384
-    private static let standaloneAtGRegex = try! NSRegularExpression(pattern: #"(?i)(?:^|[\s,，。：:\x3b；(（【])@g2?(?:\[|[\s,，。：:\x3b；)）】]|$)"#)
-    public static func containsStandaloneAtG(_ text: String) -> Bool { standaloneAtGRegex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil }
-    public static let directHeavyCues = ["原型", "单页", "微场景", "插件", "重构", "全仓", "盲审", "头脑风暴", "多方案", "比稿", "长文", "页面改造", "并行做", "槽位", "可视化页", "交互稿", "refactor", "prototype", "brainstorm", "blind review", "scaffold"]
-    public static let compositeActionCues = ["优化", "设计", "改造", "整理", "分析", "诊断", "梳理", "制定", "规划", "开发", "实现", "审计", "重写", "制作", "生成", "对比", "评估", "审查", "评审", "optimize", "design", "analyze", "audit", "implement", "rewrite", "compare", "evaluate"]
-    public static let compositeDeliverableCues = ["方案", "报告", "架构", "规则", "文档", "手册", "页面", "网页", "系统", "脚本", "工作流", "清单", "代码库", "模块", "看板", "流程", "plan", "report", "architecture", "spec", "prd", "dashboard", "workflow", "module"]
-    private static let buildCues: [(String, Int, Bool)] = [("改代码", 3, false), ("写代码", 3, false), ("修改代码", 3, false), ("重构", 3, false), ("实现一个", 3, false), ("实现功能", 3, false), ("做一个", 3, false), ("做个", 3, false), ("写一个", 2, false), ("补全代码", 3, false), ("搭建", 2, false), ("修bug", 3, false), ("修复bug", 3, false), ("修复", 2, false), ("开发", 2, false), ("网页", 2, false), ("原型", 3, false), ("单页", 3, false), ("微场景", 3, false), ("交互稿", 3, false), ("插件", 3, false), ("组件", 2, false), ("工作包", 3, false), ("页面改造", 3, false), ("看板", 2, false), ("网页原型", 3, false), ("edit code", 3, true), ("fix bug", 3, true), ("implement", 3, true), ("build", 3, true), ("refactor", 3, true), ("scaffold", 3, true), ("prototype", 3, true), ("webpage", 2, true)]
-    private static let reviewCues: [(String, Int, Bool)] = [("挑刺", 3, false), ("审查", 3, false), ("评审", 3, false), ("盲审", 3, false), ("排雷", 3, false), ("找茬", 3, false), ("查错", 3, false), ("漏洞", 2, false), ("code review", 4, true), ("security audit", 4, true), ("review", 3, true), ("audit", 3, true), ("critique", 3, true)]
-    private static let brainstormCues: [(String, Int, Bool)] = [("头脑风暴", 3, false), ("多方案", 3, false), ("几个方向", 3, false), ("几个方案", 3, false), ("选型", 3, false), ("对比", 3, false), ("出主意", 3, false), ("优缺点", 2, false), ("比稿", 3, false), ("brainstorm", 3, true), ("compare", 3, true), ("trade-off", 3, true), ("tradeoff", 3, true), ("vs", 2, true)]
-    private static let deepCues: [(String, Int, Bool)] = [("深度分析", 3, false), ("深入分析", 3, false), ("调研", 3, false), ("报告", 3, false), ("长文", 3, false), ("系统梳理", 3, false), ("详细分析", 2, false), ("深度", 2, false), ("deep dive", 3, true), ("research", 3, true), ("report", 3, true), ("comprehensive", 2, true)]
-
-    public static func containsCJK(_ s: String) -> Bool { s.unicodeScalars.contains { (0x3400...0x4DBF).contains($0.value) || (0x4E00...0x9FFF).contains($0.value) || (0xF900...0xFAFF).contains($0.value) } }
-    public static func hasCompositeHeavyMatch(_ text: String) -> Bool {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines), l = t.lowercased()
-        return t.count >= (containsCJK(t) ? 20 : 40) && compositeActionCues.contains(where: l.contains) && compositeDeliverableCues.contains(where: l.contains)
+    private static let standaloneAtGRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:^|[\s,，。：:\x3b；(（【])@g2?(?:\[|[\s,，。：:\x3b；)）】]|$)"#)
+    public static func containsStandaloneAtG(_ text: String) -> Bool {
+        standaloneAtGRegex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
     }
-    public static func classifyIntent(prompt: String, hasFolder: Bool = false, hasSourceRepo: Bool = false, hasDiff: Bool = false, hasFiles: Bool = false) -> DispatchIntent {
+    public static let directHeavyCues = [
+        "原型", "单页", "微场景", "插件", "重构", "全仓", "盲审", "头脑风暴", "多方案", "比稿", "长文", "页面改造", "并行做", "槽位", "可视化页", "交互稿",
+        "refactor", "prototype", "brainstorm", "blind review", "scaffold",
+    ]
+    public static let compositeActionCues = [
+        "优化", "设计", "改造", "整理", "分析", "诊断", "梳理", "制定", "规划", "开发", "实现", "审计", "重写", "制作", "生成", "对比", "评估", "审查",
+        "评审", "optimize", "design", "analyze", "audit", "implement", "rewrite", "compare", "evaluate",
+    ]
+    public static let compositeDeliverableCues = [
+        "方案", "报告", "架构", "规则", "文档", "手册", "页面", "网页", "系统", "脚本", "工作流", "清单", "代码库", "模块", "看板", "流程", "plan",
+        "report", "architecture", "spec", "prd", "dashboard", "workflow", "module",
+    ]
+    private static let buildCues: [(String, Int, Bool)] = [
+        ("改代码", 3, false), ("写代码", 3, false), ("修改代码", 3, false), ("重构", 3, false), ("实现一个", 3, false),
+        ("实现功能", 3, false), ("做一个", 3, false), ("做个", 3, false), ("写一个", 2, false), ("补全代码", 3, false),
+        ("搭建", 2, false), ("修bug", 3, false), ("修复bug", 3, false), ("修复", 2, false), ("开发", 2, false), ("网页", 2, false),
+        ("原型", 3, false), ("单页", 3, false), ("微场景", 3, false), ("交互稿", 3, false), ("插件", 3, false), ("组件", 2, false),
+        ("工作包", 3, false), ("页面改造", 3, false), ("看板", 2, false), ("网页原型", 3, false), ("edit code", 3, true),
+        ("fix bug", 3, true), ("implement", 3, true), ("build", 3, true), ("refactor", 3, true), ("scaffold", 3, true),
+        ("prototype", 3, true), ("webpage", 2, true),
+    ]
+    private static let reviewCues: [(String, Int, Bool)] = [
+        ("挑刺", 3, false), ("审查", 3, false), ("评审", 3, false), ("盲审", 3, false), ("排雷", 3, false), ("找茬", 3, false),
+        ("查错", 3, false), ("漏洞", 2, false), ("code review", 4, true), ("security audit", 4, true), ("review", 3, true),
+        ("audit", 3, true), ("critique", 3, true),
+    ]
+    private static let brainstormCues: [(String, Int, Bool)] = [
+        ("头脑风暴", 3, false), ("多方案", 3, false), ("几个方向", 3, false), ("几个方案", 3, false), ("选型", 3, false),
+        ("对比", 3, false), ("出主意", 3, false), ("优缺点", 2, false), ("比稿", 3, false), ("brainstorm", 3, true),
+        ("compare", 3, true), ("trade-off", 3, true), ("tradeoff", 3, true), ("vs", 2, true),
+    ]
+    private static let deepCues: [(String, Int, Bool)] = [
+        ("深度分析", 3, false), ("深入分析", 3, false), ("调研", 3, false), ("报告", 3, false), ("长文", 3, false),
+        ("系统梳理", 3, false), ("详细分析", 2, false), ("深度", 2, false), ("deep dive", 3, true), ("research", 3, true),
+        ("report", 3, true), ("comprehensive", 2, true),
+    ]
+
+    public static func containsCJK(_ s: String) -> Bool {
+        s.unicodeScalars.contains {
+            (0x3400...0x4DBF).contains($0.value) || (0x4E00...0x9FFF).contains($0.value)
+                || (0xF900...0xFAFF).contains($0.value)
+        }
+    }
+
+    public static func hasCompositeHeavyMatch(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let l = t.lowercased()
+        return t.count >= (containsCJK(t) ? 20 : 40) && compositeActionCues.contains(where: l.contains)
+            && compositeDeliverableCues.contains(where: l.contains)
+    }
+
+    public static func classifyIntent(
+        prompt: String, hasFolder: Bool = false, hasSourceRepo: Bool = false, hasDiff: Bool = false,
+        hasFiles: Bool = false
+    ) -> DispatchIntent {
         if hasFolder || hasSourceRepo { return .build }
         if hasDiff { return .review }
-        let t = prompt.trimmingCharacters(in: .whitespacesAndNewlines), l = t.lowercased(), b = score(l, buildCues), r = score(l, reviewCues), br = score(l, brainstormCues), d0 = score(l, deepCues)
-        let d = d0 + ((b == 0 && (t.count > 600 || (hasFiles && t.count > 300) || (r == 0 && br == 0 && d0 == 0 && hasCompositeHeavyMatch(t)))) ? 3 : 0)
-        return [(.build, b), (.review, r), (.brainstorm, br), (.deep, d)].reduce((DispatchIntent.quick, 0)) { $1.1 > $0.1 ? $1 : $0 }.0
+        let t = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let l = t.lowercased()
+        let b = score(l, buildCues)
+        let r = score(l, reviewCues)
+        let br = score(l, brainstormCues)
+        let d0 = score(l, deepCues)
+        let d =
+            d0
+            + ((b == 0
+                && (t.count > 600 || (hasFiles && t.count > 300)
+                    || (r == 0 && br == 0 && d0 == 0 && hasCompositeHeavyMatch(t))))
+                ? 3 : 0)
+        return [(.build, b), (.review, r), (.brainstorm, br), (.deep, d)].reduce((DispatchIntent.quick, 0)) {
+            $1.1 > $0.1 ? $1 : $0
+        }.0
     }
 
-    public static func compile(prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power, quotaPolicy: QuotaPolicy = .desktopFirst, engine: String = "auto", explicitMode: GeminiMode? = nil, explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false, bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil, parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil, slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil, isGitRepoDir: Bool = false, apiCommand: String? = nil, explicitTasks: [String]? = nil, keepHistory: Bool? = nil, hasActiveRuns: Bool = false, reviewGate: Bool = false, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]) throws -> CompiledPlan {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines), cleanedTasks = explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    public static func compile(
+        prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
+        quotaPolicy: QuotaPolicy = .desktopFirst, engine: String = "auto", explicitMode: GeminiMode? = nil,
+        explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false,
+        bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil,
+        parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil,
+        slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, estimatedContextBytes: Int = 0,
+        hasIdleSlot: Bool = true, idleSlotCount: Int? = nil, isGitRepoDir: Bool = false, apiCommand: String? = nil,
+        explicitTasks: [String]? = nil, keepHistory: Bool? = nil, hasActiveRuns: Bool = false, reviewGate: Bool = false,
+        availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]
+    ) throws -> CompiledPlan {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTasks = explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+            !$0.isEmpty
+        }
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
-        let resolvedIntent = requestedIntent == .auto ? classifyIntent(prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff, hasFiles: hasFiles) : requestedIntent
-        let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0), useGit = repoDir != nil && isGitRepoDir
-        var strategy: RunStrategyKind = .ephemeralAsk, resolvedSourceRepo = sourceRepo, escalated = false, escalationReason: String?
+        let resolvedIntent =
+            requestedIntent == .auto
+            ? classifyIntent(
+                prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff,
+                hasFiles: hasFiles) : requestedIntent
+        let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
+        let useGit = repoDir != nil && isGitRepoDir
+        var strategy: RunStrategyKind = .ephemeralAsk
+        var resolvedSourceRepo = sourceRepo
+        var escalated = false
+        var escalationReason: String?
 
-        if engine == "api" || (apiCommand.map { ["image", "analyze", "deep_research", "agent"].contains($0.lowercased()) } ?? false) { strategy = .apiMedia }
-        else if let sm = slotMode?.lowercased(), ["none", "git", "pack"].contains(sm) {
+        if engine == "api"
+            || (apiCommand.map { ["image", "analyze", "deep_research", "agent"].contains($0.lowercased()) } ?? false)
+        {
+            strategy = .apiMedia
+        } else if let sm = slotMode?.lowercased(), ["none", "git", "pack"].contains(sm) {
             strategy = sm == "none" ? .ephemeralAsk : (sm == "git" ? .slotGit : .slotPack)
             if strategy == .slotGit && resolvedSourceRepo == nil { resolvedSourceRepo = repoDir }
-        } else if resolvedSourceRepo != nil { strategy = .slotGit }
-        else if explicitFolder == nil {
+        } else if resolvedSourceRepo != nil {
+            strategy = .slotGit
+        } else if explicitFolder == nil {
             if resolvedIntent == .build && explicitMode != .ask {
-                (strategy, resolvedSourceRepo, escalated, escalationReason) = (useGit ? .slotGit : .slotPack, useGit ? repoDir : nil, true, useGit ? "build intent auto-routed to isolated git slot" : "build intent auto-routed to File Bus workpack slot")
+                strategy = useGit ? .slotGit : .slotPack
+                resolvedSourceRepo = useGit ? repoDir : nil
+                escalated = true
+                escalationReason =
+                    useGit
+                    ? "build intent auto-routed to isolated git slot"
+                    : "build intent auto-routed to File Bus workpack slot"
             } else if explicitMode == .task {
-                (strategy, resolvedSourceRepo, escalated, escalationReason) = (useGit ? .slotGit : .slotPack, useGit ? repoDir : nil, true, "task mode auto-routed to isolated slot")
-            } else if explicitMode != .ask && effIdle > 0 && estimatedContextBytes > autoSlotEscalationBytes && (repoDir != nil || hasFiles) {
-                (strategy, resolvedSourceRepo, escalated, escalationReason) = (useGit ? .slotReadOnly : .slotPack, useGit ? repoDir : nil, true, "context \(estimatedContextBytes / 1024)KB > \(autoSlotEscalationBytes / 1024)KB auto-escalated to zero-truncation File Bus slot")
+                strategy = useGit ? .slotGit : .slotPack
+                resolvedSourceRepo = useGit ? repoDir : nil
+                escalated = true
+                escalationReason = "task mode auto-routed to isolated slot"
+            } else if explicitMode != .ask && effIdle > 0 && estimatedContextBytes > autoSlotEscalationBytes
+                && (repoDir != nil || hasFiles)
+            {
+                (strategy, resolvedSourceRepo, escalated, escalationReason) = (
+                    useGit ? .slotReadOnly : .slotPack, useGit ? repoDir : nil, true,
+                    "context \(estimatedContextBytes / 1024)KB > \(autoSlotEscalationBytes / 1024)KB auto-escalated to zero-truncation File Bus slot"
+                )
             }
         }
 
         let mode: GeminiMode = (strategy.usesSlot || explicitFolder != nil || explicitMode == .task) ? .task : .ask
-        let reqModel = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines), reqLevel = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqModel = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqLevel = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
         if strategy != .apiMedia {
-            if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil, (normAvail.isEmpty || !normAvail.contains(rm.lowercased())) { throw PresetError.unknownModel(rm) }
+            if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
+                (normAvail.isEmpty || !normAvail.contains(rm.lowercased()))
+            {
+                throw PresetError.unknownModel(rm)
+            }
             if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
         }
-        let seeds = buildSeeds(prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil, intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel, hasFolder: explicitFolder != nil, idleSlotCount: effIdle)
-        let bm = bracketModel.flatMap(Presets.normalizeModel), bl = bracketLevel.flatMap(Presets.normalizeLevel), ex = CommandParser.extractHumanBracketOverride(from: prompt)
-        let (effBM, effBL): (String?, String?) = (bm != nil || bl != nil) ? (bm, bl) : (fromBracketOverride ? ((ex.model != nil || ex.level != nil) ? (ex.model, ex.level) : (reqModel.flatMap(Presets.normalizeModel), reqLevel.flatMap(Presets.normalizeLevel))) : (nil, nil))
-        let hm = humanTurnIntent?.explicitModel.flatMap(Presets.normalizeModel), hl = humanTurnIntent?.explicitLevel.flatMap(Presets.normalizeLevel)
-        let (allowModelDowngrade, allowLevelDowngrade): (Bool, Bool) = if let hti = humanTurnIntent {
-            hti.allowDowngrade ? ((hm == nil && hl == nil) ? (true, true) : (hm == "hydrogen" || hm == "auto", hl == "low")) : (false, false)
-        } else { fromBracketOverride ? (effBM == "hydrogen" || effBM == "auto", effBL == "low") : (false, false) }
-        let effKeepHistory = (keepHistory ?? false) || mode == .task || seeds.count > 1 || reviewGate || hasActiveRuns, attachDiff = hasDiff || resolvedIntent == .review
+        let seeds = buildSeeds(
+            prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil,
+            intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel,
+            hasFolder: explicitFolder != nil, idleSlotCount: effIdle)
+        let bm = bracketModel.flatMap(Presets.normalizeModel)
+        let bl = bracketLevel.flatMap(Presets.normalizeLevel)
+        let ex = CommandParser.extractHumanBracketOverride(from: prompt)
+        let (effBM, effBL): (String?, String?) =
+            (bm != nil || bl != nil)
+            ? (bm, bl)
+            : (fromBracketOverride
+                ? ((ex.model != nil || ex.level != nil)
+                    ? (ex.model, ex.level)
+                    : (reqModel.flatMap(Presets.normalizeModel), reqLevel.flatMap(Presets.normalizeLevel)))
+                : (nil, nil))
+        let hm = humanTurnIntent?.explicitModel.flatMap(Presets.normalizeModel)
+        let hl = humanTurnIntent?.explicitLevel.flatMap(Presets.normalizeLevel)
+        let (allowModelDowngrade, allowLevelDowngrade): (Bool, Bool) =
+            if let hti = humanTurnIntent {
+                hti.allowDowngrade
+                    ? ((hm == nil && hl == nil) ? (true, true) : (hm == "hydrogen" || hm == "auto", hl == "low"))
+                    : (false, false)
+            } else { fromBracketOverride ? (effBM == "hydrogen" || effBM == "auto", effBL == "low") : (false, false) }
+        let effKeepHistory = (keepHistory ?? false) || mode == .task || seeds.count > 1 || reviewGate || hasActiveRuns
+        let attachDiff = hasDiff || resolvedIntent == .review
 
         let tracks = try seeds.map { seed -> CompiledTrack in
-            var notes: [String] = [], downgradeBlocked = false
-            var chosenModel = (reqModel?.isEmpty == false) ? (Presets.normalizeModel(reqModel!) ?? reqModel!.lowercased()) : seed.model
-            var chosenLevel = (reqLevel?.isEmpty == false) ? (Presets.normalizeLevel(reqLevel!) ?? reqLevel!.lowercased()) : seed.level
+            var notes: [String] = []
+            var downgradeBlocked = false
+            var chosenModel =
+                (reqModel?.isEmpty == false)
+                ? (Presets.normalizeModel(reqModel!) ?? reqModel!.lowercased()) : seed.model
+            var chosenLevel =
+                (reqLevel?.isEmpty == false)
+                ? (Presets.normalizeLevel(reqLevel!) ?? reqLevel!.lowercased()) : seed.level
             if profile != .fast {
-                if !allowModelDowngrade && ["carbon", "neon"].contains(seed.model) && ["hydrogen", "auto"].contains(chosenModel) {
-                    notes.append("Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' (\(profile.rawValue) profile)")
-                    (chosenModel, downgradeBlocked) = (seed.model, true)
+                if !allowModelDowngrade && ["carbon", "neon"].contains(seed.model)
+                    && ["hydrogen", "auto"].contains(chosenModel)
+                {
+                    notes.append(
+                        "Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' (\(profile.rawValue) profile)"
+                    )
+                    chosenModel = seed.model
+                    downgradeBlocked = true
                 }
-                if !allowLevelDowngrade && mode == .ask && chosenLevel == "low" && ["medium", "high"].contains(seed.level) {
+                if !allowLevelDowngrade && mode == .ask && chosenLevel == "low"
+                    && ["medium", "high"].contains(seed.level)
+                {
                     let floor = seed.level ?? "medium"
-                    notes.append("Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' (\(profile.rawValue) profile)")
-                    (chosenLevel, downgradeBlocked) = (floor, true)
+                    notes.append(
+                        "Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' (\(profile.rawValue) profile)")
+                    chosenLevel = floor
+                    downgradeBlocked = true
                 }
             }
             if !normAvail.isEmpty && !normAvail.contains(chosenModel) {
-                if fromBracketOverride && effBM != nil { throw PresetError.unavailableModel(requested: chosenModel, available: normAvail) }
-                let fb = ((chosenModel == "carbon" ? ["neon", "auto"] : (chosenModel == "neon" ? ["carbon", "auto"] : ["auto"])).first(where: normAvail.contains)) ?? normAvail.first ?? chosenModel
+                if fromBracketOverride && effBM != nil {
+                    throw PresetError.unavailableModel(requested: chosenModel, available: normAvail)
+                }
+                let fb =
+                    ((chosenModel == "carbon"
+                        ? ["neon", "auto"] : (chosenModel == "neon" ? ["carbon", "auto"] : ["auto"])).first(
+                            where: normAvail.contains)) ?? normAvail.first ?? chosenModel
                 notes.append("\(chosenModel) unavailable → \(fb)")
                 chosenModel = fb
             }
             let finalLevel: String?
             if mode == .task {
                 finalLevel = nil
-                if let rl = reqLevel, !rl.isEmpty { notes.append("Task mode selects model only (thinking level '\(rl)' skipped)") }
-            } else if chosenModel == "auto" { finalLevel = nil }
-            else if let reqL = chosenLevel, !availableLevelsByModel.isEmpty {
+                if let rl = reqLevel, !rl.isEmpty {
+                    notes.append("Task mode selects model only (thinking level '\(rl)' skipped)")
+                }
+            } else if chosenModel == "auto" {
+                finalLevel = nil
+            } else if let reqL = chosenLevel, !availableLevelsByModel.isEmpty {
                 let avail = (availableLevelsByModel[chosenModel] ?? []).compactMap(Presets.normalizeLevel)
                 if !avail.isEmpty && !avail.contains(reqL) {
-                    if fromBracketOverride && effBL != nil { throw PresetError.unavailableLevel(requested: reqL, available: avail) }
+                    if fromBracketOverride && effBL != nil {
+                        throw PresetError.unavailableLevel(requested: reqL, available: avail)
+                    }
                     let fb = avail.contains("high") ? "high" : (avail.contains("medium") ? "medium" : avail[0])
                     notes.append("\(reqL) unavailable → \(fb)")
                     finalLevel = fb
-                } else { finalLevel = reqL }
-            } else { finalLevel = chosenLevel }
-            return CompiledTrack(roleLabel: seed.role, prompt: seed.prompt, strategy: strategy, mode: mode, model: chosenModel, level: finalLevel, keepHistory: effKeepHistory, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo, folder: explicitFolder, downgradeBlocked: downgradeBlocked, note: notes.isEmpty ? nil : notes.joined(separator: ", "))
+                } else {
+                    finalLevel = reqL
+                }
+            } else {
+                finalLevel = chosenLevel
+            }
+            return CompiledTrack(
+                roleLabel: seed.role, prompt: seed.prompt, strategy: strategy, mode: mode, model: chosenModel,
+                level: finalLevel, keepHistory: effKeepHistory, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo,
+                folder: explicitFolder, downgradeBlocked: downgradeBlocked,
+                note: notes.isEmpty ? nil : notes.joined(separator: ", "))
         }
-        return CompiledPlan(resolvedIntent: resolvedIntent, profile: profile, quotaPolicy: quotaPolicy, tracks: tracks, escalatedToSlot: escalated, escalationReason: escalationReason)
+        return CompiledPlan(
+            resolvedIntent: resolvedIntent, profile: profile, quotaPolicy: quotaPolicy, tracks: tracks,
+            escalatedToSlot: escalated, escalationReason: escalationReason)
     }
 
     private typealias Seed = (role: String?, prompt: String, model: String, level: String?)
-    private static func buildSeeds(prompt: String, explicitTasks: [String]?, intent: DispatchIntent, profile: RoutingProfile, mode: GeminiMode, strategy: RunStrategyKind, parallel: Bool?, hasFolder: Bool, idleSlotCount: Int) -> [Seed] {
+    private static func buildSeeds(
+        prompt: String, explicitTasks: [String]?, intent: DispatchIntent, profile: RoutingProfile, mode: GeminiMode,
+        strategy: RunStrategyKind, parallel: Bool?, hasFolder: Bool, idleSlotCount: Int
+    ) -> [Seed] {
         let def = defaultPair(profile: profile, intent: intent)
-        if let explicitTasks, !explicitTasks.isEmpty { return explicitTasks.enumerated().map { (strategy.usesSlot ? "Slot Track \($0.offset + 1)" : nil, $0.element, def.model, def.level) } }
-        let canExpand = !hasFolder && (parallel != false) && (mode == .ask || (strategy.usesSlot && idleSlotCount >= 2)), zh = containsCJK(prompt)
+        if let explicitTasks, !explicitTasks.isEmpty {
+            return explicitTasks.enumerated().map {
+                (strategy.usesSlot ? "Slot Track \($0.offset + 1)" : nil, $0.element, def.model, def.level)
+            }
+        }
+        let canExpand = !hasFolder && (parallel != false) && (mode == .ask || (strategy.usesSlot && idleSlotCount >= 2))
+        let zh = containsCJK(prompt)
         if canExpand && intent == .brainstorm {
-            let lenses = zh
-                ? [("① 最小成本稳妥落地派", "【视角：最小成本稳妥落地派】请以最低改动成本、最快交付与高可靠性为目标，给出直接可落地的方案。"), ("② 体验与架构天花板派", "【视角：体验与架构天花板派】请跳出局部约束，从体验上限与长期架构扩展性出发，给出最优解方案。"), ("③ 反方挑刺与避坑派", "【视角：反方挑刺与避坑派】请挑战隐含前提，集中指出潜在失败模式、隐性成本、边界陷阱与替代路线。")]
-                : [("Pragmatic MVP", "[Perspective: Pragmatic MVP] Propose the lowest-cost, fastest-to-ship, low-risk concrete solution."), ("Ambitious Craft", "[Perspective: Ambitious Craft] Aim for the highest-craft experience and cleanest long-term architecture."), ("Devil's Advocate", "[Perspective: Devil's Advocate] Challenge hidden assumptions, failure modes, and edge cases.")]
-            let models = profile == .power ? ["carbon", "neon", "carbon"] : (profile == .balanced ? ["neon", "neon", "neon"] : ["hydrogen", "hydrogen"])
-            let raw: [Seed] = zip(lenses, models).map { ($0.0.0, "\($0.0.1)\n\n\(prompt)", $0.1, profile == .fast ? "medium" : "high") }
+            let lenses =
+                zh
+                ? [
+                    ("① 最小成本稳妥落地派", "【视角：最小成本稳妥落地派】请以最低改动成本、最快交付与高可靠性为目标，给出直接可落地的方案。"),
+                    ("② 体验与架构天花板派", "【视角：体验与架构天花板派】请跳出局部约束，从体验上限与长期架构扩展性出发，给出最优解方案。"),
+                    ("③ 反方挑刺与避坑派", "【视角：反方挑刺与避坑派】请挑战隐含前提，集中指出潜在失败模式、隐性成本、边界陷阱与替代路线。"),
+                ]
+                : [
+                    (
+                        "Pragmatic MVP",
+                        "[Perspective: Pragmatic MVP] Propose the lowest-cost, fastest-to-ship, low-risk concrete solution."
+                    ),
+                    (
+                        "Ambitious Craft",
+                        "[Perspective: Ambitious Craft] Aim for the highest-craft experience and cleanest long-term architecture."
+                    ),
+                    (
+                        "Devil's Advocate",
+                        "[Perspective: Devil's Advocate] Challenge hidden assumptions, failure modes, and edge cases."
+                    ),
+                ]
+            let models =
+                profile == .power
+                ? ["carbon", "neon", "carbon"]
+                : (profile == .balanced ? ["neon", "neon", "neon"] : ["hydrogen", "hydrogen"])
+            let raw: [Seed] = zip(lenses, models).map {
+                ($0.0.0, "\($0.0.1)\n\n\(prompt)", $0.1, profile == .fast ? "medium" : "high")
+            }
             return strategy.usesSlot ? Array(raw.prefix(max(1, idleSlotCount))) : raw
         }
         if canExpand && intent == .review && (profile != .fast || parallel == true) {
-            let lenses = zh
-                ? [("① 逻辑、体验与业务边界盲审", "【盲审视角 1：逻辑、体验与业务边界】请独立审查核心逻辑、状态流转、交互体验与业务边界，按严重度列出具体问题与修改建议。"), ("② 安全、性能与隐性风险盲审", "【盲审视角 2：安全、性能与隐性风险】请独立审查安全漏洞、并发竞态、性能瓶颈、资源泄漏与回归风险，按严重度列出具体问题与修复方案。")]
-                : [("Logic, UX & Edge Cases", "[Blind Review 1: Logic, UX & Edge Cases] Audit core logic, state transitions, UX ergonomics, and boundary conditions."), ("Security, Performance & Hidden Risks", "[Blind Review 2: Security, Performance & Hidden Risks] Audit security flaws, concurrency races, and regressions.")]
-            let raw: [Seed] = zip(lenses, ["carbon", "neon"]).map { ($0.0.0, "\($0.0.1)\n\n\(prompt)", $0.1, profile == .fast ? "medium" : "high") }
+            let lenses =
+                zh
+                ? [
+                    ("① 逻辑、体验与业务边界盲审", "【盲审视角 1：逻辑、体验与业务边界】请独立审查核心逻辑、状态流转、交互体验与业务边界，按严重度列出具体问题与修改建议。"),
+                    ("② 安全、性能与隐性风险盲审", "【盲审视角 2：安全、性能与隐性风险】请独立审查安全漏洞、并发竞态、性能瓶颈、资源泄漏与回归风险，按严重度列出具体问题与修复方案。"),
+                ]
+                : [
+                    (
+                        "Logic, UX & Edge Cases",
+                        "[Blind Review 1: Logic, UX & Edge Cases] Audit core logic, state transitions, UX ergonomics, and boundary conditions."
+                    ),
+                    (
+                        "Security, Performance & Hidden Risks",
+                        "[Blind Review 2: Security, Performance & Hidden Risks] Audit security flaws, concurrency races, and regressions."
+                    ),
+                ]
+            let raw: [Seed] = zip(lenses, ["carbon", "neon"]).map {
+                ($0.0.0, "\($0.0.1)\n\n\(prompt)", $0.1, profile == .fast ? "medium" : "high")
+            }
             return strategy.usesSlot ? Array(raw.prefix(max(1, idleSlotCount))) : raw
         }
         return [(nil, prompt, def.model, def.level)]
     }
-    private static func defaultPair(profile: RoutingProfile, intent: DispatchIntent) -> (model: String, level: String?) {
+
+    private static func defaultPair(profile: RoutingProfile, intent: DispatchIntent) -> (model: String, level: String?)
+    {
         switch (profile, intent) {
         case (.balanced, .quick), (.balanced, .auto): ("hydrogen", "medium")
         case (.balanced, .deep), (.balanced, .brainstorm), (.power, .deep): ("neon", "high")
@@ -321,12 +656,25 @@ public enum RouteCompiler {
         case (.fast, .build): ("hydrogen", nil)
         }
     }
-    private static func score(_ lower: String, _ cues: [(String, Int, Bool)]) -> Int { cues.reduce(0) { $0 + (($1.2 ? wholeWord(lower, $1.0) : lower.contains($1.0)) ? $1.1 : 0) } }
+
+    private static func score(_ lower: String, _ cues: [(String, Int, Bool)]) -> Int {
+        cues.reduce(0) { $0 + (($1.2 ? wholeWord(lower, $1.0) : lower.contains($1.0)) ? $1.1 : 0) }
+    }
+
     private static func wholeWord(_ haystack: String, _ needle: String) -> Bool {
-        func isW(_ ch: Character) -> Bool { ch.unicodeScalars.count == 1 && ((48...57).contains(ch.unicodeScalars.first!.value) || (65...90).contains(ch.unicodeScalars.first!.value) || (97...122).contains(ch.unicodeScalars.first!.value) || ch.unicodeScalars.first!.value == 95) }
+        func isW(_ ch: Character) -> Bool {
+            ch.unicodeScalars.count == 1
+                && ((48...57).contains(ch.unicodeScalars.first!.value)
+                    || (65...90).contains(ch.unicodeScalars.first!.value)
+                    || (97...122).contains(ch.unicodeScalars.first!.value) || ch.unicodeScalars.first!.value == 95)
+        }
         var cur = haystack.startIndex
         while let r = haystack.range(of: needle, range: cur..<haystack.endIndex) {
-            if (r.lowerBound == haystack.startIndex || !isW(haystack[haystack.index(before: r.lowerBound)])) && (r.upperBound == haystack.endIndex || !isW(haystack[r.upperBound])) { return true }
+            if (r.lowerBound == haystack.startIndex || !isW(haystack[haystack.index(before: r.lowerBound)]))
+                && (r.upperBound == haystack.endIndex || !isW(haystack[r.upperBound]))
+            {
+                return true
+            }
             cur = r.upperBound
         }
         return false
