@@ -17,6 +17,7 @@ private actor V5MockDriver: GeminiDriving {
     var deferCleanup = false
     var failDeleteConvIds: Set<String> = []
     var pendingFollowupResolutionMap: [String: String] = [:]
+    var onBeforeSubmit: (@Sendable (SubmitRequest) async -> Void)?
     /// Conversations where pressing alone does NOT clear unread suffix (simulates already-selected active sidebar row)
     var stickySelectedConvIds: Set<String> = []
     /// Conversations where even bounce-away cannot clear unread suffix (tests bounded 1-retry fallback without infinite loop)
@@ -32,6 +33,9 @@ private actor V5MockDriver: GeminiDriving {
     func setFailDeleteConvIds(_ ids: Set<String>) { failDeleteConvIds = ids }
     func setPendingFollowupResolution(from pendingId: String, to resolvedId: String) {
         pendingFollowupResolutionMap[pendingId] = resolvedId
+    }
+    func setOnBeforeSubmit(_ hook: (@Sendable (SubmitRequest) async -> Void)?) {
+        onBeforeSubmit = hook
     }
 
     func configureSidebar(
@@ -77,6 +81,9 @@ private actor V5MockDriver: GeminiDriving {
     }
 
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        if let hook = onBeforeSubmit {
+            await hook(request)
+        }
         if submitGateNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: submitGateNanoseconds)
         }
@@ -1125,6 +1132,70 @@ struct GDDEngineAndDaemonClientTests {
             rejectedInvalidApprove = true
         }
         #expect(rejectedInvalidApprove == true)
+
+        // [V5.1 R3 Carbon P2-1] If Turn 1 naturally hits `.done` while Turn 2 `reply` is submitting, Turn 2
+        // MUST still reopen the ledger row to `.running` instead of stranding stale Turn-1 `.done`!
+        try ledger.upsertRun(RunRecord(runId: "job-r3-natural-done", conversationId: "c_r3_nat", mode: .ask, strategy: .ask, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        await driver.setOnBeforeSubmit { _ in
+            _ = try? ledger.mutateRun("job-r3-natural-done") {
+                $0.status = .done
+                $0.deliveryState = .pendingDelivery
+                $0.markdown = "Turn 1 finished right before submit"
+            }
+        }
+        let reopenedNatural = try await pipeline.followup(runId: "job-r3-natural-done", conversationId: nil, prompt: "Turn 2 follow-up", approveButton: nil, noWait: true)
+        await driver.setOnBeforeSubmit(nil)
+        #expect(reopenedNatural.status == .running)
+        #expect(reopenedNatural.markdown == nil)
+        #expect(ledger.getRun("job-r3-natural-done")?.status == .running)
+
+        // [V5.1 R3 Carbon P2-1] If a run is concurrently cancelled while `followup` waits on `uiActor.withSerialUI`,
+        // `followup` aborts with `CancellationError` BEFORE calling `driver.submit`!
+        try ledger.upsertRun(RunRecord(runId: "job-r3-cancel-wait", conversationId: "c_r3_cancel", mode: .ask, strategy: .ask, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        await driver.setSubmitDelay(nanoseconds: 180_000_000)
+        let blockerTask = Task {
+            try await pipeline.launchPlan(
+                tracks: [CompiledTrack(roleLabel: "UI Blocker", prompt: "Hold serial UI", strategy: .ask, mode: .ask, model: "carbon", level: "medium", attachDiff: false, downgradeBlocked: false)],
+                detach: true
+            )
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let submitCountBeforeCancel = await driver.submitted.count
+        let followupCancelTask = Task {
+            try await pipeline.followup(runId: "job-r3-cancel-wait", conversationId: nil, prompt: "Should abort", approveButton: nil, noWait: true)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        _ = try pipeline.cancelRun("job-r3-cancel-wait")
+        _ = try await blockerTask.value
+        await driver.setSubmitDelay(nanoseconds: 0)
+        var followupAbortedByCancel = false
+        do {
+            _ = try await followupCancelTask.value
+        } catch is CancellationError {
+            followupAbortedByCancel = true
+        }
+        #expect(followupAbortedByCancel == true)
+        #expect(ledger.getRun("job-r3-cancel-wait")?.status == .cancelled)
+        let submittedAfterCancel = await driver.submitted
+        #expect(submittedAfterCancel.dropFirst(submitCountBeforeCancel).contains(where: { $0.conversation?.id == "c_r3_cancel" }) == false)
+
+        // [V5.1 R3 Neon P2-1] `resumeRun` queued branch resets stale `ignoredDomDoneCount` back to 0!
+        let snapDir = root.appendingPathComponent("resume-snap", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+        try "# Partial".write(to: snapDir.appendingPathComponent("BRIEF.md"), atomically: true, encoding: .utf8)
+        let (busySlotRuns, _) = try await pipeline.launchPlan(
+            tracks: [
+                CompiledTrack(roleLabel: "Busy 1", prompt: "Hold slot 1", strategy: .slotPack, mode: .task, model: "carbon", level: nil, attachDiff: false, downgradeBlocked: false),
+                CompiledTrack(roleLabel: "Busy 2", prompt: "Hold slot 2", strategy: .slotPack, mode: .task, model: "carbon", level: nil, attachDiff: false, downgradeBlocked: false),
+            ],
+            detach: true
+        )
+        try ledger.upsertRun(RunRecord(runId: "job-r3-resume-q", conversationId: "c_old_fail", mode: .task, strategy: .slotPack, status: .failed, deliveryState: .delivered, keepHistory: true, isTemporary: false, partialSnapshotPath: snapDir.path, ignoredDomDoneCount: 4))
+        let queuedResume = try await pipeline.resumeRun(runId: "job-r3-resume-q", noWait: true)
+        #expect(queuedResume.status == .queued)
+        #expect(queuedResume.ignoredDomDoneCount == 0)
+        for busy in busySlotRuns { _ = try? await pipeline.cancelRunAndDrain(busy.runId) }
+        _ = try? pipeline.cancelRun("job-r3-resume-q")
     }
 
     @Test("Anti-cross-conversation false completion: interleaved Ask / mismatched run_nonce / pending conv_id / 0-change slot_git NEVER falsely completes or releases slot")

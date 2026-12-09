@@ -41,6 +41,25 @@ public enum QuickTurnProbeResult: Sendable, Equatable {
     case generating, needsFullRead
 }
 
+/// Pre-send snapshot signature used to prevent `readOnce` from returning a previous turn's
+/// `.done` / `.failed` DOM state before SwiftUI mounts a follow-up turn's message row.
+public struct FollowupMountGate: Sendable, Equatable {
+    public let minRowCount: Int
+    public let minUserRowCount: Int
+    public let previousLastUserHeading: String?
+    public let previousTrailingWasAssistant: Bool
+
+    public init(
+        minRowCount: Int, minUserRowCount: Int, previousLastUserHeading: String?,
+        previousTrailingWasAssistant: Bool
+    ) {
+        self.minRowCount = minRowCount
+        self.minUserRowCount = minUserRowCount
+        self.previousLastUserHeading = previousLastUserHeading
+        self.previousTrailingWasAssistant = previousTrailingWasAssistant
+    }
+}
+
 /// Pure functions over `AXNode` snapshots encoding `Gemini.app`'s macOS Accessibility tree.
 public enum GeminiSelectors {
     internal static let modelKeywords = ["choose model", "select model", "选择模型", "当前模式为", "current mode is"]
@@ -752,6 +771,52 @@ public enum GeminiSelectors {
         !hasAssistantMarkers(in: row) && row.firstDescendant { $0.role == "AXHeading" } != nil
     }
 
+    public static func messageRowCounts(in root: AXNode) -> (total: Int, user: Int) {
+        let rows = collectMessageRows(from: root).filter { !isDisclaimerOrEmptyRow($0) }
+        return (total: rows.count, user: rows.filter(isUserMessageRow).count)
+    }
+
+    public static func lastUserMessageHeading(in root: AXNode) -> String? {
+        let rows = collectMessageRows(from: root).filter { !isDisclaimerOrEmptyRow($0) }
+        return lastUserMessageHeading(in: rows)
+    }
+
+    private static func lastUserMessageHeading(in nonEmptyRows: [AXNode]) -> String? {
+        guard let lastUser = nonEmptyRows.last(where: isUserMessageRow),
+            let raw = lastUser.firstDescendant(where: { $0.role == "AXHeading" })?.primaryLabel
+        else { return nil }
+        let trimmed = cleanObjectText(raw)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func makeFollowupMountGate(from preSendSnapshot: AXNode) -> FollowupMountGate? {
+        let rows = collectMessageRows(from: preSendSnapshot).filter { !isDisclaimerOrEmptyRow($0) }
+        guard !rows.isEmpty else { return nil }
+        let userCount = rows.filter(isUserMessageRow).count
+        let lastRowIsAssistant = !isUserMessageRow(rows[rows.count - 1])
+        return FollowupMountGate(
+            minRowCount: rows.count + 1, minUserRowCount: userCount + 1,
+            previousLastUserHeading: lastUserMessageHeading(in: rows),
+            previousTrailingWasAssistant: lastRowIsAssistant)
+    }
+
+    public static func hasFollowupTurnMounted(in root: AXNode, gate: FollowupMountGate) -> Bool {
+        let rows = collectMessageRows(from: root).filter { !isDisclaimerOrEmptyRow($0) }
+        guard !rows.isEmpty else { return false }
+        let userCount = rows.filter(isUserMessageRow).count
+        if userCount >= gate.minUserRowCount || rows.count >= gate.minRowCount { return true }
+        if let prevHeading = gate.previousLastUserHeading,
+            let currentHeading = lastUserMessageHeading(in: rows),
+            currentHeading != prevHeading
+        {
+            return true
+        }
+        if gate.previousTrailingWasAssistant, let lastRow = rows.last, isUserMessageRow(lastRow) {
+            return true
+        }
+        return false
+    }
+
     private static func sliceTrailingAssistantRows(from rows: [AXNode], expectedPromptPrefix: String?) -> [AXNode] {
         let userIndices = rows.indices.filter { isUserMessageRow(rows[$0]) }
         guard let lastUser = userIndices.last else { return rows }
@@ -813,13 +878,7 @@ public enum GeminiSelectors {
     }
 
     public static func stripShortcutSuffix(_ label: String) -> String {
-        var out = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        for marker in ["，键盘快捷键为", ", keyboard shortcut"] {
-            if let range = out.range(of: marker, options: .caseInsensitive) {
-                out = String(out[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        return out
+        UnreadSidebarInspector.stripTrailingShortcutSuffix(label)
     }
 
     // MARK: - Markdown Extraction

@@ -826,6 +826,7 @@ public struct ExecutionPipeline: Sendable {
         rec.createdAt = startedAt
         rec.lastProgressAt = startedAt
         rec.elapsedSeconds = 0
+        rec.ignoredDomDoneCount = 0
     }
 
     private func drainQueueCore(authorizedFolders: [AuthorizedFolderEntry]) async -> [RunRecord] {
@@ -1691,6 +1692,7 @@ public struct ExecutionPipeline: Sendable {
                             $0.runNonce = newNonce
                             $0.conversationId = sub.conversation.id
                             $0.savedTo = nil
+                            $0.ignoredDomDoneCount = 0
                             ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) =
                                 (
                                     effVerify.rawValue, verifyStr,
@@ -1862,6 +1864,7 @@ public struct ExecutionPipeline: Sendable {
                 rec.workDir = nil
                 rec.autoResumeCount = 0
                 rec.reworkCount = 0
+                rec.ignoredDomDoneCount = 0
                 rec.errorReason = nil
                 rec.queuedSpecJSON = specJSON
                 rec.createdAt = now
@@ -1985,8 +1988,23 @@ public struct ExecutionPipeline: Sendable {
             approvalButton: isFileBusApproval ? nil : cleanApproveBtn)
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
         let wasTerminalBeforeSubmit = existing?.status.isTerminal ?? false
+        let wasCancelledBeforeSubmit = (existing?.status == .cancelled)
         let sub: SubmitResult
-        do { sub = try await uiActor.withSerialUI { try await driver.submit(req) } } catch {
+        do {
+            sub = try await uiActor.withSerialUI {
+                if let ex = existing, !wasCancelledBeforeSubmit, ledger.getRun(ex.runId)?.status == .cancelled {
+                    throw CancellationError()
+                }
+                if let ex = existing, cleanApproveBtn != nil, !isFileBusApproval,
+                    let latest = ledger.getRun(ex.runId), latest.status != .needsApproval
+                {
+                    throw SecurityError.invalidPath(
+                        "Job '\(ex.runId)' changed to status '\(latest.status.rawValue)' before approval was submitted."
+                    )
+                }
+                return try await driver.submit(req)
+            }
+        } catch {
             if let newNonce = rotatedNonce, let ex = existing, let slotPath = ex.folder {
                 workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: ex.runNonce)
                 if let backup = backedUpBeacon, !Security.isSymlink(backup.url.path) {
@@ -2007,9 +2025,13 @@ public struct ExecutionPipeline: Sendable {
             }
             target =
                 try ledger.mutateRun(ex.runId) {
-                    // Preserve concurrent cancellation/completion that occurred while a non-terminal submit was
-                    // in flight, while allowing completed/failed persistent Ask runs to reopen into `.running`.
-                    if !wasTerminalBeforeSubmit && $0.status.isTerminal { return }
+                    // Preserve concurrent cancellation (and terminal transitions on UI approvals); for normal
+                    // replies, Turn 2 has already been sent so natural Turn-1 completion must still reopen.
+                    if cleanApproveBtn != nil && !isFileBusApproval {
+                        if !wasTerminalBeforeSubmit && $0.status.isTerminal { return }
+                    } else if !wasCancelledBeforeSubmit && $0.status == .cancelled {
+                        return
+                    }
                     if !resolvedConvId.isEmpty { $0.conversationId = resolvedConvId }
                     if let t = sub.conversation.title, $0.title == nil || $0.title?.isEmpty == true {
                         $0.title = t
@@ -2021,12 +2043,12 @@ public struct ExecutionPipeline: Sendable {
                     $0.approvalPrompt = nil
                     $0.approvalButtons = []
                     $0.errorReason = nil
+                    $0.ignoredDomDoneCount = 0
                     $0.lastProgressAt = now
                     if cleanApproveBtn == nil {
                         $0.elapsedSeconds = 0
                         $0.createdAt = now
                         $0.savedTo = nil
-                        $0.ignoredDomDoneCount = 0
                         if !ex.strategy.usesSlot {
                             $0.markdown = nil
                             $0.steps = []

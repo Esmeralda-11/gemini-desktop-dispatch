@@ -2340,4 +2340,108 @@ struct GeminiAXTests {
         #expect(resBothEmpty.matchedItem == nil)
         #expect(persistentEmptyOpens.withLock { $0 } == 2)
     }
+
+    @Test("V5.1 FollowupMountGate blocks stale Turn-1 done/failed before Turn-2 mounts and stripShortcutSuffix handles all 4 comma variants")
+    func v51FollowupMountGateAndShortcutSuffix() throws {
+        func makeUserRow(_ heading: String) -> AXNode {
+            AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", title: heading)])
+        }
+        func makeAssistantRow(_ text: String, completed: Bool = true, failed: Bool = false) -> AXNode {
+            var children: [AXNode] = [AXNode(role: "AXStaticText", value: text)]
+            if failed {
+                children.append(
+                    AXNode(
+                        role: "AXGroup", identifier: "chat.failedTurnErrorView",
+                        children: [AXNode(role: "AXStaticText", value: "Network error on turn 1")]
+                    ))
+            }
+            if completed {
+                children.append(AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"))
+            }
+            return AXNode(role: "AXRow", children: children)
+        }
+        func makeList(_ rows: [AXNode]) -> AXNode {
+            AXNode(role: "AXScrollArea", children: rows)
+        }
+
+        // 1. Pre-send snapshot of completed Turn 1 produces a mount gate expecting >= 3 rows or >= 2 user rows.
+        let turn1DoneSnap = makeList([makeUserRow("问题1"), makeAssistantRow("旧回答1", completed: true)])
+        let gate = try #require(GeminiSelectors.makeFollowupMountGate(from: turn1DoneSnap))
+        #expect(gate.minRowCount == 3)
+        #expect(gate.minUserRowCount == 2)
+        #expect(gate.previousLastUserHeading == "问题1")
+        #expect(gate.previousTrailingWasAssistant == true)
+
+        // Before Turn 2 mounts (even with a different OR identical prompt), read MUST return `.running` and keep gate armed!
+        let unmountedDiff = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: turn1DoneSnap, expectedPromptPrefix: "问题2", elapsed: 0.2, gate: gate)
+        #expect(unmountedDiff.shouldClearGate == false)
+        if case .running = unmountedDiff.turn {} else { Issue.record("Expected .running before Turn 2 mounts") }
+
+        let unmountedSame = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: turn1DoneSnap, expectedPromptPrefix: "问题1", elapsed: 0.4, gate: gate)
+        #expect(unmountedSame.shouldClearGate == false)
+        if case .running = unmountedSame.turn {} else { Issue.record("Expected .running for identical repeat prompt before mount") }
+
+        // Adding only a disclaimer footer row does NOT falsely trip the mount gate.
+        let withDisclaimer = makeList([
+            makeUserRow("问题1"),
+            makeAssistantRow("旧回答1", completed: true),
+            AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Gemini can make mistakes, so double-check it.")]),
+        ])
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: withDisclaimer, gate: gate) == false)
+
+        // Failed Turn 1 is also blocked before Turn 2 mounts (never prematurely fails Turn 2 with Turn 1's error).
+        let turn1FailedSnap = makeList([makeUserRow("问题1"), makeAssistantRow("", completed: false, failed: true)])
+        let failedGate = try #require(GeminiSelectors.makeFollowupMountGate(from: turn1FailedSnap))
+        let unmountedFailed = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: turn1FailedSnap, expectedPromptPrefix: "请重试", elapsed: 0.3, gate: failedGate)
+        #expect(unmountedFailed.shouldClearGate == false)
+        if case .running = unmountedFailed.turn {} else { Issue.record("Expected .running while failed Turn 1 is still mounted") }
+
+        // 2. Once Turn 2 user row mounts (same OR different prompt), gate clears and returns `.running` (not Turn 1).
+        let turn2UserMounted = makeList([
+            makeUserRow("问题1"), makeAssistantRow("旧回答1", completed: true), makeUserRow("问题1"),
+        ])
+        let mountedPending = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: turn2UserMounted, expectedPromptPrefix: "问题1", elapsed: 0.6, gate: gate)
+        #expect(mountedPending.shouldClearGate == true)
+        if case .running = mountedPending.turn {} else { Issue.record("Expected .running once Turn 2 user row mounted") }
+
+        // 3. Once Turn 2 assistant completes, gate clears and extracts Turn 2's fresh answer.
+        let turn2DoneSnap = makeList([
+            makeUserRow("问题1"),
+            makeAssistantRow("旧回答1", completed: true),
+            makeUserRow("问题1"),
+            makeAssistantRow("新回答2", completed: true),
+        ])
+        let mountedDone = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: turn2DoneSnap, expectedPromptPrefix: "问题1", elapsed: 1.2, gate: gate)
+        #expect(mountedDone.shouldClearGate == true)
+        #expect(mountedDone.turn == .done(markdown: "新回答2", steps: []))
+
+        // 4. Virtualized list (row count stays at 2): heading change OR trailing user row unlocks the gate.
+        let virtualizedDiffHeading = makeList([makeUserRow("问题2"), makeAssistantRow("虚拟化新答", completed: true)])
+        let virtDone = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: virtualizedDiffHeading, expectedPromptPrefix: "问题2", elapsed: 1.0, gate: gate)
+        #expect(virtDone.shouldClearGate == true)
+        #expect(virtDone.turn == .done(markdown: "虚拟化新答", steps: []))
+
+        let virtualizedSameHeading = makeList([makeAssistantRow("旧回答1", completed: true), makeUserRow("问题1")])
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: virtualizedSameHeading, gate: gate) == true)
+
+        // 5. Gate automatically expires after `followupMountGateWindowSeconds` so reads never stall forever.
+        let expired = GeminiDriver.evaluateTurnStateWithMountGate(
+            snapshot: turn1DoneSnap, expectedPromptPrefix: "问题2",
+            elapsed: GeminiDriver.followupMountGateWindowSeconds, gate: gate)
+        #expect(expired.shouldClearGate == true)
+        #expect(expired.turn == .done(markdown: "旧回答1", steps: []))
+
+        // 6. `stripShortcutSuffix` delegates to `UnreadSidebarInspector` covering all 4 full/half-width comma markers.
+        #expect(GeminiSelectors.stripShortcutSuffix("退出临时对话，键盘快捷键为 ⌘J") == "退出临时对话")
+        #expect(GeminiSelectors.stripShortcutSuffix("退出临时对话, 键盘快捷键为 ⌘J") == "退出临时对话")
+        #expect(GeminiSelectors.stripShortcutSuffix("Exit Temporary Chat, keyboard shortcut ⌘J") == "Exit Temporary Chat")
+        #expect(GeminiSelectors.stripShortcutSuffix("Exit Temporary Chat，keyboard shortcut ⌘J") == "Exit Temporary Chat")
+        #expect(GeminiSelectors.stripShortcutSuffix("New Chat\u{FFFC}, keyboard shortcut ⌘N") == "New Chat")
+    }
 }

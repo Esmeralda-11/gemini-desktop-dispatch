@@ -8,6 +8,7 @@ import GDDCore
 public struct GeminiDriver: GeminiDriving {
     public static let driverVersion = "5.1.0", sidebarOutlineRowLimit = 50
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
+    internal static let followupMountGateWindowSeconds: TimeInterval = 15.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0, attachedFolderCacheTTL: TimeInterval = 45.0
     internal static let transientReadBackoffNanoseconds: [UInt64] = [150_000_000, 300_000_000, 500_000_000]
     internal static let folderMenuPollIntervalsNanoseconds: [UInt64] = [
@@ -26,7 +27,7 @@ public struct GeminiDriver: GeminiDriving {
     private actor DriverState {
         struct Meta {
             var startedAt: Date, promptPrefix: String?, lastFolder: String?, submittedPID: pid_t?,
-                beforeSidebarIDs: Set<String>
+                beforeSidebarIDs: Set<String>, followupMountGate: FollowupMountGate?
         }
         private static let maxMetadataEntries = 256
         private var metadata: [String: Meta] = [:], insertionOrder: [String] = []
@@ -36,15 +37,20 @@ public struct GeminiDriver: GeminiDriving {
 
         func recordSubmission(
             conversationId: String, promptPrefix: String?, folder: String? = nil,
-            pid: pid_t? = nil, beforeSidebarIDs: Set<String> = []
+            pid: pid_t? = nil, beforeSidebarIDs: Set<String> = [],
+            followupMountGate: FollowupMountGate? = nil
         ) {
             if metadata[conversationId] == nil { insertionOrder.append(conversationId) }
             metadata[conversationId] = Meta(
                 startedAt: Date(), promptPrefix: promptPrefix, lastFolder: folder, submittedPID: pid,
-                beforeSidebarIDs: beforeSidebarIDs)
+                beforeSidebarIDs: beforeSidebarIDs, followupMountGate: followupMountGate)
             while insertionOrder.count > Self.maxMetadataEntries {
                 metadata.removeValue(forKey: insertionOrder.removeFirst())
             }
+        }
+
+        func clearFollowupMountGate(for conversationId: String) {
+            metadata[conversationId]?.followupMountGate = nil
         }
 
         func migrateConversationId(from oldId: String, to newId: String) {
@@ -815,8 +821,10 @@ public struct GeminiDriver: GeminiDriving {
             snapshot = try await ax.snapshotTree(
                 window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false, maxAttempts: 1)
         }
-        let turn = GeminiSelectors.extractTurnState(
-            from: snapshot, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed)
+        let (turn, shouldClearGate) = Self.evaluateTurnStateWithMountGate(
+            snapshot: snapshot, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed,
+            gate: meta?.followupMountGate)
+        if shouldClearGate { await state.clearFollowupMountGate(for: conv.id) }
         if case .running = turn { return .running(elapsed: elapsed) }
         if case .failed(let rawReason) = turn {
             return .failed(
@@ -855,6 +863,27 @@ public struct GeminiDriver: GeminiDriving {
                 "Gemini.app completed turn with empty extracted content (refusing to fabricate success).")
         }
         return turn
+    }
+
+    internal static func evaluateTurnStateWithMountGate(
+        snapshot: AXNode, expectedPromptPrefix: String?, elapsed: TimeInterval,
+        gate: FollowupMountGate?, gateWindowSeconds: TimeInterval = followupMountGateWindowSeconds
+    ) -> (turn: TurnState, shouldClearGate: Bool) {
+        if let gate, elapsed < gateWindowSeconds {
+            if !GeminiSelectors.hasFollowupTurnMounted(in: snapshot, gate: gate) {
+                return (.running(elapsed: elapsed), false)
+            }
+            return (
+                GeminiSelectors.extractTurnState(
+                    from: snapshot, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed),
+                true
+            )
+        }
+        return (
+            GeminiSelectors.extractTurnState(
+                from: snapshot, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed),
+            gate != nil
+        )
     }
 
     // MARK: - Submission Flows
@@ -1030,15 +1059,85 @@ public struct GeminiDriver: GeminiDriving {
             mode: detectedMode, requestedModel: req.model, requestedLevel: req.level, in: window, pid: pid)
         let appliedFolder: String? =
             (detectedMode == .task) ? (await state.meta(for: resolvedConv.id)?.lastFolder ?? req.folder) : nil
+        let preMsgRoot =
+            ax.findAllElements(
+                in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
+                matching: { $0.role == "AXScrollArea" }
+            ).last ?? rightPane
+        var preSnapshot = try? await ax.snapshotTree(
+            preMsgRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1)
+        if preSnapshot == nil {
+            preSnapshot = try? await ax.snapshotTree(
+                window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false, maxAttempts: 1)
+        }
+        var mountGate = preSnapshot.flatMap { GeminiSelectors.makeFollowupMountGate(from: $0) }
         try await enterPromptAndSend(req.prompt, in: window, pid: pid)
+        if let gate = mountGate {
+            var mounted = false
+            _ = try? await Self.awaitCondition(timeout: 0.8, pollNanoseconds: 100_000_000, evaluateFirst: true) {
+                () -> Bool? in
+                let currentPane = ax.findRightPaneElement(in: window) ?? window
+                if ax.findFirstElement(
+                    in: currentPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
+                    matching: { GeminiSelectors.isStopGeneratingButton($0) }) != nil
+                {
+                    return true
+                }
+                let currentMsgRoot =
+                    ax.findAllElements(
+                        in: currentPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
+                        matching: { $0.role == "AXScrollArea" }
+                    ).last ?? currentPane
+                if let postSnap = try? await ax.snapshotTree(
+                    currentMsgRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1),
+                    GeminiSelectors.hasFollowupTurnMounted(in: postSnap, gate: gate)
+                {
+                    mounted = true
+                    return true
+                }
+                return nil
+            }
+            if mounted { mountGate = nil }
+        }
         let trimmedPrompt = req.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         await state.recordSubmission(
             conversationId: resolvedConv.id,
             promptPrefix: trimmedPrompt.isEmpty ? nil : String(trimmedPrompt.prefix(48)), folder: appliedFolder,
-            pid: pid)
+            pid: pid, followupMountGate: mountGate)
         return SubmitResult(
             conversation: resolvedConv, appliedModel: appliedModel, appliedLevel: appliedLevel,
             appliedMode: detectedMode, appliedFolder: appliedFolder, note: modelNote)
+    }
+
+    private func findApprovalButtonInLatestTurn(named buttonName: String, in msgRoot: AXUIElement) async
+        -> (button: AXUIElement?, hasActiveRows: Bool)
+    {
+        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
+        var activeRows: [AXUIElement] = []
+        if !trailingRows.isEmpty {
+            var lastUserIdx: Int?
+            for (idx, rowEl) in trailingRows.enumerated() {
+                let rowSnap =
+                    (try? await ax.snapshotTree(
+                        rowEl, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1))
+                    ?? ax.readShallowNode(rowEl)
+                if GeminiSelectors.isUserMessageRow(rowSnap) { lastUserIdx = idx }
+            }
+            if let lastUserIdx, lastUserIdx + 1 < trailingRows.count {
+                activeRows = Array(trailingRows[(lastUserIdx + 1)...])
+            } else if lastUserIdx == nil {
+                activeRows = trailingRows
+            }
+            if activeRows.isEmpty { return (nil, false) }
+        }
+        let button = (trailingRows.isEmpty ? [msgRoot] : activeRows).lazy.compactMap({ root in
+            ax.findFirstElement(in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false) {
+                $0.role == "AXButton" && $0.enabled != false
+                    && GeminiSelectors.matchesExactApprovalButton(
+                        candidateLabel: GeminiSelectors.buttonCandidateLabel($0), requestedLabel: buttonName)
+            }
+        }).first
+        return (button, true)
     }
 
     private func submitApproval(_ buttonName: String, req: SubmitRequest, pid: pid_t, window: AXUIElement) async throws
@@ -1056,40 +1155,33 @@ public struct GeminiDriver: GeminiDriving {
                 in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
                 matching: { $0.role == "AXScrollArea" }
             ).last ?? rightPane
-        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
-        var activeRows: [AXUIElement] = []
-        if !trailingRows.isEmpty {
-            var lastUserIdx: Int?
-            for (idx, rowEl) in trailingRows.enumerated() {
-                let rowSnap =
-                    (try? await ax.snapshotTree(
-                        rowEl, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1))
-                    ?? ax.readShallowNode(rowEl)
-                if GeminiSelectors.isUserMessageRow(rowSnap) { lastUserIdx = idx }
-            }
-            if let lastUserIdx, lastUserIdx + 1 < trailingRows.count {
-                activeRows = Array(trailingRows[(lastUserIdx + 1)...])
-            } else if lastUserIdx == nil {
-                activeRows = trailingRows
-            }
-            if activeRows.isEmpty {
-                throw DriverError.submissionFailed(
-                    "No active assistant rows in latest Gemini turn for approval button '\(buttonName)'.")
-            }
+        let lookup = await findApprovalButtonInLatestTurn(named: buttonName, in: msgRoot)
+        if !lookup.hasActiveRows {
+            throw DriverError.submissionFailed(
+                "No active assistant rows in latest Gemini turn for approval button '\(buttonName)'.")
         }
-        guard
-            let btnEl = (trailingRows.isEmpty ? [msgRoot] : activeRows).lazy.compactMap({ root in
-                ax.findFirstElement(in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false) {
-                    $0.role == "AXButton" && $0.enabled != false
-                        && GeminiSelectors.matchesExactApprovalButton(
-                            candidateLabel: GeminiSelectors.buttonCandidateLabel($0), requestedLabel: buttonName)
-                }
-            }).first
-        else {
+        guard let btnEl = lookup.button else {
             throw DriverError.submissionFailed("Exact approval button '\(buttonName)' not found in latest Gemini turn.")
         }
         _ = ax.press(btnEl)
-        _ = await TurnObserver.waitForChange(pid: pid, element: rightPane, timeout: 0.4)
+        _ = await TurnObserver.waitForChange(pid: pid, element: rightPane, timeout: 0.35)
+        _ = try? await Self.awaitCondition(timeout: 1.0, pollNanoseconds: 60_000_000, evaluateFirst: true) {
+            () -> Bool? in
+            let currentPane = ax.findRightPaneElement(in: window) ?? window
+            if ax.findFirstElement(
+                in: currentPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
+                matching: { GeminiSelectors.isStopGeneratingButton($0) }) != nil
+            {
+                return true
+            }
+            let currentMsgRoot =
+                ax.findAllElements(
+                    in: currentPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
+                    matching: { $0.role == "AXScrollArea" }
+                ).last ?? currentPane
+            let afterLookup = await findApprovalButtonInLatestTurn(named: buttonName, in: currentMsgRoot)
+            return afterLookup.button == nil ? true : nil
+        }
         let refreshedPane = ax.findRightPaneElement(in: window) ?? window
         let detectedMode =
             (try? await ax.snapshotTree(refreshedPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true))
