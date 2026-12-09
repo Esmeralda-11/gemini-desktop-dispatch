@@ -6,8 +6,8 @@
   "plugins": [
     {
       "name": "gemini-desktop-dispatch",
-      "version": "4.1.0",
-      "description": "macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，零外部依赖）：提供 dispatch / continue / inspect 三项紧凑 MCP 工具、SQLite WAL 跨端共享账本与 FIFO 自动排队、原生生命周期钩子、6 槽位 File Bus 并发隔离与闭集校验。",
+      "version": "5.1.0",
+      "description": "macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/gdd，零外部依赖）：提供 dispatch / continue / inspect 三项紧凑 MCP 工具、统一持久化侧边栏会话与防串台校验、SQLite WAL 跨端共享账本与 FIFO 自动排队、原生虚拟舞台与生命周期钩子、6 槽位 File Bus 并发隔离与闭集校验。",
       "source": {
         "source": "local",
         "path": "./"

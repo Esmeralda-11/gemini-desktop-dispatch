@@ -10,7 +10,7 @@ HOST_ONLY=0
 if [[ -z "${VERSION}" && -f "${SCRIPT_DIR}/plugin.json" ]]; then
   VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/plugin.json" | head -n 1)"
 fi
-VERSION="${VERSION:-4.1.0}"
+VERSION="${VERSION:-5.1.0}"
 
 for arg in "$@"; do
   case "${arg}" in

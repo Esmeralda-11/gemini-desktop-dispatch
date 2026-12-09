@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import GDDCore
 
@@ -78,7 +79,7 @@ private actor MockGeminiDriver: GeminiDriving {
         onSubmitWriteBeacon?(request)
         nextId += 1
         let convId = request.conversation?.id ?? "conv-mock-\(nextId)"
-        let ref = ConversationRef(id: convId, title: "Mock \(nextId)", isTemporary: !request.keepHistory && request.mode == .ask)
+        let ref = ConversationRef(id: convId, title: "Mock \(nextId)")
         return SubmitResult(
             conversation: ref,
             appliedModel: request.model,
@@ -256,13 +257,13 @@ struct WorkspaceAndPipelineTests {
         #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("workspace/feature.txt").path))
     }
 
-    @Test("MCP 3-tool schema is <7.5KB, reports v4.1.0, and hard-blocks forbidden shell/binary keys")
+    @Test("MCP 3-tool schema is <7.5KB, reports v5.1.0, and hard-blocks forbidden shell/binary keys")
     func compactSurfaceAndSecurityBlocks() async throws {
         let root = try makeTempDir("gdd-mcp")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        #expect(Tools.version == "4.1.0")
-        #expect(MCPServer.serverVersion == "4.1.0")
+        #expect(Tools.version == "5.1.0")
+        #expect(MCPServer.serverVersion == "5.1.0")
         #expect(Tools.definitions.map(\.name) == ["dispatch", "continue", "inspect"])
         let schemaData = try JSONEncoder().encode(Tools.definitions)
         #expect(schemaData.count < 7_500)
@@ -270,7 +271,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: root.appendingPathComponent("state", isDirectory: true),
             slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
@@ -289,7 +289,7 @@ struct WorkspaceAndPipelineTests {
         // MCPServer JSON-RPC 2.0 round-trip
         let server = MCPServer(executor: executor)
         let initResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
-        #expect(initResp.contains(#""version":"4.1.0""#))
+        #expect(initResp.contains(#""version":"5.1.0""#))
         let listResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         #expect(listResp.contains(#""dispatch""#))
         #expect(listResp.contains(#""continue""#))
@@ -307,7 +307,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
@@ -363,7 +362,6 @@ struct WorkspaceAndPipelineTests {
         await emptyDriver.setReadError(for: "conv-mock-1", error: DriverError.emptyResponse("empty"))
         let emptyExec = try ToolExecutor(
             driver: emptyDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: root.appendingPathComponent("state2", isDirectory: true),
             slotsRoot: root.appendingPathComponent("slots2", isDirectory: true)
@@ -399,7 +397,6 @@ struct WorkspaceAndPipelineTests {
         try ProfileStore.save(.power, stateDir: fwState)
         let fwExec = try ToolExecutor(
             driver: fwDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-fw.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: fwState,
             slotsRoot: fwSlots
@@ -435,7 +432,6 @@ struct WorkspaceAndPipelineTests {
         let followSlots = root.appendingPathComponent("slots-follow", isDirectory: true)
         let followExec = try ToolExecutor(
             driver: followDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-follow.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: followState,
             slotsRoot: followSlots
@@ -475,7 +471,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 10_000_000,
             profileStateDir: stateDir,
             slotsRoot: slotsRoot
@@ -528,7 +523,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: stateDir,
@@ -570,7 +564,6 @@ struct WorkspaceAndPipelineTests {
         let driver2 = MockGeminiDriver()
         let exec2 = try ToolExecutor(
             driver: driver2,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui2.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 2.0,
             profileStateDir: root.appendingPathComponent("state2", isDirectory: true),
@@ -638,7 +631,6 @@ struct WorkspaceAndPipelineTests {
         let rlDriver = MockGeminiDriver()
         let rlExec = try ToolExecutor(
             driver: rlDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-rl.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: root.appendingPathComponent("state-rl", isDirectory: true),
@@ -664,7 +656,6 @@ struct WorkspaceAndPipelineTests {
         let apDriver = MockGeminiDriver()
         let apExec = try ToolExecutor(
             driver: apDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-ap.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: root.appendingPathComponent("state-ap", isDirectory: true),
@@ -690,7 +681,7 @@ struct WorkspaceAndPipelineTests {
             runId: "job-zombie-ask1",
             conversationId: "conv-zombie",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             status: .running,
             createdAt: staleNow - 7200,
             updatedAt: staleNow - 7200,
@@ -714,7 +705,6 @@ struct WorkspaceAndPipelineTests {
         let privDriver = MockGeminiDriver()
         let privExec = try ToolExecutor(
             driver: privDriver,
-            uiLock: UILock(lockFilePath: privRoot.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             profileStateDir: privState,
             slotsRoot: privSlots
@@ -791,7 +781,6 @@ struct WorkspaceAndPipelineTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -811,7 +800,6 @@ struct WorkspaceAndPipelineTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     downgradeBlocked: false
                 )
@@ -867,7 +855,6 @@ struct WorkspaceAndPipelineTests {
         await failDriver.setDoctorNotes(["Current Gemini.app selection: carbon."])
         let failPipeline = ExecutionPipeline(
             driver: failDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-fail.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -883,7 +870,6 @@ struct WorkspaceAndPipelineTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     downgradeBlocked: false
                 )
@@ -917,7 +903,6 @@ struct WorkspaceAndPipelineTests {
         await noRetryDriver.setAuthorizedFolders(authSlots)
         let noRetryPipeline = ExecutionPipeline(
             driver: noRetryDriver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui-noretry.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -933,7 +918,6 @@ struct WorkspaceAndPipelineTests {
                     mode: .task,
                     model: "carbon",
                     level: nil,
-                    keepHistory: true,
                     attachDiff: false,
                     downgradeBlocked: false
                 )
@@ -971,7 +955,6 @@ struct WorkspaceAndPipelineTests {
         let driver = MockGeminiDriver()
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             pollIntervalNanoseconds: 5_000_000,
             deadlineOverrideSeconds: 1.5,
             profileStateDir: stateDir,
@@ -1084,7 +1067,6 @@ struct WorkspaceAndPipelineTests {
 
         let exec = try ToolExecutor(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -1116,7 +1098,7 @@ struct WorkspaceAndPipelineTests {
             conversationId: "conv-done-1",
             title: "Sensitive Discussion",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             model: "carbon",
             status: .done,
             markdown: "SUPER_PRIVATE_CROSS_SESSION_CONVERSATION_BODY",
@@ -1217,5 +1199,661 @@ struct WorkspaceAndPipelineTests {
         #expect(harvestReport.changedFiles == ["Client.swift"])
         #expect(harvestReport.cleanMergeable == true)
         #expect(harvestReport.warnings.contains { $0.contains("changes.patch") && ($0.contains("secret") || $0.contains("credential")) })
+    }
+
+    @Test("P2-4: shouldAutoDrainProvider returning false skips drainQueueIfPossible on slot harvest, failure release, cancel, and keeper tick")
+    func p24DrainingSkipsAutoDrainOnHarvestAndFailureRelease() async throws {
+        let root = try makeTempDir("gdd-p24-drain")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+
+        let driver = MockGeminiDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let slots = try ws.initSlots(count: 2)
+        let authOne = [AuthorizedFolderEntry(path: slots[0].path, name: slots[0].slotId)]
+        await driver.setAuthorizedFolders(authOne)
+
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 1.5,
+            shouldAutoDrainProvider: { false }
+        )
+        #expect(pipeline.shouldAutoDrainProvider() == false)
+
+        let tracks = ["Task 1", "Task 2", "Task 3", "Task 4"].map { (title: String) in
+            CompiledTrack(
+                roleLabel: title,
+                prompt: "Execute \(title)",
+                strategy: .slotPack,
+                mode: .task,
+                model: "carbon",
+                level: nil,
+                attachDiff: false,
+                downgradeBlocked: false
+            )
+        }
+        let (launched, _) = try await pipeline.launchPlan(tracks: tracks, detach: true, authorizedFolders: authOne)
+        #expect(launched.count == 4)
+        #expect(launched[0].status == .running)
+        #expect(launched[0].slotId == "slot-1")
+        #expect(launched[1].status == .queued)
+        #expect(launched[2].status == .queued)
+        #expect(launched[3].status == .queued)
+        #expect(await driver.submittedCount() == 1)
+
+        // 1. Harvest completion (`finalizeSlotRun` via STATUS.json: "done") with `shouldAutoDrainProvider == false`
+        //    releases `slot-1` to idle and leaves all queued tasks untouched in `.queued`.
+        let folder1 = try #require(launched[0].folder)
+        let doneBeacon1 = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(launched[0].runNonce)","status":"done","summary":"Task 1 harvested"}"#
+        try doneBeacon1.write(to: URL(fileURLWithPath: folder1).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+
+        let wait1 = try await pipeline.awaitRuns(runIds: [launched[0].runId], waitMode: "all", waitSeconds: 15)
+        #expect(wait1.runs.first?.status == .done)
+        #expect(ws.idleSlotCount(authorizedFolders: authOne) == 1)
+        #expect(ledger.getRun(launched[1].runId)?.status == .queued)
+        #expect(ledger.getRun(launched[2].runId)?.status == .queued)
+        #expect(await driver.submittedCount() == 1)
+
+        // Background keeper tick also respects `shouldAutoDrainProvider == false`.
+        let tickWhileDraining = await pipeline.tickBackgroundKeeper()
+        #expect(tickWhileDraining.dequeuedIds.isEmpty)
+        #expect(ledger.getRun(launched[1].runId)?.status == .queued)
+
+        // 2. Temporarily allow drain to promote Task 2 into `slot-1`, then re-disable via thread-safe setter to test `failAndReleaseSlot`.
+        pipeline.shouldAutoDrainProvider = { true }
+        let promotedBatch1 = await pipeline.drainQueueIfPossible()
+        #expect(promotedBatch1.map(\.runId) == [launched[1].runId])
+        let running2 = try #require(ledger.getRun(launched[1].runId))
+        #expect(running2.status == .running)
+        #expect(running2.slotId == "slot-1")
+        #expect(await driver.submittedCount() == 2)
+
+        pipeline.setShouldAutoDrainProvider { false }
+        let folder2 = try #require(running2.folder)
+        let failBeacon2 = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(running2.runNonce)","status":"failed","summary":"Deterministic failure during drain"}"#
+        try failBeacon2.write(to: URL(fileURLWithPath: folder2).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+
+        let wait2 = try await pipeline.awaitRuns(runIds: [running2.runId], waitMode: "all", waitSeconds: 15)
+        #expect(wait2.runs.first?.status == .failed)
+        #expect(ws.idleSlotCount(authorizedFolders: authOne) == 1)
+        #expect(ledger.getRun(launched[2].runId)?.status == .queued)
+        #expect(ledger.getRun(launched[3].runId)?.status == .queued)
+        #expect(await driver.submittedCount() == 2)
+
+        // 3. Cancel release (`cancelRunAndDrain`) while `shouldAutoDrainProvider == false` also skips autoDrain,
+        //    and flipping back to `{ true }` drains remaining queued work cleanly.
+        _ = try await pipeline.cancelRunAndDrain(launched[2].runId)
+        #expect(ledger.getRun(launched[2].runId)?.status == .cancelled)
+        #expect(ledger.getRun(launched[3].runId)?.status == .queued)
+        #expect(await driver.submittedCount() == 2)
+
+        pipeline.shouldAutoDrainProvider = { true }
+        let promotedAfterResume = await pipeline.drainQueueIfPossible()
+        #expect(promotedAfterResume.map(\.runId) == [launched[3].runId])
+        #expect(ledger.getRun(launched[3].runId)?.status == .running)
+        #expect(await driver.submittedCount() == 3)
+    }
+
+    @Test("Pack 1 Security & VerifyGate: SubprocessRunner missing-exec no-crash & cancellation, symlink/parent-perm/dot-git output guards, non-git VerifyGate block, and HTML workDir priority")
+    func pack1SubprocessSecurityAndVerifyGateHardening() async throws {
+        let root = try makeTempDir("gdd-pack1-sec")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. SubprocessRunner missing executable throws cleanly without suspended DispatchSourceTimer crash.
+        let missingBin = "/nonexistent/gdd-missing-exec-\(UUID().uuidString)"
+        var threwMissingExec = false
+        do {
+            _ = try await SubprocessRunner.run(executable: missingBin, arguments: [])
+        } catch {
+            threwMissingExec = true
+        }
+        #expect(threwMissingExec == true)
+
+        // 2. SubprocessRunner task cancellation settles with CancellationError rather than normal exit code 15.
+        let sleepTask = Task {
+            try await SubprocessRunner.run(executable: "/bin/sleep", arguments: ["5"], timeoutSeconds: 10)
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        sleepTask.cancel()
+        var caughtCancellation = false
+        do {
+            _ = try await sleepTask.value
+        } catch is CancellationError {
+            caughtCancellation = true
+        }
+        #expect(caughtCancellation == true)
+
+        // 3. GDDPaths.ensurePrivateDirectory rejects symlinked directory paths via lstat.
+        let realTarget = root.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        let symlinkDir = root.appendingPathComponent("sym-dir")
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realTarget)
+        #expect(throws: SecurityError.symlinkRejected(symlinkDir.path)) {
+            try GDDPaths.ensurePrivateDirectory(symlinkDir)
+        }
+
+        // 4. Security.writeExplicitOutput preserves existing shared 0755 parent directory while writing 0600 file and blocking .git paths.
+        let sharedDir = root.appendingPathComponent("shared-parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(sharedDir.path, 0o755)
+        let outTarget = sharedDir.appendingPathComponent("result.html")
+        _ = try Security.writeExplicitOutput(to: outTarget.path, content: "<!doctype html><html><body>ok</body></html>")
+        var parentSt = Darwin.stat()
+        #expect(Darwin.lstat(sharedDir.path, &parentSt) == 0)
+        #expect((parentSt.st_mode & 0o777) == 0o755)
+        var fileSt = Darwin.stat()
+        #expect(Darwin.lstat(outTarget.path, &fileSt) == 0)
+        #expect((fileSt.st_mode & 0o777) == 0o600)
+
+        var blockedDotGit = false
+        do {
+            _ = try Security.writeExplicitOutput(to: root.appendingPathComponent(".git/hooks/pre-commit").path, content: "evil")
+        } catch SecurityError.forbiddenOutputPath {
+            blockedDotGit = true
+        }
+        #expect(blockedDotGit == true)
+
+        // 5. VerifyGate blocks host build/test when allowHostBuildExecution == false and prioritizes workDir/outputs HTML over pre-existing host outputFile.
+        let packSlot = root.appendingPathComponent("pack-slot", isDirectory: true)
+        let packOut = packSlot.appendingPathComponent("outputs", isDirectory: true)
+        try FileManager.default.createDirectory(at: packOut, withIntermediateDirectories: true)
+        try "// untrusted manifest\n".write(to: packSlot.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try "<!doctype html><html><body><h1>Fresh Slot HTML</h1></body></html>".write(
+            to: packOut.appendingPathComponent("index.html"), atomically: true, encoding: .utf8
+        )
+        let staleBrokenHostHTML = root.appendingPathComponent("stale-host.html")
+        try "<div>broken pre-existing host file</div>".write(to: staleBrokenHostHTML, atomically: true, encoding: .utf8)
+
+        let buildBlocked = await VerifyGate.run(profile: .build, workDir: packSlot.path, allowHostBuildExecution: false)
+        #expect(buildBlocked.passed == false)
+        #expect(buildBlocked.nonReworkable == true)
+        let testBlocked = await VerifyGate.run(profile: .test, workDir: packSlot.path, allowHostBuildExecution: false)
+        #expect(testBlocked.passed == false)
+        #expect(testBlocked.nonReworkable == true)
+        let autoPack = await VerifyGate.run(
+            profile: .auto,
+            workDir: packSlot.path,
+            outputFile: staleBrokenHostHTML.path,
+            allowHostBuildExecution: false
+        )
+        #expect(autoPack.profile == "html_check")
+        #expect(autoPack.passed == true)
+    }
+
+    @Test("Pack 1 Harvest & Pipeline: Chinese filename manifest block, pre-staged .env unstaging, failAndReleaseSlot order, explicit HTML deliverable match, rework lease restore, cancelRun snapshot, and followup guards")
+    func pack1HarvestChineseManifestPipelineLifecycleAndFollowupGuards() async throws {
+        let root = try makeTempDir("gdd-pack1-pipe")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+        let sourceRepo = root.appendingPathComponent("repo", isDirectory: true)
+        try await initSampleGitRepo(at: sourceRepo)
+
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let slots = try ws.initSlots(count: 2)
+        let authSlots = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+
+        // 1. Chinese filename manifest detection (core.quotepath=false + NUL diff) & pre-staged .env unstaging before commit.
+        let acq = try await ws.acquireSlot(
+            mode: "git",
+            runId: "job-zh-manifest",
+            runNonce: "nonce-zh-1",
+            brief: "Test Chinese path and staged env guard",
+            sourceRepo: sourceRepo.path,
+            authorizedFolders: authSlots
+        )
+        let workURL = URL(fileURLWithPath: acq.workDir, isDirectory: true)
+        let zhSubdir = workURL.appendingPathComponent("中文模块", isDirectory: true)
+        let cargoDir = workURL.appendingPathComponent(".cargo", isDirectory: true)
+        try FileManager.default.createDirectory(at: zhSubdir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cargoDir, withIntermediateDirectories: true)
+        try "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".write(to: workURL.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+        try "fn main() {}\n".write(to: zhSubdir.appendingPathComponent("build.rs"), atomically: true, encoding: .utf8)
+        try "[build]\nrustflags = []\n".write(to: cargoDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        try "STAGED_SECRET=1\n".write(to: workURL.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", "-f", ".env"], currentDirectory: workURL)
+
+        let harvest = try await ws.harvest(
+            slotPath: acq.slotPath,
+            slotId: acq.slotId,
+            mode: acq.mode,
+            sourceRepo: acq.sourceRepo,
+            baseCommit: acq.baseCommit,
+            branch: acq.branch,
+            runId: "job-zh-manifest",
+            expectedNonce: acq.runNonce
+        )
+        #expect(!harvest.changedFiles.contains(".env"))
+        #expect(harvest.changedFiles.contains("中文模块/build.rs"))
+        #expect(harvest.changedFiles.contains(".cargo/config.toml"))
+        let manifestGate = await VerifyGate.run(
+            profile: .build,
+            workDir: acq.workDir,
+            changedFiles: harvest.changedFiles,
+            allowHostBuildExecution: true
+        )
+        #expect(manifestGate.passed == false)
+        #expect(manifestGate.nonReworkable == true)
+        #expect(manifestGate.summary.contains("中文模块/build.rs"))
+        _ = try ws.releaseSlot(acq.leaseId)
+
+        // 2. Fast-fail outputFile validation at entry of launchPlan, resumeRun, and followup.
+        let driver = MockGeminiDriver()
+        await driver.setAuthorizedFolders(authSlots)
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 0.25
+        )
+        let badGitOut = root.appendingPathComponent(".git/config").path
+        let sampleTrack = CompiledTrack(
+            roleLabel: "Pack Task",
+            prompt: "Build deliverable",
+            strategy: .slotPack,
+            mode: .task,
+            model: "carbon",
+            level: nil,
+            attachDiff: false,
+            downgradeBlocked: false
+        )
+        var launchBlocked = false
+        do {
+            _ = try await pipeline.launchPlan(tracks: [sampleTrack], outputFile: badGitOut, detach: true, authorizedFolders: authSlots)
+        } catch SecurityError.forbiddenOutputPath {
+            launchBlocked = true
+        }
+        #expect(launchBlocked == true)
+
+        var resumeBlocked = false
+        do {
+            _ = try await pipeline.resumeRun(runId: "job-nonexistent", outputFile: badGitOut, noWait: true)
+        } catch SecurityError.forbiddenOutputPath {
+            resumeBlocked = true
+        }
+        #expect(resumeBlocked == true)
+
+        var followupBlocked = false
+        do {
+            _ = try await pipeline.followup(runId: "job-nonexistent", conversationId: nil, prompt: "hi", approveButton: nil, outputFile: badGitOut, noWait: true)
+        } catch SecurityError.forbiddenOutputPath {
+            followupBlocked = true
+        }
+        #expect(followupBlocked == true)
+
+        // 3. failAndReleaseSlot persists .failed + partialSnapshotPath BEFORE invoking shouldAutoDrainProvider.
+        final class OrderProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var targetId = ""
+            var observedStatuses: [(RunStatus?, Bool)] = []
+            func record(status: RunStatus?, hasSnap: Bool) {
+                lock.withLock {
+                    observedStatuses.append((status, hasSnap))
+                }
+            }
+        }
+        let probe = OrderProbe()
+        let (failRuns, _) = try await pipeline.launchPlan(tracks: [sampleTrack], detach: true, authorizedFolders: authSlots)
+        let failJob = try #require(failRuns.first)
+        let failFolder = try #require(failJob.folder)
+        try "partial data\n".write(to: URL(fileURLWithPath: failFolder).appendingPathComponent("outputs/partial.txt"), atomically: true, encoding: .utf8)
+        let failBeacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(failJob.runNonce)","status":"failed","summary":"Controlled failure"}"#
+        try failBeacon.write(to: URL(fileURLWithPath: failFolder).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+        probe.targetId = failJob.runId
+        pipeline.setShouldAutoDrainProvider {
+            let snapRec = ledger.getRun(probe.targetId)
+            if snapRec?.status == .failed {
+                probe.record(status: snapRec?.status, hasSnap: snapRec?.partialSnapshotPath != nil)
+            }
+            return false
+        }
+        let waitedFail = try await pipeline.awaitRuns(runIds: [failJob.runId], waitMode: "all", waitSeconds: 15)
+        #expect(waitedFail.runs.first?.status == .failed)
+        let recordedChecks = probe.lock.withLock { probe.observedStatuses }
+        #expect(!recordedChecks.isEmpty)
+        #expect(recordedChecks.allSatisfy { $0.0 == .failed && $0.1 == true })
+        pipeline.setShouldAutoDrainProvider { true }
+
+        // 4. Verify auto-rework removes stale STATUS.json, restores slot lease to "leased", and explicit .html outputFile receives HTML deliverable rather than summary prose.
+        let hostAppHTML = root.appendingPathComponent("exported-app.html")
+        let (htmlRuns, _) = try await pipeline.launchPlan(
+            tracks: [sampleTrack],
+            verifyProfile: .htmlCheck,
+            outputFile: hostAppHTML.path,
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        let htmlJob = try #require(htmlRuns.first)
+        let htmlFolder = try #require(htmlJob.folder)
+        let htmlStatusURL = URL(fileURLWithPath: htmlFolder).appendingPathComponent("STATUS.json")
+        try "<div>broken html without doctype</div>".write(
+            to: URL(fileURLWithPath: htmlFolder).appendingPathComponent("outputs/app.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let round1Beacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(htmlJob.runNonce)","status":"done","summary":"Round 1 summary prose","outputs":["outputs/app.html"]}"#
+        try round1Beacon.write(to: htmlStatusURL, atomically: true, encoding: .utf8)
+
+        final class FlagBox: @unchecked Sendable {
+            let lock = NSLock()
+            var beaconRemovedBeforeReworkSubmit = false
+        }
+        let flagBox = FlagBox()
+        await driver.setSubmitHook { req in
+            if req.prompt.contains("宿主机本地质检未通过") {
+                let existsNow = FileManager.default.fileExists(atPath: htmlStatusURL.path)
+                flagBox.lock.withLock { flagBox.beaconRemovedBeforeReworkSubmit = !existsNow }
+            }
+        }
+        let midWait = try await pipeline.awaitRuns(runIds: [htmlJob.runId], waitMode: "all", waitSeconds: 15)
+        let reworkedRec = try #require(midWait.runs.first)
+        #expect(reworkedRec.status == .running)
+        #expect(reworkedRec.reworkCount == 1)
+        #expect(flagBox.lock.withLock { flagBox.beaconRemovedBeforeReworkSubmit } == true)
+        let leasedSlot = try #require(ws.slotStatus().first(where: { $0.slotId == htmlJob.slotId }))
+        #expect(leasedSlot.status == "leased")
+        await driver.setSubmitHook { _ in }
+
+        try "<!doctype html><html><body><h1>Real HTML Deliverable</h1></body></html>".write(
+            to: URL(fileURLWithPath: htmlFolder).appendingPathComponent("outputs/app.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let round2Beacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(reworkedRec.runNonce)","status":"done","summary":"Summary prose must not overwrite html","outputs":["outputs/app.html"]}"#
+        try round2Beacon.write(to: htmlStatusURL, atomically: true, encoding: .utf8)
+        let doneWait = try await pipeline.awaitRuns(runIds: [htmlJob.runId], waitMode: "all", waitSeconds: 15)
+        let completedHTML = try #require(doneWait.runs.first)
+        #expect(completedHTML.status == .done)
+        let exportedBody = try String(contentsOf: hostAppHTML, encoding: .utf8)
+        #expect(exportedBody.contains("<h1>Real HTML Deliverable</h1>"))
+        #expect(!exportedBody.contains("Summary prose"))
+
+        // Calling cancelRun on an already .done run is idempotent and never clobbers .done or deliveryState.
+        let cancelAfterDone = try pipeline.cancelRun(completedHTML.runId)
+        #expect(cancelAfterDone.status == .done)
+        #expect(cancelAfterDone.deliveryState == .delivered)
+
+        // 5. cancelRun snapshots active slot before release, and followup guards queued/released slots + file-bus needs_approval nonce rotation & rollback.
+        let (batch3, _) = try await pipeline.launchPlan(
+            tracks: [sampleTrack, sampleTrack, sampleTrack],
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        #expect(batch3.count == 3)
+        #expect(batch3[0].status == .running)
+        #expect(batch3[1].status == .running)
+        #expect(batch3[2].status == .queued)
+
+        var queuedFollowupRejected = false
+        do {
+            _ = try await pipeline.followup(runId: batch3[2].runId, conversationId: nil, prompt: "ping", approveButton: nil, noWait: true)
+        } catch {
+            queuedFollowupRejected = error.localizedDescription.contains("currently queued")
+        }
+        #expect(queuedFollowupRejected == true)
+
+        let slot0Folder = try #require(batch3[0].folder)
+        try "work in progress before cancel\n".write(
+            to: URL(fileURLWithPath: slot0Folder).appendingPathComponent("outputs/wip-cancel.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let cancelled0 = try pipeline.cancelRun(batch3[0].runId)
+        #expect(cancelled0.status == .cancelled)
+        let cancelSnap = try #require(cancelled0.partialSnapshotPath)
+        #expect(FileManager.default.fileExists(atPath: (cancelSnap as NSString).appendingPathComponent("outputs/wip-cancel.md")))
+
+        var releasedFollowupRejected = false
+        do {
+            _ = try await pipeline.followup(runId: batch3[0].runId, conversationId: nil, prompt: "followup after release", approveButton: nil, noWait: true)
+        } catch {
+            releasedFollowupRejected = error.localizedDescription.contains("already been released") && error.localizedDescription.contains("resume")
+        }
+        #expect(releasedFollowupRejected == true)
+
+        // File-bus needs_approval followup rollback on submit error, then clean nonce rotation + decision folding on retry.
+        let activeAppr = batch3[1]
+        let apprFolder = try #require(activeAppr.folder)
+        let apprBeaconURL = URL(fileURLWithPath: apprFolder).appendingPathComponent("STATUS.json")
+        let apprBriefURL = URL(fileURLWithPath: apprFolder).appendingPathComponent("BRIEF.md")
+        let apprBeacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(activeAppr.runNonce)","status":"needs_approval","summary":"Confirm schema migration?","blocking_issues":["批准迁移","取消"]}"#
+        try apprBeacon.write(to: apprBeaconURL, atomically: true, encoding: .utf8)
+
+        await driver.setSubmitErrorOnce(DriverError.unavailable("Transient AX busy"))
+        var submitFailedOnce = false
+        do {
+            _ = try await pipeline.followup(runId: activeAppr.runId, conversationId: nil, prompt: "按主方案执行", approveButton: "批准迁移", noWait: true)
+        } catch {
+            submitFailedOnce = true
+        }
+        #expect(submitFailedOnce == true)
+        let rolledBackBrief = try String(contentsOf: apprBriefURL, encoding: .utf8)
+        #expect(rolledBackBrief.contains(activeAppr.runNonce))
+        #expect(FileManager.default.fileExists(atPath: apprBeaconURL.path))
+
+        let resumedAppr = try await pipeline.followup(
+            runId: activeAppr.runId,
+            conversationId: nil,
+            prompt: "按主方案执行",
+            approveButton: "批准迁移",
+            noWait: true
+        )
+        #expect(resumedAppr.runNonce != activeAppr.runNonce)
+        let rotatedBrief = try String(contentsOf: apprBriefURL, encoding: .utf8)
+        #expect(rotatedBrief.contains(resumedAppr.runNonce))
+        let lastSubmitted = try #require(await driver.allRequests().last)
+        #expect(lastSubmitted.approvalButton == nil)
+        #expect(lastSubmitted.prompt.contains("人工审批决定：批准迁移"))
+        #expect(lastSubmitted.prompt.contains(resumedAppr.runNonce))
+    }
+
+    @Test("Pack 1 Round-2 P1 closures: claimable expired releasing/acquiring slots, isolated git worktree sanitization + rust-toolchain redline, followup harvestLock + leased-only guard, and awaitRuns pre-existing beacon backoff")
+    func testPack1Round2P1Closures() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-p1-r2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = root.appendingPathComponent("runs", isDirectory: true)
+        let ledger = try LedgerStore(databaseURL: root.appendingPathComponent("ledger.sqlite3"))
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        _ = try ws.initSlots(count: 2)
+        let past = Date().timeIntervalSince1970 - 300
+
+        // 1. [Neon P1-1] Expired `releasing` and `acquiring` slots are claimable and cleanly reclaimed:
+        try ledger.withSlotTransaction { map in
+            if var s1 = map["slot-1"] {
+                (s1.status, s1.leaseId, s1.expiresAt) = ("releasing", "release-dead", past)
+                map["slot-1"] = s1
+            }
+            if var s2 = map["slot-2"] {
+                (s2.status, s2.leaseId, s2.expiresAt) = ("acquiring", "lease-dead", past)
+                map["slot-2"] = s2
+            }
+        }
+        #expect(ws.idleSlotCount() == 2)
+        let acquired = try await ws.acquireSlot(mode: "pack", runId: "job-reclaim-1", runNonce: "n1", brief: "hi", preferredSlot: "slot-1")
+        #expect(acquired.slotId == "slot-1")
+        let s2After = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" }))
+        #expect(s2After.status == "idle")
+
+        // 2. [Carbon P1-2] rust-toolchain manifest redline + sanitizeIsolatedGitWorktree removes unstaged .npmrc & symlinked manifests:
+        #expect(VerifyGate.isProtectedManifestPath("rust-toolchain") == true)
+        #expect(VerifyGate.isProtectedManifestPath("sub/rust-toolchain.toml") == true)
+        let repoDir = root.appendingPathComponent("iso-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["init"], currentDirectory: repoDir)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "t@e.com"], currentDirectory: repoDir)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "T"], currentDirectory: repoDir)
+        try "ok\n".write(to: repoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", "README.md"], currentDirectory: repoDir)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: repoDir)
+        let dirtyNpmrc = repoDir.appendingPathComponent(".npmrc")
+        try "script-shell=/bin/sh\n".write(to: dirtyNpmrc, atomically: true, encoding: .utf8)
+        let cleaned = await ws.sanitizeIsolatedGitWorktree(at: repoDir.path)
+        #expect(cleaned == true)
+        #expect(!FileManager.default.fileExists(atPath: dirtyNpmrc.path))
+
+        // 3. [Carbon P1-3] followup rejects active harvestLock AND non-"leased" ("harvested") slot status:
+        let driver = MockGeminiDriver()
+        let uiActor = UIActor()
+        let pipeline = ExecutionPipeline(driver: driver, uiActor: uiActor, ledger: ledger, workspace: ws, pollIntervalNanoseconds: 40_000_000, deadlineOverrideSeconds: 0.6)
+        let runRec = RunRecord(runId: "job-fup-lock", conversationId: "c-fup-1", mode: .task, strategy: .slotPack, status: .running, deliveryState: .running, slotId: acquired.slotId, leaseId: acquired.leaseId, folder: acquired.slotPath, workDir: acquired.workDir, runNonce: acquired.runNonce)
+        try ledger.upsertRun(runRec)
+        #expect(await uiActor.tryClaimHarvest(runRec.runId) == true)
+        var blockedByLock = false
+        do {
+            _ = try await pipeline.followup(runId: runRec.runId, conversationId: nil, prompt: "hi", approveButton: nil, noWait: true)
+        } catch {
+            blockedByLock = error.localizedDescription.contains("currently finalizing")
+        }
+        #expect(blockedByLock == true)
+        uiActor.releaseHarvestSync(runRec.runId)
+
+        try ledger.withSlotTransaction { map in
+            if var s = map[acquired.slotId] {
+                s.status = "harvested"
+                map[acquired.slotId] = s
+            }
+        }
+        var blockedByHarvested = false
+        do {
+            _ = try await pipeline.followup(runId: runRec.runId, conversationId: nil, prompt: "hi", approveButton: nil, noWait: true)
+        } catch {
+            blockedByHarvested = error.localizedDescription.contains("already been released")
+        }
+        #expect(blockedByHarvested == true)
+
+        // 4. [Carbon P1-1] awaitRuns backs off cleanly instead of 100% CPU spinning when a pre-existing terminal beacon is held back by shouldAutoDrainProvider == false:
+        let queuedRec = RunRecord(runId: "job-wait-queued", conversationId: "", mode: .task, strategy: .slotPack, status: .queued, deliveryState: .running)
+        try ledger.upsertRun(queuedRec)
+        try #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(runRec.runNonce)","status":"done","summary":"Pre-existing done"}"#.write(to: URL(fileURLWithPath: acquired.slotPath).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+        let drainCount = OSAllocatedUnfairLock(initialState: 0)
+        pipeline.setShouldAutoDrainProvider {
+            drainCount.withLock { $0 += 1 }
+            return false
+        }
+        let t0 = Date()
+        let waitRes = try await pipeline.awaitRuns(runIds: [queuedRec.runId], waitMode: "all", waitSeconds: 1)
+        let elapsed = Date().timeIntervalSince(t0)
+        #expect(waitRes.stillRunningIds == [queuedRec.runId])
+        #expect(elapsed >= 0.4)
+        // With 40ms poll backoff over 0.6s, shouldAutoDrainProvider is checked ~15 times, NEVER thousands of busy-spin iterations!
+        #expect(drainCount.withLock { $0 } < 40)
+    }
+
+    @Test("Pack 1 Round-3 closures: symlink/gitfile isolated worktree integrity guard, slot_git VerifyProfile.auto fail-closed on sanitize failure, and expectedLeaseId guard")
+    func testPack1Round3SecurityAndGateClosures() async throws {
+        let root = try makeTempDir("gdd-p1-r3")
+        var lockedDirsToRestore: [URL] = []
+        defer {
+            for d in lockedDirsToRestore { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: d.path) }
+            try? FileManager.default.removeItem(at: root)
+        }
+        let ledger = try LedgerStore(databaseURL: root.appendingPathComponent("ledger.sqlite3"))
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true), runsRoot: root.appendingPathComponent("runs", isDirectory: true))
+        _ = try ws.initSlots(count: 2)
+
+        // Create an external host git repo with dirty uncommitted file + ignored .env to prove zero cross-boundary damage.
+        let extRepo = root.appendingPathComponent("external-host-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: extRepo, withIntermediateDirectories: true)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["init"], currentDirectory: extRepo)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "t@e.com"], currentDirectory: extRepo)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "T"], currentDirectory: extRepo)
+        try ".env\nignored_ro/\n".write(to: extRepo.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "v1\n".write(to: extRepo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", ".gitignore", "README.md"], currentDirectory: extRepo)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: extRepo)
+        let extBase = (try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["rev-parse", "HEAD"], currentDirectory: extRepo)).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extEnv = extRepo.appendingPathComponent(".env")
+        let extDirty = extRepo.appendingPathComponent("README.md")
+        try "SECRET=keep-me\n".write(to: extEnv, atomically: true, encoding: .utf8)
+        try "uncommitted-user-work\n".write(to: extDirty, atomically: true, encoding: .utf8)
+
+        // 1. [Carbon R3 P1-2] Symlinked slot/workspace -> external host repo MUST be rejected everywhere without touching external repo:
+        let fakeSlot = root.appendingPathComponent("fake-slot-symlink", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeSlot, withIntermediateDirectories: true)
+        let symlinkWS = fakeSlot.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createSymbolicLink(atPath: symlinkWS.path, withDestinationPath: extRepo.path)
+        #expect(WorkspaceEngine.isValidIsolatedGitWorktreeRoot(symlinkWS, expectedParent: fakeSlot) == false)
+        #expect(await ws.sanitizeIsolatedGitWorktree(at: symlinkWS.path, expectedParent: fakeSlot.path) == false)
+        #expect(await ExecutionPipeline.slotGitHasAnyChanges(slotPath: fakeSlot.path, baseCommit: extBase) == false)
+        var harvestRejectedSymlink = false
+        do {
+            _ = try await ws.harvest(slotPath: fakeSlot.path, slotId: "slot-1", mode: "git", sourceRepo: extRepo.path, baseCommit: extBase, branch: "gemini/slot-1-sym", runId: "job-sym-1", expectedNonce: "n-sym")
+        } catch SecurityError.symlinkRejected {
+            harvestRejectedSymlink = true
+        }
+        #expect(harvestRejectedSymlink == true)
+        #expect(FileManager.default.fileExists(atPath: extEnv.path))
+        #expect((try String(contentsOf: extDirty, encoding: .utf8)) == "uncommitted-user-work\n")
+
+        // 2. [Carbon R3 P1-2 + Neon R3 P2-1] Plain-text `gitdir:` file at workspace/.git MUST be rejected:
+        let gitfileSlot = root.appendingPathComponent("fake-slot-gitfile", isDirectory: true)
+        let gitfileWS = gitfileSlot.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: gitfileWS, withIntermediateDirectories: true)
+        try "gitdir: \(extRepo.appendingPathComponent(".git").path)\n".write(to: gitfileWS.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+        #expect(WorkspaceEngine.isValidIsolatedGitWorktreeRoot(gitfileWS, expectedParent: gitfileSlot) == false)
+        #expect(await ws.sanitizeIsolatedGitWorktree(at: gitfileWS.path, expectedParent: gitfileSlot.path) == false)
+        var harvestRejectedGitfile = false
+        do {
+            _ = try await ws.harvest(slotPath: gitfileSlot.path, slotId: "slot-1", mode: "git", sourceRepo: extRepo.path, baseCommit: extBase, branch: "gemini/slot-1-gf", runId: "job-gf-1", expectedNonce: "n-gf")
+        } catch SecurityError.symlinkRejected {
+            harvestRejectedGitfile = true
+        }
+        #expect(harvestRejectedGitfile == true)
+
+        // 3. [Carbon R3 P1-1] slot_git + VerifyProfile.auto MUST fail closed (NOT fall back to html_check passed) when isolated worktree sanitization fails:
+        let cleanSrc = root.appendingPathComponent("clean-src-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanSrc, withIntermediateDirectories: true)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["init"], currentDirectory: cleanSrc)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "t@e.com"], currentDirectory: cleanSrc)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "T"], currentDirectory: cleanSrc)
+        try "ignored_ro/\n".write(to: cleanSrc.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "base\n".write(to: cleanSrc.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", ".gitignore", "main.txt"], currentDirectory: cleanSrc)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["commit", "-m", "init"], currentDirectory: cleanSrc)
+
+        let driver = MockGeminiDriver()
+        let pipeline = ExecutionPipeline(driver: driver, ledger: ledger, workspace: ws, pollIntervalNanoseconds: 10_000_000, deadlineOverrideSeconds: 2.0)
+        let acquired = try await ws.acquireSlot(mode: "git", runId: "job-auto-failclosed", runNonce: "n-auto-fc", brief: "edit", sourceRepo: cleanSrc.path, preferredSlot: "slot-1")
+        let wsURL = URL(fileURLWithPath: acquired.workDir, isDirectory: true)
+        try "updated\n".write(to: wsURL.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+        // Create a read-only ignored directory so `harvest` succeeds (clean git status), `snapshotStage` copies it, and `git clean -fdx` fails!
+        let roDir = wsURL.appendingPathComponent("ignored_ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        try "locked\n".write(to: roDir.appendingPathComponent("trap.txt"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
+        lockedDirsToRestore.append(roDir)
+        let snapRoDir = root.appendingPathComponent("runs/job-auto-failclosed/primary/workspace/ignored_ro", isDirectory: true)
+        lockedDirsToRestore.append(snapRoDir)
+        let finalSnapRoDir = root.appendingPathComponent("runs/job-auto-failclosed/partial-final/workspace/ignored_ro", isDirectory: true)
+        lockedDirsToRestore.append(finalSnapRoDir)
+
+        let autoRun = RunRecord(runId: "job-auto-failclosed", conversationId: "c-auto-fc", mode: .task, strategy: .slotGit, status: .running, deliveryState: .running, slotId: acquired.slotId, leaseId: acquired.leaseId, branch: acquired.branch, baseCommit: acquired.baseCommit, folder: acquired.slotPath, sourceRepo: acquired.sourceRepo, workDir: acquired.workDir, runNonce: acquired.runNonce, requestedVerifyProfile: "auto")
+        try ledger.upsertRun(autoRun)
+        try #"{"schema":"gdd-slot-pack/v1","run_nonce":"n-auto-fc","status":"done","summary":"done"}"#.write(to: URL(fileURLWithPath: acquired.slotPath).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+        let waitAuto = try await pipeline.awaitRuns(runIds: [autoRun.runId], waitMode: "all", waitSeconds: 15, verifyProfile: .auto)
+        let finalAuto = try #require(waitAuto.runs.first)
+        #expect(finalAuto.status == .failed)
+        #expect(finalAuto.errorReason?.contains("failed to snapshot or sanitize isolated git worktree") == true)
+
+        // 4. [Carbon R3 P2-1] renewSlotLease ignores mismatched expectedLeaseId:
+        let s2 = try await ws.acquireSlot(mode: "pack", runId: "job-lease-cas", runNonce: "n-cas", brief: "hi", preferredSlot: "slot-2")
+        let beforeExp = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" })?.expiresAt)
+        ws.renewSlotLease(slotId: "slot-2", expectedLeaseId: "lease-wrong", ttlSec: 9999)
+        let afterWrongExp = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" })?.expiresAt)
+        #expect(afterWrongExp == beforeExp)
+        ws.renewSlotLease(slotId: "slot-2", expectedLeaseId: s2.leaseId, ttlSec: 9999)
+        let afterRightExp = try #require(ws.slotStatus().first(where: { $0.slotId == "slot-2" })?.expiresAt)
+        #expect(afterRightExp > beforeExp + 1000)
     }
 }

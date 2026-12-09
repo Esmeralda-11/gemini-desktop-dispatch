@@ -2,183 +2,397 @@ import Darwin
 import Foundation
 import os
 
-/// Newline-delimited JSON-RPC 2.0 MCP server over stdio pipes (RAM-only, logs to stderr).
-public final class MCPServer: @unchecked Sendable {
-    public static let serverName = "gemini-desktop-dispatch"
-    public static let serverVersion = "4.1.0"
-    internal enum StdinReadEvent: Sendable { case chunk(Data), eof, idleTimeout, failure(NSError) }
-
-    private let executor: ToolExecutor
-    private let injectedHotReloader: BinaryHotReloader?
-    private let pollTimeoutMs: Int32
-    private let writeLock = NSLock()
-
-    public init(executor: ToolExecutor, hotReloader: BinaryHotReloader? = nil, pollTimeoutMs: Int32 = 500) {
-        self.executor = executor; self.injectedHotReloader = hotReloader; self.pollTimeoutMs = max(10, pollTimeoutMs)
+public enum JSONValue: Codable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? c.decode(Int.self) {
+            self = .int(i)
+        } else if let d = try? c.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? c.decode(String.self) {
+            self = .string(s)
+        } else if let a = try? c.decode([JSONValue].self) {
+            self = .array(a)
+        } else if let o = try? c.decode([String: JSONValue].self) {
+            self = .object(o)
+        } else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unsupported JSON value")
+        }
     }
 
-    /// Runs the stdio loop until EOF on `input`, flushing each response immediately and hot-reloading via `execv` when idle.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let v): try c.encode(v)
+        case .int(let v): try c.encode(v)
+        case .double(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        }
+    }
+    public var stringValue: String? { if case .string(let s) = self { return s } else { return nil } }
+    public var boolValue: Bool? { if case .bool(let b) = self { return b } else { return nil } }
+    public var arrayValue: [JSONValue]? { if case .array(let a) = self { return a } else { return nil } }
+    public var objectValue: [String: JSONValue]? { if case .object(let o) = self { return o } else { return nil } }
+    public subscript(key: String) -> JSONValue? { objectValue?[key] }
+    public var intValue: Int? {
+        if case .int(let i) = self { return i }
+        if case .double(let d) = self, d.isFinite, let exact = Int(exactly: d) { return exact }
+        return nil
+    }
+    public var containsNulDeep: Bool {
+        switch self {
+        case .null, .bool, .int, .double: false
+        case .string(let s): s.contains("\0")
+        case .array(let a): a.contains(where: \.containsNulDeep)
+        case .object(let o): o.contains { $0.key.contains("\0") || $0.value.containsNulDeep }
+        }
+    }
+
+    public func prettyPrintedJSONString() -> String {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        return (try? enc.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    public static func fromEncodable<T: Encodable>(_ value: T) throws -> JSONValue {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        return try JSONDecoder().decode(JSONValue.self, from: try enc.encode(value))
+    }
+}
+
+public enum RPCId: Codable, Sendable, Equatable {
+    case int(Int)
+    case string(String)
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int.self) {
+            self = .int(i)
+        } else if let s = try? c.decode(String.self) {
+            self = .string(s)
+        } else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "RPC id must be int or string")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .int(let i): try c.encode(i)
+        case .string(let s): try c.encode(s)
+        }
+    }
+}
+
+public struct RPCRequest: Codable, Sendable {
+    public var jsonrpc: String?, id: RPCId?, method: String, params: JSONValue?
+    public init(jsonrpc: String? = "2.0", id: RPCId? = nil, method: String, params: JSONValue? = nil) {
+        self.jsonrpc = jsonrpc
+        self.id = id
+        self.method = method
+        self.params = params
+    }
+}
+
+public struct RPCErrorPayload: Codable, Sendable, Equatable {
+    public var code: Int, message: String, data: JSONValue?
+    public init(code: Int, message: String, data: JSONValue? = nil) {
+        self.code = code
+        self.message = message
+        self.data = data
+    }
+}
+
+public struct RPCResponse: Codable, Sendable, Equatable {
+    public var jsonrpc: String = "2.0", id: RPCId?, result: JSONValue?, error: RPCErrorPayload?
+    public init(id: RPCId?, result: JSONValue) { (self.id, self.result, self.error) = (id, result, nil) }
+
+    public init(id: RPCId?, error: RPCErrorPayload) { (self.id, self.result, self.error) = (id, nil, error) }
+}
+
+public enum RPCCode {
+    public static let parseError = -32700, invalidRequest = -32600, methodNotFound = -32601, invalidParams = -32602,
+        internalError = -32603
+}
+
+public enum StderrLog {
+    public static func write(_ message: String) {
+        if let data = "[gdd] \(Security.scrubSecrets(message))\n".data(using: .utf8) {
+            try? FileHandle.standardError.write(contentsOf: data)
+        }
+    }
+}
+
+public final class MCPServer: @unchecked Sendable {
+    public static let serverName = "gemini-desktop-dispatch", serverVersion = Tools.version
+
+    internal enum StdinReadEvent: Sendable {
+        case chunk(Data)
+        case eof, idleTimeout
+        case failure(NSError)
+    }
+
+    private enum ParsedLineAction {
+        case ignore
+        case immediate(String)
+        case toolCall(id: RPCId, name: String, arguments: JSONValue, identity: DaemonClientIdentity)
+    }
+    private let client: DaemonClient, environmentProvider: @Sendable () -> [String: String], pollTimeoutMs: Int32
+    private let writeLock = OSAllocatedUnfairLock<Void>(initialState: ()), connectionFallbackSessionId: String,
+        negotiatedClientIdentity: OSAllocatedUnfairLock<DaemonClientIdentity?>
+
+    public init(
+        client: DaemonClient = DaemonClient(),
+        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
+        pollTimeoutMs: Int32 = 500, sessionIdentity: DaemonClientIdentity? = nil
+    ) {
+        self.client = client
+        self.environmentProvider = environmentProvider
+        self.pollTimeoutMs = max(10, pollTimeoutMs)
+        self.connectionFallbackSessionId = "mcp-\(Darwin.getpid())-\(UUID().uuidString.prefix(8).lowercased())"
+        self.negotiatedClientIdentity = OSAllocatedUnfairLock(initialState: sessionIdentity)
+    }
+    public convenience init(
+        engine: GDDEngine, environmentProvider: (@Sendable () -> [String: String])? = nil, pollTimeoutMs: Int32 = 500,
+        sessionIdentity: DaemonClientIdentity? = nil
+    ) {
+        self.init(
+            client: .inMemory(engine: engine),
+            environmentProvider: environmentProvider ?? engine.executor.environmentProvider,
+            pollTimeoutMs: pollTimeoutMs, sessionIdentity: sessionIdentity)
+    }
+    public convenience init(
+        executor: ToolExecutor, pollTimeoutMs: Int32 = 500, sessionIdentity: DaemonClientIdentity? = nil
+    ) {
+        self.init(
+            engine: GDDEngine(executor: executor), environmentProvider: executor.environmentProvider,
+            pollTimeoutMs: pollTimeoutMs, sessionIdentity: sessionIdentity)
+    }
+    public var currentClientIdentity: DaemonClientIdentity {
+        negotiatedClientIdentity.withLock({ $0 })
+            ?? DaemonClientIdentity.resolved(
+                environment: environmentProvider(), fallbackSessionId: connectionFallbackSessionId,
+                fallbackIsSynthetic: true)
+    }
+
     public func run(input: FileHandle = .standardInput, output: FileHandle = .standardOutput) async {
         Darwin.signal(SIGPIPE, SIG_IGN)
-        StderrLog.write("MCP server \(Self.serverVersion) started on stdio.")
-
         var buffer = Data()
-        let chunkSize = 64 * 1024, maxLineBytes = 32 * 1024 * 1024, inputFD = input.fileDescriptor
+        var discardingOversizedLine = false
+        var unreaped = 0
+        let maxLineBytes = 32 * 1024 * 1024
+        let inputFD = input.fileDescriptor
         let readQueue = DispatchQueue(label: "gdd.mcp.stdin")
-        let inFlight = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let isRealStdio = (inputFD == STDIN_FILENO && output.fileDescriptor == STDOUT_FILENO
-            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil)
-        let activeReloader = injectedHotReloader ?? (isRealStdio ? BinaryHotReloader.liveForCurrentProcess() : nil)
-
+        let finishedTasks = OSAllocatedUnfairLock(initialState: 0)
         await withTaskGroup(of: Void.self) { group in
-            while true {
-                if let reloader = activeReloader {
-                    let count = inFlight.withLock { $0 }
-                    if count == 0 && buffer.isEmpty,
-                       case .readyToReload(let fp) = reloader.evaluate(inFlightCount: count, bufferIsEmpty: true),
-                       !Self.hasPendingInputOrEOF(fd: inputFD) {
-                        StderrLog.write("Hot-reloading gdd mcp via execv (ino=\(fp.ino), size=\(fp.size), pid=\(Darwin.getpid())).")
-                        _ = reloader.performExecReload(target: fp)
+            func dispatchParsed(_ rawLine: String) {
+                switch classifyAndHandleSync(rawLine) {
+                case .ignore: break
+                case .immediate(let resp): writeLine(resp, to: output)
+                case .toolCall(let id, let name, let args, let identity):
+                    unreaped += 1
+                    group.addTask { [self] in
+                        defer { finishedTasks.withLock { $0 += 1 } }
+                        writeLine(
+                            await executeToolCall(id: id, name: name, arguments: args, identity: identity), to: output)
                     }
                 }
-                let chunk: Data
-                switch await pollAndReadChunk(fd: inputFD, maxBytes: chunkSize, timeoutMs: pollTimeoutMs, queue: readQueue) {
-                case .idleTimeout: continue
-                case .chunk(let data): chunk = data
-                case .eof:
-                    if !buffer.isEmpty, let trailing = String(data: buffer, encoding: .utf8) {
-                        inFlight.withLock { $0 += 1 }
-                        group.addTask { [self] in
-                            defer { inFlight.withLock { $0 -= 1 } }
-                            if let responseLine = await self.handleLine(trailing) { self.writeLine(responseLine, to: output) }
-                        }
+            }
+            while !Task.isCancelled {
+                let doneNow = finishedTasks.withLock { n -> Int in
+                    defer { n = 0 }
+                    return n
+                }
+                for _ in 0..<doneNow where unreaped > 0 {
+                    _ = await group.next()
+                    unreaped -= 1
+                }
+                let ev = await withCheckedContinuation { cont in
+                    readQueue.async {
+                        cont.resume(
+                            returning: Self.readStdinChunk(fd: inputFD, maxBytes: 65_536, timeoutMs: self.pollTimeoutMs)
+                        )
                     }
-                    chunk = Data()
-                case .failure(let err):
-                    StderrLog.write("stdin read error: \(err.localizedDescription)")
-                    chunk = Data()
+                }
+                var chunk = Data()
+                switch ev {
+                case .idleTimeout: continue
+                case .chunk(let d): chunk = d
+                case .eof:
+                    if discardingOversizedLine {
+                        buffer.removeAll(keepingCapacity: false)
+                    } else if buffer.count > maxLineBytes {
+                        writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
+                    } else if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
+                        dispatchParsed(tail)
+                    }
+                case .failure(let err): StderrLog.write("stdin read error: \(err.localizedDescription)")
                 }
                 if chunk.isEmpty { break }
-
-                buffer.append(chunk)
-                if buffer.count > maxLineBytes && buffer.firstIndex(of: 0x0A) == nil {
-                    StderrLog.write("stdin line exceeded \(maxLineBytes) bytes; resetting buffer.")
-                    buffer.removeAll(keepingCapacity: false)
-                    writeLine(encodeResponse(RPCResponse(id: nil, error: RPCErrorPayload(code: RPCCode.invalidRequest, message: "Request line exceeds 32MB limit."))), to: output)
-                    continue
+                var scanFrom = buffer.count
+                if discardingOversizedLine {
+                    guard let nl = chunk.firstIndex(of: 0x0A) else { continue }
+                    discardingOversizedLine = false
+                    let after = chunk.index(after: nl)
+                    guard after < chunk.endIndex else { continue }
+                    buffer.append(chunk[after...])
+                } else {
+                    buffer.append(chunk)
                 }
-                while let newlineIdx = buffer.firstIndex(of: 0x0A) {
-                    let rawLine = String(decoding: buffer[..<newlineIdx], as: UTF8.self)
-                    buffer.removeSubrange(...newlineIdx)
-                    inFlight.withLock { $0 += 1 }
-                    group.addTask { [self] in
-                        defer { inFlight.withLock { $0 -= 1 } }
-                        if let responseLine = await self.handleLine(rawLine) { self.writeLine(responseLine, to: output) }
+                while let nl = buffer[buffer.index(buffer.startIndex, offsetBy: scanFrom)...].firstIndex(of: 0x0A) {
+                    scanFrom = 0
+                    if buffer.distance(from: buffer.startIndex, to: nl) > maxLineBytes {
+                        buffer.removeSubrange(...nl)
+                        writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
+                        continue
                     }
+                    let rawLine = String(decoding: buffer[..<nl], as: UTF8.self)
+                    buffer.removeSubrange(...nl)
+                    dispatchParsed(rawLine)
+                }
+                if buffer.count > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    discardingOversizedLine = true
+                    writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
                 }
             }
+            if Task.isCancelled { group.cancelAll() }
             await group.waitForAll()
         }
-        StderrLog.write("MCP server exiting cleanly on EOF.")
     }
 
-    internal static func hasPendingInputOrEOF(fd: Int32) -> Bool {
-        guard fd >= 0 else { return true }
+    private static func readStdinChunk(fd: Int32, maxBytes: Int, timeoutMs: Int32) -> StdinReadEvent {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while true {
-            let rc = Darwin.poll(&pfd, 1, 0)
+            let rc = Darwin.poll(&pfd, 1, timeoutMs)
+            if rc == 0 { return .idleTimeout }
             if rc < 0 {
-                if errno == EINTR { continue }
-                return true
+                if errno == EINTR {
+                    continue
+                } else {
+                    return .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+                }
             }
-            return rc > 0 && (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                return .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBADF)))
+            }
+            break
         }
-    }
-
-    private func pollAndReadChunk(fd: Int32, maxBytes: Int, timeoutMs: Int32, queue: DispatchQueue) async -> StdinReadEvent {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                while true {
-                    let rc = Darwin.poll(&pfd, 1, timeoutMs)
-                    if rc == 0 { continuation.resume(returning: .idleTimeout); return }
-                    if rc < 0 {
-                        if errno == EINTR { continue }
-                        continuation.resume(returning: .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))); return
-                    }
-                    if (pfd.revents & Int16(POLLNVAL)) != 0 {
-                        continuation.resume(returning: .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBADF)))); return
-                    }
-                    break
-                }
-                var buf = [UInt8](repeating: 0, count: maxBytes)
-                while true {
-                    let n = Darwin.read(fd, &buf, maxBytes)
-                    if n > 0 { continuation.resume(returning: .chunk(Data(buf.prefix(n)))); return }
-                    if n == 0 { continuation.resume(returning: .eof); return }
-                    if errno == EINTR { continue }
-                    if errno == EAGAIN { continuation.resume(returning: .idleTimeout); return }
-                    continuation.resume(returning: .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))); return
-                }
+        var buf = [UInt8](repeating: 0, count: maxBytes)
+        while true {
+            let n = Darwin.read(fd, &buf, maxBytes)
+            if n > 0 { return .chunk(Data(buf.prefix(n))) }
+            if n == 0 { return .eof }
+            if errno != EINTR {
+                return errno == EAGAIN ? .idleTimeout : .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
             }
         }
     }
 
-    /// Processes a single JSON-RPC 2.0 line and returns a single-line JSON response, or `nil` for notifications/blank lines.
-    public func handleLine(_ rawLine: String) async -> String? {
+    private func classifyAndHandleSync(_ rawLine: String) -> ParsedLineAction {
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard let data = trimmed.data(using: .utf8) else {
-            return encodeResponse(RPCResponse(id: nil, error: RPCErrorPayload(code: RPCCode.parseError, message: "Invalid UTF-8.")))
+        guard !trimmed.isEmpty else { return .ignore }
+        guard let data = trimmed.data(using: .utf8), let req = try? JSONDecoder().decode(RPCRequest.self, from: data)
+        else { return .immediate(rpcError(nil, RPCCode.parseError, "Invalid JSON-RPC request.")) }
+        guard let id = req.id else { return .ignore }
+        if let v = req.jsonrpc, v != "2.0" {
+            return .immediate(rpcError(id, RPCCode.invalidRequest, "Unsupported jsonrpc version '\(v)'."))
         }
-        let request: RPCRequest
-        do { request = try JSONDecoder().decode(RPCRequest.self, from: data) } catch {
-            return encodeResponse(RPCResponse(id: nil, error: RPCErrorPayload(code: RPCCode.parseError, message: "Parse error: \(error.localizedDescription)")))
-        }
-        guard let id = request.id else { return nil }
-        if let version = request.jsonrpc, version != "2.0" {
-            return encodeResponse(RPCResponse(id: id, error: RPCErrorPayload(code: RPCCode.invalidRequest, message: "Unsupported jsonrpc version '\(version)'.")))
-        }
-
-        switch request.method {
+        switch req.method {
         case "initialize":
-            let clientVersion = request.params?["protocolVersion"]?.stringValue ?? "2024-11-05"
-            return encodeResponse(RPCResponse(id: id, result: .object([
-                "protocolVersion": .string(clientVersion), "capabilities": .object(["tools": .object([:])]),
-                "serverInfo": .object(["name": .string(Self.serverName), "version": .string(Self.serverVersion)]),
-            ])))
-        case "ping":
-            return encodeResponse(RPCResponse(id: id, result: .object([:])))
+            let clientVer = req.params?["protocolVersion"]?.stringValue ?? "2024-11-05"
+            let clientName = req.params?["clientInfo"]?.objectValue?["name"]?.stringValue
+            let rawSid =
+                (req.params?["clientInfo"]?.objectValue?["sessionId"]?.stringValue
+                ?? req.params?["sessionId"]?.stringValue)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicitSid = (rawSid?.isEmpty == false) ? rawSid : nil
+            negotiatedClientIdentity.withLock {
+                if $0 == nil {
+                    $0 = DaemonClientIdentity.resolved(
+                        environment: environmentProvider(), clientName: clientName,
+                        fallbackSessionId: explicitSid ?? connectionFallbackSessionId,
+                        fallbackIsSynthetic: explicitSid == nil)
+                }
+            }
+            return .immediate(
+                rpcResult(
+                    id,
+                    .object([
+                        "protocolVersion": .string(clientVer), "capabilities": .object(["tools": .object([:])]),
+                        "serverInfo": .object([
+                            "name": .string(Self.serverName), "version": .string(Self.serverVersion),
+                        ]),
+                    ])))
+        case "ping": return .immediate(rpcResult(id, .object([:])))
         case "tools/list":
-            guard let toolsJSON = try? JSONValue.fromEncodable(Tools.definitions) else {
-                return encodeResponse(RPCResponse(id: id, error: RPCErrorPayload(code: RPCCode.internalError, message: "Failed to serialize tools.")))
-            }
-            return encodeResponse(RPCResponse(id: id, result: .object(["tools": toolsJSON])))
+            return .immediate(
+                (try? JSONValue.fromEncodable(Tools.definitions)).map { rpcResult(id, .object(["tools": $0])) }
+                    ?? rpcError(id, RPCCode.internalError, "Failed to serialize tools."))
         case "tools/call":
-            guard let params = request.params, let toolName = params["name"]?.stringValue, !toolName.isEmpty else {
-                return encodeResponse(RPCResponse(id: id, error: RPCErrorPayload(code: RPCCode.invalidParams, message: "Missing tool 'name' in params.")))
+            guard let params = req.params, let name = params["name"]?.stringValue, !name.isEmpty else {
+                return .immediate(rpcError(id, RPCCode.invalidParams, "Missing tool 'name' in params."))
             }
-            let outcome = await executor.execute(name: toolName, arguments: params["arguments"] ?? .object([:]))
-            return encodeResponse(RPCResponse(id: id, result: .object([
-                "content": .array([.object(["type": .string("text"), "text": .string(outcome.payload.prettyPrintedJSONString())])]),
-                "isError": .bool(outcome.isError),
-            ])))
-        default:
-            return encodeResponse(RPCResponse(id: id, error: RPCErrorPayload(code: RPCCode.methodNotFound, message: "Method not found: \(request.method)")))
+            return .toolCall(
+                id: id, name: name, arguments: params["arguments"] ?? .object([:]), identity: currentClientIdentity)
+        default: return .immediate(rpcError(id, RPCCode.methodNotFound, "Method not found: \(req.method)"))
         }
+    }
+
+    private func executeToolCall(id: RPCId, name: String, arguments: JSONValue, identity: DaemonClientIdentity) async
+        -> String
+    {
+        let out = await client.withIdentity(identity).executeTool(name: name, arguments: arguments)
+        return rpcResult(
+            id,
+            .object([
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string(out.payload.prettyPrintedJSONString())])
+                ]), "isError": .bool(out.isError),
+            ]))
+    }
+
+    public func handleLine(_ rawLine: String) async -> String? {
+        switch classifyAndHandleSync(rawLine) {
+        case .ignore: return nil
+        case .immediate(let resp): return resp
+        case .toolCall(let id, let name, let args, let identity):
+            return await executeToolCall(id: id, name: name, arguments: args, identity: identity)
+        }
+    }
+
+    private func rpcResult(_ id: RPCId, _ result: JSONValue) -> String {
+        encodeResponse(RPCResponse(id: id, result: result))
+    }
+
+    private func rpcError(_ id: RPCId?, _ code: Int, _ msg: String) -> String {
+        encodeResponse(RPCResponse(id: id, error: RPCErrorPayload(code: code, message: msg)))
     }
 
     private func encodeResponse(_ response: RPCResponse) -> String {
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
-        guard let data = try? enc.encode(response) else {
-            return #"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Serialization error"}}"#
-        }
-        return String(decoding: data, as: UTF8.self)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        return (try? enc.encode(response)).map { String(decoding: $0, as: UTF8.self) }
+            ?? #"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Serialization error"}}"#
     }
 
     private func writeLine(_ line: String, to output: FileHandle) {
-        guard let data = (line + "\n").data(using: .utf8) else { return }
-        writeLock.lock(); defer { writeLock.unlock() }
-        try? output.write(contentsOf: data)
+        if let data = (line + "\n").data(using: .utf8) {
+            writeLock.withLock { _ in try? output.write(contentsOf: data) }
+        }
     }
 }

@@ -1,64 +1,44 @@
 import Darwin
 import Foundation
 import SQLite3
+import os
 
+@_silgen_name("flock")
+private func hookPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 public enum RunStatus: String, Codable, Sendable, Equatable {
     case queued, running
     case needsApproval = "needs_approval"
     case done, failed, cancelled
-
     public var isTerminal: Bool { self == .done || self == .failed || self == .cancelled }
     public var isInFlight: Bool { self == .running || self == .needsApproval }
 }
 
+public enum DeliveryState: String, Codable, Sendable, Equatable {
+    case running = "running"
+    case pendingDelivery = "pending_delivery"
+    case delivered = "delivered"
+}
+
 public enum RunStrategyKind: String, Codable, Sendable, Equatable {
-    case ephemeralAsk = "ask"
+    case ask = "ask"
     case slotGit = "slot_git"
     case slotPack = "slot_pack"
     case slotReadOnly = "slot_readonly"
     case apiMedia = "api"
-
-    public var usesSlot: Bool {
-        self == .slotGit || self == .slotPack || self == .slotReadOnly
-    }
+    public var usesSlot: Bool { self == .slotGit || self == .slotPack || self == .slotReadOnly }
 }
 
 public struct QueuedTaskSpec: Codable, Sendable, Equatable {
-    public var prompt: String
-    public var files: [ContextFileSpec]
-    public var repoDir: String?
-    public var sourceRepo: String?
-    public var diff: String?
-    public var slotMode: String
-    public var verifyProfile: String
-    public var reviewGate: Bool
-    public var roleLabel: String?
-    public var attachDiff: Bool
-    public var model: String
-    public var mode: GeminiMode
-    public var strategy: RunStrategyKind
-    public var outputFile: String?
-    public var note: String?
-    public var restoreSnapshotPath: String?
-
+    public var prompt, slotMode, verifyProfile, model: String, files: [ContextFileSpec], reviewGate, attachDiff: Bool
+    public var repoDir, sourceRepo, diff, roleLabel, outputFile, note, restoreSnapshotPath: String?, mode: GeminiMode,
+        strategy: RunStrategyKind
     public init(
-        prompt: String,
-        files: [ContextFileSpec] = [],
-        repoDir: String? = nil,
-        sourceRepo: String? = nil,
-        diff: String? = nil,
-        slotMode: String = "pack",
-        verifyProfile: String = "none",
-        reviewGate: Bool = false,
-        roleLabel: String? = nil,
-        attachDiff: Bool = false,
-        model: String = "carbon",
-        mode: GeminiMode = .task,
-        strategy: RunStrategyKind = .slotPack,
-        outputFile: String? = nil,
-        note: String? = nil,
+        prompt: String, files: [ContextFileSpec] = [], repoDir: String? = nil, sourceRepo: String? = nil,
+        diff: String? = nil, slotMode: String = "pack", verifyProfile: String = "none", reviewGate: Bool = false,
+        roleLabel: String? = nil, attachDiff: Bool = false, model: String = "carbon", mode: GeminiMode = .task,
+        strategy: RunStrategyKind = .slotPack, outputFile: String? = nil, note: String? = nil,
         restoreSnapshotPath: String? = nil
     ) {
         self.prompt = prompt
@@ -81,220 +61,218 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
 }
 
 public struct RunRecord: Codable, Sendable, Equatable {
-    public var runId: String
-    public var conversationId: String
-    public var sessionId: String?
-    public var batchId: String?
-    public var batchOutputFile: String?
-    public var title: String?
-    public var roleLabel: String?
-    public var mode: GeminiMode
-    public var strategy: RunStrategyKind
-    public var model: String
-    public var level: String?
-    public var status: RunStatus
-    public var stage: String
-    public var reworkCount: Int
-    public var maxRework: Int
-    public var reviewGate: Bool
-    public var detach: Bool
-    public var keepHistory: Bool
-    public var isTemporary: Bool
-    public var slotId: String?
-    public var leaseId: String?
-    public var branch: String?
-    public var baseCommit: String?
-    public var folder: String?
-    public var sourceRepo: String?
-    public var workDir: String?
-    public var outputFile: String?
-    public var savedTo: String?
-    public var runNonce: String
-    public var approvalPrompt: String?
-    public var approvalButtons: [String]
-    public var markdown: String?
-    public var steps: [String]
-    public var errorReason: String?
-    public var note: String?
-    public var requestedVerifyProfile: String?
-    public var verifyJSON: String?
-    public var reviewJSON: String?
-    public var harvestJSON: String?
-    public var harvested: Bool
-    public var notifiedStop: Bool
-    public var createdAt: Double
-    public var updatedAt: Double
-    public var elapsedSeconds: Double
-    public var queuedSpecJSON: String?
-    public var autoResumeCount: Int
-    public var maxAutoResume: Int
-    public var partialSnapshotPath: String?
-    public var lastProgressAt: Double?
-    public var backgroundCompleted: Bool
-
+    public var runId, conversationId, model, stage, runNonce: String, mode: GeminiMode, strategy: RunStrategyKind,
+        status: RunStatus, deliveryState: DeliveryState
+    public var sessionId, batchId, batchOutputFile, title, roleLabel, level, slotId, leaseId, branch, baseCommit,
+        folder, sourceRepo, workDir, outputFile, savedTo, approvalPrompt, markdown, errorReason, note,
+        requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, queuedSpecJSON, partialSnapshotPath,
+        ownerClientKind: String?
+    public var reworkCount, maxRework, autoResumeCount, maxAutoResume, ignoredDomDoneCount: Int, reviewGate, detach,
+        keepHistory, isTemporary: Bool
+    public var approvalButtons, steps: [String], createdAt, updatedAt, elapsedSeconds: Double, lastProgressAt: Double?,
+        ownerClientPID: Int32?
     public var conversationRef: ConversationRef {
-        ConversationRef(id: conversationId, title: title, isTemporary: isTemporary)
+        ConversationRef(id: conversationId, title: title)
     }
 
     public init(
-        runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())",
-        conversationId: String = "",
-        sessionId: String? = nil,
-        batchId: String? = nil,
-        batchOutputFile: String? = nil,
-        title: String? = nil,
-        roleLabel: String? = nil,
-        mode: GeminiMode = .ask,
-        strategy: RunStrategyKind = .ephemeralAsk,
-        model: String = "carbon",
-        level: String? = nil,
-        status: RunStatus = .running,
-        stage: String = "primary",
-        reworkCount: Int = 0,
-        maxRework: Int = 1,
-        reviewGate: Bool = false,
-        detach: Bool = false,
-        keepHistory: Bool = false,
-        isTemporary: Bool = true,
-        slotId: String? = nil,
-        leaseId: String? = nil,
-        branch: String? = nil,
-        baseCommit: String? = nil,
-        folder: String? = nil,
-        sourceRepo: String? = nil,
-        workDir: String? = nil,
-        outputFile: String? = nil,
-        savedTo: String? = nil,
-        runNonce: String = UUID().uuidString.lowercased(),
-        approvalPrompt: String? = nil,
-        approvalButtons: [String] = [],
-        markdown: String? = nil,
-        steps: [String] = [],
-        errorReason: String? = nil,
-        note: String? = nil,
-        requestedVerifyProfile: String? = nil,
-        verifyJSON: String? = nil,
-        reviewJSON: String? = nil,
-        harvestJSON: String? = nil,
-        harvested: Bool = false,
-        notifiedStop: Bool = false,
-        createdAt: Double = Date().timeIntervalSince1970,
-        updatedAt: Double = Date().timeIntervalSince1970,
-        elapsedSeconds: Double = 0,
-        queuedSpecJSON: String? = nil,
-        autoResumeCount: Int = 0,
-        maxAutoResume: Int = 2,
-        partialSnapshotPath: String? = nil,
-        lastProgressAt: Double? = nil,
-        backgroundCompleted: Bool = false
+        runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())", conversationId: String = "",
+        sessionId: String? = nil, batchId: String? = nil, batchOutputFile: String? = nil, title: String? = nil,
+        roleLabel: String? = nil, mode: GeminiMode = .ask, strategy: RunStrategyKind = .ask,
+        model: String = "carbon", level: String? = nil, status: RunStatus = .running,
+        deliveryState: DeliveryState? = nil, stage: String = "primary", reworkCount: Int = 0, maxRework: Int = 1,
+        reviewGate: Bool = false, detach: Bool = false, keepHistory: Bool = true, isTemporary: Bool = false,
+        slotId: String? = nil, leaseId: String? = nil, branch: String? = nil, baseCommit: String? = nil,
+        folder: String? = nil, sourceRepo: String? = nil, workDir: String? = nil, outputFile: String? = nil,
+        savedTo: String? = nil, runNonce: String = UUID().uuidString.lowercased(), approvalPrompt: String? = nil,
+        approvalButtons: [String] = [], markdown: String? = nil, steps: [String] = [], errorReason: String? = nil,
+        note: String? = nil, requestedVerifyProfile: String? = nil, verifyJSON: String? = nil,
+        reviewJSON: String? = nil, harvestJSON: String? = nil, createdAt: Double = Date().timeIntervalSince1970,
+        updatedAt: Double = Date().timeIntervalSince1970, elapsedSeconds: Double = 0, queuedSpecJSON: String? = nil,
+        autoResumeCount: Int = 0, maxAutoResume: Int = 2, partialSnapshotPath: String? = nil,
+        lastProgressAt: Double? = nil, ownerClientKind: String? = nil, ownerClientPID: Int32? = nil,
+        ignoredDomDoneCount: Int = 0
     ) {
-        self.runId = runId; self.conversationId = conversationId; self.sessionId = sessionId
-        self.batchId = batchId; self.batchOutputFile = batchOutputFile
-        self.title = title; self.roleLabel = roleLabel; self.mode = mode; self.strategy = strategy
-        self.model = model; self.level = level; self.status = status; self.stage = stage
-        self.reworkCount = reworkCount; self.maxRework = maxRework; self.reviewGate = reviewGate
-        self.detach = detach; self.keepHistory = keepHistory; self.isTemporary = isTemporary
-        self.slotId = slotId; self.leaseId = leaseId; self.branch = branch; self.baseCommit = baseCommit; self.folder = folder
-        self.sourceRepo = sourceRepo; self.workDir = workDir; self.outputFile = outputFile
-        self.savedTo = savedTo; self.runNonce = runNonce; self.approvalPrompt = approvalPrompt
-        self.approvalButtons = approvalButtons; self.markdown = markdown; self.steps = steps
-        self.errorReason = errorReason; self.note = note; self.requestedVerifyProfile = requestedVerifyProfile; self.verifyJSON = verifyJSON
-        self.reviewJSON = reviewJSON; self.harvestJSON = harvestJSON; self.harvested = harvested
-        self.notifiedStop = notifiedStop; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.runId = runId
+        self.conversationId = conversationId
+        self.sessionId = sessionId
+        self.batchId = batchId
+        self.batchOutputFile = batchOutputFile
+        self.title = title
+        self.roleLabel = roleLabel
+        self.mode = mode
+        self.strategy = strategy
+        self.model = model
+        self.level = level
+        self.status = status
+        self.deliveryState = deliveryState ?? (status == .done ? .pendingDelivery : .running)
+        self.stage = stage
+        self.reworkCount = reworkCount
+        self.maxRework = maxRework
+        self.reviewGate = reviewGate
+        self.detach = detach
+        self.keepHistory = keepHistory
+        self.isTemporary = isTemporary
+        self.slotId = slotId
+        self.leaseId = leaseId
+        self.branch = branch
+        self.baseCommit = baseCommit
+        self.folder = folder
+        self.sourceRepo = sourceRepo
+        self.workDir = workDir
+        self.outputFile = outputFile
+        self.savedTo = savedTo
+        self.runNonce = runNonce
+        self.approvalPrompt = approvalPrompt
+        self.approvalButtons = approvalButtons
+        self.markdown = markdown
+        self.steps = steps
+        self.errorReason = errorReason
+        self.note = note
+        self.requestedVerifyProfile = requestedVerifyProfile
+        self.verifyJSON = verifyJSON
+        self.reviewJSON = reviewJSON
+        self.harvestJSON = harvestJSON
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
         self.elapsedSeconds = elapsedSeconds
         self.queuedSpecJSON = queuedSpecJSON
         self.autoResumeCount = autoResumeCount
         self.maxAutoResume = maxAutoResume
         self.partialSnapshotPath = partialSnapshotPath
         self.lastProgressAt = lastProgressAt
-        self.backgroundCompleted = backgroundCompleted
+        self.ownerClientKind = ownerClientKind
+        self.ownerClientPID = ownerClientPID
+        self.ignoredDomDoneCount = ignoredDomDoneCount
     }
 
     enum CodingKeys: String, CodingKey {
-        case runId, conversationId, sessionId, batchId, batchOutputFile, title, roleLabel
-        case mode, strategy, model, level, status, stage, reworkCount, maxRework, reviewGate
-        case detach, keepHistory, isTemporary, slotId, leaseId, branch, baseCommit, folder, sourceRepo
-        case workDir, outputFile, savedTo, runNonce, approvalPrompt, approvalButtons, markdown
-        case steps, errorReason, note, requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON
-        case harvested, notifiedStop, createdAt, updatedAt, elapsedSeconds
-        case queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, backgroundCompleted
+        case runId, conversationId, sessionId, batchId, batchOutputFile, title, roleLabel, mode, strategy, model, level,
+            status, deliveryState, stage, reworkCount, maxRework, reviewGate, detach, keepHistory, isTemporary, slotId,
+            leaseId, branch, baseCommit, folder, sourceRepo, workDir
+        case outputFile, savedTo, runNonce, approvalPrompt, approvalButtons, markdown, steps, errorReason, note,
+            requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, createdAt, updatedAt, elapsedSeconds,
+            queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, ownerClientKind,
+            ownerClientPID, ignoredDomDoneCount
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        func opt<T: Decodable>(_ k: CodingKeys) throws -> T? { try c.decodeIfPresent(T.self, forKey: k) }
+
+        func val<T: Decodable>(_ k: CodingKeys, _ d: T) throws -> T { try c.decodeIfPresent(T.self, forKey: k) ?? d }
+        let (st, hj): (RunStatus, String?) = (try val(.status, .running), try opt(.harvestJSON))
         self.runId = try c.decode(String.self, forKey: .runId)
-        self.conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
-        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
-        self.batchId = try c.decodeIfPresent(String.self, forKey: .batchId)
-        self.batchOutputFile = try c.decodeIfPresent(String.self, forKey: .batchOutputFile)
-        self.title = try c.decodeIfPresent(String.self, forKey: .title)
-        self.roleLabel = try c.decodeIfPresent(String.self, forKey: .roleLabel)
-        self.mode = try c.decodeIfPresent(GeminiMode.self, forKey: .mode) ?? .ask
-        self.strategy = try c.decodeIfPresent(RunStrategyKind.self, forKey: .strategy) ?? .ephemeralAsk
-        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "carbon"
-        self.level = try c.decodeIfPresent(String.self, forKey: .level)
-        self.status = try c.decodeIfPresent(RunStatus.self, forKey: .status) ?? .running
-        self.stage = try c.decodeIfPresent(String.self, forKey: .stage) ?? "primary"
-        self.reworkCount = try c.decodeIfPresent(Int.self, forKey: .reworkCount) ?? 0
-        self.maxRework = try c.decodeIfPresent(Int.self, forKey: .maxRework) ?? 1
-        self.reviewGate = try c.decodeIfPresent(Bool.self, forKey: .reviewGate) ?? false
-        self.detach = try c.decodeIfPresent(Bool.self, forKey: .detach) ?? false
-        self.keepHistory = try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? false
-        self.isTemporary = try c.decodeIfPresent(Bool.self, forKey: .isTemporary) ?? true
-        self.slotId = try c.decodeIfPresent(String.self, forKey: .slotId)
-        self.leaseId = try c.decodeIfPresent(String.self, forKey: .leaseId)
-        self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
-        self.baseCommit = try c.decodeIfPresent(String.self, forKey: .baseCommit)
-        self.folder = try c.decodeIfPresent(String.self, forKey: .folder)
-        self.sourceRepo = try c.decodeIfPresent(String.self, forKey: .sourceRepo)
-        self.workDir = try c.decodeIfPresent(String.self, forKey: .workDir)
-        self.outputFile = try c.decodeIfPresent(String.self, forKey: .outputFile)
-        self.savedTo = try c.decodeIfPresent(String.self, forKey: .savedTo)
-        self.runNonce = try c.decodeIfPresent(String.self, forKey: .runNonce) ?? UUID().uuidString.lowercased()
-        self.approvalPrompt = try c.decodeIfPresent(String.self, forKey: .approvalPrompt)
-        self.approvalButtons = try c.decodeIfPresent([String].self, forKey: .approvalButtons) ?? []
-        self.markdown = try c.decodeIfPresent(String.self, forKey: .markdown)
-        self.steps = try c.decodeIfPresent([String].self, forKey: .steps) ?? []
-        self.errorReason = try c.decodeIfPresent(String.self, forKey: .errorReason)
-        self.note = try c.decodeIfPresent(String.self, forKey: .note)
-        self.requestedVerifyProfile = try c.decodeIfPresent(String.self, forKey: .requestedVerifyProfile)
-        self.verifyJSON = try c.decodeIfPresent(String.self, forKey: .verifyJSON)
-        self.reviewJSON = try c.decodeIfPresent(String.self, forKey: .reviewJSON)
-        self.harvestJSON = try c.decodeIfPresent(String.self, forKey: .harvestJSON)
-        self.harvested = try c.decodeIfPresent(Bool.self, forKey: .harvested) ?? false
-        self.notifiedStop = try c.decodeIfPresent(Bool.self, forKey: .notifiedStop) ?? false
-        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
-        self.updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
-        self.elapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds) ?? 0
-        self.queuedSpecJSON = try c.decodeIfPresent(String.self, forKey: .queuedSpecJSON)
-        self.autoResumeCount = try c.decodeIfPresent(Int.self, forKey: .autoResumeCount) ?? 0
-        self.maxAutoResume = try c.decodeIfPresent(Int.self, forKey: .maxAutoResume) ?? 2
-        self.partialSnapshotPath = try c.decodeIfPresent(String.self, forKey: .partialSnapshotPath)
-        self.lastProgressAt = try c.decodeIfPresent(Double.self, forKey: .lastProgressAt)
-        self.backgroundCompleted = try c.decodeIfPresent(Bool.self, forKey: .backgroundCompleted) ?? false
+        self.conversationId = try val(.conversationId, "")
+        self.sessionId = try opt(.sessionId)
+        self.batchId = try opt(.batchId)
+        self.batchOutputFile = try opt(.batchOutputFile)
+        self.title = try opt(.title)
+        self.roleLabel = try opt(.roleLabel)
+        self.mode = try val(.mode, .ask)
+        self.strategy = try val(.strategy, .ask)
+        self.model = try val(.model, "carbon")
+        self.level = try opt(.level)
+        self.status = st
+        self.stage = try val(.stage, "primary")
+        self.reworkCount = try val(.reworkCount, 0)
+        self.maxRework = try val(.maxRework, 1)
+        self.reviewGate = try val(.reviewGate, false)
+        self.detach = try val(.detach, false)
+        // Keep backward-compatible decoding for historical SQLite rows that stored `keepHistory` / `isTemporary`,
+        // defaulting new or omitted records to persistent (`keepHistory: true`, `isTemporary: false`).
+        self.keepHistory = try val(.keepHistory, true)
+        self.isTemporary = try val(.isTemporary, false)
+        self.slotId = try opt(.slotId)
+        self.leaseId = try opt(.leaseId)
+        self.branch = try opt(.branch)
+        self.baseCommit = try opt(.baseCommit)
+        self.folder = try opt(.folder)
+        self.sourceRepo = try opt(.sourceRepo)
+        self.workDir = try opt(.workDir)
+        self.outputFile = try opt(.outputFile)
+        self.savedTo = try opt(.savedTo)
+        self.runNonce = try val(.runNonce, UUID().uuidString.lowercased())
+        self.approvalPrompt = try opt(.approvalPrompt)
+        self.approvalButtons = try val(.approvalButtons, [])
+        self.markdown = try opt(.markdown)
+        self.steps = try val(.steps, [])
+        self.errorReason = try opt(.errorReason)
+        self.note = try opt(.note)
+        self.requestedVerifyProfile = try opt(.requestedVerifyProfile)
+        self.verifyJSON = try opt(.verifyJSON)
+        self.reviewJSON = try opt(.reviewJSON)
+        self.harvestJSON = hj
+        self.createdAt = try val(.createdAt, 0)
+        self.updatedAt = try val(.updatedAt, 0)
+        self.elapsedSeconds = try val(.elapsedSeconds, 0)
+        (self.queuedSpecJSON, self.autoResumeCount, self.maxAutoResume, self.partialSnapshotPath, self.lastProgressAt) =
+            (
+                try opt(.queuedSpecJSON), try val(.autoResumeCount, 0), try val(.maxAutoResume, 2),
+                try opt(.partialSnapshotPath), try opt(.lastProgressAt)
+            )
+        self.ownerClientKind = try opt(.ownerClientKind)
+        self.ownerClientPID = try opt(.ownerClientPID)
+        self.ignoredDomDoneCount = try val(.ignoredDomDoneCount, 0)
+
+        enum LegacyKeys: String, CodingKey { case backgroundCompleted, notifiedStop, harvested }
+        if let explicit: DeliveryState = try opt(.deliveryState) {
+            self.deliveryState = st == .done ? explicit : .running
+        } else if st != .done {
+            self.deliveryState = .running
+        } else {
+            let leg = try? decoder.container(keyedBy: LegacyKeys.self)
+            let (ns, bg, hv) = (
+                (try? leg?.decodeIfPresent(Bool.self, forKey: .notifiedStop)) ?? nil,
+                (try? leg?.decodeIfPresent(Bool.self, forKey: .backgroundCompleted)) ?? nil,
+                (try? leg?.decodeIfPresent(Bool.self, forKey: .harvested)) ?? nil
+            )
+            self.deliveryState =
+                (ns == true)
+                ? .delivered
+                : ((bg == true)
+                    ? .pendingDelivery
+                    : (self.strategy.usesSlot
+                        ? (hv.map { $0 ? .delivered : .pendingDelivery }
+                            ?? ((hj == nil && self.savedTo == nil) ? .pendingDelivery : .delivered))
+                        : ((ns == false && self.detach && bg == nil) ? .pendingDelivery : .delivered)))
+        }
     }
 }
 
 public struct SlotLeaseRecord: Codable, Sendable, Equatable {
-    public var slotId: String
-    public var path: String
-    public var inode: UInt64?
-    public var status: String // idle | acquiring | leased | harvested
-    public var leaseId: String?
-    public var mode: String? // git | pack | readonly
-    public var owner: String?
-    public var runId: String?
-    public var convId: String?
-    public var sourceRepo: String?
-    public var baseRef: String?
-    public var baseCommit: String?
-    public var branch: String?
-    public var workDir: String?
-    public var acquiredAt: Double?
-    public var expiresAt: Double?
+    public var slotId, path: String, inode: UInt64?, status: String, leaseId, mode, owner, runId, convId, sourceRepo,
+        baseRef, baseCommit, branch, workDir: String?, acquiredAt, expiresAt: Double?
+    public init(
+        slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil, mode: String? = nil,
+        owner: String? = nil, runId: String? = nil, convId: String? = nil, sourceRepo: String? = nil,
+        baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil, workDir: String? = nil,
+        acquiredAt: Double? = nil, expiresAt: Double? = nil
+    ) {
+        self.slotId = slotId
+        self.path = path
+        self.inode = inode
+        self.status = status
+        self.leaseId = leaseId
+        self.mode = mode
+        self.owner = owner
+        self.runId = runId
+        self.convId = convId
+        self.sourceRepo = sourceRepo
+        self.baseRef = baseRef
+        self.baseCommit = baseCommit
+        self.branch = branch
+        self.workDir = workDir
+        self.acquiredAt = acquiredAt
+        self.expiresAt = expiresAt
+    }
 
     public func isExpired(at now: Double = Date().timeIntervalSince1970) -> Bool {
         status != "idle" && expiresAt.map { $0 <= now } ?? false
+    }
+
+    public func isClaimable(at now: Double = Date().timeIntervalSince1970) -> Bool {
+        status == "idle" || isExpired(at: now)
     }
 
     public func effectiveState(at now: Double = Date().timeIntervalSince1970) -> String {
@@ -303,37 +281,28 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
 }
 
 public struct TurnIntentRecord: Codable, Sendable, Equatable {
-    public var conversationId: String
-    public var allowDowngrade: Bool
-    public var explicitModel: String?
-    public var explicitLevel: String?
-    public var updatedAt: Double
-    public var expiresAt: Double
+    public var conversationId: String, allowDowngrade: Bool, explicitModel, explicitLevel: String?, updatedAt,
+        expiresAt: Double
+    public init(
+        conversationId: String, allowDowngrade: Bool, explicitModel: String? = nil, explicitLevel: String? = nil,
+        updatedAt: Double, expiresAt: Double
+    ) {
+        self.conversationId = conversationId
+        self.allowDowngrade = allowDowngrade
+        self.explicitModel = explicitModel
+        self.explicitLevel = explicitLevel
+        self.updatedAt = updatedAt
+        self.expiresAt = expiresAt
+    }
 }
 
 public struct SessionStickyRecord: Codable, Sendable, Equatable {
-    public var conversationId: String
-    public var stickyActive: Bool
-    public var lastRunId: String?
-    public var lastSlotId: String?
-    public var lastDigest: String?
-    public var lastGlobalDigest: String?
-    public var lastStopDigest: String?
-    public var phase: String? // explore | build | finalize
-    public var midTurnKey: String?
-    public var updatedAt: Double
-
+    public var conversationId: String, stickyActive: Bool, lastRunId, lastSlotId, lastDigest, lastGlobalDigest,
+        lastStopDigest, phase, midTurnKey: String?, updatedAt: Double
     public init(
-        conversationId: String,
-        stickyActive: Bool,
-        lastRunId: String?,
-        lastSlotId: String?,
-        lastDigest: String?,
-        lastGlobalDigest: String? = nil,
-        lastStopDigest: String?,
-        phase: String? = nil,
-        midTurnKey: String? = nil,
-        updatedAt: Double
+        conversationId: String, stickyActive: Bool, lastRunId: String? = nil, lastSlotId: String? = nil,
+        lastDigest: String? = nil, lastGlobalDigest: String? = nil, lastStopDigest: String? = nil, phase: String? = nil,
+        midTurnKey: String? = nil, updatedAt: Double
     ) {
         self.conversationId = conversationId
         self.stickyActive = stickyActive
@@ -348,179 +317,333 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
     }
 }
 
-public struct LedgerSummary: Sendable, Equatable {
-    public var totalRuns: Int
-    public var queuedRuns: Int
-    public var runningRuns: Int
-    public var needsApprovalRuns: Int
-    public var unharvestedDoneRuns: Int
-    public var backgroundCompletedRuns: Int
-    public var recentRuns: [RunRecord]
-    public var approvalRuns: [RunRecord]
+/// Cross-process hook intent and sticky-session store protected by per-path in-process locks
+/// plus POSIX `flock`, with strict symlink and `(st_dev, st_ino)` identity verification after locking.
+public enum HookStateStore {
+    public struct Payload: Codable, Sendable, Equatable {
+        public var turnIntents: [String: TurnIntentRecord] = [:], stickySessions: [String: SessionStickyRecord] = [:]
+        public init(turnIntents: [String: TurnIntentRecord] = [:], stickySessions: [String: SessionStickyRecord] = [:])
+        { (self.turnIntents, self.stickySessions) = (turnIntents, stickySessions) }
+    }
+    private static let pathLocks = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:]),
+        logger = Logger(subsystem: "com.gdd.core", category: "HookStateStore")
+    internal static let lastDiagnosticBox = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static func lockFor(_ path: String) -> NSLock {
+        pathLocks.withLock { map in
+            if let existing = map[path] { return existing }
+            let created = NSLock()
+            map[path] = created
+            return created
+        }
+    }
 
-    public init(
-        totalRuns: Int,
-        queuedRuns: Int = 0,
-        runningRuns: Int,
-        needsApprovalRuns: Int,
-        unharvestedDoneRuns: Int,
-        backgroundCompletedRuns: Int = 0,
-        recentRuns: [RunRecord],
+    private static func reject(_ message: String, _ error: Error) throws -> Never {
+        lastDiagnosticBox.withLock { $0 = message }
+        logger.error("\(message, privacy: .public)")
+        _ = Data((message + "\n").utf8).withUnsafeBytes { ptr in
+            ptr.baseAddress.map { Darwin.write(STDERR_FILENO, $0, ptr.count) }
+        }
+        throw error
+    }
+    /// Acquires path-sharded in-process lock + cross-process `flock`, then verifies that neither
+    /// the state directory, lock file, nor state file is a symlink and that the open FD's `(st_dev, st_ino)`
+    /// still matches the path on disk before running `body` (explicitly rejecting tampering instead of degrading).
+    @discardableResult
+    internal static func withExclusiveLock<T>(stateDir: URL?, _ body: () throws -> T) throws -> T {
+        let (dirURL, lockURL, stateURL) = (
+            (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL,
+            GDDPaths.hookStateLockFileURL(stateDir: stateDir), GDDPaths.hookStateFileURL(stateDir: stateDir)
+        )
+        let localLock = lockFor(lockURL.path)
+        localLock.lock()
+        defer { localLock.unlock() }
+        if let sym = [dirURL.path, lockURL.path, stateURL.path].first(where: Security.isSymlink) {
+            try reject(
+                "[gdd] HookStateStore rejected write: symlink detected at \(sym)", SecurityError.symlinkRejected(sym))
+        }
+        try GDDPaths.ensurePrivateDirectory(lockURL.deletingLastPathComponent())
+        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        let cOpen = errno
+        guard fd >= 0 else {
+            try reject(
+                "[gdd] HookStateStore rejected write: failed opening lock \(lockURL.path) safely (errno=\(cOpen))",
+                cOpen == ELOOP
+                    ? SecurityError.symlinkRejected(lockURL.path)
+                    : NSError(
+                        domain: NSPOSIXErrorDomain, code: Int(cOpen),
+                        userInfo: [NSLocalizedDescriptionKey: "open hook lock failed: \(cOpen)"]))
+        }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            try reject(
+                "[gdd] HookStateStore rejected write: non-regular lock file at \(lockURL.path)",
+                SecurityError.invalidPath("Non-regular hook lock file: \(lockURL.path)"))
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+        while hookPosixFlock(fd, LOCK_EX) != 0 {
+            let c = errno
+            guard c == EINTR else {
+                _ = Darwin.close(fd)
+                try reject(
+                    "[gdd] HookStateStore rejected write: flock failed on \(lockURL.path) (errno=\(c))",
+                    NSError(
+                        domain: NSPOSIXErrorDomain, code: Int(c),
+                        userInfo: [NSLocalizedDescriptionKey: "flock failed: \(c)"]))
+            }
+        }
+        defer {
+            _ = hookPosixFlock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+        }
+        if let sym = [dirURL.path, lockURL.path, stateURL.path].first(where: Security.isSymlink) {
+            try reject(
+                "[gdd] HookStateStore rejected write: post-lock symlink detected at \(sym)",
+                SecurityError.symlinkRejected(sym))
+        }
+        var fdSt = Darwin.stat()
+        var pathSt = Darwin.stat()
+        guard Darwin.fstat(fd, &fdSt) == 0, Darwin.lstat(lockURL.path, &pathSt) == 0 else {
+            try reject(
+                "[gdd] HookStateStore rejected write: post-lock stat failed on \(lockURL.path)",
+                SecurityError.invalidPath("Post-lock stat failed: \(lockURL.path)"))
+        }
+        if (pathSt.st_mode & S_IFMT) == S_IFLNK {
+            try reject(
+                "[gdd] HookStateStore rejected write: post-lock symlink detected at \(lockURL.path)",
+                SecurityError.symlinkRejected(lockURL.path))
+        }
+        guard (pathSt.st_mode & S_IFMT) == S_IFREG, fdSt.st_dev == pathSt.st_dev, fdSt.st_ino == pathSt.st_ino else {
+            try reject(
+                "[gdd] HookStateStore rejected write: lock file inode mismatch on \(lockURL.path)",
+                SecurityError.invalidPath("Hook lock inode mismatch: \(lockURL.path)"))
+        }
+        return try body()
+    }
+
+    public static func load(stateDir: URL? = nil) -> Payload {
+        let url = GDDPaths.hookStateFileURL(stateDir: stateDir)
+        guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
+            let decoded = try? JSONDecoder().decode(Payload.self, from: data)
+        else { return Payload() }
+        return decoded
+    }
+
+    public static func mutate(
+        stateDir: URL? = nil, now: Double = Date().timeIntervalSince1970, _ body: (inout Payload) -> Void
+    ) {
+        try? withExclusiveLock(stateDir: stateDir) {
+            let url = GDDPaths.hookStateFileURL(stateDir: stateDir)
+            var current = load(stateDir: stateDir)
+            body(&current)
+            current.turnIntents = current.turnIntents.filter { $0.value.expiresAt >= (now - 3600) }
+            current.stickySessions = current.stickySessions.filter { $0.value.updatedAt >= (now - 7 * 86_400) }
+            try GDDPaths.atomicWritePrivate(try JSONEncoder().encode(current), to: url)
+        }
+    }
+}
+
+public struct LedgerSummary: Sendable, Equatable {
+    public var totalRuns, queuedRuns, runningRuns, needsApprovalRuns, pendingDeliveryRuns: Int, recentRuns,
         approvalRuns: [RunRecord]
+    public init(
+        totalRuns: Int, queuedRuns: Int = 0, runningRuns: Int, needsApprovalRuns: Int, pendingDeliveryRuns: Int,
+        recentRuns: [RunRecord], approvalRuns: [RunRecord]
     ) {
         self.totalRuns = totalRuns
         self.queuedRuns = queuedRuns
         self.runningRuns = runningRuns
         self.needsApprovalRuns = needsApprovalRuns
-        self.unharvestedDoneRuns = unharvestedDoneRuns
-        self.backgroundCompletedRuns = backgroundCompletedRuns
+        self.pendingDeliveryRuns = pendingDeliveryRuns
         self.recentRuns = recentRuns
         self.approvalRuns = approvalRuns
     }
 }
 
-/// Lightweight SQL aggregate snapshot for fast hook checks (avoids deserializing run payloads).
 public struct QuickAttentionSummary: Sendable, Equatable {
-    public var approvalRuns: [RunRecord]
-    public var unharvestedDoneRuns: Int
+    public var approvalRuns: [RunRecord], pendingDeliveryRuns: Int
+    public init(approvalRuns: [RunRecord], pendingDeliveryRuns: Int) {
+        self.approvalRuns = approvalRuns
+        self.pendingDeliveryRuns = pendingDeliveryRuns
+    }
 }
 
-/// Zero-dependency macOS SQLite3 WAL single source of truth (`0600`) shared atomically
-/// across MCP server processes, CLI commands, and lifecycle hooks.
-public final class LedgerStore: @unchecked Sendable {
-    private static let currentSchemaVersion: Int32 = 3
-    public let databaseURL: URL
-    private let lock = NSLock()
-    private var db: OpaquePointer?
-    private var didPruneExpired = false
-    private var walPermissionsTightened = false
-    private var shmPermissionsTightened = false
+private enum SQLValue {
+    case text(String)
+    case int64(Int64)
+    case double(Double)
+    case data(Data)
+    case null
+}
 
-    public init(databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, busyTimeoutMs: Int32 = 5_000) throws {
+private protocol SQLBindable { var sqlValue: SQLValue { get } }
+
+extension SQLValue: SQLBindable { fileprivate var sqlValue: SQLValue { self } }
+
+extension String: SQLBindable { fileprivate var sqlValue: SQLValue { .text(self) } }
+
+extension Int: SQLBindable { fileprivate var sqlValue: SQLValue { .int64(Int64(self)) } }
+
+extension Int32: SQLBindable { fileprivate var sqlValue: SQLValue { .int64(Int64(self)) } }
+
+extension Int64: SQLBindable { fileprivate var sqlValue: SQLValue { .int64(self) } }
+
+extension Double: SQLBindable { fileprivate var sqlValue: SQLValue { .double(self) } }
+
+extension Bool: SQLBindable { fileprivate var sqlValue: SQLValue { .int64(self ? 1 : 0) } }
+
+extension Data: SQLBindable { fileprivate var sqlValue: SQLValue { .data(self) } }
+
+extension Optional: SQLBindable where Wrapped: SQLBindable {
+    fileprivate var sqlValue: SQLValue { self?.sqlValue ?? .null }
+}
+
+private struct SQLRow {
+    let stmt: OpaquePointer
+    func text(_ idx: Int32) -> String? { sqlite3_column_text(stmt, idx).map { String(cString: $0) } }
+
+    func int(_ idx: Int32) -> Int { Int(sqlite3_column_int64(stmt, idx)) }
+
+    func double(_ idx: Int32) -> Double { sqlite3_column_double(stmt, idx) }
+
+    func bool(_ idx: Int32) -> Bool { sqlite3_column_int(stmt, idx) != 0 }
+
+    func json<T: Decodable>(_ type: T.Type = T.self, _ idx: Int32 = 0, decoder: JSONDecoder) -> T? {
+        text(idx)?.data(using: .utf8).flatMap { try? decoder.decode(T.self, from: $0) }
+    }
+}
+
+/// Single-writer, multi-reader SQLite WAL ledger (`runs`, `slots`, `cooldowns`) with generic statement
+/// binding/decoding, atomic schema v5 migration (`BEGIN IMMEDIATE` + `DeliveryState` backfill),
+/// secret scrubbing on write, and pure read-only open mode for 4ms lifecycle hooks (`-shm` self-healing).
+public final class LedgerStore: @unchecked Sendable {
+    private static let currentSchemaVersion: Int32 = 5
+    public let databaseURL: URL, isReadOnly: Bool
+    private let lock = NSLock()
+    private var db: OpaquePointer?, didPruneExpired = false, walPermissionsTightened = false,
+        shmPermissionsTightened = false
+    private var siblingStateDir: URL { databaseURL.deletingLastPathComponent() }
+
+    public init(
+        databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, readOnly: Bool = false, busyTimeoutMs: Int32 = 5_000
+    ) throws {
         self.databaseURL = databaseURL
-        try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
+        self.isReadOnly = readOnly
+        if !readOnly {
+            var dirSt = Darwin.stat()
+            if Darwin.lstat(databaseURL.deletingLastPathComponent().path, &dirSt) != 0
+                || (dirSt.st_mode & S_IFMT) != S_IFDIR || (dirSt.st_mode & 0o777) != 0o700
+            {
+                try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
+            }
+        }
         var handle: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        let rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
+        let rc = sqlite3_open_v2(
+            databaseURL.path, &handle,
+            readOnly
+                ? (SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+                : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX), nil)
         guard rc == SQLITE_OK, let handle else {
             let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open failed (\(rc))"
             if let handle { sqlite3_close(handle) }
             throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        _ = Darwin.chmod(databaseURL.path, 0o600)
         self.db = handle
-        // Set busy_timeout before PRAGMA/DDL so short-lived hooks never stall on lock contention.
         sqlite3_busy_timeout(handle, busyTimeoutMs)
-        try configureAndMigrate(handle)
-        tightenSidecarPermissions()
-    }
-
-    private func tightenSidecarPermissions() {
-        if walPermissionsTightened && shmPermissionsTightened {
-            return
+        if readOnly {
+            _ = try? execUnlocked(handle, "PRAGMA query_only=ON")
+            do {
+                let probe = try prepareUnlocked(handle, "SELECT count(*) FROM sqlite_master")
+                let stepRC = sqlite3_step(probe)
+                sqlite3_finalize(probe)
+                if stepRC != SQLITE_ROW && stepRC != SQLITE_DONE { throw sqliteErr(handle, stepRC) }
+            } catch {
+                sqlite3_close(handle)
+                self.db = nil
+                throw error
+            }
+        } else {
+            Self.tightenFileModeIfNeeded(path: databaseURL.path, targetMode: 0o600)
+            try configureAndMigrate(handle)
+            tightenSidecarPermissions()
         }
-        let walPath = databaseURL.path + "-wal"
-        if !walPermissionsTightened, !Security.isSymlink(walPath), Darwin.chmod(walPath, 0o600) == 0 {
-            walPermissionsTightened = true
-        }
-        let shmPath = databaseURL.path + "-shm"
-        if !shmPermissionsTightened, !Security.isSymlink(shmPath), Darwin.chmod(shmPath, 0o600) == 0 {
-            shmPermissionsTightened = true
-        }
     }
 
-    deinit {
-        lock.lock()
-        if let db { sqlite3_close(db) }
-        db = nil
-        lock.unlock()
+    deinit { lock.withLock { if let db { sqlite3_close(db) } } }
+
+    private func sqliteErr(_ handle: OpaquePointer, _ code: Int32? = nil) -> NSError {
+        NSError(
+            domain: "GDDLedger", code: Int(code ?? sqlite3_errcode(handle)),
+            userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
     }
 
-    public static func persistent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 5_000) throws -> LedgerStore {
-        let url = stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL
-        return try LedgerStore(databaseURL: url, busyTimeoutMs: busyTimeoutMs)
-    }
-
-    private func queryInt32Unlocked(_ handle: OpaquePointer, sql: String) -> Int32 {
+    private func prepareUnlocked(_ handle: OpaquePointer, _ sql: String, _ params: [any SQLBindable] = []) throws
+        -> OpaquePointer
+    {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
-        return sqlite3_column_int(stmt, 0)
-    }
-
-    private func configureAndMigrate(_ handle: OpaquePointer) throws {
-        // Apply per-connection PRAGMAs on EVERY open (WAL is database-wide, but synchronous & foreign_keys are per-connection).
-        try execUnlocked(handle, sql: "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
-        // Fast-path: already at current schema version -> skip all DDL statements.
-        let existingVer = queryInt32Unlocked(handle, sql: "PRAGMA user_version;")
-        if existingVer >= Self.currentSchemaVersion {
-            return
+        let rc = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK, let stmt else {
+            if let stmt { sqlite3_finalize(stmt) }
+            throw sqliteErr(handle, rc)
         }
-        let sql = """
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS runs (
-            run_id TEXT PRIMARY KEY,
-            conversation_id TEXT NOT NULL,
-            session_id TEXT,
-            batch_id TEXT,
-            status TEXT NOT NULL,
-            strategy TEXT NOT NULL,
-            model TEXT NOT NULL,
-            harvested INTEGER NOT NULL DEFAULT 0,
-            notified_stop INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL,
-            updated_at REAL NOT NULL,
-            payload_json TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_runs_conv ON runs(conversation_id, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, updated_at DESC);
-        CREATE TABLE IF NOT EXISTS slot_leases (
-            slot_id TEXT PRIMARY KEY,
-            status TEXT NOT NULL,
-            lease_id TEXT,
-            run_id TEXT,
-            updated_at REAL NOT NULL,
-            payload_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS turn_intents (
-            conversation_id TEXT PRIMARY KEY,
-            allow_downgrade INTEGER NOT NULL DEFAULT 0,
-            explicit_model TEXT,
-            explicit_level TEXT,
-            updated_at REAL NOT NULL,
-            expires_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS session_sticky (
-            conversation_id TEXT PRIMARY KEY,
-            sticky_active INTEGER NOT NULL DEFAULT 0,
-            last_run_id TEXT,
-            last_slot_id TEXT,
-            last_digest TEXT,
-            last_global_digest TEXT,
-            last_stop_digest TEXT,
-            phase TEXT,
-            mid_turn_key TEXT,
-            updated_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS tier_cooldowns (
-            tier TEXT PRIMARY KEY,
-            until_epoch REAL NOT NULL,
-            reason TEXT NOT NULL
-        );
-        """
-        try execUnlocked(handle, sql: sql)
-        // Idempotent upgrades for legacy databases (runs ONCE until user_version == currentSchemaVersion).
-        try? execUnlocked(handle, sql: "ALTER TABLE runs ADD COLUMN batch_id TEXT;")
-        try? execUnlocked(handle, sql: "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC);")
-        try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT;")
-        try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN phase TEXT;")
-        try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT;")
-        try execUnlocked(handle, sql: "PRAGMA user_version = \(Self.currentSchemaVersion);")
+        for (offset, param) in params.enumerated() {
+            let idx = Int32(offset + 1)
+            let brc: Int32 =
+                switch param.sqlValue {
+                case .text(let s): s.withCString { sqlite3_bind_text(stmt, idx, $0, -1, sqliteTransient) }
+                case .int64(let i): sqlite3_bind_int64(stmt, idx, i)
+                case .double(let d): sqlite3_bind_double(stmt, idx, d)
+                case .data(let bytes):
+                    bytes.withUnsafeBytes {
+                        sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32($0.count), sqliteTransient)
+                    }
+                case .null: sqlite3_bind_null(stmt, idx)
+                }
+            if brc != SQLITE_OK {
+                sqlite3_finalize(stmt)
+                throw sqliteErr(handle, brc)
+            }
+        }
+        return stmt
     }
 
-    private func execUnlocked(_ handle: OpaquePointer, sql: String) throws {
+    private func stepDoneUnlocked(_ handle: OpaquePointer, _ sql: String, _ params: [any SQLBindable] = []) throws {
+        let stmt = try prepareUnlocked(handle, sql, params)
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        guard rc == SQLITE_DONE else { throw sqliteErr(handle, rc) }
+    }
+
+    private func queryUnlocked<T>(
+        _ handle: OpaquePointer, _ sql: String, _ params: [any SQLBindable] = [], _ map: (SQLRow) -> T?
+    ) -> [T] {
+        guard let stmt = try? prepareUnlocked(handle, sql, params) else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [T] = []
+        while sqlite3_step(stmt) == SQLITE_ROW { if let item = map(SQLRow(stmt: stmt)) { out.append(item) } }
+        return out
+    }
+
+    private func queryIntUnlocked(_ handle: OpaquePointer, _ sql: String, _ params: [any SQLBindable] = []) -> Int {
+        queryUnlocked(handle, sql, params) { $0.int(0) }.first ?? 0
+    }
+
+    private func queryJSONUnlocked<T: Decodable>(
+        _ handle: OpaquePointer, _ sql: String, _ params: [any SQLBindable] = []
+    ) -> [T] {
+        let dec = JSONDecoder()
+        return queryUnlocked(handle, sql, params) { $0.json(T.self, 0, decoder: dec) }
+    }
+
+    private func queryRuns(_ sql: String, _ params: [any SQLBindable] = []) -> [RunRecord] {
+        (try? withDB { queryJSONUnlocked($0, sql, params) }) ?? []
+    }
+
+    private func queryInt(_ sql: String, _ params: [any SQLBindable] = []) -> Int {
+        (try? withDB { queryIntUnlocked($0, sql, params) }) ?? 0
+    }
+
+    private func execUnlocked(_ handle: OpaquePointer, _ sql: String) throws {
         var errPtr: UnsafeMutablePointer<CChar>?
         let rc = sqlite3_exec(handle, sql, nil, nil, &errPtr)
         if rc != SQLITE_OK {
@@ -531,102 +654,192 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     private func withDB<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let handle = db else {
-            throw NSError(domain: "GDDLedger", code: -1, userInfo: [NSLocalizedDescriptionKey: "Database closed."])
+        try lock.withLock {
+            guard let handle = db else {
+                throw NSError(domain: "GDDLedger", code: -1, userInfo: [NSLocalizedDescriptionKey: "Database closed."])
+            }
+            return try body(handle)
         }
-        return try body(handle)
     }
 
-    public func setBusyTimeoutMs(_ ms: Int32) {
-        lock.lock()
-        if let db { sqlite3_busy_timeout(db, ms) }
-        lock.unlock()
+    private func writeStep(_ sql: String, _ params: [any SQLBindable]) throws {
+        try withDB { handle in
+            try stepDoneUnlocked(handle, sql, params)
+            tightenSidecarPermissions()
+        }
     }
 
-    // MARK: - Runs
+    private func withTransaction<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try withDB { handle in
+            try execUnlocked(handle, "BEGIN IMMEDIATE")
+            do {
+                let result = try body(handle)
+                try execUnlocked(handle, "COMMIT")
+                tightenSidecarPermissions()
+                return result
+            } catch {
+                try? execUnlocked(handle, "ROLLBACK")
+                throw error
+            }
+        }
+    }
+    @discardableResult
+    private static func tightenFileModeIfNeeded(path: String, targetMode: mode_t) -> Bool {
+        var st = Darwin.stat()
+        return Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) != S_IFLNK
+            && ((st.st_mode & 0o777) == targetMode || Darwin.chmod(path, targetMode) == 0)
+    }
+
+    private func tightenSidecarPermissions() {
+        guard !isReadOnly, !(walPermissionsTightened && shmPermissionsTightened) else { return }
+        if !walPermissionsTightened, Self.tightenFileModeIfNeeded(path: databaseURL.path + "-wal", targetMode: 0o600) {
+            walPermissionsTightened = true
+        }
+        if !shmPermissionsTightened, Self.tightenFileModeIfNeeded(path: databaseURL.path + "-shm", targetMode: 0o600) {
+            shmPermissionsTightened = true
+        }
+    }
+
+    public static func persistent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 5_000) throws -> LedgerStore {
+        try LedgerStore(
+            databaseURL: stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL,
+            readOnly: false, busyTimeoutMs: busyTimeoutMs)
+    }
+
+    internal static func healWalSharedMemoryAndOpenReadOnly(databaseURL url: URL, busyTimeoutMs: Int32) -> LedgerStore?
+    {
+        let shmPath = url.path + "-shm"
+        if FileManager.default.fileExists(atPath: shmPath), !Security.isSymlink(shmPath) {
+            _ = tightenFileModeIfNeeded(path: shmPath, targetMode: 0o600)
+        }
+        var (mapper, probe): (OpaquePointer?, OpaquePointer?) = (nil, nil)
+        guard sqlite3_open_v2(url.path, &mapper, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+            let mapper
+        else {
+            if let mapper { sqlite3_close(mapper) }
+            return nil
+        }
+        defer { sqlite3_close(mapper) }
+        sqlite3_busy_timeout(mapper, busyTimeoutMs)
+        _ = sqlite3_exec(mapper, "PRAGMA query_only=ON", nil, nil, nil)
+        if sqlite3_prepare_v2(mapper, "SELECT count(*) FROM sqlite_master", -1, &probe, nil) == SQLITE_OK {
+            _ = sqlite3_step(probe)
+        }
+        if let probe { sqlite3_finalize(probe) }
+        _ = tightenFileModeIfNeeded(path: shmPath, targetMode: 0o600)
+        return try? LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs)
+    }
+
+    public static func openReadOnlyIfPresent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 50) -> LedgerStore? {
+        let url = stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL
+        guard FileManager.default.fileExists(atPath: url.path), !Security.isSymlink(url.path) else { return nil }
+        if FileManager.default.fileExists(atPath: url.path + "-wal"),
+            !FileManager.default.fileExists(atPath: url.path + "-shm"),
+            let healed = healWalSharedMemoryAndOpenReadOnly(databaseURL: url, busyTimeoutMs: busyTimeoutMs)
+        {
+            return healed
+        }
+        do { return try LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs) } catch let err
+            as NSError where (Int32(err.code) & 0xFF) == SQLITE_CANTOPEN
+        { return healWalSharedMemoryAndOpenReadOnly(databaseURL: url, busyTimeoutMs: busyTimeoutMs) } catch {
+            return nil
+        }
+    }
+
+    public func setBusyTimeoutMs(_ ms: Int32) { lock.withLock { if let db { sqlite3_busy_timeout(db, ms) } } }
+
+    private func configureAndMigrate(_ handle: OpaquePointer) throws {
+        for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL"] {
+            try execUnlocked(handle, p)
+        }
+        if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion { return }
+        try execUnlocked(handle, "BEGIN IMMEDIATE")
+        do {
+            if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) < Self.currentSchemaVersion {
+                for ddl in [
+                    "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT, batch_id TEXT, status TEXT NOT NULL, delivery_state TEXT NOT NULL DEFAULT 'running', strategy TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_conv ON runs(conversation_id, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, updated_at DESC)",
+                    "CREATE TABLE IF NOT EXISTS slot_leases (slot_id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_id TEXT, run_id TEXT, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS turn_intents (conversation_id TEXT PRIMARY KEY, allow_downgrade INTEGER NOT NULL DEFAULT 0, explicit_model TEXT, explicit_level TEXT, updated_at REAL NOT NULL, expires_at REAL NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)",
+                ] { try execUnlocked(handle, ddl) }
+                for sql in [
+                    "ALTER TABLE runs ADD COLUMN batch_id TEXT",
+                    "ALTER TABLE runs ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'running'",
+                ] { try? execUnlocked(handle, sql) }
+                let cols = Set(queryUnlocked(handle, "PRAGMA table_info(runs)") { $0.text(1) })
+                let notifiedExpr =
+                    cols.contains("notified_stop")
+                    ? "(notified_stop != 0 OR COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)"
+                    : "(COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)"
+                let harvestedBase =
+                    "(COALESCE(json_extract(payload_json, '$.harvested'), 0) != 0 OR (json_extract(payload_json, '$.harvested') IS NULL AND (json_extract(payload_json, '$.harvestJSON') IS NOT NULL OR json_extract(payload_json, '$.savedTo') IS NOT NULL)))"
+                let harvestedExpr = cols.contains("harvested") ? "(harvested != 0 OR \(harvestedBase))" : harvestedBase
+                let caseExpr =
+                    "CASE WHEN NOT json_valid(payload_json) THEN 'delivered' WHEN json_extract(payload_json, '$.deliveryState') IN ('pending_delivery', 'delivered') THEN json_extract(payload_json, '$.deliveryState') WHEN \(notifiedExpr) THEN 'delivered' WHEN COALESCE(json_extract(payload_json, '$.backgroundCompleted'), 0) != 0 THEN 'pending_delivery' WHEN strategy IN ('slot_git', 'slot_pack', 'slot_readonly') AND NOT \(harvestedExpr) THEN 'pending_delivery' WHEN json_valid(payload_json) AND COALESCE(json_extract(payload_json, '$.detach'), 0) != 0 AND json_extract(payload_json, '$.notifiedStop') = 0 AND json_extract(payload_json, '$.backgroundCompleted') IS NULL THEN 'pending_delivery' ELSE 'delivered' END"
+                try execUnlocked(
+                    handle,
+                    "UPDATE runs SET delivery_state = (\(caseExpr)), payload_json = CASE WHEN json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL THEN json_set(payload_json, '$.deliveryState', (\(caseExpr))) ELSE payload_json END WHERE status = 'done' AND (delivery_state NOT IN ('pending_delivery', 'delivered') OR (json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL))"
+                )
+                for sql in [
+                    "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)",
+                    "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT",
+                    "ALTER TABLE session_sticky ADD COLUMN phase TEXT",
+                    "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT",
+                ] { try? execUnlocked(handle, sql) }
+                try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
+            }
+            try execUnlocked(handle, "COMMIT")
+        } catch {
+            try? execUnlocked(handle, "ROLLBACK")
+            throw error
+        }
+    }
 
     public static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
         var safe = record
-        safe.title = safe.title.map(Security.scrubSecrets)
-        safe.note = safe.note.map(Security.scrubSecrets)
-        if safe.status == .failed {
-            let normalized = FailureReasonSanitizer.sanitize(
-                safe.errorReason,
-                stage: safe.stage,
-                runId: safe.runId,
-                slotId: safe.slotId,
-                conversationId: safe.conversationId
-            )
-            safe.errorReason = Security.scrubSecrets(normalized)
-        } else if let rawErr = safe.errorReason {
-            let trimmed = rawErr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                safe.errorReason = nil
-            } else {
-                let normalized = FailureReasonSanitizer.sanitize(
-                    trimmed,
-                    stage: safe.stage,
-                    runId: safe.runId,
-                    slotId: safe.slotId,
-                    conversationId: safe.conversationId
-                )
-                safe.errorReason = Security.scrubSecrets(normalized)
-            }
-        }
-        safe.approvalPrompt = safe.approvalPrompt.map(Security.scrubSecrets)
-        safe.markdown = safe.markdown.map(Security.scrubSecrets)
-        safe.steps = safe.steps.map(Security.scrubSecrets)
-        safe.verifyJSON = safe.verifyJSON.map(Security.scrubSecrets)
-        safe.reviewJSON = safe.reviewJSON.map(Security.scrubSecrets)
-        safe.harvestJSON = safe.harvestJSON.map(Security.scrubSecrets)
-        safe.queuedSpecJSON = safe.queuedSpecJSON.map(Security.scrubSecrets)
+        if safe.status != .done && safe.deliveryState != .running { safe.deliveryState = .running }
+        (safe.title, safe.roleLabel, safe.note) = (
+            safe.title.map(Security.scrubSecrets), safe.roleLabel.map(Security.scrubSecrets),
+            safe.note.map(Security.scrubSecrets)
+        )
+        let trimmedErr = safe.errorReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        safe.errorReason =
+            (safe.status == .failed || (trimmedErr?.isEmpty == false))
+            ? Security.scrubSecrets(
+                FailureReasonSanitizer.sanitize(
+                    safe.status == .failed ? safe.errorReason : trimmedErr, stage: safe.stage, runId: safe.runId,
+                    slotId: safe.slotId, conversationId: safe.conversationId)) : nil
+        (safe.approvalPrompt, safe.approvalButtons, safe.markdown, safe.steps) = (
+            safe.approvalPrompt.map(Security.scrubSecrets), safe.approvalButtons.map(Security.scrubSecrets),
+            safe.markdown.map(Security.scrubSecrets), safe.steps.map(Security.scrubSecrets)
+        )
+        (safe.verifyJSON, safe.reviewJSON, safe.harvestJSON, safe.queuedSpecJSON) = (
+            safe.verifyJSON.map(Security.scrubSecrets), safe.reviewJSON.map(Security.scrubSecrets),
+            safe.harvestJSON.map(Security.scrubSecrets), safe.queuedSpecJSON.map(Security.scrubSecrets)
+        )
         return safe
+    }
+
+    private func writeRunUnlocked(_ handle: OpaquePointer, _ r: RunRecord) throws {
+        try stepDoneUnlocked(
+            handle,
+            "INSERT INTO runs(run_id, conversation_id, session_id, batch_id, status, delivery_state, strategy, model, created_at, updated_at, payload_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET conversation_id=excluded.conversation_id, session_id=excluded.session_id, batch_id=excluded.batch_id, status=excluded.status, delivery_state=excluded.delivery_state, strategy=excluded.strategy, model=excluded.model, updated_at=excluded.updated_at, payload_json=excluded.payload_json",
+            [
+                r.runId, r.conversationId, r.sessionId, r.batchId, r.status.rawValue, r.deliveryState.rawValue,
+                r.strategy.rawValue, r.model, r.createdAt, r.updatedAt,
+                String(decoding: try JSONEncoder().encode(r), as: UTF8.self),
+            ])
     }
 
     public func upsertRun(_ record: RunRecord) throws {
         let safe = Self.sanitizedForPersistence(record)
-        let data = try JSONEncoder().encode(safe)
-        let json = String(decoding: data, as: UTF8.self)
-
         try withDB { handle in
-            let sql = """
-            INSERT INTO runs(run_id, conversation_id, session_id, batch_id, status, strategy, model, harvested, notified_stop, created_at, updated_at, payload_json)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(run_id) DO UPDATE SET
-              conversation_id=excluded.conversation_id,
-              session_id=excluded.session_id,
-              batch_id=excluded.batch_id,
-              status=excluded.status,
-              strategy=excluded.strategy,
-              model=excluded.model,
-              harvested=excluded.harvested,
-              notified_stop=excluded.notified_stop,
-              updated_at=excluded.updated_at,
-              payload_json=excluded.payload_json;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, safe.runId)
-            bindText(stmt, 2, safe.conversationId)
-            bindOptionalText(stmt, 3, safe.sessionId)
-            bindOptionalText(stmt, 4, safe.batchId)
-            bindText(stmt, 5, safe.status.rawValue)
-            bindText(stmt, 6, safe.strategy.rawValue)
-            bindText(stmt, 7, safe.model)
-            sqlite3_bind_int(stmt, 8, safe.harvested ? 1 : 0)
-            sqlite3_bind_int(stmt, 9, safe.notifiedStop ? 1 : 0)
-            sqlite3_bind_double(stmt, 10, safe.createdAt)
-            sqlite3_bind_double(stmt, 11, safe.updatedAt)
-            bindText(stmt, 12, json)
-            let rc = sqlite3_step(stmt)
-            guard rc == SQLITE_DONE else {
-                throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
+            try writeRunUnlocked(handle, safe)
             if !didPruneExpired {
                 didPruneExpired = true
                 pruneExpiredUnlocked(handle, now: safe.updatedAt)
@@ -637,720 +850,398 @@ public final class LedgerStore: @unchecked Sendable {
 
     private func pruneExpiredUnlocked(_ handle: OpaquePointer, now: Double) {
         let sevenDaysAgo = now - (7 * 86_400)
-        let statements: [(String, Double)] = [
-            ("DELETE FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?;", sevenDaysAgo),
-            ("DELETE FROM turn_intents WHERE expires_at < ?;", now - 3600),
-            ("DELETE FROM tier_cooldowns WHERE until_epoch < ?;", now),
-            ("DELETE FROM session_sticky WHERE updated_at < ?;", sevenDaysAgo),
-        ]
-        for (sql, cutoff) in statements {
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
-                sqlite3_bind_double(stmt, 1, cutoff)
-                _ = sqlite3_step(stmt)
-            }
-        }
-        pruneExpiredRunArtifactDirectoriesUnlocked(handle, cutoffEpoch: sevenDaysAgo)
-    }
-
-    /// Removes orphaned `<state_dir>/runs/<run_id>/` directories older than 7 days that are no longer
-    /// referenced in the `runs` table so historical snapshots and outputs do not accumulate indefinitely.
-    private func pruneExpiredRunArtifactDirectoriesUnlocked(_ handle: OpaquePointer, cutoffEpoch: Double) {
-        let runsDir = databaseURL.deletingLastPathComponent().appendingPathComponent("runs", isDirectory: true)
-        let fm = FileManager.default
+        for (sql, cutoff) in [
+            ("DELETE FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?", sevenDaysAgo),
+            ("DELETE FROM turn_intents WHERE expires_at < ?", now - 3600),
+            ("DELETE FROM tier_cooldowns WHERE until_epoch < ?", now),
+            ("DELETE FROM session_sticky WHERE updated_at < ?", sevenDaysAgo),
+        ] { try? stepDoneUnlocked(handle, sql, [cutoff]) }
+        let runsDir = siblingStateDir.appendingPathComponent("runs", isDirectory: true)
         guard !Security.isSymlink(runsDir.path),
-              let entries = try? fm.contentsOfDirectory(
-                  at: runsDir,
-                  includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
-                  options: [.skipsHiddenFiles]
-              ),
-              !entries.isEmpty else {
-            return
-        }
-
-        var liveIds: Set<String> = []
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(handle, "SELECT run_id FROM runs;", -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let ptr = sqlite3_column_text(stmt, 0) {
-                    liveIds.insert(String(cString: ptr))
-                }
-            }
-        }
-
-        for entry in entries {
-            guard !Security.isSymlink(entry.path) else { continue }
-            let runId = entry.lastPathComponent
-            guard !liveIds.contains(runId) else { continue }
+            let entries = try? FileManager.default.contentsOfDirectory(
+                at: runsDir, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]), !entries.isEmpty
+        else { return }
+        let liveIds = Set(queryUnlocked(handle, "SELECT run_id FROM runs") { $0.text(0) })
+        for entry in entries where !Security.isSymlink(entry.path) && !liveIds.contains(entry.lastPathComponent) {
             let vals = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
-            guard vals?.isDirectory == true,
-                  let mtime = vals?.contentModificationDate?.timeIntervalSince1970,
-                  mtime < cutoffEpoch else {
-                continue
+            if vals?.isDirectory == true, let mtime = vals?.contentModificationDate?.timeIntervalSince1970,
+                mtime < sevenDaysAgo
+            {
+                try? FileManager.default.removeItem(at: entry)
             }
-            try? fm.removeItem(at: entry)
         }
     }
-
     @discardableResult
     public func mutateRun(_ runId: String, _ transform: (inout RunRecord) -> Void) throws -> RunRecord? {
-        try withDB { handle in
-            try execUnlocked(handle, sql: "BEGIN IMMEDIATE;")
-            do {
-                guard var rec = querySingleRunUnlocked(handle, whereClause: "run_id = ?", bindValue: runId) else {
-                    try? execUnlocked(handle, sql: "COMMIT;")
-                    return nil
-                }
-                transform(&rec)
-                rec.updatedAt = Date().timeIntervalSince1970
-                rec = Self.sanitizedForPersistence(rec)
-                let json = String(decoding: try JSONEncoder().encode(rec), as: UTF8.self)
-                let sql = """
-                UPDATE runs SET conversation_id=?, session_id=?, batch_id=?, status=?, strategy=?, model=?,
-                  harvested=?, notified_stop=?, updated_at=?, payload_json=? WHERE run_id=?;
-                """
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                    throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                }
-                defer { sqlite3_finalize(stmt) }
-                bindText(stmt, 1, rec.conversationId)
-                bindOptionalText(stmt, 2, rec.sessionId)
-                bindOptionalText(stmt, 3, rec.batchId)
-                bindText(stmt, 4, rec.status.rawValue)
-                bindText(stmt, 5, rec.strategy.rawValue)
-                bindText(stmt, 6, rec.model)
-                sqlite3_bind_int(stmt, 7, rec.harvested ? 1 : 0)
-                sqlite3_bind_int(stmt, 8, rec.notifiedStop ? 1 : 0)
-                sqlite3_bind_double(stmt, 9, rec.updatedAt)
-                bindText(stmt, 10, json)
-                bindText(stmt, 11, rec.runId)
-                let rc = sqlite3_step(stmt)
-                guard rc == SQLITE_DONE else {
-                    throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                }
-                try execUnlocked(handle, sql: "COMMIT;")
-                tightenSidecarPermissions()
-                return rec
-            } catch {
-                try? execUnlocked(handle, sql: "ROLLBACK;")
-                throw error
-            }
+        try withTransaction { handle in
+            guard
+                var rec: RunRecord = queryJSONUnlocked(
+                    handle, "SELECT payload_json FROM runs WHERE run_id = ?", [runId]
+                ).first
+            else { return nil }
+            transform(&rec)
+            rec.updatedAt = Date().timeIntervalSince1970
+            rec = Self.sanitizedForPersistence(rec)
+            try writeRunUnlocked(handle, rec)
+            return rec
         }
     }
 
     public func getRun(_ runId: String) -> RunRecord? {
-        (try? withDB { handle in
-            querySingleRunUnlocked(handle, whereClause: "run_id = ?", bindValue: runId)
-        }) ?? nil
+        queryRuns("SELECT payload_json FROM runs WHERE run_id = ?", [runId]).first
     }
 
     public func findRun(byConversationId convId: String) -> RunRecord? {
-        (try? withDB { handle in
-            querySingleRunUnlocked(handle, whereClause: "conversation_id = ? ORDER BY updated_at DESC LIMIT 1", bindValue: convId)
-        }) ?? nil
+        queryRuns("SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC LIMIT 1", [convId])
+            .first
+    }
+
+    private func completedConversationRows(_ convId: String) -> [RunRecord]? {
+        let t = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !t.hasPrefix("pending-"), !t.hasPrefix("ephemeral-") else { return nil }
+        return
+            (try? withDB { handle -> [RunRecord]? in
+                guard
+                    queryIntUnlocked(
+                        handle,
+                        "SELECT COUNT(*) FROM runs WHERE conversation_id = ? AND status IN ('queued','running','needs_approval')",
+                        [t]) == 0
+                else { return nil }
+                let rows: [RunRecord] = queryJSONUnlocked(
+                    handle,
+                    "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC", [t])
+                return rows.first?.status == .done ? rows : nil
+            }) ?? nil
+    }
+
+    public func isManagedCompletedConversation(_ convId: String) -> Bool {
+        completedConversationRows(convId)?.first.map { !$0.isTemporary } ?? false
+    }
+
+    public func isManagedAutoDeletableAskConversation(_ convId: String) -> Bool {
+        completedConversationRows(convId)?.allSatisfy { !$0.isTemporary && $0.mode == .ask && !$0.strategy.usesSlot }
+            ?? false
+    }
+
+    public func managedCompletedConversationIds(excluding excludedConvId: String? = nil, limit: Int = 32) -> Set<String>
+    {
+        let excluded = excludedConvId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ids: [String] =
+            (try? withDB {
+                queryUnlocked(
+                    $0,
+                    "SELECT DISTINCT conversation_id FROM runs WHERE status = 'done' AND length(conversation_id) > 0 AND conversation_id NOT LIKE 'pending-%' AND conversation_id NOT LIKE 'ephemeral-%' AND conversation_id NOT IN (SELECT conversation_id FROM runs WHERE status IN ('queued','running','needs_approval')) ORDER BY updated_at DESC LIMIT ?",
+                    [max(1, limit)]
+                ) { r in r.text(0).flatMap { $0 != excluded ? $0 : nil } }
+            }) ?? []
+        return Set(ids.filter { isManagedCompletedConversation($0) })
     }
 
     public func findRuns(byBatchId batchId: String) -> [RunRecord] {
-        (try? withDB { handle in
-            let sql = "SELECT payload_json FROM runs WHERE batch_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 32;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, batchId)
-            return decodeRunRows(stmt)
-        }) ?? []
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE batch_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 32", [batchId])
     }
 
-    public func queuedRunCount() -> Int {
-        (try? withDB { handle in
-            Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'queued';"))
-        }) ?? 0
+    public func queuedRunCount() -> Int { queryInt("SELECT COUNT(*) FROM runs WHERE status = 'queued'") }
+
+    public func hasAnyActiveRuns() -> Bool {
+        queryInt("SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','needs_approval')") > 0
     }
 
-    /// Returns queued runs in strict FIFO order (`created_at ASC, rowid ASC`).
-    public func listQueuedRuns(limit: Int = 50) -> [RunRecord] {
-        (try? withDB { handle in
-            let sql = "SELECT payload_json FROM runs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
-            return decodeRunRows(stmt)
-        }) ?? []
+    public func hasPendingApprovalRuns() -> Bool {
+        queryInt("SELECT COUNT(*) FROM runs WHERE status = 'needs_approval' LIMIT 1") > 0
     }
 
-    /// Returns unmonitored non-slot Ask runs stuck in `.running` past `olderThanCutoff`.
+    public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {
+        let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (sid?.isEmpty == false)
+            ? queryRuns(
+                "SELECT payload_json FROM runs WHERE status = 'queued' AND session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                [sid!, max(1, limit)])
+            : queryRuns(
+                "SELECT payload_json FROM runs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                [max(1, limit)])
+    }
+
     public func listStaleRunningAskRuns(olderThanCutoff cutoffEpoch: Double, limit: Int = 100) -> [RunRecord] {
-        (try? withDB { handle in
-            let sql = """
-            SELECT payload_json FROM runs
-            WHERE status = 'running'
-              AND strategy = 'ask'
-              AND updated_at <= ?
-            ORDER BY updated_at ASC LIMIT ?;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_double(stmt, 1, cutoffEpoch)
-            sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
-            return decodeRunRows(stmt)
-        }) ?? []
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask' AND updated_at <= ? ORDER BY updated_at ASC LIMIT ?",
+            [cutoffEpoch, max(1, limit)])
     }
 
     public func hasRecentRun(sessionId: String, sinceEpoch: Double) -> Bool {
-        (try? withDB { handle in
-            let sql = "SELECT 1 FROM runs WHERE session_id = ? AND (status IN ('queued','running','needs_approval') OR updated_at >= ?) LIMIT 1;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, sessionId)
-            sqlite3_bind_double(stmt, 2, sinceEpoch)
-            return sqlite3_step(stmt) == SQLITE_ROW
-        }) ?? false
+        queryInt(
+            "SELECT COUNT(*) FROM runs WHERE session_id = ? AND (status IN ('queued','running','needs_approval') OR updated_at >= ?) LIMIT 1",
+            [sessionId, sinceEpoch]) > 0
     }
 
-    public func latestActiveHumanConversationId(withinSeconds: Double = 1800, now: Double = Date().timeIntervalSince1970) -> String? {
-        let cutoff = now - max(60, withinSeconds)
-        return (try? withDB { handle in
-            let sql = """
-            SELECT conversation_id FROM turn_intents
-            WHERE updated_at >= ? AND conversation_id != 'default' AND length(conversation_id) > 0
-            ORDER BY updated_at DESC LIMIT 1;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_double(stmt, 1, cutoff)
-            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-            return colText(stmt, 0)
-        }) ?? nil
+    public func listRuns(limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil) -> [RunRecord] {
+        let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSid = (sid?.isEmpty == false)
+        let clauses = [
+            hasSid ? "session_id = ?" : "", activeOnly ? "status IN ('queued','running','needs_approval')" : "",
+        ].filter { !$0.isEmpty }
+        return queryRuns(
+            "SELECT payload_json FROM runs\(clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")) ORDER BY updated_at DESC LIMIT ?",
+            hasSid ? [sid!, max(1, limit)] : [max(1, limit)])
     }
 
-    public func listRuns(limit: Int = 50, activeOnly: Bool = false) -> [RunRecord] {
-        (try? withDB { handle in
-            let sql = activeOnly
-                ? "SELECT payload_json FROM runs WHERE status IN ('queued','running','needs_approval') ORDER BY updated_at DESC LIMIT ?;"
-                : "SELECT payload_json FROM runs ORDER BY updated_at DESC LIMIT ?;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
-            return decodeRunRows(stmt)
-        }) ?? []
+    private func queryScopedStatusRuns(
+        status: String, extra: String = "", sessionId: String?, includeNull: Bool, since: Double, limit: Int
+    ) -> [RunRecord] {
+        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty, sid != "default" {
+            return queryRuns(
+                "SELECT payload_json FROM runs WHERE status = ?\(extra) AND updated_at >= ? AND \(includeNull ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?") ORDER BY updated_at DESC LIMIT ?",
+                [status, since, sid, max(1, limit)])
+        }
+        return queryRuns(
+            "SELECT payload_json FROM runs WHERE status = ?\(extra) AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+            [status, since, max(1, limit)])
     }
 
-    public func summary(limit: Int = 20) -> LedgerSummary {
-        let recent = listRuns(limit: limit, activeOnly: false)
-        let stats: (total: Int, queued: Int, running: Int, unharvested: Int, bgCompleted: Int, approvals: [RunRecord]) = (try? withDB { handle in
-            let total = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs;"))
-            let queued = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'queued';"))
-            let running = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'running';"))
-            let unharvested = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0;"))
-            let bgCompleted = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND json_extract(payload_json, '$.backgroundCompleted') = 1;"))
-            var approvals: [RunRecord] = []
-            let sql = "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20;"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
-                approvals = decodeRunRows(stmt)
-            }
-            return (total, queued, running, unharvested, bgCompleted, approvals)
-        }) ?? (recent.count, 0, 0, 0, 0, [])
-        return LedgerSummary(
-            totalRuns: stats.total,
-            queuedRuns: stats.queued,
-            runningRuns: stats.running,
-            needsApprovalRuns: stats.approvals.count,
-            unharvestedDoneRuns: stats.unharvested,
-            backgroundCompletedRuns: stats.bgCompleted,
-            recentRuns: recent,
-            approvalRuns: stats.approvals
+    public func listPendingDeliveryRuns(
+        sessionId: String? = nil, includeUnscopedNullSession: Bool = false, sinceEpoch: Double = 0, limit: Int = 12
+    ) -> [RunRecord] {
+        queryScopedStatusRuns(
+            status: "done", extra: " AND delivery_state = 'pending_delivery'", sessionId: sessionId,
+            includeNull: includeUnscopedNullSession, since: sinceEpoch, limit: limit)
+    }
+
+    public func pendingAttentionRuns(
+        sessionId: String? = nil, includeUnscopedNullSession: Bool = false,
+        sinceEpoch: Double = Date().timeIntervalSince1970 - 86_400, limit: Int = 12
+    ) -> (approvalRuns: [RunRecord], pendingDeliveryRuns: [RunRecord]) {
+        (
+            queryScopedStatusRuns(
+                status: "needs_approval", sessionId: sessionId, includeNull: includeUnscopedNullSession,
+                since: sinceEpoch, limit: limit),
+            listPendingDeliveryRuns(
+                sessionId: sessionId, includeUnscopedNullSession: includeUnscopedNullSession, sinceEpoch: sinceEpoch,
+                limit: limit)
         )
     }
 
-    /// Ultra-fast session-scoped attention check for PreInvocation hooks (zero 200-row JSON parsing!).
+    public func summary(limit: Int = 20, sessionId: String? = nil) -> LedgerSummary {
+        let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effSid: String? = (scoped?.isEmpty == false) ? scoped : nil
+        let (recent, whereScope, sidParams) = (
+            listRuns(limit: limit, activeOnly: false, sessionId: effSid), effSid != nil ? " WHERE session_id = ?" : "",
+            effSid.map { [$0 as any SQLBindable] } ?? []
+        )
+        let stats: (Int, Int, Int, Int, [RunRecord]) =
+            (try? withDB { handle in
+                let c =
+                    queryUnlocked(
+                        handle,
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='done' AND delivery_state='pending_delivery' THEN 1 ELSE 0 END),0) FROM runs\(whereScope)",
+                        sidParams
+                    ) { ($0.int(0), $0.int(1), $0.int(2), $0.int(3)) }.first ?? (0, 0, 0, 0)
+                return (
+                    c.0, c.1, c.2, c.3,
+                    queryJSONUnlocked(
+                        handle,
+                        effSid != nil
+                            ? "SELECT payload_json FROM runs WHERE session_id = ? AND status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20"
+                            : "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20",
+                        sidParams)
+                )
+            }) ?? (recent.count, 0, 0, 0, [])
+        return LedgerSummary(
+            totalRuns: stats.0, queuedRuns: stats.1, runningRuns: stats.2, needsApprovalRuns: stats.4.count,
+            pendingDeliveryRuns: stats.3, recentRuns: recent, approvalRuns: stats.4)
+    }
+
     public func quickAttentionSummary(sessionId: String?) -> QuickAttentionSummary {
         (try? withDB { handle in
-            let scopeClause = (sessionId?.isEmpty == false && sessionId != "default")
-                ? " AND (session_id = ? OR session_id IS NULL)"
-                : ""
-            let apprSQL = "SELECT payload_json FROM runs WHERE status = 'needs_approval'\(scopeClause) ORDER BY updated_at DESC LIMIT 5;"
-            var approvals: [RunRecord] = []
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, apprSQL, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
-                if !scopeClause.isEmpty, let sid = sessionId { bindText(stmt, 1, sid) }
-                approvals = decodeRunRows(stmt)
-            }
-
-            let unhSQL = "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND (harvested = 0 OR json_extract(payload_json, '$.backgroundCompleted') = 1)\(scopeClause);"
-            var unharvested = 0
-            var cStmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, unhSQL, -1, &cStmt, nil) == SQLITE_OK, let cStmt {
-                defer { sqlite3_finalize(cStmt) }
-                if !scopeClause.isEmpty, let sid = sessionId { bindText(cStmt, 1, sid) }
-                if sqlite3_step(cStmt) == SQLITE_ROW { unharvested = Int(sqlite3_column_int(cStmt, 0)) }
-            }
-            return QuickAttentionSummary(approvalRuns: approvals, unharvestedDoneRuns: unharvested)
-        }) ?? QuickAttentionSummary(approvalRuns: [], unharvestedDoneRuns: 0)
+            let hasScope = (sessionId?.isEmpty == false && sessionId != "default")
+            let (clause, params) = (
+                hasScope ? " AND (session_id = ? OR session_id IS NULL)" : "",
+                (hasScope && sessionId != nil) ? [sessionId! as any SQLBindable] : []
+            )
+            return QuickAttentionSummary(
+                approvalRuns: queryJSONUnlocked(
+                    handle,
+                    "SELECT payload_json FROM runs WHERE status = 'needs_approval'\(clause) ORDER BY updated_at DESC LIMIT 5",
+                    params),
+                pendingDeliveryRuns: queryIntUnlocked(
+                    handle,
+                    "SELECT COUNT(*) FROM runs WHERE status = 'done' AND delivery_state = 'pending_delivery'\(clause)",
+                    params))
+        }) ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
     }
 
-    /// Returns active running slot runs scoped to `sessionId` (used by Stop hook to peek `STATUS.json` beacons in <0.2ms).
     public func runningSlotRuns(sessionId: String?) -> [RunRecord] {
         guard let sessionId, !sessionId.isEmpty, sessionId != "default" else { return [] }
-        return (try? withDB { handle in
-            let sql = """
-            SELECT payload_json FROM runs
-            WHERE session_id = ?
-              AND status = 'running'
-              AND strategy IN ('slot_git','slot_pack','slot_readonly')
-            ORDER BY updated_at DESC LIMIT 12;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, sessionId)
-            return decodeRunRows(stmt)
-        }) ?? []
+        return queryRuns(
+            "SELECT payload_json FROM runs WHERE session_id = ? AND status = 'running' AND strategy IN ('slot_git','slot_pack','slot_readonly') ORDER BY updated_at DESC LIMIT 12",
+            [sessionId])
     }
 
-    /// Returns recent runs strictly scoped to `sessionId` (`session_id = ?`, never NULL) within `sinceEpoch`
-    /// for precision partial-batch sibling checks in Codex / Antigravity Stop hooks.
     public func recentSessionRuns(
-        sessionId: String,
-        sinceEpoch: Double = Date().timeIntervalSince1970 - 2700,
-        limit: Int = 24
+        sessionId: String, sinceEpoch: Double = Date().timeIntervalSince1970 - 2700, limit: Int = 24
     ) -> [RunRecord] {
         guard !sessionId.isEmpty, sessionId != "default" else { return [] }
-        return (try? withDB { handle in
-            let sql = """
-            SELECT payload_json FROM runs
-            WHERE session_id = ?
-              AND (updated_at >= ? OR created_at >= ?)
-            ORDER BY updated_at DESC LIMIT ?;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, sessionId)
-            sqlite3_bind_double(stmt, 2, sinceEpoch)
-            sqlite3_bind_double(stmt, 3, sinceEpoch)
-            sqlite3_bind_int(stmt, 4, Int32(max(1, limit)))
-            return decodeRunRows(stmt)
-        }) ?? []
-    }
-
-    public func unnotifiedAttentionRuns(
-        sessionId: String? = nil,
-        sinceEpoch: Double = Date().timeIntervalSince1970 - 3600
-    ) -> [RunRecord] {
-        (try? withDB { handle in
-            let hasScope = (sessionId?.isEmpty == false && sessionId != "default")
-            let scopeClause = hasScope ? " AND (session_id = ? OR session_id IS NULL)" : ""
-            let sql = """
-            SELECT payload_json FROM runs
-            WHERE updated_at >= ?
-              AND notified_stop = 0
-              AND (status = 'needs_approval' OR (status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND (harvested = 0 OR json_extract(payload_json, '$.backgroundCompleted') = 1)))\(scopeClause)
-            ORDER BY updated_at DESC LIMIT 10;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_double(stmt, 1, sinceEpoch)
-            if hasScope, let sid = sessionId { bindText(stmt, 2, sid) }
-            return decodeRunRows(stmt)
-        }) ?? []
+        return queryRuns(
+            "SELECT payload_json FROM runs WHERE session_id = ? AND (updated_at >= ? OR created_at >= ?) ORDER BY updated_at DESC LIMIT ?",
+            [sessionId, sinceEpoch, sinceEpoch, max(1, limit)])
     }
 
     public func activeRunningAndQueuedCounts() -> (running: Int, queued: Int) {
-        (try? withDB { handle in
-            let sql = "SELECT COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0) FROM runs WHERE status IN ('running','queued');"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return (0, 0) }
-            defer { sqlite3_finalize(stmt) }
-            guard sqlite3_step(stmt) == SQLITE_ROW else { return (0, 0) }
-            return (Int(sqlite3_column_int(stmt, 0)), Int(sqlite3_column_int(stmt, 1)))
+        (try? withDB {
+            queryUnlocked(
+                $0,
+                "SELECT COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0) FROM runs WHERE status IN ('running','queued')"
+            ) { ($0.int(0), $0.int(1)) }.first ?? (0, 0)
         }) ?? (0, 0)
     }
 
     public func listActiveSlotRuns(limit: Int = 24) -> [RunRecord] {
-        (try? withDB { handle in
-            let sql = "SELECT payload_json FROM runs WHERE status='running' AND strategy IN ('slot_git','slot_pack','slot_readonly') ORDER BY updated_at ASC LIMIT ?;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
-            return decodeRunRows(stmt)
-        }) ?? []
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE status='running' AND strategy IN ('slot_git','slot_pack','slot_readonly') ORDER BY updated_at ASC LIMIT ?",
+            [max(1, limit)])
     }
-
-    public func globalPendingAttentionSummary(
-        sinceEpoch: Double,
-        limit: Int = 5
-    ) -> (approvalRuns: [RunRecord], backgroundCompletedRuns: [RunRecord], unharvestedDoneRuns: Int) {
-        (try? withDB { handle in
-            let cap = Int32(max(1, limit))
-            var approvals: [RunRecord] = [], bgDone: [RunRecord] = [], unharvested = 0
-            var aStmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, "SELECT payload_json FROM runs WHERE updated_at >= ? AND status = 'needs_approval' AND notified_stop = 0 ORDER BY updated_at DESC LIMIT ?;", -1, &aStmt, nil) == SQLITE_OK, let aStmt {
-                defer { sqlite3_finalize(aStmt) }
-                sqlite3_bind_double(aStmt, 1, sinceEpoch); sqlite3_bind_int(aStmt, 2, cap)
-                approvals = decodeRunRows(aStmt)
-            }
-            let doneSQL = "SELECT payload_json FROM runs WHERE updated_at >= ? AND status = 'done' AND notified_stop = 0 AND ((harvested = 0 AND strategy IN ('slot_git','slot_pack','slot_readonly')) OR json_extract(payload_json, '$.backgroundCompleted') = 1) ORDER BY updated_at DESC LIMIT ?;"
-            var dStmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, doneSQL, -1, &dStmt, nil) == SQLITE_OK, let dStmt {
-                defer { sqlite3_finalize(dStmt) }
-                sqlite3_bind_double(dStmt, 1, sinceEpoch); sqlite3_bind_int(dStmt, 2, cap)
-                bgDone = decodeRunRows(dStmt)
-            }
-            var cStmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM runs WHERE updated_at >= ? AND status = 'done' AND notified_stop = 0 AND harvested = 0 AND strategy IN ('slot_git','slot_pack','slot_readonly');", -1, &cStmt, nil) == SQLITE_OK, let cStmt {
-                defer { sqlite3_finalize(cStmt) }
-                sqlite3_bind_double(cStmt, 1, sinceEpoch)
-                if sqlite3_step(cStmt) == SQLITE_ROW { unharvested = Int(sqlite3_column_int(cStmt, 0)) }
-            }
-            return (approvals, bgDone, unharvested)
-        }) ?? ([], [], 0)
-    }
-
-    // MARK: - Slots (ACID Transactions)
 
     public func loadAllSlots() -> [SlotLeaseRecord] {
-        (try? withDB { handle in
-            let sql = "SELECT payload_json FROM slot_leases ORDER BY slot_id ASC;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-            defer { sqlite3_finalize(stmt) }
-            var out: [SlotLeaseRecord] = []
-            let dec = JSONDecoder()
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let ptr = sqlite3_column_text(stmt, 0),
-                   let data = String(cString: ptr).data(using: .utf8),
-                   let rec = try? dec.decode(SlotLeaseRecord.self, from: data) {
-                    out.append(rec)
-                }
-            }
-            return out
-        }) ?? []
+        (try? withDB { queryJSONUnlocked($0, "SELECT payload_json FROM slot_leases ORDER BY slot_id ASC") }) ?? []
     }
-
+    private static let slotUpsertSQL =
+        "INSERT INTO slot_leases(slot_id, status, lease_id, run_id, updated_at, payload_json) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(slot_id) DO UPDATE SET status=excluded.status, lease_id=excluded.lease_id, run_id=excluded.run_id, updated_at=excluded.updated_at, payload_json=excluded.payload_json"
     public func saveSlot(_ rec: SlotLeaseRecord) throws {
-        let json = String(decoding: try JSONEncoder().encode(rec), as: UTF8.self)
-        let now = Date().timeIntervalSince1970
-        try withDB { handle in
-            let sql = """
-            INSERT INTO slot_leases(slot_id, status, lease_id, run_id, updated_at, payload_json)
-            VALUES(?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slot_id) DO UPDATE SET
-              status=excluded.status, lease_id=excluded.lease_id, run_id=excluded.run_id,
-              updated_at=excluded.updated_at, payload_json=excluded.payload_json;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, rec.slotId)
-            bindText(stmt, 2, rec.status)
-            bindOptionalText(stmt, 3, rec.leaseId)
-            bindOptionalText(stmt, 4, rec.runId)
-            sqlite3_bind_double(stmt, 5, now)
-            bindText(stmt, 6, json)
-            let rc = sqlite3_step(stmt)
-            guard rc == SQLITE_DONE else {
-                throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            tightenSidecarPermissions()
-        }
+        try writeStep(
+            Self.slotUpsertSQL,
+            [
+                rec.slotId, rec.status, rec.leaseId, rec.runId, Date().timeIntervalSince1970,
+                String(decoding: try JSONEncoder().encode(rec), as: UTF8.self),
+            ])
     }
 
     public func withSlotTransaction<T>(_ body: (inout [String: SlotLeaseRecord]) throws -> T) throws -> T {
-        try withDB { handle in
-            try execUnlocked(handle, sql: "BEGIN IMMEDIATE;")
-            do {
-                var map: [String: SlotLeaseRecord] = [:]
-                let sql = "SELECT payload_json FROM slot_leases;"
-                var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                    defer { sqlite3_finalize(stmt) }
-                    let dec = JSONDecoder()
-                    while sqlite3_step(stmt) == SQLITE_ROW {
-                        if let ptr = sqlite3_column_text(stmt, 0),
-                           let data = String(cString: ptr).data(using: .utf8),
-                           let rec = try? dec.decode(SlotLeaseRecord.self, from: data) {
-                            map[rec.slotId] = rec
-                        }
-                    }
-                }
-                let initialKeys = Set(map.keys)
-                let result = try body(&map)
-                let removedKeys = initialKeys.subtracting(map.keys)
-                for removedKey in removedKeys {
-                    let del = "DELETE FROM slot_leases WHERE slot_id = ?;"
-                    var dstmt: OpaquePointer?
-                    guard sqlite3_prepare_v2(handle, del, -1, &dstmt, nil) == SQLITE_OK, let dstmt else {
-                        throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                    }
-                    defer { sqlite3_finalize(dstmt) }
-                    bindText(dstmt, 1, removedKey)
-                    guard sqlite3_step(dstmt) == SQLITE_DONE else {
-                        throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                    }
-                }
-                let now = Date().timeIntervalSince1970
-                let enc = JSONEncoder()
-                for (_, rec) in map {
-                    let json = String(decoding: try enc.encode(rec), as: UTF8.self)
-                    let up = """
-                    INSERT INTO slot_leases(slot_id, status, lease_id, run_id, updated_at, payload_json)
-                    VALUES(?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(slot_id) DO UPDATE SET
-                      status=excluded.status, lease_id=excluded.lease_id, run_id=excluded.run_id,
-                      updated_at=excluded.updated_at, payload_json=excluded.payload_json;
-                    """
-                    var ustmt: OpaquePointer?
-                    guard sqlite3_prepare_v2(handle, up, -1, &ustmt, nil) == SQLITE_OK, let ustmt else {
-                        throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                    }
-                    defer { sqlite3_finalize(ustmt) }
-                    bindText(ustmt, 1, rec.slotId)
-                    bindText(ustmt, 2, rec.status)
-                    bindOptionalText(ustmt, 3, rec.leaseId)
-                    bindOptionalText(ustmt, 4, rec.runId)
-                    sqlite3_bind_double(ustmt, 5, now)
-                    bindText(ustmt, 6, json)
-                    guard sqlite3_step(ustmt) == SQLITE_DONE else {
-                        throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                    }
-                }
-                try execUnlocked(handle, sql: "COMMIT;")
-                tightenSidecarPermissions()
-                return result
-            } catch {
-                try? execUnlocked(handle, sql: "ROLLBACK;")
-                throw error
+        try withTransaction { handle in
+            let rows: [SlotLeaseRecord] = queryJSONUnlocked(handle, "SELECT payload_json FROM slot_leases")
+            var map = Dictionary(uniqueKeysWithValues: rows.map { ($0.slotId, $0) })
+            let initialKeys = Set(map.keys)
+            let result = try body(&map)
+            let now = Date().timeIntervalSince1970
+            for removed in initialKeys.subtracting(map.keys) {
+                try stepDoneUnlocked(handle, "DELETE FROM slot_leases WHERE slot_id = ?", [removed])
             }
+            for (_, rec) in map {
+                try stepDoneUnlocked(
+                    handle, Self.slotUpsertSQL,
+                    [
+                        rec.slotId, rec.status, rec.leaseId, rec.runId, now,
+                        String(decoding: try JSONEncoder().encode(rec), as: UTF8.self),
+                    ])
+            }
+            return result
         }
     }
 
-    // MARK: - Turn Intents (Anti-Downgrade Human Receipts), Sticky Sessions & Cooldowns
-
-    public func upsertTurnIntent(_ intent: TurnIntentRecord) throws {
-        try withDB { handle in
-            let sql = """
-            INSERT INTO turn_intents(conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at)
-            VALUES(?, ?, ?, ?, ?, ?)
-            ON CONFLICT(conversation_id) DO UPDATE SET
-              allow_downgrade=excluded.allow_downgrade, explicit_model=excluded.explicit_model,
-              explicit_level=excluded.explicit_level, updated_at=excluded.updated_at, expires_at=excluded.expires_at;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, intent.conversationId)
-            sqlite3_bind_int(stmt, 2, intent.allowDowngrade ? 1 : 0)
-            bindOptionalText(stmt, 3, intent.explicitModel)
-            bindOptionalText(stmt, 4, intent.explicitLevel)
-            sqlite3_bind_double(stmt, 5, intent.updatedAt)
-            sqlite3_bind_double(stmt, 6, intent.expiresAt)
-            let rc = sqlite3_step(stmt)
-            guard rc == SQLITE_DONE else {
-                throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            tightenSidecarPermissions()
-        }
+    public func upsertTurnIntent(_ i: TurnIntentRecord) throws {
+        try writeStep(
+            "INSERT INTO turn_intents(conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET allow_downgrade=excluded.allow_downgrade, explicit_model=excluded.explicit_model, explicit_level=excluded.explicit_level, updated_at=excluded.updated_at, expires_at=excluded.expires_at",
+            [i.conversationId, i.allowDowngrade, i.explicitModel, i.explicitLevel, i.updatedAt, i.expiresAt])
     }
 
-    public func latestActiveTurnIntent(conversationId: String? = nil, now: Double = Date().timeIntervalSince1970) -> TurnIntentRecord? {
-        (try? withDB { handle in
-            let sql: String
-            if conversationId != nil {
-                sql = "SELECT conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at FROM turn_intents WHERE conversation_id = ? AND expires_at >= ? LIMIT 1;"
-            } else {
-                sql = "SELECT conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at FROM turn_intents WHERE expires_at >= ? ORDER BY updated_at DESC LIMIT 1;"
-            }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
-            defer { sqlite3_finalize(stmt) }
-            if let cid = conversationId {
-                bindText(stmt, 1, cid)
-                sqlite3_bind_double(stmt, 2, now)
-            } else {
-                sqlite3_bind_double(stmt, 1, now)
-            }
-            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-            return TurnIntentRecord(
-                conversationId: colText(stmt, 0) ?? "",
-                allowDowngrade: sqlite3_column_int(stmt, 1) != 0,
-                explicitModel: colText(stmt, 2),
-                explicitLevel: colText(stmt, 3),
-                updatedAt: sqlite3_column_double(stmt, 4),
-                expiresAt: sqlite3_column_double(stmt, 5)
-            )
-        }) ?? nil
+    public func latestActiveTurnIntent(conversationId: String? = nil, now: Double = Date().timeIntervalSince1970)
+        -> TurnIntentRecord?
+    {
+        let hp = HookStateStore.load(stateDir: siblingStateDir).turnIntents
+        let h =
+            conversationId.flatMap { cid in hp[cid].flatMap { $0.expiresAt >= now ? $0 : nil } }
+            ?? (conversationId == nil
+                ? hp.values.filter { $0.expiresAt >= now }.max(by: { $0.updatedAt < $1.updatedAt }) : nil)
+        let sql =
+            conversationId != nil
+            ? "SELECT conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at FROM turn_intents WHERE conversation_id = ? AND expires_at >= ? LIMIT 1"
+            : "SELECT conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at FROM turn_intents WHERE expires_at >= ? ORDER BY updated_at DESC LIMIT 1"
+        let d: TurnIntentRecord? =
+            (try? withDB {
+                queryUnlocked($0, sql, conversationId.map { [$0, now] } ?? [now]) {
+                    TurnIntentRecord(
+                        conversationId: $0.text(0) ?? "", allowDowngrade: $0.bool(1), explicitModel: $0.text(2),
+                        explicitLevel: $0.text(3), updatedAt: $0.double(4), expiresAt: $0.double(5))
+                }.first
+            }) ?? nil
+        return (h != nil && d != nil) ? (h!.updatedAt >= d!.updatedAt ? h : d) : (h ?? d)
     }
 
-    private func ensureStickyGlobalDigestColumnUnlocked(_ handle: OpaquePointer) {
-        try? execUnlocked(handle, sql: "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT;")
+    public func latestActiveHumanConversationId(
+        withinSeconds: Double = 1800, now: Double = Date().timeIntervalSince1970
+    ) -> String? {
+        let cutoff = now - max(60, withinSeconds)
+        let h = HookStateStore.load(stateDir: siblingStateDir).turnIntents.values.filter {
+            $0.updatedAt >= cutoff && $0.conversationId != "default" && !$0.conversationId.isEmpty
+        }.max(by: { $0.updatedAt < $1.updatedAt })
+        let d: (id: String, updatedAt: Double)? =
+            (try? withDB {
+                queryUnlocked(
+                    $0,
+                    "SELECT conversation_id, updated_at FROM turn_intents WHERE updated_at >= ? AND conversation_id != 'default' AND length(conversation_id) > 0 ORDER BY updated_at DESC LIMIT 1",
+                    [cutoff]
+                ) { r in r.text(0).map { ($0, r.double(1)) } }.first
+            }) ?? nil
+        return (h != nil && d != nil)
+            ? (h!.updatedAt >= d!.updatedAt ? h!.conversationId : d!.id) : (h?.conversationId ?? d?.id)
     }
 
     public func getStickySession(_ conversationId: String) -> SessionStickyRecord? {
-        (try? withDB { handle in
-            let sql = "SELECT conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at FROM session_sticky WHERE conversation_id = ? LIMIT 1;"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) != SQLITE_OK {
-                ensureStickyGlobalDigestColumnUnlocked(handle)
-                _ = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
-            }
-            guard let stmt else { return nil }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, conversationId)
-            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-            return SessionStickyRecord(
-                conversationId: colText(stmt, 0) ?? conversationId,
-                stickyActive: sqlite3_column_int(stmt, 1) != 0,
-                lastRunId: colText(stmt, 2),
-                lastSlotId: colText(stmt, 3),
-                lastDigest: colText(stmt, 4),
-                lastGlobalDigest: colText(stmt, 5),
-                lastStopDigest: colText(stmt, 6),
-                phase: colText(stmt, 7),
-                midTurnKey: colText(stmt, 8),
-                updatedAt: sqlite3_column_double(stmt, 9)
-            )
-        }) ?? nil
+        let h = HookStateStore.load(stateDir: siblingStateDir).stickySessions[conversationId]
+        let d: SessionStickyRecord? =
+            (try? withDB {
+                queryUnlocked(
+                    $0,
+                    "SELECT conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at FROM session_sticky WHERE conversation_id = ? LIMIT 1",
+                    [conversationId]
+                ) {
+                    SessionStickyRecord(
+                        conversationId: $0.text(0) ?? conversationId, stickyActive: $0.bool(1), lastRunId: $0.text(2),
+                        lastSlotId: $0.text(3), lastDigest: $0.text(4), lastGlobalDigest: $0.text(5),
+                        lastStopDigest: $0.text(6), phase: $0.text(7), midTurnKey: $0.text(8), updatedAt: $0.double(9))
+                }.first
+            }) ?? nil
+        guard let h, let d else { return h ?? d }
+        let nb = d.updatedAt > h.updatedAt
+        return SessionStickyRecord(
+            conversationId: conversationId, stickyActive: nb ? d.stickyActive : h.stickyActive,
+            lastRunId: nb ? (d.lastRunId ?? h.lastRunId) : (h.lastRunId ?? d.lastRunId),
+            lastSlotId: nb ? (d.lastSlotId ?? h.lastSlotId) : (h.lastSlotId ?? d.lastSlotId),
+            lastDigest: h.lastDigest ?? d.lastDigest, lastGlobalDigest: h.lastGlobalDigest ?? d.lastGlobalDigest,
+            lastStopDigest: h.lastStopDigest ?? d.lastStopDigest,
+            phase: nb ? (d.phase ?? h.phase) : (h.phase ?? d.phase), midTurnKey: h.midTurnKey ?? d.midTurnKey,
+            updatedAt: max(h.updatedAt, d.updatedAt))
     }
 
-    public func upsertStickySession(_ rec: SessionStickyRecord) throws {
-        try withDB { handle in
-            let sql = """
-            INSERT INTO session_sticky(conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(conversation_id) DO UPDATE SET
-              sticky_active=excluded.sticky_active, last_run_id=excluded.last_run_id,
-              last_slot_id=excluded.last_slot_id, last_digest=excluded.last_digest,
-              last_global_digest=excluded.last_global_digest,
-              last_stop_digest=excluded.last_stop_digest, phase=excluded.phase,
-              mid_turn_key=excluded.mid_turn_key, updated_at=excluded.updated_at;
-            """
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) != SQLITE_OK {
-                ensureStickyGlobalDigestColumnUnlocked(handle)
-                guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK else {
-                    throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-                }
-            }
-            guard let stmt else {
-                throw NSError(domain: "GDDLedger", code: Int(sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, rec.conversationId)
-            sqlite3_bind_int(stmt, 2, rec.stickyActive ? 1 : 0)
-            bindOptionalText(stmt, 3, rec.lastRunId)
-            bindOptionalText(stmt, 4, rec.lastSlotId)
-            bindOptionalText(stmt, 5, rec.lastDigest)
-            bindOptionalText(stmt, 6, rec.lastGlobalDigest)
-            bindOptionalText(stmt, 7, rec.lastStopDigest)
-            bindOptionalText(stmt, 8, rec.phase)
-            bindOptionalText(stmt, 9, rec.midTurnKey)
-            sqlite3_bind_double(stmt, 10, rec.updatedAt)
-            let rc = sqlite3_step(stmt)
-            guard rc == SQLITE_DONE else {
-                throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
-            }
-            tightenSidecarPermissions()
-        }
+    public func upsertStickySession(_ r: SessionStickyRecord) throws {
+        try writeStep(
+            "INSERT INTO session_sticky(conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET sticky_active=excluded.sticky_active, last_run_id=excluded.last_run_id, last_slot_id=excluded.last_slot_id, last_digest=excluded.last_digest, last_global_digest=excluded.last_global_digest, last_stop_digest=excluded.last_stop_digest, phase=excluded.phase, mid_turn_key=excluded.mid_turn_key, updated_at=excluded.updated_at",
+            [
+                r.conversationId, r.stickyActive, r.lastRunId, r.lastSlotId, r.lastDigest, r.lastGlobalDigest,
+                r.lastStopDigest, r.phase, r.midTurnKey, r.updatedAt,
+            ])
     }
 
     public func setTierCooldown(tier: String, durationSeconds: Double, reason: String) {
-        let until = Date().timeIntervalSince1970 + max(1, durationSeconds)
-        try? withDB { handle in
-            let sql = """
-            INSERT INTO tier_cooldowns(tier, until_epoch, reason) VALUES(?, ?, ?)
-            ON CONFLICT(tier) DO UPDATE SET until_epoch=excluded.until_epoch, reason=excluded.reason;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, tier.lowercased())
-            sqlite3_bind_double(stmt, 2, until)
-            bindText(stmt, 3, Security.scrubSecrets(reason))
-            _ = sqlite3_step(stmt)
-            tightenSidecarPermissions()
-        }
+        try? writeStep(
+            "INSERT INTO tier_cooldowns(tier, until_epoch, reason) VALUES(?, ?, ?) ON CONFLICT(tier) DO UPDATE SET until_epoch=excluded.until_epoch, reason=excluded.reason",
+            [tier.lowercased(), Date().timeIntervalSince1970 + max(1, durationSeconds), Security.scrubSecrets(reason)])
     }
 
     public func isTierCoolingDown(_ tier: String, now: Double = Date().timeIntervalSince1970) -> Bool {
-        (try? withDB { handle in
-            let sql = "SELECT until_epoch FROM tier_cooldowns WHERE tier = ? LIMIT 1;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, tier.lowercased())
-            guard sqlite3_step(stmt) == SQLITE_ROW else { return false }
-            return sqlite3_column_double(stmt, 0) > now
-        }) ?? false
+        ((try? withDB {
+            queryUnlocked($0, "SELECT until_epoch FROM tier_cooldowns WHERE tier = ? LIMIT 1", [tier.lowercased()]) {
+                $0.double(0)
+            }.first
+        }) ?? nil).map { $0 > now } ?? false
     }
 
     public func activeCooldowns(now: Double = Date().timeIntervalSince1970) -> [String: String] {
-        (try? withDB { handle in
-            let sql = "SELECT tier, reason FROM tier_cooldowns WHERE until_epoch > ?;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_double(stmt, 1, now)
-            var out: [String: String] = [:]
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let t = colText(stmt, 0), let r = colText(stmt, 1) { out[t] = r }
-            }
-            return out
+        (try? withDB {
+            Dictionary(
+                uniqueKeysWithValues: queryUnlocked(
+                    $0, "SELECT tier, reason FROM tier_cooldowns WHERE until_epoch > ?", [now]
+                ) { r in (r.text(0) != nil && r.text(1) != nil) ? (r.text(0)!, r.text(1)!) : nil })
         }) ?? [:]
-    }
-
-    // MARK: - Private SQLite Helpers
-
-    private func querySingleRunUnlocked(_ handle: OpaquePointer, whereClause: String, bindValue: String) -> RunRecord? {
-        let sql = "SELECT payload_json FROM runs WHERE \(whereClause);"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, bindValue)
-        return decodeRunRows(stmt).first
-    }
-
-    private func decodeRunRows(_ stmt: OpaquePointer) -> [RunRecord] {
-        var out: [RunRecord] = []
-        let dec = JSONDecoder()
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let ptr = sqlite3_column_text(stmt, 0),
-               let data = String(cString: ptr).data(using: .utf8),
-               let rec = try? dec.decode(RunRecord.self, from: data) {
-                out.append(rec)
-            }
-        }
-        return out
-    }
-
-    private func bindText(_ stmt: OpaquePointer, _ idx: Int32, _ value: String) {
-        value.withCString { cStr in
-            _ = sqlite3_bind_text(stmt, idx, cStr, -1, sqliteTransient)
-        }
-    }
-
-    private func bindOptionalText(_ stmt: OpaquePointer, _ idx: Int32, _ value: String?) {
-        if let value { bindText(stmt, idx, value) } else { sqlite3_bind_null(stmt, idx) }
-    }
-
-    private func colText(_ stmt: OpaquePointer, _ idx: Int32) -> String? {
-        guard let ptr = sqlite3_column_text(stmt, idx) else { return nil }
-        return String(cString: ptr)
     }
 }

@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import GDDCore
 
-@Suite("SQLite WAL Ledger, UILock & Lifecycle HookEngine")
+@Suite("SQLite WAL Ledger, UIActor & Pure Read-Only Lifecycle HookEngine")
 struct LedgerAndHookTests {
     private func makeTempDir(_ prefix: String = "gdd-v4-ledger") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -42,9 +42,9 @@ struct LedgerAndHookTests {
             strategy: .slotPack,
             model: "carbon",
             status: .done,
+            deliveryState: .pendingDelivery,
             slotId: "slot-2",
             markdown: "Implemented feature X",
-            harvested: false,
             createdAt: now + 1,
             updatedAt: now + 1
         )
@@ -66,7 +66,7 @@ struct LedgerAndHookTests {
         #expect(summary.totalRuns == 2)
         #expect(summary.approvalRuns.count == 1)
         #expect(summary.approvalRuns.first?.runId == "run-appr-1")
-        #expect(summary.unharvestedDoneRuns == 1)
+        #expect(summary.pendingDeliveryRuns == 1)
 
         let intent = ledger2.latestActiveTurnIntent(conversationId: "conv-a")
         #expect(intent?.allowDowngrade == true)
@@ -75,17 +75,38 @@ struct LedgerAndHookTests {
         #expect(ledger2.isTierCoolingDown("neon") == true)
         #expect(ledger2.isTierCoolingDown("carbon") == false)
 
-        // Backward-compatible decoding of legacy pre-v4.1 RunRecord JSON (missing queue & auto-resume fields).
+        // Backward-compatible decoding of legacy pre-v5.1 RunRecord JSON (explicit `isTemporary: false`,
+        // explicit `isTemporary: true`, and minimal JSON omitting `isTemporary` / `keepHistory`).
         let legacyRunJSON = #"""
-        {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"harvested":true,"notifiedStop":false,"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
+        {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
         """#
         let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: Data(legacyRunJSON.utf8))
         #expect(decodedLegacy.runId == "legacy-job-1")
+        #expect(decodedLegacy.isTemporary == false)
+        #expect(decodedLegacy.keepHistory == true)
+        #expect(decodedLegacy.deliveryState == .pendingDelivery)
         #expect(decodedLegacy.queuedSpecJSON == nil)
         #expect(decodedLegacy.autoResumeCount == 0)
         #expect(decodedLegacy.maxAutoResume == 2)
         #expect(decodedLegacy.partialSnapshotPath == nil)
         #expect(decodedLegacy.lastProgressAt == nil)
+
+        let legacyTempJSON = #"""
+        {"runId":"legacy-temp-1","conversationId":"ephemeral-abc123","mode":"ask","strategy":"ask","model":"carbon","status":"done","stage":"primary","keepHistory":false,"isTemporary":true}
+        """#
+        let decodedLegacyTemp = try JSONDecoder().decode(RunRecord.self, from: Data(legacyTempJSON.utf8))
+        #expect(decodedLegacyTemp.runId == "legacy-temp-1")
+        #expect(decodedLegacyTemp.strategy == .ask)
+        #expect(decodedLegacyTemp.isTemporary == true)
+        #expect(decodedLegacyTemp.keepHistory == false)
+
+        let v51MinimalJSON = #"""
+        {"runId":"v51-job-1","conversationId":"c_persist_1","mode":"ask","strategy":"ask","model":"carbon","status":"done"}
+        """#
+        let decodedV51 = try JSONDecoder().decode(RunRecord.self, from: Data(v51MinimalJSON.utf8))
+        #expect(decodedV51.runId == "v51-job-1")
+        #expect(decodedV51.isTemporary == false)
+        #expect(decodedV51.keepHistory == true)
 
         // FIFO queued runs ordering & queuedRuns summary counter.
         for idx in 1...3 {
@@ -286,7 +307,7 @@ struct LedgerAndHookTests {
         let resRunning = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopPayload, stateDir: dir))
         #expect(resRunning["decision"]?.stringValue == "stop")
 
-        // 2. Needs approval -> intercepts ONCE with decision: "continue", then marks notifiedStop = true!
+        // 2. Needs approval -> intercepts ONCE with decision: "continue", deduplicated via read-only HookStateStore!
         try ledger.upsertRun(RunRecord(
             runId: "run-appr",
             mode: .task,
@@ -307,15 +328,15 @@ struct LedgerAndHookTests {
         let resSecond = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopPayload, stateDir: dir))
         #expect(resSecond["decision"]?.stringValue == "stop")
 
-        // 4. Even with another new unharvested run, continuationActive == true MUST return "stop"!
+        // 4. Even with another new pendingDelivery run, continuationActive == true MUST return "stop"!
         try ledger.upsertRun(RunRecord(
             runId: "run-done-2",
             mode: .task,
             strategy: .slotPack,
             model: "carbon",
             status: .done,
+            deliveryState: .pendingDelivery,
             slotId: "slot-2",
-            harvested: false,
             createdAt: now + 2,
             updatedAt: now + 2
         ))
@@ -374,10 +395,10 @@ struct LedgerAndHookTests {
         let allowWhileBothRunning = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
         #expect(allowWhileBothRunning["decision"] == nil)
 
-        // 3. Once track 1 completes & is harvested while sibling track 2 is STILL running, Codex Stop MUST return decision="block" with job-codex-r2!
+        // 3. Once track 1 completes & is delivered while sibling track 2 is STILL running, Codex Stop MUST return decision="block" with job-codex-r2!
         _ = try ledger.mutateRun("job-codex-r1") {
             $0.status = .done
-            $0.harvested = true
+            $0.deliveryState = .delivered
         }
         let blockPartial = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: stopPayload, stateDir: dir))
         #expect(blockPartial["decision"]?.stringValue == "block")
@@ -414,10 +435,10 @@ struct LedgerAndHookTests {
             runId: "job-sep-ask",
             sessionId: "codex-sess-sep",
             mode: .ask,
-            strategy: .ephemeralAsk,
+            strategy: .ask,
             model: "carbon",
             status: .done,
-            harvested: true,
+            deliveryState: .delivered,
             createdAt: now - 10,
             updatedAt: now - 5
         ))
@@ -425,43 +446,44 @@ struct LedgerAndHookTests {
         #expect(sepRes["decision"] == nil)
     }
 
-    @Test("UILock serializes concurrent async callers without overlapping critical sections")
-    func uiLockMutualExclusion() async throws {
-        let dir = try makeTempDir("gdd-uilock")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let lock = UILock(lockFilePath: dir.appendingPathComponent("ui.lock").path)
+    @Test("UIActor serializes concurrent async callers in FIFO order across suspension points and deduplicates harvest claims")
+    func uiActorMutualExclusionAndHarvestClaim() async throws {
+        let uiActor = UIActor()
 
         actor Counter {
             var active = 0
             var maxObserved = 0
-            func enter() { active += 1; if active > maxObserved { maxObserved = active } }
+            var order: [Int] = []
+            func enter(_ idx: Int) {
+                active += 1
+                if active > maxObserved { maxObserved = active }
+                order.append(idx)
+            }
             func leave() { active -= 1 }
         }
         let counter = Counter()
 
         await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<5 {
+            for idx in 0..<5 {
                 group.addTask {
-                    try? await lock.withLock {
-                        await counter.enter()
-                        try? await Task.sleep(nanoseconds: 15_000_000)
-                        await counter.leave()
-                    }
+                try? await uiActor.withSerialUI {
+                    await counter.enter(idx)
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    await counter.leave()
+                }
                 }
             }
         }
         #expect(await counter.maxObserved == 1)
+        #expect(await counter.order.count == 5)
 
-        // Verify bounded timeout prevents infinite hang when lock is held, and lock file is 0600.
-        let lockPath = dir.appendingPathComponent("ui.lock").path
-        let lockPerms = (try? FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? NSNumber)?.intValue
-        #expect((lockPerms ?? 0) & 0o777 == 0o600)
-
-        try await lock.acquire()
-        defer { Task { await lock.release() } }
-        await #expect(throws: UILockError.self) {
-            try await lock.acquire(timeoutSeconds: 0.08)
-        }
+        #expect(await uiActor.tryClaimHarvest("job-h1") == true)
+        #expect(await uiActor.isHarvestInFlight("job-h1") == true)
+        #expect(await uiActor.tryClaimHarvest("job-h1") == false)
+        await uiActor.releaseHarvest("job-h1")
+        #expect(await uiActor.isHarvestInFlight("job-h1") == false)
+        #expect(await uiActor.tryClaimHarvest("job-h1") == true)
+        await uiActor.releaseHarvest("job-h1")
     }
 
     @Test("LedgerStore scrubs markdown/queuedSpecJSON secrets and prunes >7d orphaned runs/ artifact directories")
@@ -589,5 +611,187 @@ struct LedgerAndHookTests {
         // Confirm deletion persisted to disk across another fresh reader.
         let verifier = try LedgerStore(databaseURL: dbURL)
         #expect(verifier.loadAllSlots().map(\.slotId) == ["slot-1"])
+    }
+
+    @Test("P2-3: HookStateStore.withExclusiveLock and mutate explicitly reject lock or state file symlinks without unlocked fallback")
+    func hookStateStoreRejectsLockAndStateSymlinksWithoutUnlockedFallback() throws {
+        let root = try makeTempDir("gdd-p2-3-symlink")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(stateDir)
+        let victimFile = root.appendingPathComponent("victim.json")
+        try "untouched-victim".write(to: victimFile, atomically: true, encoding: .utf8)
+
+        let lockURL = GDDPaths.hookStateLockFileURL(stateDir: stateDir)
+        let stateURL = GDDPaths.hookStateFileURL(stateDir: stateDir)
+
+        // 1. Symlink at `.hook_state.lock` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` refuses write.
+        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
+        try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: victimFile)
+        var lockBodyExecuted = false
+        #expect(throws: SecurityError.symlinkRejected(lockURL.path)) {
+            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
+                lockBodyExecuted = true
+            }
+        }
+        #expect(lockBodyExecuted == false)
+        let lockDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
+        #expect(lockDiag.contains("HookStateStore rejected write"))
+        #expect(lockDiag.contains(lockURL.path))
+
+        var mutateOnLockSymlinkRan = false
+        HookStateStore.mutate(stateDir: stateDir) { payload in
+            mutateOnLockSymlinkRan = true
+            payload.stickySessions["s1"] = SessionStickyRecord(conversationId: "s1", stickyActive: true, updatedAt: 100)
+        }
+        #expect(mutateOnLockSymlinkRan == false)
+        #expect(!FileManager.default.fileExists(atPath: stateURL.path))
+        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
+        try FileManager.default.removeItem(at: lockURL)
+
+        // 2. Symlink at `hook_state.json` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` preserves symlink & victim.
+        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
+        try FileManager.default.createSymbolicLink(at: stateURL, withDestinationURL: victimFile)
+        var stateBodyExecuted = false
+        #expect(throws: SecurityError.symlinkRejected(stateURL.path)) {
+            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
+                stateBodyExecuted = true
+            }
+        }
+        #expect(stateBodyExecuted == false)
+        let stateDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
+        #expect(stateDiag.contains("HookStateStore rejected write"))
+        #expect(stateDiag.contains(stateURL.path))
+
+        var mutateOnStateSymlinkRan = false
+        HookStateStore.mutate(stateDir: stateDir) { payload in
+            mutateOnStateSymlinkRan = true
+            payload.stickySessions["s2"] = SessionStickyRecord(conversationId: "s2", stickyActive: true, updatedAt: 200)
+        }
+        #expect(mutateOnStateSymlinkRan == false)
+        #expect(Security.isSymlink(stateURL.path) == true)
+        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
+        #expect(HookStateStore.load(stateDir: stateDir).stickySessions.isEmpty)
+
+        // 3. Remove symlink -> legitimate protected write succeeds with 0600 regular file.
+        try FileManager.default.removeItem(at: stateURL)
+        let now = Date().timeIntervalSince1970
+        HookStateStore.mutate(stateDir: stateDir, now: now) { payload in
+            payload.stickySessions["s-clean"] = SessionStickyRecord(conversationId: "s-clean", stickyActive: true, updatedAt: now)
+        }
+        #expect(Security.isSymlink(stateURL.path) == false)
+        #expect(HookStateStore.load(stateDir: stateDir).stickySessions["s-clean"]?.stickyActive == true)
+    }
+
+    @Test("Pack 1 HookEngine & LedgerStore: empty/default convId Stop fail-open, UserPromptSubmit conversationId fallback, multi-window turnIntent refresh, Codex multi-candidate Stop barrier, and persistence scrubbing")
+    func pack1HookIsolationCodexBarrierAndLedgerHardening() throws {
+        let dir = try makeTempDir("gdd-pack1-hook")
+        let slots = dir.appendingPathComponent("slots", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+        let now = Date().timeIntervalSince1970
+
+        // 1. Stop hook fails open ("stop") when conversationId is empty or "default" even if unscoped runs need attention.
+        try ledger.upsertRun(RunRecord(
+            runId: "job-unscoped-appr",
+            conversationId: "conv-x",
+            sessionId: nil,
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .needsApproval,
+            approvalPrompt: "Approve unscoped?",
+            approvalButtons: ["允许"],
+            createdAt: now,
+            updatedAt: now
+        ))
+        for rawConv in ["", "   ", "default"] {
+            let stopData = Data(#"{"hookEventName":"Stop","conversationId":"\#(rawConv)","continuationActive":false,"terminationReason":"COMPLETED"}"#.utf8)
+            let decoded = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopData, stateDir: dir))
+            #expect(decoded["decision"]?.stringValue == "stop")
+        }
+
+        // 2. Multi-window PreInvocation (invNum == 0) refreshes turnIntents timestamp on plain prompts when stateDir exists.
+        try ledger.upsertTurnIntent(TurnIntentRecord(
+            conversationId: "win-A",
+            allowDowngrade: false,
+            updatedAt: now - 120,
+            expiresAt: now + 480
+        ))
+        try ledger.upsertTurnIntent(TurnIntentRecord(
+            conversationId: "win-B",
+            allowDowngrade: false,
+            updatedAt: now - 30,
+            expiresAt: now + 570
+        ))
+        #expect(ledger.latestActiveHumanConversationId() == "win-B")
+        let plainWinA = Data(#"{"hookEventName":"PreInvocation","conversationId":"win-A","invocationNum":0,"lastUserInput":"继续帮我跟进刚才的模块改造"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: plainWinA, stateDir: dir, slotsRoot: slots)
+        #expect(ledger.latestActiveHumanConversationId() == "win-A")
+
+        // 3. UserPromptSubmit falls back to conversationId when session_id is omitted.
+        let fallbackPrompt = Data(#"{"hook_event_name":"UserPromptSubmit","conversationId":"conv-fallback-1","prompt":"@g[neon high] 检查性能"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "UserPromptSubmit", stdinData: fallbackPrompt, stateDir: dir)
+        let fbIntent = try #require(ledger.latestActiveTurnIntent(conversationId: "conv-fallback-1"))
+        #expect(fbIntent.explicitModel == "neon")
+        #expect(fbIntent.explicitLevel == "high")
+
+        // 4. dispatchCodexStop skips already-claimed attention digests and falls through to codex-partial multi-track barrier.
+        try ledger.upsertRun(RunRecord(
+            runId: "job-cx-1",
+            sessionId: "cx-sess-barrier",
+            batchId: "batch-cx-barrier",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .done,
+            deliveryState: .pendingDelivery,
+            slotId: "slot-1",
+            createdAt: now,
+            updatedAt: now
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-cx-2",
+            sessionId: "cx-sess-barrier",
+            batchId: "batch-cx-barrier",
+            mode: .task,
+            strategy: .slotPack,
+            model: "neon",
+            status: .running,
+            slotId: "slot-2",
+            createdAt: now,
+            updatedAt: now
+        ))
+        let cxStopPayload = Data(#"{"hook_event_name":"Stop","session_id":"cx-sess-barrier","stop_hook_active":false}"#.utf8)
+        let cxStop1 = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxStopPayload, stateDir: dir))
+        #expect(cxStop1["decision"]?.stringValue == "block")
+        #expect(cxStop1["reason"]?.stringValue?.contains("job-cx-1") == true)
+
+        // Second codex-stop while job-cx-1 is still pendingDelivery must fall through to partial-batch barrier for job-cx-2!
+        let cxStop2 = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxStopPayload, stateDir: dir))
+        #expect(cxStop2["decision"]?.stringValue == "block")
+        #expect(cxStop2["reason"]?.stringValue?.contains("job-cx-2") == true)
+        #expect(cxStop2["reason"]?.stringValue?.contains("wait_mode: \"all\"") == true)
+
+        // 5. sanitizedForPersistence scrubs roleLabel & approvalButtons, and HookStateStore.withExclusiveLock rejects symlinked stateDir.
+        let scrubbedRec = LedgerStore.sanitizedForPersistence(RunRecord(
+            runId: "job-scrub-role-btn",
+            roleLabel: "Worker sk-proj-1234567890abcdef123456",
+            status: .needsApproval,
+            approvalButtons: ["Allow x-api-key: button_secret_token_12345", "Deny"]
+        ))
+        #expect(scrubbedRec.roleLabel?.contains("sk-proj-1234567890") == false)
+        #expect(scrubbedRec.roleLabel?.contains("[REDACTED]") == true)
+        #expect(scrubbedRec.approvalButtons[0].contains("button_secret_token_12345") == false)
+        #expect(scrubbedRec.approvalButtons[0].contains("[REDACTED]") == true)
+
+        let symStateDir = dir.appendingPathComponent("sym-state")
+        let realSub = dir.appendingPathComponent("real-sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: realSub, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symStateDir, withDestinationURL: realSub)
+        #expect(throws: SecurityError.symlinkRejected(symStateDir.standardizedFileURL.path)) {
+            try HookStateStore.withExclusiveLock(stateDir: symStateDir) {}
+        }
     }
 }

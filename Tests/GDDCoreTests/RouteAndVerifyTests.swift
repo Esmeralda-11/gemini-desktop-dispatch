@@ -92,7 +92,7 @@ struct RouteAndVerifyTests {
             profile: .power,
             slotMode: "none"
         )
-        #expect(noSlotPlan.tracks[0].strategy == .ephemeralAsk)
+        #expect(noSlotPlan.tracks[0].strategy == .ask)
         #expect(noSlotPlan.tracks[0].mode == .ask)
 
         // 3. Explicit level in Task mode is always stripped cleanly with skip note.
@@ -188,7 +188,7 @@ struct RouteAndVerifyTests {
             engine: "auto"
         )
         #expect(plan.tracks.count == 3)
-        #expect(plan.tracks.allSatisfy { $0.strategy == .ephemeralAsk })
+        #expect(plan.tracks.allSatisfy { $0.strategy == .ask })
         #expect(plan.tracks.map(\.model) == ["carbon", "neon", "carbon"])
         #expect(plan.tracks.allSatisfy { $0.level == "high" })
 
@@ -285,5 +285,97 @@ struct RouteAndVerifyTests {
         try "// swift-tools-version: 6.0\n".write(to: swiftDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
         #expect(VerifyGate.detectSafeCommand(in: swiftDir, buildOnly: false) == ["swift", "test", "--disable-sandbox"])
         #expect(VerifyGate.detectSafeCommand(in: swiftDir, buildOnly: true) == ["swift", "build", "--disable-sandbox"])
+    }
+
+    @Test("M3 Round-1 Pack 2: Tools.definitions strict schema (<7500B), unknown model/level PresetError, bracket priority & @g[high]/@g[carbon] anti-downgrade, ApiMediaClient agent argv, and multi-monitor cursor clamp")
+    func m3Pack2SchemaPresetBracketAgentAndStageClampRegressions() async throws {
+        // 1. [Carbon P0-1] Strict MCP JSON Schema validation (`items`, `anyOf`, API media params, `wait_seconds` max 1800, < 7,500 bytes):
+        let encodedDefs = try JSONEncoder().encode(Tools.definitions)
+        #expect(encodedDefs.count < 7_500)
+        let defsByName = Dictionary(uniqueKeysWithValues: Tools.definitions.map { ($0.name, $0.inputSchema["properties"]?.objectValue ?? [:]) })
+        let dispatchProps = try #require(defsByName["dispatch"])
+        let continueProps = try #require(defsByName["continue"])
+
+        for arrayProp in [dispatchProps["tasks"], dispatchProps["files"], continueProps["files"]] {
+            let itemsAnyOf = try #require(arrayProp?["items"]?["anyOf"]?.arrayValue)
+            #expect(itemsAnyOf.compactMap { $0["type"]?.stringValue } == ["string", "object"])
+        }
+        for diffProp in [dispatchProps["diff"], continueProps["diff"]] {
+            let diffAnyOf = try #require(diffProp?["anyOf"]?.arrayValue)
+            #expect(diffAnyOf.compactMap { $0["type"]?.stringValue } == ["string", "boolean"])
+        }
+        #expect(dispatchProps["command"]?["enum"]?.arrayValue?.compactMap(\.stringValue) == ["generate", "analyze", "image", "deep_research", "agent"])
+        #expect(dispatchProps["input_files"]?["items"]?["type"]?.stringValue == "string")
+        #expect(dispatchProps["system"]?["type"]?.stringValue == "string")
+        #expect(dispatchProps["dry_run"]?["type"]?.stringValue == "boolean")
+        #expect(dispatchProps["keep_history"] == nil)
+        #expect(dispatchProps["wait_seconds"]?["maximum"]?.intValue == 1_800)
+        #expect(continueProps["wait_seconds"]?["maximum"]?.intValue == 1_800)
+
+        // 2. [Carbon P1-3] Unknown desktop model/level throws `PresetError.unknownModel` / `PresetError.unknownLevel`:
+        #expect(throws: PresetError.unknownModel("gpt-99")) {
+            _ = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitModel: "gpt-99")
+        }
+        #expect(throws: PresetError.unknownLevel("ultra")) {
+            _ = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitLevel: "ultra")
+        }
+        // Discovered desktop model in non-empty `availableModels` and custom model on `.apiMedia` remain permitted:
+        let customDesktop = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitModel: "experimental-pro", availableModels: ["experimental-pro", "carbon"])
+        #expect(customDesktop.tracks[0].model == "experimental-pro")
+        let customApi = try RouteCompiler.compile(prompt: "Generate poster", engine: "api", explicitModel: "imagen-custom-v9", apiCommand: "image")
+        #expect(customApi.tracks[0].strategy == .apiMedia)
+
+        // 3. [Carbon P1-3] `@g[high]` and `@g[carbon]` NEVER grant downgrade permission to outer `hydrogen` / `low` args:
+        let highBracketNoModelDowngrade = try RouteCompiler.compile(
+            prompt: "深度分析架构演进",
+            requestedIntent: .deep,
+            profile: .power,
+            explicitModel: "hydrogen",
+            explicitLevel: "high",
+            fromBracketOverride: true,
+            bracketModel: nil,
+            bracketLevel: "high"
+        )
+        #expect(highBracketNoModelDowngrade.tracks[0].downgradeBlocked == true)
+        #expect(highBracketNoModelDowngrade.tracks[0].model == "neon")
+        #expect(highBracketNoModelDowngrade.tracks[0].level == "high")
+
+        let carbonBracketNoLevelDowngrade = try RouteCompiler.compile(
+            prompt: "深度分析架构演进",
+            requestedIntent: .deep,
+            profile: .power,
+            explicitModel: "carbon",
+            explicitLevel: "low",
+            fromBracketOverride: true,
+            bracketModel: "carbon",
+            bracketLevel: nil
+        )
+        #expect(carbonBracketNoLevelDowngrade.tracks[0].downgradeBlocked == true)
+        #expect(carbonBracketNoLevelDowngrade.tracks[0].model == "carbon")
+        #expect(carbonBracketNoLevelDowngrade.tracks[0].level == "high")
+
+        // 4. [Carbon P1-5] `ApiMediaClient.run` handles `"agent"` identically to `"deep_research"` with `defaultDeepResearchAgent`:
+        let api = ApiMediaClient()
+        let agentDry = await api.run(command: "agent", prompt: "Survey Swift 6 actors", dryRun: true)
+        #expect(agentDry.isError == false)
+        #expect(agentDry.payload["model"]?.stringValue == ApiMediaClient.defaultDeepResearchAgent)
+        let argv = (agentDry.payload["argv"]?.arrayValue ?? []).compactMap(\.stringValue)
+        #expect(Array(argv.dropFirst()) == [
+            "agent", "run", "--no-interactive", "-o", "json",
+            "--agent", ApiMediaClient.defaultDeepResearchAgent,
+            "--background", "--", "Survey Swift 6 actors",
+        ])
+
+        // 5. [Pack2 P2] `StageTopologyPlanner.clampCursorOutOfVirtualStage` clamps to nearest secondary monitor instead of warping to main:
+        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let secondaryRect = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let stageRect = StageRect(x: 4480, y: 1440, width: 1600, height: 1024)
+        let clamped = StageTopologyPlanner.clampCursorOutOfVirtualStage(
+            cursor: StagePoint(x: 4484, y: 1445),
+            stageFrame: stageRect,
+            mainFrame: mainRect,
+            otherPhysicalFrames: [secondaryRect]
+        )
+        #expect(clamped == StagePoint(x: 4479, y: 1439))
     }
 }

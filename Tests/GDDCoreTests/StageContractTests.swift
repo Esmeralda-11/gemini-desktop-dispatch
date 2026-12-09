@@ -283,8 +283,8 @@ struct StageContractTests {
         #expect(degradedHeadless == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
     }
 
-    @Test("Offscreen window detection flags windows stranded after display disconnect and StageClient fast-returns .unavailable when offline")
-    func offscreenDetectionAndOfflineClientFastReturn() throws {
+    @Test("Offscreen window detection flags windows stranded after display disconnect and DaemonClient fast-returns socketAbsent when offline without bootstrap")
+    func offscreenDetectionAndOfflineClientFastReturn() async throws {
         let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
         let stageRect = StageRect(x: 1920, y: 1080, width: 1600, height: 1000)
 
@@ -294,7 +294,7 @@ struct StageContractTests {
         #expect(StageTopologyPlanner.isWindowOffscreen(windowFrame: onStageWindow, onlineDisplayFrames: [mainRect]) == true)
         #expect(StageTopologyPlanner.isWindowOffscreen(windowFrame: onStageWindow, onlineDisplayFrames: []) == true)
 
-        // StageMode flexible parser & IPC Codable round-trip
+        // StageMode flexible parser & StageDirective Codable round-trip
         #expect(StageMode.parse("virtual_stage") == .virtualStage)
         #expect(StageMode.parse("virtualStage") == .virtualStage)
         #expect(StageMode.parse("KEEP_BEHIND") == .keepBehind)
@@ -302,18 +302,19 @@ struct StageContractTests {
         #expect(StageMode.parse("auto") == .auto)
         #expect(StageMode.parse("unknown") == nil)
 
-        let req = StageIPCRequest.ensure(windowSize: StageSize(width: 1286, height: 820))
+        let req = StageDirective.ensure(windowSize: StageSize(width: 1286, height: 820))
         let data = try JSONEncoder().encode(req)
-        let decoded = try JSONDecoder().decode(StageIPCRequest.self, from: data)
+        let decoded = try JSONDecoder().decode(StageDirective.self, from: data)
         #expect(decoded == req)
 
-        // StageClient returns .unavailable immediately (<50ms) when daemon is not running.
+        // DaemonClient with auto-bootstrap disabled returns .socketAbsent immediately (<50ms) when daemon is offline.
         let missingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("gdd-offline-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        let client = StageClient(stateDir: missingDir, timeoutMilliseconds: 100)
+        let client = DaemonClient(stateDir: missingDir, timeoutMilliseconds: 100, enableAutoBootstrap: false)
         let t0 = Date()
-        let res = client.status()
-        #expect(res.isUnavailable == true)
+        await #expect(throws: DaemonTransportError.self) {
+            _ = try await client.stage(.status)
+        }
         #expect(Date().timeIntervalSince(t0) < 0.1)
 
         // Overlong stateDir path (>104 bytes) deterministically maps to a <104-byte Unix socket path.
@@ -321,9 +322,9 @@ struct StageContractTests {
             fileURLWithPath: "/tmp/" + String(repeating: "very-long-segment-", count: 8),
             isDirectory: true
         )
-        let safeSockPath = GDDPaths.stageSocketPath(stateDir: deepDir)
+        let safeSockPath = GDDPaths.daemonSocketPath(stateDir: deepDir)
         #expect(safeSockPath.utf8.count < 104)
-        #expect(StageClient.makeUnixSockAddr(path: safeSockPath) != nil)
+        #expect(UnixSocketIO.makeSockAddr(path: safeSockPath) != nil)
     }
 
     @Test("StageTopologyPlanner.clampFrame clamps oversized cross-resolution windows and respects menu bar and Dock bounds")
@@ -427,40 +428,31 @@ struct StageContractTests {
         #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == false)
     }
 
-    @Test("StageAutomationGate enforces 0600 flock mutual exclusion, 350ms tail debounce window, and 0600 human summon beacon")
-    func stageAutomationGateLockTailWindowAndHumanSummonPermissions() throws {
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-gate-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let gate = StageAutomationGate(stateDir: tempDir)
+    @Test("StageAutomationState tracks in-process active depth, 350ms tail debounce window, and human summon timestamp")
+    func stageAutomationStateDepthTailWindowAndHumanSummon() async {
+        let gate = StageAutomationState()
         #expect(gate.probeState(nowMs: 1_000) == .idle)
         #expect(gate.latestHumanSummonMs() == nil)
 
-        // Acquire exclusive automation lock -> active, 0600 permissions, blocks overlapping non-blocking acquisition.
-        let lease = try #require(gate.beginAutomation(op: "submit_turn", nowMs: 10_000))
-        #expect(lease.op == "submit_turn")
-        #expect(lease.acquiredMs == 10_000)
+        // Nested begin/end holds .active until depth returns to 0.
+        gate.begin(nowMs: 10_000)
         #expect(gate.probeState(nowMs: 10_050) == .active)
-        #expect(gate.beginAutomation(op: "contended_turn", nowMs: 10_060) == nil)
+        gate.begin(nowMs: 10_060)
+        gate.end(nowMs: 10_100)
+        #expect(gate.probeState(nowMs: 10_150) == .active)
 
-        var lockStat = Darwin.stat()
-        #expect(Darwin.lstat(gate.lockPath, &lockStat) == 0)
-        #expect((lockStat.st_mode & 0o777) == 0o600)
-
-        // Release lock at 10_200ms -> 350ms tail debounce holds through 10_550ms and clears at 10_551ms.
-        gate.endAutomation(lease, nowMs: 10_200)
+        // Final end at 10_200ms -> 350ms tail debounce holds through 10_550ms and clears at 10_551ms.
+        gate.end(nowMs: 10_200)
         #expect(gate.probeState(nowMs: 10_200, tailDebounceMs: 350) == .tailDebounce)
         #expect(gate.probeState(nowMs: 10_549, tailDebounceMs: 350) == .tailDebounce) // +349ms
         #expect(gate.probeState(nowMs: 10_550, tailDebounceMs: 350) == .tailDebounce) // +350ms
         #expect(gate.probeState(nowMs: 10_551, tailDebounceMs: 350) == .idle)         // +351ms
 
-        // Human summon timestamp atomic 0600 persistence.
+        let scopedActive = await gate.withAutomation { gate.probeState() }
+        #expect(scopedActive == .active)
+
         gate.recordHumanSummon(atMs: 55_667)
         #expect(gate.latestHumanSummonMs() == 55_667)
-
-        var summonStat = Darwin.stat()
-        #expect(Darwin.lstat(gate.humanSummonPath, &summonStat) == 0)
-        #expect((summonStat.st_mode & 0o777) == 0o600)
     }
 
     @Test("StageWindowPrefsStore enforces 0600 atomic IO, >= 480x360 dimension bounds, and Stage 2.0 IPC Codable compatibility")
@@ -500,15 +492,15 @@ struct StageContractTests {
         try GDDPaths.atomicWritePrivate(tamperedJSON, to: store.fileURL)
         #expect(store.loadLastMainScreenFrame() == nil)
 
-        // Stage 2.0 IPC requests & snapshot round-trip cleanly.
-        for ipcReq in [
-            StageIPCRequest.park(respectRecallHold: true, visibleAreaRatio: 0.72),
-            StageIPCRequest.releaseHold(reason: "needs_approval"),
-            StageIPCRequest.summon(source: "human_passthrough_dock"),
+        // StageDirective payloads & snapshot round-trip cleanly.
+        for directive in [
+            StageDirective.park(respectRecallHold: true, visibleAreaRatio: 0.72),
+            StageDirective.releaseHold(reason: "needs_approval"),
+            StageDirective.summon(source: "human_passthrough_dock"),
         ] {
-            let encoded = try JSONEncoder().encode(ipcReq)
-            let decoded = try JSONDecoder().decode(StageIPCRequest.self, from: encoded)
-            #expect(decoded == ipcReq)
+            let encoded = try JSONEncoder().encode(directive)
+            let decoded = try JSONDecoder().decode(StageDirective.self, from: encoded)
+            #expect(decoded == directive)
         }
     }
 
@@ -683,14 +675,14 @@ struct StageContractTests {
                 otherPhysicalFrames: [rightPhysicalDell]
             ) == nil
         )
-        // Crossing into the relocated virtual stage beyond both physical displays still clamps cleanly:
+        // Crossing into the relocated virtual stage beyond both physical displays clamps to nearest physical monitor (rightPhysicalDell):
         #expect(
             StageTopologyPlanner.clampCursorOutOfVirtualStage(
                 cursor: StagePoint(x: 4500, y: 1460),
                 stageFrame: dualStageFrame,
                 mainFrame: mainFrame,
                 otherPhysicalFrames: [rightPhysicalDell]
-            ) == StagePoint(x: 1919, y: 1079)
+            ) == StagePoint(x: 4479, y: 1439)
         )
 
         // 4. Multi-direction corner stage placements (top-left, top-right, bottom-left) clamp to nearest mainFrame pixel.

@@ -1,11 +1,11 @@
 ---
 name: gemini-desktop-dispatch
-description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，零外部依赖）调度手册。通过 dispatch / continue / inspect 三项紧凑 MCP 工具、零令牌后台等待命令 gdd wait、SQLite WAL 共享账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机 Gemini.app 6 槽位并发与自动排队执行重活。
+description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/gdd，v5.1.0，零外部依赖）调度手册。通过 dispatch / continue / inspect 三项紧凑 MCP 工具、零令牌后台等待命令 gdd wait、统一持久化侧边栏会话防串台、SQLite WAL 共享账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机 Gemini.app 6 槽位并发与自动排队执行重活。
 ---
 
-# `gemini-desktop-dispatch`（`gdd` v4.1.0）调度手册
+# `gemini-desktop-dispatch`（`gdd` v5.1.0）调度手册
 
-所有功能由纯原生 macOS Swift 6 单二进制 **`./bin/gdd`** 进程内执行：SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 物理槽位（`slot-1..6`）+ 动态过滤已授权目录 + 满槽 FIFO 自动排队 + 默认底层常驻防抢焦（`keepBehind`，可选 `GDD_BACKGROUND_HIDE=1` 隐藏）+ 2 次分层自动续跑与 APFS 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），File Bus 通过内核 `DispatchSource` 事件唤醒，后台等待期消耗 `0` 主控令牌。
+所有功能由纯原生 macOS Swift 6 单引擎常驻守护进程 **`./bin/gdd`**（统一 Unix 套接字 `gdd.sock`）执行：Ask 与 Task 全链路统一走普通持久化侧边栏会话（原生唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点，可选环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管 Ask 会话，默认关闭）；SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 物理槽位（`slot-1..6`）+ 动态过滤已授权目录 + 满槽 FIFO 自动排队 + 原生虚拟舞台与底层常驻防抢焦 + 2 次分层自动续跑与 APFS 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），File Bus 通过内核 `DispatchSource` 事件唤醒，后台等待期消耗 `0` 主控令牌。
 
 ---
 
@@ -49,7 +49,7 @@ description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，�
   - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`、`diff`
   - `folder`（**日常留空**！仅在显式直挂已在 `Gemini.app` 手动授权的特定目录时使用；普通仓库/文件请用 `slot_mode` + `source_repo`/`repo`/`files`）
   - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审）
-  - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（`15..1500`，默认 `100`；Codex 单次等齐多路可传 `1500`）
+  - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（Schema 上限 `15..1800`，默认 `100`；Codex 单次等齐多路推荐传 `1500`）
 
 ```json
 // 示例 A：单页原型入槽 + 静态 HTML 校验 + 异步等回（留空 folder！）
@@ -96,13 +96,13 @@ description: macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，v4.1.0，�
   "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd" wait --job-ids job-1,job-2,job-3,job-4,job-5,job-6 --wait-mode all --timeout 1800
   ```
 - **MCP `continue`**：
-  `action`（`wait` | `reply` | `approve` | `tick` | `harvest` | `cancel` | `resume`）、`job_id`、`job_ids`、`wait_mode`（`all` | `any`）、`conversation_id`、`prompt`、`approve_button`、`output_file`、`wait_seconds`（`15..1500`，单条长阻塞等齐推荐 `1500`）。
+  `action`（`wait` | `reply` | `approve` | `tick` | `harvest` | `cancel` | `resume`）、`job_id`、`job_ids`、`wait_mode`（`all` | `any`）、`conversation_id`、`prompt`、`approve_button`、`output_file`、`wait_seconds`（Schema 上限 `15..1800`，Codex 单条长阻塞等齐推荐 `1500`）。
   - `action: "resume"`：从失败任务保存的 `partial_snapshot_path` 将半成品恢复至空闲授权槽位（满槽则自动入队）接力跑完。
   - `action: "tick"`：自动巡检回收超过 1 小时失联的非槽位僵尸 `Ask` 记录，并推进 FIFO 待入槽队列。
 
 ### 2.3 `inspect` — SQLite WAL 状态总览、队列视图与 6 槽运维
 
-- `scope`（`summary` | `doctor` | `slots` | `factory` | `api` | `profile`）、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6`）。
+- `scope`（`summary` | `doctor` | `slots` | `api` | `profile`）、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6`）。
 - `inspect({ scope: "summary" })` 自动清理超 1 小时失联的僵尸 `Ask` 单，并输出 `counts.queued`、`queued_tasks`、`needs_approval_tasks` 与 6 槽实时状态。
 
 ---

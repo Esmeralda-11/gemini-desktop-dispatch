@@ -56,8 +56,7 @@ private actor AffinityAndRecallMockDriver: GeminiDriving {
         let convId = req.conversation?.id ?? "conv-aff-\(nextId)"
         let ref = ConversationRef(
             id: convId,
-            title: "Mock \(nextId)",
-            isTemporary: !req.keepHistory && req.mode == .ask
+            title: "Mock \(nextId)"
         )
         return SubmitResult(
             conversation: ref,
@@ -130,7 +129,6 @@ struct SlotAffinityAndRecallTests {
             mode: .task,
             model: "carbon",
             level: nil,
-            keepHistory: true,
             attachDiff: false,
             downgradeBlocked: false
         )
@@ -198,7 +196,6 @@ struct SlotAffinityAndRecallTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000
@@ -304,7 +301,6 @@ struct SlotAffinityAndRecallTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000
@@ -453,7 +449,6 @@ struct SlotAffinityAndRecallTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
@@ -568,7 +563,6 @@ struct SlotAffinityAndRecallTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000
@@ -628,11 +622,10 @@ struct SlotAffinityAndRecallTests {
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
         let pipeline = ExecutionPipeline(
             driver: driver,
-            uiLock: UILock(lockFilePath: root.appendingPathComponent("ui.lock").path),
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
-            deadlineOverrideSeconds: 0.4
+            deadlineOverrideSeconds: 1.5
         )
 
         let slots = try ws.initSlots(count: 2)
