@@ -26,7 +26,6 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
         (self.model, self.mode, self.strategy, self.outputFile, self.note, self.restoreSnapshotPath) = (model, mode, strategy, outputFile, note, restoreSnapshotPath)
     }
 }
-
 public struct RunRecord: Codable, Sendable, Equatable {
     public var runId, conversationId, model, stage, runNonce: String, mode: GeminiMode, strategy: RunStrategyKind, status: RunStatus, deliveryState: DeliveryState
     public var sessionId, batchId, batchOutputFile, title, roleLabel, level, slotId, leaseId, branch, baseCommit, folder, sourceRepo, workDir, outputFile, savedTo, approvalPrompt, markdown, errorReason, note, requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, queuedSpecJSON, partialSnapshotPath, ownerClientKind: String?
@@ -63,24 +62,21 @@ public struct RunRecord: Codable, Sendable, Equatable {
         (self.queuedSpecJSON, self.autoResumeCount, self.maxAutoResume, self.partialSnapshotPath, self.lastProgressAt) = (try opt(.queuedSpecJSON), try val(.autoResumeCount, 0), try val(.maxAutoResume, 2), try opt(.partialSnapshotPath), try opt(.lastProgressAt))
         (self.ownerClientKind, self.ownerClientPID, self.ignoredDomDoneCount) = (try opt(.ownerClientKind), try opt(.ownerClientPID), try val(.ignoredDomDoneCount, 0))
         enum LegacyKeys: String, CodingKey { case backgroundCompleted, notifiedStop, harvested }
-        if let explicit: DeliveryState = try opt(.deliveryState) {
-            self.deliveryState = st == .done ? explicit : .running
-        } else if st != .done {
-            self.deliveryState = .running
-        } else {
+        if let explicit: DeliveryState = try opt(.deliveryState) { self.deliveryState = st == .done ? explicit : .running }
+        else if st != .done { self.deliveryState = .running }
+        else {
             let leg = try? decoder.container(keyedBy: LegacyKeys.self)
             let (ns, bg, hv) = ((try? leg?.decodeIfPresent(Bool.self, forKey: .notifiedStop)) ?? nil, (try? leg?.decodeIfPresent(Bool.self, forKey: .backgroundCompleted)) ?? nil, (try? leg?.decodeIfPresent(Bool.self, forKey: .harvested)) ?? nil)
             self.deliveryState = (ns == true) ? .delivered : ((bg == true) ? .pendingDelivery : (self.strategy.usesSlot ? (hv.map { $0 ? .delivered : .pendingDelivery } ?? ((hj == nil && self.savedTo == nil) ? .pendingDelivery : .delivered)) : ((ns == false && self.detach && bg == nil) ? .pendingDelivery : .delivered)))
         }
     }
 }
-
 public struct SlotLeaseRecord: Codable, Sendable, Equatable {
-    public var slotId, path: String
-    public var inode: UInt64?
-    public var status: String
-    public var leaseId, mode, owner, runId, convId, sourceRepo, baseRef, baseCommit, branch, workDir: String?
-    public var acquiredAt, expiresAt: Double?
+    public var slotId, path: String, inode: UInt64?, status: String, leaseId, mode, owner, runId, convId, sourceRepo, baseRef, baseCommit, branch, workDir: String?, acquiredAt, expiresAt: Double?
+    public init(slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil, mode: String? = nil, owner: String? = nil, runId: String? = nil, convId: String? = nil, sourceRepo: String? = nil, baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil, workDir: String? = nil, acquiredAt: Double? = nil, expiresAt: Double? = nil) {
+        (self.slotId, self.path, self.inode, self.status, self.leaseId, self.mode, self.owner, self.runId) = (slotId, path, inode, status, leaseId, mode, owner, runId)
+        (self.convId, self.sourceRepo, self.baseRef, self.baseCommit, self.branch, self.workDir, self.acquiredAt, self.expiresAt) = (convId, sourceRepo, baseRef, baseCommit, branch, workDir, acquiredAt, expiresAt)
+    }
     public func isExpired(at now: Double = Date().timeIntervalSince1970) -> Bool { status != "idle" && expiresAt.map { $0 <= now } ?? false }
     public func effectiveState(at now: Double = Date().timeIntervalSince1970) -> String { status == "idle" ? "idle" : (isExpired(at: now) ? "expired" : "busy") }
 }
@@ -95,14 +91,21 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
         (self.lastGlobalDigest, self.lastStopDigest, self.phase, self.midTurnKey, self.updatedAt) = (lastGlobalDigest, lastStopDigest, phase, midTurnKey, updatedAt)
     }
 }
-
 public enum HookStateStore {
     public struct Payload: Codable, Sendable, Equatable {
         public var turnIntents: [String: TurnIntentRecord] = [:], stickySessions: [String: SessionStickyRecord] = [:]
         public init(turnIntents: [String: TurnIntentRecord] = [:], stickySessions: [String: SessionStickyRecord] = [:]) { (self.turnIntents, self.stickySessions) = (turnIntents, stickySessions) }
     }
-    private static let fileLock = NSLock(), logger = Logger(subsystem: "com.gdd.core", category: "HookStateStore")
+    private static let pathLocks = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:]), logger = Logger(subsystem: "com.gdd.core", category: "HookStateStore")
     internal static let lastDiagnosticBox = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static func lockFor(_ path: String) -> NSLock {
+        pathLocks.withLock { map in
+            if let existing = map[path] { return existing }
+            let created = NSLock()
+            map[path] = created
+            return created
+        }
+    }
     private static func reject(_ message: String, _ error: Error) throws -> Never {
         lastDiagnosticBox.withLock { $0 = message }
         logger.error("\(message, privacy: .public)")
@@ -111,13 +114,13 @@ public enum HookStateStore {
     }
     @discardableResult
     internal static func withExclusiveLock<T>(stateDir: URL?, _ body: () throws -> T) throws -> T {
-        fileLock.lock()
-        defer { fileLock.unlock() }
         let (dirURL, lockURL, stateURL) = ((stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL, GDDPaths.hookStateLockFileURL(stateDir: stateDir), GDDPaths.hookStateFileURL(stateDir: stateDir))
+        let localLock = lockFor(lockURL.path)
+        localLock.lock()
+        defer { localLock.unlock() }
         if let sym = [dirURL.path, lockURL.path, stateURL.path].first(where: Security.isSymlink) { try reject("[gdd] HookStateStore rejected write: symlink detected at \(sym)", SecurityError.symlinkRejected(sym)) }
         try GDDPaths.ensurePrivateDirectory(lockURL.deletingLastPathComponent())
-        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        let cOpen = errno
+        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600), cOpen = errno
         guard fd >= 0 else { try reject("[gdd] HookStateStore rejected write: failed opening lock \(lockURL.path) safely (errno=\(cOpen))", cOpen == ELOOP ? SecurityError.symlinkRejected(lockURL.path) : NSError(domain: NSPOSIXErrorDomain, code: Int(cOpen), userInfo: [NSLocalizedDescriptionKey: "open hook lock failed: \(cOpen)"])) }
         var st = Darwin.stat()
         guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
@@ -136,7 +139,13 @@ public enum HookStateStore {
             _ = hookPosixFlock(fd, LOCK_UN)
             _ = Darwin.close(fd)
         }
-        if let sym = [lockURL.path, stateURL.path].first(where: Security.isSymlink) { try reject("[gdd] HookStateStore rejected write: post-lock symlink detected at \(sym)", SecurityError.symlinkRejected(sym)) }
+        if let sym = [dirURL.path, lockURL.path, stateURL.path].first(where: Security.isSymlink) { try reject("[gdd] HookStateStore rejected write: post-lock symlink detected at \(sym)", SecurityError.symlinkRejected(sym)) }
+        var fdSt = Darwin.stat(), pathSt = Darwin.stat()
+        guard Darwin.fstat(fd, &fdSt) == 0, Darwin.lstat(lockURL.path, &pathSt) == 0 else { try reject("[gdd] HookStateStore rejected write: post-lock stat failed on \(lockURL.path)", SecurityError.invalidPath("Post-lock stat failed: \(lockURL.path)")) }
+        if (pathSt.st_mode & S_IFMT) == S_IFLNK { try reject("[gdd] HookStateStore rejected write: post-lock symlink detected at \(lockURL.path)", SecurityError.symlinkRejected(lockURL.path)) }
+        guard (pathSt.st_mode & S_IFMT) == S_IFREG, fdSt.st_dev == pathSt.st_dev, fdSt.st_ino == pathSt.st_ino else {
+            try reject("[gdd] HookStateStore rejected write: lock file inode mismatch on \(lockURL.path)", SecurityError.invalidPath("Hook lock inode mismatch: \(lockURL.path)"))
+        }
         return try body()
     }
     public static func load(stateDir: URL? = nil) -> Payload {
@@ -155,7 +164,6 @@ public enum HookStateStore {
         }
     }
 }
-
 public struct LedgerSummary: Sendable, Equatable {
     public var totalRuns, queuedRuns, runningRuns, needsApprovalRuns, pendingDeliveryRuns: Int, recentRuns, approvalRuns: [RunRecord]
     public init(totalRuns: Int, queuedRuns: Int = 0, runningRuns: Int, needsApprovalRuns: Int, pendingDeliveryRuns: Int, recentRuns: [RunRecord], approvalRuns: [RunRecord]) {
@@ -167,8 +175,6 @@ public struct QuickAttentionSummary: Sendable, Equatable {
     public var approvalRuns: [RunRecord], pendingDeliveryRuns: Int
     public init(approvalRuns: [RunRecord], pendingDeliveryRuns: Int) { (self.approvalRuns, self.pendingDeliveryRuns) = (approvalRuns, pendingDeliveryRuns) }
 }
-
-// MARK: - Generic Typed SQLite Statement Preparation, Parameter Binding & Row Decoding Helpers
 fileprivate enum SQLValue { case text(String), int64(Int64), double(Double), data(Data), null }
 fileprivate protocol SQLBindable { var sqlValue: SQLValue { get } }
 extension SQLValue: SQLBindable { fileprivate var sqlValue: SQLValue { self } }
@@ -184,20 +190,16 @@ private struct SQLRow {
     let stmt: OpaquePointer
     func text(_ idx: Int32) -> String? { sqlite3_column_text(stmt, idx).map { String(cString: $0) } }
     func int(_ idx: Int32) -> Int { Int(sqlite3_column_int64(stmt, idx)) }
-    func int64(_ idx: Int32) -> Int64 { sqlite3_column_int64(stmt, idx) }
     func double(_ idx: Int32) -> Double { sqlite3_column_double(stmt, idx) }
     func bool(_ idx: Int32) -> Bool { sqlite3_column_int(stmt, idx) != 0 }
-    func data(_ idx: Int32) -> Data? { sqlite3_column_blob(stmt, idx).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(stmt, idx))) } }
     func json<T: Decodable>(_ type: T.Type = T.self, _ idx: Int32 = 0, decoder: JSONDecoder) -> T? { text(idx)?.data(using: .utf8).flatMap { try? decoder.decode(T.self, from: $0) } }
 }
-
 public final class LedgerStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 5
     public let databaseURL: URL, isReadOnly: Bool
     private let lock = NSLock()
     private var db: OpaquePointer?, didPruneExpired = false, walPermissionsTightened = false, shmPermissionsTightened = false
     private var siblingStateDir: URL { databaseURL.deletingLastPathComponent() }
-
     public init(databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, readOnly: Bool = false, busyTimeoutMs: Int32 = 5_000) throws {
         (self.databaseURL, self.isReadOnly) = (databaseURL, readOnly)
         if !readOnly {
@@ -232,7 +234,6 @@ public final class LedgerStore: @unchecked Sendable {
         }
     }
     deinit { lock.withLock { if let db { sqlite3_close(db) } } }
-
     private func sqliteErr(_ handle: OpaquePointer, _ code: Int32? = nil) -> NSError { NSError(domain: "GDDLedger", code: Int(code ?? sqlite3_errcode(handle)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))]) }
     private func prepareUnlocked(_ handle: OpaquePointer, _ sql: String, _ params: [any SQLBindable] = []) throws -> OpaquePointer {
         var stmt: OpaquePointer?
@@ -351,39 +352,36 @@ public final class LedgerStore: @unchecked Sendable {
         catch { return nil }
     }
     public func setBusyTimeoutMs(_ ms: Int32) { lock.withLock { if let db { sqlite3_busy_timeout(db, ms) } } }
-
     private func configureAndMigrate(_ handle: OpaquePointer) throws {
-        for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"] { try execUnlocked(handle, p) }
+        for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL"] { try execUnlocked(handle, p) }
         if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion { return }
-        for ddl in [
-            "PRAGMA journal_mode=WAL",
-            "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT, batch_id TEXT, status TEXT NOT NULL, delivery_state TEXT NOT NULL DEFAULT 'running', strategy TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC)", "CREATE INDEX IF NOT EXISTS idx_runs_conv ON runs(conversation_id, updated_at DESC)", "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, updated_at DESC)",
-            "CREATE TABLE IF NOT EXISTS slot_leases (slot_id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_id TEXT, run_id TEXT, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS turn_intents (conversation_id TEXT PRIMARY KEY, allow_downgrade INTEGER NOT NULL DEFAULT 0, explicit_model TEXT, explicit_level TEXT, updated_at REAL NOT NULL, expires_at REAL NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)"
-        ] { try execUnlocked(handle, ddl) }
-        for sql in ["ALTER TABLE runs ADD COLUMN batch_id TEXT", "ALTER TABLE runs ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'running'"] { try? execUnlocked(handle, sql) }
-        let cols = Set(queryUnlocked(handle, "PRAGMA table_info(runs)") { $0.text(1) })
-        let notifiedExpr = cols.contains("notified_stop") ? "(notified_stop != 0 OR COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)" : "(COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)"
-        let harvestedBase = "(COALESCE(json_extract(payload_json, '$.harvested'), 0) != 0 OR (json_extract(payload_json, '$.harvested') IS NULL AND (json_extract(payload_json, '$.harvestJSON') IS NOT NULL OR json_extract(payload_json, '$.savedTo') IS NOT NULL)))"
-        let harvestedExpr = cols.contains("harvested") ? "(harvested != 0 OR \(harvestedBase))" : harvestedBase
-        let caseExpr = "CASE WHEN NOT json_valid(payload_json) THEN 'delivered' WHEN json_extract(payload_json, '$.deliveryState') IN ('pending_delivery', 'delivered') THEN json_extract(payload_json, '$.deliveryState') WHEN \(notifiedExpr) THEN 'delivered' WHEN COALESCE(json_extract(payload_json, '$.backgroundCompleted'), 0) != 0 THEN 'pending_delivery' WHEN strategy IN ('slot_git', 'slot_pack', 'slot_readonly') AND NOT \(harvestedExpr) THEN 'pending_delivery' WHEN json_valid(payload_json) AND COALESCE(json_extract(payload_json, '$.detach'), 0) != 0 AND json_extract(payload_json, '$.notifiedStop') = 0 AND json_extract(payload_json, '$.backgroundCompleted') IS NULL THEN 'pending_delivery' ELSE 'delivered' END"
-        try execUnlocked(handle, "UPDATE runs SET delivery_state = (\(caseExpr)), payload_json = CASE WHEN json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL THEN json_set(payload_json, '$.deliveryState', (\(caseExpr))) ELSE payload_json END WHERE status = 'done' AND (delivery_state NOT IN ('pending_delivery', 'delivered') OR (json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL))")
-        for sql in ["CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)", "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)", "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT", "ALTER TABLE session_sticky ADD COLUMN phase TEXT", "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT"] { try? execUnlocked(handle, sql) }
-        try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
+        try execUnlocked(handle, "BEGIN IMMEDIATE")
+        do {
+            if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) < Self.currentSchemaVersion {
+                for ddl in ["CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT, batch_id TEXT, status TEXT NOT NULL, delivery_state TEXT NOT NULL DEFAULT 'running', strategy TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)", "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC)", "CREATE INDEX IF NOT EXISTS idx_runs_conv ON runs(conversation_id, updated_at DESC)", "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, updated_at DESC)", "CREATE TABLE IF NOT EXISTS slot_leases (slot_id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_id TEXT, run_id TEXT, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS turn_intents (conversation_id TEXT PRIMARY KEY, allow_downgrade INTEGER NOT NULL DEFAULT 0, explicit_model TEXT, explicit_level TEXT, updated_at REAL NOT NULL, expires_at REAL NOT NULL)", "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)", "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)"] { try execUnlocked(handle, ddl) }
+                for sql in ["ALTER TABLE runs ADD COLUMN batch_id TEXT", "ALTER TABLE runs ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'running'"] { try? execUnlocked(handle, sql) }
+                let cols = Set(queryUnlocked(handle, "PRAGMA table_info(runs)") { $0.text(1) })
+                let notifiedExpr = cols.contains("notified_stop") ? "(notified_stop != 0 OR COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)" : "(COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)"
+                let harvestedBase = "(COALESCE(json_extract(payload_json, '$.harvested'), 0) != 0 OR (json_extract(payload_json, '$.harvested') IS NULL AND (json_extract(payload_json, '$.harvestJSON') IS NOT NULL OR json_extract(payload_json, '$.savedTo') IS NOT NULL)))"
+                let harvestedExpr = cols.contains("harvested") ? "(harvested != 0 OR \(harvestedBase))" : harvestedBase
+                let caseExpr = "CASE WHEN NOT json_valid(payload_json) THEN 'delivered' WHEN json_extract(payload_json, '$.deliveryState') IN ('pending_delivery', 'delivered') THEN json_extract(payload_json, '$.deliveryState') WHEN \(notifiedExpr) THEN 'delivered' WHEN COALESCE(json_extract(payload_json, '$.backgroundCompleted'), 0) != 0 THEN 'pending_delivery' WHEN strategy IN ('slot_git', 'slot_pack', 'slot_readonly') AND NOT \(harvestedExpr) THEN 'pending_delivery' WHEN json_valid(payload_json) AND COALESCE(json_extract(payload_json, '$.detach'), 0) != 0 AND json_extract(payload_json, '$.notifiedStop') = 0 AND json_extract(payload_json, '$.backgroundCompleted') IS NULL THEN 'pending_delivery' ELSE 'delivered' END"
+                try execUnlocked(handle, "UPDATE runs SET delivery_state = (\(caseExpr)), payload_json = CASE WHEN json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL THEN json_set(payload_json, '$.deliveryState', (\(caseExpr))) ELSE payload_json END WHERE status = 'done' AND (delivery_state NOT IN ('pending_delivery', 'delivered') OR (json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL))")
+                for sql in ["CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)", "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)", "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT", "ALTER TABLE session_sticky ADD COLUMN phase TEXT", "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT"] { try? execUnlocked(handle, sql) }
+                try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
+            }
+            try execUnlocked(handle, "COMMIT")
+        } catch {
+            try? execUnlocked(handle, "ROLLBACK")
+            throw error
+        }
     }
-
     public static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
         var safe = record
         if safe.status != .done && safe.deliveryState != .running { safe.deliveryState = .running }
-        (safe.title, safe.note) = (safe.title.map(Security.scrubSecrets), safe.note.map(Security.scrubSecrets))
+        (safe.title, safe.roleLabel, safe.note) = (safe.title.map(Security.scrubSecrets), safe.roleLabel.map(Security.scrubSecrets), safe.note.map(Security.scrubSecrets))
         let trimmedErr = safe.errorReason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if safe.status == .failed || (trimmedErr?.isEmpty == false) {
-            safe.errorReason = Security.scrubSecrets(FailureReasonSanitizer.sanitize(safe.status == .failed ? safe.errorReason : trimmedErr, stage: safe.stage, runId: safe.runId, slotId: safe.slotId, conversationId: safe.conversationId))
-        } else { safe.errorReason = nil }
-        (safe.approvalPrompt, safe.markdown, safe.steps) = (safe.approvalPrompt.map(Security.scrubSecrets), safe.markdown.map(Security.scrubSecrets), safe.steps.map(Security.scrubSecrets))
+        safe.errorReason = (safe.status == .failed || (trimmedErr?.isEmpty == false)) ? Security.scrubSecrets(FailureReasonSanitizer.sanitize(safe.status == .failed ? safe.errorReason : trimmedErr, stage: safe.stage, runId: safe.runId, slotId: safe.slotId, conversationId: safe.conversationId)) : nil
+        (safe.approvalPrompt, safe.approvalButtons, safe.markdown, safe.steps) = (safe.approvalPrompt.map(Security.scrubSecrets), safe.approvalButtons.map(Security.scrubSecrets), safe.markdown.map(Security.scrubSecrets), safe.steps.map(Security.scrubSecrets))
         (safe.verifyJSON, safe.reviewJSON, safe.harvestJSON, safe.queuedSpecJSON) = (safe.verifyJSON.map(Security.scrubSecrets), safe.reviewJSON.map(Security.scrubSecrets), safe.harvestJSON.map(Security.scrubSecrets), safe.queuedSpecJSON.map(Security.scrubSecrets))
         return safe
     }
@@ -452,8 +450,7 @@ public final class LedgerStore: @unchecked Sendable {
     public func listStaleRunningAskRuns(olderThanCutoff cutoffEpoch: Double, limit: Int = 100) -> [RunRecord] { queryRuns("SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask' AND updated_at <= ? ORDER BY updated_at ASC LIMIT ?", [cutoffEpoch, max(1, limit)]) }
     public func hasRecentRun(sessionId: String, sinceEpoch: Double) -> Bool { queryInt("SELECT COUNT(*) FROM runs WHERE session_id = ? AND (status IN ('queued','running','needs_approval') OR updated_at >= ?) LIMIT 1", [sessionId, sinceEpoch]) > 0 }
     public func listRuns(limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil) -> [RunRecord] {
-        let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasSid = (sid?.isEmpty == false)
+        let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), hasSid = (sid?.isEmpty == false)
         let clauses = [hasSid ? "session_id = ?" : "", activeOnly ? "status IN ('queued','running','needs_approval')" : ""].filter { !$0.isEmpty }
         return queryRuns("SELECT payload_json FROM runs\(clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")) ORDER BY updated_at DESC LIMIT ?", hasSid ? [sid!, max(1, limit)] : [max(1, limit)])
     }
@@ -466,8 +463,7 @@ public final class LedgerStore: @unchecked Sendable {
     public func listPendingDeliveryRuns(sessionId: String? = nil, includeUnscopedNullSession: Bool = false, sinceEpoch: Double = 0, limit: Int = 12) -> [RunRecord] { queryScopedStatusRuns(status: "done", extra: " AND delivery_state = 'pending_delivery'", sessionId: sessionId, includeNull: includeUnscopedNullSession, since: sinceEpoch, limit: limit) }
     public func pendingAttentionRuns(sessionId: String? = nil, includeUnscopedNullSession: Bool = false, sinceEpoch: Double = Date().timeIntervalSince1970 - 86_400, limit: Int = 12) -> (approvalRuns: [RunRecord], pendingDeliveryRuns: [RunRecord]) { (queryScopedStatusRuns(status: "needs_approval", sessionId: sessionId, includeNull: includeUnscopedNullSession, since: sinceEpoch, limit: limit), listPendingDeliveryRuns(sessionId: sessionId, includeUnscopedNullSession: includeUnscopedNullSession, sinceEpoch: sinceEpoch, limit: limit)) }
     public func summary(limit: Int = 20, sessionId: String? = nil) -> LedgerSummary {
-        let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effSid: String? = (scoped?.isEmpty == false) ? scoped : nil
+        let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), effSid: String? = (scoped?.isEmpty == false) ? scoped : nil
         let (recent, whereScope, sidParams) = (listRuns(limit: limit, activeOnly: false, sessionId: effSid), effSid != nil ? " WHERE session_id = ?" : "", effSid.map { [$0 as any SQLBindable] } ?? [])
         let stats: (Int, Int, Int, Int, [RunRecord]) = (try? withDB { handle in
             let c = queryUnlocked(handle, "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='done' AND delivery_state='pending_delivery' THEN 1 ELSE 0 END),0) FROM runs\(whereScope)", sidParams) { ($0.int(0), $0.int(1), $0.int(2), $0.int(3)) }.first ?? (0, 0, 0, 0)
@@ -499,10 +495,8 @@ public final class LedgerStore: @unchecked Sendable {
         try withTransaction { handle in
             let rows: [SlotLeaseRecord] = queryJSONUnlocked(handle, "SELECT payload_json FROM slot_leases")
             var map = Dictionary(uniqueKeysWithValues: rows.map { ($0.slotId, $0) })
-            let initialKeys = Set(map.keys)
-            let result = try body(&map)
+            let initialKeys = Set(map.keys), result = try body(&map), now = Date().timeIntervalSince1970
             for removed in initialKeys.subtracting(map.keys) { try stepDoneUnlocked(handle, "DELETE FROM slot_leases WHERE slot_id = ?", [removed]) }
-            let now = Date().timeIntervalSince1970
             for (_, rec) in map { try stepDoneUnlocked(handle, Self.slotUpsertSQL, [rec.slotId, rec.status, rec.leaseId, rec.runId, now, String(decoding: try JSONEncoder().encode(rec), as: UTF8.self)]) }
             return result
         }

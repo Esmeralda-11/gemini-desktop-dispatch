@@ -12,8 +12,8 @@ public enum HookEngine {
         switch ev {
         case "pretooluse", "pre_tool_use": return decisionJSON("ask")
         case "codex-prompt", "codex_prompt", "userpromptsubmit", "user_prompt_submit":
-            let sid = (inputObj["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !sid.isEmpty { saveTurnAndSticky(convId: sid, prompt: (inputObj["prompt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines), ttl: 1800, sticky: nil, stateDir: stateDir, now: Date().timeIntervalSince1970) }
+            let sid = (inputObj["session_id"]?.stringValue ?? inputObj["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sid.isEmpty { saveTurnAndSticky(convId: sid, prompt: (inputObj["prompt"]?.stringValue ?? inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines), ttl: 1800, sticky: nil, stateDir: stateDir, now: Date().timeIntervalSince1970) }
             return emptyJSON
         case "preinvocation", "pre_invocation":
             let (invNum, userInput) = (inputObj["invocationNum"]?.intValue ?? 0, (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
@@ -34,8 +34,7 @@ public enum HookEngine {
         LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)?.quickAttentionSummary(sessionId: sessionId) ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
     }
     internal static func classifyUserPrompt(_ userInput: String) -> (hasAtG: Bool, hasSwarm: Bool, hasGrillMe: Bool, isFinalize: Bool, isQuickExempt: Bool, isHeavy: Bool) {
-        let trimmed = userInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (lower, hasAtG) = (trimmed.lowercased(), RouteCompiler.containsStandaloneAtG(trimmed))
+        let trimmed = userInput.trimmingCharacters(in: .whitespacesAndNewlines), lower = trimmed.lowercased(), hasAtG = RouteCompiler.containsStandaloneAtG(trimmed)
         let (directHit, compositeHit) = (RouteCompiler.directHeavyCues.contains { lower.contains($0) }, RouteCompiler.hasCompositeHeavyMatch(trimmed))
         let (actionHit, delivHit) = (RouteCompiler.compositeActionCues.contains { lower.contains($0) }, RouteCompiler.compositeDeliverableCues.contains { lower.contains($0) })
         let stripped = lower.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
@@ -58,13 +57,12 @@ public enum HookEngine {
     private static func approvalNotice(_ label: String, _ r: RunRecord) -> String { "[gdd] \(label) \(r.runId) 等待人工审批（按钮：\(r.approvalButtons.joined(separator: "/"))），请先转交用户拍板再调用 continue(approve)。" }
     private static func stopApprovalReason(_ r: RunRecord) -> String { "桌面端任务 \(r.runId) 触发了人工审批（按钮：\(r.approvalButtons.joined(separator: "/"))），请先将审批内容与选项转交用户确认后再结束。" }
     private static func handlePreInvocation(_ input: [String: JSONValue], invNum: Int, userInput: String, ledger: LedgerStore?, stateDir: URL?) -> Data {
-        let (now, convId, profile) = (Date().timeIntervalSince1970, input["conversationId"]?.stringValue ?? "default", ProfileStore.load(stateDir: stateDir))
+        let rawConv = (input["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let (now, convId, profile) = (Date().timeIntervalSince1970, rawConv.isEmpty ? "default" : rawConv, ProfileStore.load(stateDir: stateDir))
         let envP = ProcessInfo.processInfo.environment["GDD_PROACTIVE_HOOK"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let proactive = (envP == "1" || envP == "true") || (envP != "0" && envP != "false" && profile == .power)
         let (cls, slots, queuedCount) = (classifyUserPrompt(userInput), ledger?.loadAllSlots() ?? [], ledger?.queuedRunCount() ?? 0)
-        let totalSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : max(1, slots.count)
-        let idleSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : slots.filter { $0.status == "idle" || $0.isExpired(at: now) }.count
-        let queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
+        let totalSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : max(1, slots.count), idleSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : slots.filter { $0.status == "idle" || $0.isExpired(at: now) }.count, queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
         var sticky = loadMergedSticky(convId: convId, ledger: ledger, stateDir: stateDir, now: now)
         if sticky.stickyActive && (now - sticky.updatedAt) > 1800 && !cls.hasAtG { (sticky.stickyActive, sticky.phase) = (false, "explore") }
         if invNum == 4 {
@@ -92,11 +90,9 @@ public enum HookEngine {
             if !gParts.isEmpty { (globalDigest, globalHint) = (dParts.joined(separator: "+"), gParts.joined(separator: " ")) }
         }
         let slotTag = "\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
-        if let appr = attention.approvalRuns.first {
-            (digestKey, hint) = ("approval:\(appr.runId)", approvalNotice("桌面端任务", appr))
-        } else if attention.pendingDeliveryRuns > 0 {
-            (digestKey, hint) = ("pending:\(attention.pendingDeliveryRuns)", "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。")
-        } else if cls.hasAtG {
+        if let appr = attention.approvalRuns.first { (digestKey, hint) = ("approval:\(appr.runId)", approvalNotice("桌面端任务", appr)) }
+        else if attention.pendingDeliveryRuns > 0 { (digestKey, hint) = ("pending:\(attention.pendingDeliveryRuns)", "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。") }
+        else if cls.hasAtG {
             (sticky.stickyActive, sticky.phase, sticky.updatedAt) = (true, cls.hasGrillMe ? "explore" : "build", now)
             if cls.hasSwarm { (digestKey, hint) = ("atg-swarm:\(slotTag)", "[gdd] 检测到 @g + /swarm（桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)，\(profile.rawValue) 档）。请将独立重活分片优先直调 dispatch 映射到桌面端本地槽位（满槽自动排队），勿全开云端蜂群空烧；严禁私传 Hydrogen/low。") }
             else if cls.hasGrillMe { (digestKey, hint) = ("atg-grill:\(slotTag)", "[gdd] 检测到 @g + /grill-me（桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)，\(profile.rawValue) 档）。先收敛关键拍板问题，定稿后直调 dispatch 整包入槽交付，严禁私传 Hydrogen/low。") }
@@ -122,9 +118,9 @@ public enum HookEngine {
             emitted.append(lHint)
             (sticky.lastDigest, stickyDirty) = (digestKey, true)
         }
-        let br = CommandParser.extractHumanBracketOverride(from: userInput)
-        if cls.hasAtG || br.allowDowngrade || br.model != nil || br.level != nil || stickyDirty {
-            sticky.updatedAt = now
+        let br = CommandParser.extractHumanBracketOverride(from: userInput), stateReady = ledger != nil || FileManager.default.fileExists(atPath: (stateDir ?? GDDPaths.stateDirectoryURL).path)
+        if (stateReady && !convId.isEmpty && convId != "default") || cls.hasAtG || br.allowDowngrade || br.model != nil || br.level != nil || stickyDirty {
+            if stickyDirty { sticky.updatedAt = now }
             saveTurnAndSticky(convId: convId, prompt: userInput, ttl: 600, sticky: stickyDirty ? sticky : nil, stateDir: stateDir, now: now)
         }
         return emitted.isEmpty ? emptyJSON : injectSystemMessage(emitted.joined(separator: " "))
@@ -156,13 +152,15 @@ public enum HookEngine {
         let (now, ws) = (Date().timeIntervalSince1970, WorkspaceEngine(ledger: ro, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL))
         let recent = ro.recentSessionRuns(sessionId: sid, sinceEpoch: now - 2700, limit: 24)
         guard !recent.isEmpty else { return emptyJSON }
-        var (virtualDone, attention) = (Set<String>(), recent.first { $0.status == .needsApproval || ($0.status == .done && $0.deliveryState == .pendingDelivery) })
-        if attention == nil, let hit = recent.lazy.compactMap({ peekSlotBeaconRecord(for: $0, ws: ws) }).first {
-            if hit.isDone { virtualDone.insert(hit.record.runId) }
-            attention = hit.record
+        var virtualDone = Set<String>(), attentionCandidates: [RunRecord] = []
+        for r in recent {
+            if r.status == .needsApproval || (r.status == .done && r.deliveryState == .pendingDelivery) { attentionCandidates.append(r) }
+            else if let hit = peekSlotBeaconRecord(for: r, ws: ws) {
+                if hit.isDone { virtualDone.insert(hit.record.runId) }
+                attentionCandidates.append(hit.record)
+            }
         }
-        if let first = attention {
-            guard claimStopDigest(sid, digest: "codex:\(first.runId):\(first.status.rawValue):\(first.deliveryState.rawValue)", ledger: ro, stateDir: stateDir, now: now) else { return emptyJSON }
+        if let first = attentionCandidates.first(where: { claimStopDigest(sid, digest: "codex:\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)", ledger: ro, stateDir: stateDir, now: now) }) {
             let reason = first.status == .needsApproval ? stopApprovalReason(first) : "桌面端任务 \(first.runId) 已完成待交付，请调用 continue(action: \"harvest\", job_id: \"\(first.runId)\") 读取结果并核对后再回复用户。"
             return decisionJSON("block", reason: reason)
         }
@@ -176,8 +174,7 @@ public enum HookEngine {
             }
         }
         if pendingIds.isEmpty {
-            let win = recent.filter { $0.createdAt >= (now - 1800) || $0.updatedAt >= (now - 1800) }
-            let done = win.filter { $0.status == .done || virtualDone.contains($0.runId) }
+            let win = recent.filter { $0.createdAt >= (now - 1800) || $0.updatedAt >= (now - 1800) }, done = win.filter { $0.status == .done || virtualDone.contains($0.runId) }
             let paired = win.filter(isActive).filter { act in done.contains { abs(act.createdAt - $0.createdAt) <= 60.0 } }
             if !paired.isEmpty {
                 completedCount = done.filter { d in paired.contains { abs($0.createdAt - d.createdAt) <= 60.0 } }.count
@@ -190,14 +187,15 @@ public enum HookEngine {
         return decisionJSON("block", reason: "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，但仍有 \(sorted.count) 路正在运行/排队（\(sorted.joined(separator: ", "))）。请先调用单条 MCP 工具 `continue(action: \"wait\", job_ids: [\(quoted)], wait_mode: \"all\", wait_seconds: 1500)` 零轮询一口气等齐全部并发路（直到 `all_terminal: true`），汇总比对全部结果后再回复用户，勿提前结束会话。")
     }
     private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, stateDir: URL?, slotsRoot: URL?) -> Data {
-        let (now, convId) = (Date().timeIntervalSince1970, input["conversationId"]?.stringValue ?? "default")
+        let now = Date().timeIntervalSince1970, convId = (input["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !convId.isEmpty, convId != "default" else { return decisionJSON("stop") }
         let attn = ledger.pendingAttentionRuns(sessionId: convId, includeUnscopedNullSession: true, sinceEpoch: now - 3600, limit: 10)
         var candidates = attn.approvalRuns + attn.pendingDeliveryRuns
         if candidates.isEmpty {
             let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
-            if let hit = ledger.runningSlotRuns(sessionId: convId).lazy.compactMap({ peekSlotBeaconRecord(for: $0, ws: ws)?.record }).first { candidates.append(hit) }
+            candidates.append(contentsOf: ledger.runningSlotRuns(sessionId: convId).compactMap { peekSlotBeaconRecord(for: $0, ws: ws)?.record })
         }
-        guard let first = candidates.first, claimStopDigest(convId, digest: "\(first.runId):\(first.status.rawValue):\(first.deliveryState.rawValue)", ledger: ledger, stateDir: stateDir, now: now) else { return decisionJSON("stop") }
+        guard let first = candidates.first(where: { claimStopDigest(convId, digest: "\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)", ledger: ledger, stateDir: stateDir, now: now) }) else { return decisionJSON("stop") }
         return decisionJSON("continue", reason: first.status == .needsApproval ? stopApprovalReason(first) : "桌面端任务 \(first.runId) 已完成待交付，请调用 inspect/continue 核查结果后回复用户。")
     }
     private static func decisionJSON(_ decision: String, reason: String? = nil) -> Data { encodeJSON(.object(reason == nil ? ["decision": .string(decision)] : ["decision": .string(decision), "reason": .string(reason!)])) }
@@ -206,8 +204,6 @@ public enum HookEngine {
     private static func encodeJSON(_ value: JSONValue) -> Data {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        guard var data = try? enc.encode(value) else { return emptyJSON }
-        data.append(0x0A)
-        return data
+        return (try? enc.encode(value)).map { $0 + Data([0x0A]) } ?? emptyJSON
     }
 }

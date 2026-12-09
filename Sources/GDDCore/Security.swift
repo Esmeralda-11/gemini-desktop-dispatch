@@ -6,16 +6,16 @@ public enum SecurityError: Error, LocalizedError, Sendable, Equatable {
     case symlinkRejected(String), outsideRepository(String), binaryFileRejected(String), fileNotFound(String), invalidPath(String)
     public var errorDescription: String? {
         switch self {
-        case .nulByteDetected(let l): return "Security error: \(l) contains an illegal NUL byte."
-        case .invalidControlCharacter(let l): return "Security error: \(l) contains illegal control characters."
-        case .forbiddenMountPath(let p): return "Security redline: refusing to mount forbidden system or user directory (\(p))."
-        case .forbiddenOutputPath(let p): return "Security redline: refusing to write to sensitive or system configuration path (\(p))."
-        case .sensitivePathBlocked(let n): return "Security redline: refusing to read or expose credential/secret path (\(n))."
-        case .symlinkRejected(let p): return "Security redline: refusing symbolic link (\(p))."
-        case .outsideRepository(let p): return "Security redline: path resolves outside the repository boundary (\(p))."
-        case .binaryFileRejected(let n): return "Cannot pack binary file as text context: \(n)."
-        case .fileNotFound(let p): return "File does not exist or is not a regular file: \(p)."
-        case .invalidPath(let msg): return msg
+        case .nulByteDetected(let l): "Security error: \(l) contains an illegal NUL byte."
+        case .invalidControlCharacter(let l): "Security error: \(l) contains illegal control characters."
+        case .forbiddenMountPath(let p): "Security redline: refusing to mount forbidden system or user directory (\(p))."
+        case .forbiddenOutputPath(let p): "Security redline: refusing to write to sensitive or system configuration path (\(p))."
+        case .sensitivePathBlocked(let n): "Security redline: refusing to read or expose credential/secret path (\(n))."
+        case .symlinkRejected(let p): "Security redline: refusing symbolic link (\(p))."
+        case .outsideRepository(let p): "Security redline: path resolves outside the repository boundary (\(p))."
+        case .binaryFileRejected(let n): "Cannot pack binary file as text context: \(n)."
+        case .fileNotFound(let p): "File does not exist or is not a regular file: \(p)."
+        case .invalidPath(let msg): msg
         }
     }
 }
@@ -30,25 +30,23 @@ public enum Security {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return !t.isEmpty && hit(r, t)
     }
-    private static let gitRefRegex = rx(#"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$"#)
-    private static let jobIdRegex = rx(#"^[A-Za-z0-9_-]{1,64}$"#)
+    private static let gitRefRegex = rx(#"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$"#), jobIdRegex = rx(#"^[A-Za-z0-9_-]{1,64}$"#)
     private static let sensitivePathRegex = rx(#"(^|[\\/])(\.ssh|\.gnupg|\.aws|\.kube|\.docker[\\/]config\.json|\.gcloud)([\\/]|$)|(^|[\\/])(\.git[\\/]config$|\.gitconfig$|\.env(?=$|[\\/]|\.(?!(?:example|sample|template)$))|\.envrc$|[^\\/]+\.env$|\.npmrc$|\.pypirc$|\.netrc$|\.git-credentials$|auth\.json$|credentials?(\.[^\\/]+)?$|terraform\.tfstate(\.backup)?$|(gh|github cli)[\\/]hosts\.yml$)|(^|[\\/])(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.|$)|\.(pem|key|p12|pfx|kdbx|keystore|jks)$|(^|[\\/])(etc[\\/](passwd|shadow|sudoers))|(^|[\\/_.-])(secret|secrets|api_?key|private_?key|access_?token|auth_?token|refresh_?token|service[_-]?account|keychain)($|[\\/_.-])"#, ci: true)
-    private static let forbiddenOutputRegex = rx(#"(^|[\\/])(\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.gitconfig|\.ssh|Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons)([\\/]|$)"#, ci: true)
+    private static let forbiddenOutputRegex = rx(#"(^|[\\/])(\.git|\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.gitconfig|\.ssh|Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons)([\\/]|$)"#, ci: true)
     private static let pemPrivateKeyRegex = rx(#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"#)
     private static let tokenSecretRegex = rx(#"(?<![A-Za-z0-9_-])(?:AIza[0-9A-Za-z\-_]{16,}|ya29\.[0-9A-Za-z\-_]+|sk-[0-9A-Za-z\-_]{16,}|gh[pousr]_[0-9A-Za-z_]{16,}|github_pat_[0-9A-Za-z_]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])|xox[baprs]-[0-9A-Za-z\-]{10,})|\b(?i:Bearer)\s+[0-9A-Za-z\-._~+/]+=*|\b(?i:Authorization)\s*:\s*(?i:Basic)\s+[A-Za-z0-9+/=]{8,}|\b(?i:x-goog-api-key)\s*[:=]\s*[^\s"'`<>\\]+|(?<![A-Za-z0-9_-])(?i:x-api-key)\s*[:=]\s*(?:"[^\s"'`<>\\]{8,}"|'[^\s"'`<>\\]{8,}'|[^\s"'`<>\\]{8,})"#)
     public static func containsNul(_ value: String) -> Bool { value.contains("\0") }
     public static func validateNoNul(_ value: String, label: String = "input") throws { if containsNul(value) { throw SecurityError.nulByteDetected(label) } }
     private static func cleanSafe(_ rawPath: String, emptyMsg: String, label: String) throws -> String {
+        if rawPath.contains("\0") { throw SecurityError.nulByteDetected(label) }
+        if rawPath.contains("\n") || rawPath.contains("\r") { throw SecurityError.invalidControlCharacter(label) }
         let raw = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { throw SecurityError.invalidPath(emptyMsg) }
-        try validateNoNul(raw, label: label)
-        if raw.contains("\n") || raw.contains("\r") { throw SecurityError.invalidControlCharacter(label) }
         return raw
     }
     public static func isValidGitRef(_ ref: String) -> Bool { !ref.isEmpty && !ref.hasPrefix("-") && hit(gitRefRegex, ref) }
     public static func validateDiffSpec(_ raw: String) throws -> String {
-        let cleaned = try cleanSafe(raw, emptyMsg: "Diff selector cannot be empty.", label: "diff")
-        let lower = cleaned.lowercased()
+        let cleaned = try cleanSafe(raw, emptyMsg: "Diff selector cannot be empty.", label: "diff"), lower = cleaned.lowercased()
         if ["working", "worktree", "staged", "cached", "true"].contains(lower) { return lower == "worktree" ? "working" : lower }
         guard !cleaned.hasPrefix("-"), isValidGitRef(cleaned) else { throw SecurityError.invalidPath("Invalid or unsafe git diff selector '\(cleaned)'.") }
         return cleaned
@@ -77,11 +75,8 @@ public enum Security {
         var (current, tail) = (url, [String]())
         while current.path != "/" {
             let (comp, parent) = (current.lastPathComponent, current.deletingLastPathComponent())
-            if let realParent = resolveRealPath(parent.path) {
-                return ([comp] + tail.reversed()).reduce(URL(fileURLWithPath: realParent)) { $0.appendingPathComponent($1) }.standardizedFileURL.path
-            }
-            tail.append(comp)
-            current = parent
+            if let realParent = resolveRealPath(parent.path) { return ([comp] + tail.reversed()).reduce(URL(fileURLWithPath: realParent)) { $0.appendingPathComponent($1) }.standardizedFileURL.path }
+            (tail, current) = (tail + [comp], parent)
         }
         return url.path
     }
@@ -160,7 +155,16 @@ public enum Security {
     public static func writeExplicitOutput(to path: String, content: String) throws -> String {
         let validatedPath = try validateOutputPath(path)
         guard let data = content.data(using: .utf8) else { throw SecurityError.invalidPath("Failed to encode output as UTF-8.") }
-        try GDDPaths.atomicWritePrivate(data, to: URL(fileURLWithPath: validatedPath))
+        let fileURL = URL(fileURLWithPath: validatedPath), dirURL = fileURL.deletingLastPathComponent()
+        var dirSt = Darwin.stat()
+        if Darwin.lstat(dirURL.path, &dirSt) == 0 {
+            if (dirSt.st_mode & S_IFMT) == S_IFLNK { throw SecurityError.symlinkRejected(dirURL.path) }
+            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { throw SecurityError.invalidPath("Output parent path is not a directory: \(dirURL.path)") }
+        } else {
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            if isSymlink(dirURL.path) { throw SecurityError.symlinkRejected(dirURL.path) }
+        }
+        try GDDPaths.atomicWriteFileData(data, to: fileURL)
         return validatedPath
     }
     public static func scrubSecrets(_ text: String) -> String {
@@ -169,7 +173,6 @@ public enum Security {
         return tokenSecretRegex.stringByReplacingMatches(in: s1, range: NSRange(s1.startIndex..<s1.endIndex, in: s1), withTemplate: "[REDACTED]")
     }
 }
-
 public enum GDDPaths {
     private static func envDir(_ keys: [String], fallback: String) -> URL {
         if let v = keys.lazy.compactMap({ ProcessInfo.processInfo.environment[$0]?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
@@ -206,33 +209,56 @@ public enum GDDPaths {
         return parent == userTmpURL.standardizedFileURL.path || URL(fileURLWithPath: parent).resolvingSymlinksInPath().standardizedFileURL.path == userTmpURL.resolvingSymlinksInPath().standardizedFileURL.path
     }
     public static func daemonSocketPath(stateDir: URL? = nil) -> String {
-        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
-        let direct = base.appendingPathComponent("gdd.sock").path
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL, direct = base.appendingPathComponent("gdd.sock").path
         if direct.utf8.count < 104 { return direct }
         let fnv = base.path.utf8.reduce(14_695_981_039_346_656_037 as UInt64) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
         return "\(privateShortSocketDirectoryPath())/gdd-\(String(format: "%016llx", fnv).prefix(12)).sock"
     }
     public static func ensurePrivateDirectory(_ url: URL) throws {
         var st = Darwin.stat()
-        if Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, (st.st_mode & 0o777) == 0o700 { return }
+        if Darwin.lstat(url.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFLNK { throw SecurityError.symlinkRejected(url.path) }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else { throw SecurityError.invalidPath("Expected directory at \(url.path)") }
+            if (st.st_mode & 0o777) != 0o700 { _ = Darwin.chmod(url.path, 0o700) }
+            return
+        }
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if Security.isSymlink(url.path) { throw SecurityError.symlinkRejected(url.path) }
         _ = Darwin.chmod(url.path, 0o700)
     }
-    public static func atomicWritePrivate(_ data: Data, to url: URL) throws {
-        let dir = url.deletingLastPathComponent()
-        try ensurePrivateDirectory(dir)
-        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+    internal static func atomicWriteFileData(_ data: Data, to url: URL) throws {
+        if Security.isSymlink(url.path) { throw SecurityError.symlinkRejected(url.path) }
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
         func fail(_ code: Int32, _ op: String) -> NSError {
             try? FileManager.default.removeItem(at: tmp)
             return NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSLocalizedDescriptionKey: "Atomic \(op) failed for \(url.path): errno \(code)"])
         }
-        errno = 0
-        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw fail(errno != 0 ? errno : EIO, "createFile") }
-        _ = Darwin.chmod(tmp.path, 0o600)
+        let fd = Darwin.open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw fail(errno != 0 ? errno : EIO, "open") }
+        _ = Darwin.fchmod(fd, 0o600)
+        let wroteOK = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress, raw.count > 0 else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 { offset += n } else if errno != EINTR { return false }
+            }
+            return true
+        }
+        let writeErrno = errno
+        _ = Darwin.close(fd)
+        guard wroteOK else { throw fail(writeErrno != 0 ? writeErrno : EIO, "write") }
+        if Security.isSymlink(url.path) {
+            try? FileManager.default.removeItem(at: tmp)
+            throw SecurityError.symlinkRejected(url.path)
+        }
         if Darwin.rename(tmp.path, url.path) != 0 { throw fail(errno, "rename") }
     }
+    public static func atomicWritePrivate(_ data: Data, to url: URL) throws {
+        try ensurePrivateDirectory(url.deletingLastPathComponent())
+        try atomicWriteFileData(data, to: url)
+    }
 }
-
 public struct SubprocessResult: Sendable, Equatable {
     public var exitCode: Int32, stdout: Data, stderr: Data, timedOut: Bool
     public var stdoutString: String { String(decoding: stdout, as: UTF8.self) }
@@ -242,8 +268,14 @@ public struct SubprocessResult: Sendable, Equatable {
 public enum SubprocessRunner {
     private final class State: @unchecked Sendable {
         let lock = NSLock()
-        var stdout = Data(), stderr = Data(), timedOut = false, settled = false
-        func claimSettle() -> Bool { lock.withLock { settled ? false : ((settled = true) == ()) } }
+        var stdout = Data(), stderr = Data(), timedOut = false, cancelled = false, settled = false, timer: DispatchSourceTimer?, onCancelSettle: (@Sendable () -> Void)?
+        func claimSettle() -> DispatchSourceTimer?? {
+            lock.withLock {
+                guard !settled else { return nil }
+                defer { (settled, timer, onCancelSettle) = (true, nil, nil) }
+                return timer
+            }
+        }
         func append(_ slice: ArraySlice<UInt8>, isOut: Bool, limit: Int) {
             lock.withLock {
                 let rem = limit - (isOut ? stdout.count : stderr.count)
@@ -253,9 +285,8 @@ public enum SubprocessRunner {
     }
     public static func run(executable: String, arguments: [String], currentDirectory: URL? = nil, environment: [String: String]? = nil, stdinData: Data? = nil, timeoutSeconds: TimeInterval = 60.0, maxStdoutBytes: Int = 16 * 1024 * 1024, maxStderrBytes: Int = 2 * 1024 * 1024) async throws -> SubprocessResult {
         if Task.isCancelled { throw CancellationError() }
-        let (proc, outPipe, errPipe, inPipe) = (Process(), Pipe(), Pipe(), stdinData != nil ? Pipe() : nil)
-        (proc.executableURL, proc.arguments, proc.currentDirectoryURL, proc.environment) = (URL(fileURLWithPath: executable), arguments, currentDirectory, environment)
-        (proc.standardOutput, proc.standardError) = (outPipe, errPipe)
+        let (proc, outPipe, errPipe, inPipe, state) = (Process(), Pipe(), Pipe(), stdinData != nil ? Pipe() : nil, State())
+        (proc.executableURL, proc.arguments, proc.currentDirectoryURL, proc.environment, proc.standardOutput, proc.standardError) = (URL(fileURLWithPath: executable), arguments, currentDirectory, environment, outPipe, errPipe)
         if let inPipe { proc.standardInput = inPipe }
         @Sendable func terminateChild() {
             guard proc.isRunning else { return }
@@ -265,24 +296,27 @@ public enum SubprocessRunner {
         }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let (state, ioGroup, timer) = (State(), DispatchGroup(), DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility)))
+                let ioGroup = DispatchGroup()
                 @Sendable func settle(_ res: Result<SubprocessResult, Error>) {
-                    guard state.claimSettle() else { return }
-                    timer.cancel()
+                    guard let activeTimer = state.claimSettle() else { return }
+                    activeTimer?.cancel()
                     continuation.resume(with: res)
                 }
+                if state.lock.withLock({ state.onCancelSettle = { settle(.failure(CancellationError())) }
+                    return state.cancelled }) || Task.isCancelled { return settle(.failure(CancellationError())) }
+                do { try proc.run() } catch { return settle(.failure(error)) }
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                 timer.schedule(deadline: .now() + max(0.5, timeoutSeconds))
                 timer.setEventHandler {
-                    let (outSnap, errSnap) = state.lock.withLock { () -> (Data, Data) in
-                        state.timedOut = true
-                        return (state.stdout, state.stderr)
-                    }
+                    let (outSnap, errSnap) = state.lock.withLock { state.timedOut = true
+                        return (state.stdout, state.stderr) }
                     terminateChild()
                     settle(.success(SubprocessResult(exitCode: -1, stdout: outSnap, stderr: errSnap, timedOut: true)))
                 }
-                do { try proc.run() } catch { return settle(.failure(error)) }
                 timer.resume()
-                if Task.isCancelled {
+                if state.lock.withLock({ if !state.settled { state.timer = timer }
+                    return state.settled || state.cancelled }) || Task.isCancelled {
+                    if state.lock.withLock({ state.settled }) { timer.cancel() }
                     terminateChild()
                     return settle(.failure(CancellationError()))
                 }
@@ -296,6 +330,7 @@ public enum SubprocessRunner {
                 for (handle, isOut, limit) in [(outPipe.fileHandleForReading, true, maxStdoutBytes), (errPipe.fileHandleForReading, false, maxStderrBytes)] {
                     ioGroup.enter()
                     DispatchQueue.global(qos: .userInitiated).async {
+                        defer { ioGroup.leave() }
                         withExtendedLifetime(handle) {
                             var buf = [UInt8](repeating: 0, count: 16_384)
                             while true {
@@ -303,17 +338,21 @@ public enum SubprocessRunner {
                                 if n > 0 { state.append(buf[0..<n], isOut: isOut, limit: limit) } else if n == 0 || errno != EINTR { break }
                             }
                         }
-                        ioGroup.leave()
                     }
                 }
                 proc.terminationHandler = { terminated in
                     let code = terminated.terminationStatus
                     ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                        let (timedOut, out, err) = state.lock.withLock { (state.timedOut, state.stdout, state.stderr) }
-                        if !timedOut { settle(.success(SubprocessResult(exitCode: code, stdout: out, stderr: err, timedOut: false))) }
+                        let (timedOut, cancelled, out, err) = state.lock.withLock { (state.timedOut, state.cancelled, state.stdout, state.stderr) }
+                        if cancelled { settle(.failure(CancellationError())) } else if !timedOut { settle(.success(SubprocessResult(exitCode: code, stdout: out, stderr: err, timedOut: false))) }
                     }
                 }
             }
-        } onCancel: { terminateChild() }
+        } onCancel: {
+            let cancelFn = state.lock.withLock { state.cancelled = true
+                return state.onCancelSettle }
+            terminateChild()
+            cancelFn?()
+        }
     }
 }

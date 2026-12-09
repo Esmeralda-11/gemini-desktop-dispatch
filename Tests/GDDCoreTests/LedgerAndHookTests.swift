@@ -662,4 +662,116 @@ struct LedgerAndHookTests {
         #expect(Security.isSymlink(stateURL.path) == false)
         #expect(HookStateStore.load(stateDir: stateDir).stickySessions["s-clean"]?.stickyActive == true)
     }
+
+    @Test("Pack 1 HookEngine & LedgerStore: empty/default convId Stop fail-open, UserPromptSubmit conversationId fallback, multi-window turnIntent refresh, Codex multi-candidate Stop barrier, and persistence scrubbing")
+    func pack1HookIsolationCodexBarrierAndLedgerHardening() throws {
+        let dir = try makeTempDir("gdd-pack1-hook")
+        let slots = dir.appendingPathComponent("slots", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+        let now = Date().timeIntervalSince1970
+
+        // 1. Stop hook fails open ("stop") when conversationId is empty or "default" even if unscoped runs need attention.
+        try ledger.upsertRun(RunRecord(
+            runId: "job-unscoped-appr",
+            conversationId: "conv-x",
+            sessionId: nil,
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .needsApproval,
+            approvalPrompt: "Approve unscoped?",
+            approvalButtons: ["允许"],
+            createdAt: now,
+            updatedAt: now
+        ))
+        for rawConv in ["", "   ", "default"] {
+            let stopData = Data(#"{"hookEventName":"Stop","conversationId":"\#(rawConv)","continuationActive":false,"terminationReason":"COMPLETED"}"#.utf8)
+            let decoded = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: stopData, stateDir: dir))
+            #expect(decoded["decision"]?.stringValue == "stop")
+        }
+
+        // 2. Multi-window PreInvocation (invNum == 0) refreshes turnIntents timestamp on plain prompts when stateDir exists.
+        try ledger.upsertTurnIntent(TurnIntentRecord(
+            conversationId: "win-A",
+            allowDowngrade: false,
+            updatedAt: now - 120,
+            expiresAt: now + 480
+        ))
+        try ledger.upsertTurnIntent(TurnIntentRecord(
+            conversationId: "win-B",
+            allowDowngrade: false,
+            updatedAt: now - 30,
+            expiresAt: now + 570
+        ))
+        #expect(ledger.latestActiveHumanConversationId() == "win-B")
+        let plainWinA = Data(#"{"hookEventName":"PreInvocation","conversationId":"win-A","invocationNum":0,"lastUserInput":"继续帮我跟进刚才的模块改造"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: plainWinA, stateDir: dir, slotsRoot: slots)
+        #expect(ledger.latestActiveHumanConversationId() == "win-A")
+
+        // 3. UserPromptSubmit falls back to conversationId when session_id is omitted.
+        let fallbackPrompt = Data(#"{"hook_event_name":"UserPromptSubmit","conversationId":"conv-fallback-1","prompt":"@g[neon high] 检查性能"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "UserPromptSubmit", stdinData: fallbackPrompt, stateDir: dir)
+        let fbIntent = try #require(ledger.latestActiveTurnIntent(conversationId: "conv-fallback-1"))
+        #expect(fbIntent.explicitModel == "neon")
+        #expect(fbIntent.explicitLevel == "high")
+
+        // 4. dispatchCodexStop skips already-claimed attention digests and falls through to codex-partial multi-track barrier.
+        try ledger.upsertRun(RunRecord(
+            runId: "job-cx-1",
+            sessionId: "cx-sess-barrier",
+            batchId: "batch-cx-barrier",
+            mode: .task,
+            strategy: .slotPack,
+            model: "carbon",
+            status: .done,
+            deliveryState: .pendingDelivery,
+            slotId: "slot-1",
+            createdAt: now,
+            updatedAt: now
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-cx-2",
+            sessionId: "cx-sess-barrier",
+            batchId: "batch-cx-barrier",
+            mode: .task,
+            strategy: .slotPack,
+            model: "neon",
+            status: .running,
+            slotId: "slot-2",
+            createdAt: now,
+            updatedAt: now
+        ))
+        let cxStopPayload = Data(#"{"hook_event_name":"Stop","session_id":"cx-sess-barrier","stop_hook_active":false}"#.utf8)
+        let cxStop1 = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxStopPayload, stateDir: dir))
+        #expect(cxStop1["decision"]?.stringValue == "block")
+        #expect(cxStop1["reason"]?.stringValue?.contains("job-cx-1") == true)
+
+        // Second codex-stop while job-cx-1 is still pendingDelivery must fall through to partial-batch barrier for job-cx-2!
+        let cxStop2 = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxStopPayload, stateDir: dir))
+        #expect(cxStop2["decision"]?.stringValue == "block")
+        #expect(cxStop2["reason"]?.stringValue?.contains("job-cx-2") == true)
+        #expect(cxStop2["reason"]?.stringValue?.contains("wait_mode: \"all\"") == true)
+
+        // 5. sanitizedForPersistence scrubs roleLabel & approvalButtons, and HookStateStore.withExclusiveLock rejects symlinked stateDir.
+        let scrubbedRec = LedgerStore.sanitizedForPersistence(RunRecord(
+            runId: "job-scrub-role-btn",
+            roleLabel: "Worker sk-proj-1234567890abcdef123456",
+            status: .needsApproval,
+            approvalButtons: ["Allow x-api-key: button_secret_token_12345", "Deny"]
+        ))
+        #expect(scrubbedRec.roleLabel?.contains("sk-proj-1234567890") == false)
+        #expect(scrubbedRec.roleLabel?.contains("[REDACTED]") == true)
+        #expect(scrubbedRec.approvalButtons[0].contains("button_secret_token_12345") == false)
+        #expect(scrubbedRec.approvalButtons[0].contains("[REDACTED]") == true)
+
+        let symStateDir = dir.appendingPathComponent("sym-state")
+        let realSub = dir.appendingPathComponent("real-sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: realSub, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symStateDir, withDestinationURL: realSub)
+        #expect(throws: SecurityError.symlinkRejected(symStateDir.standardizedFileURL.path)) {
+            try HookStateStore.withExclusiveLock(stateDir: symStateDir) {}
+        }
+    }
 }

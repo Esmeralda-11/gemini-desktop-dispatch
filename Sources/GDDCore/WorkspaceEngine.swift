@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 import os
 
+@_silgen_name("clonefile")
+private func posixClonefile(_ src: UnsafePointer<CChar>, _ dst: UnsafePointer<CChar>, _ flags: UInt32) -> Int32
 fileprivate func isDirectoryPath(_ path: String) -> Bool {
     var flag: ObjCBool = false
     return FileManager.default.fileExists(atPath: path, isDirectory: &flag) && flag.boolValue
@@ -36,19 +38,24 @@ public enum VerifyGate {
         let raw = ProcessInfo.processInfo.environment["GDD_PREVIEW_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (raw?.isEmpty == false) ? raw : nil
     }
-    private static let manifestFileNames: Set<String> = ["package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py"]
+    private static let manifestFileNames: Set<String> = ["package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "build.rs"]
     private static let fileURLAttrRegex = try! NSRegularExpression(pattern: #"(?:href|src|action|data)\s*=\s*['"]?\s*file://|url\(\s*['"]?\s*file://"#, options: [.caseInsensitive])
     private static let htmlCommentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?-->"#)
-    public static func run(profile: VerifyProfile, workDir: String?, outputFile: String? = nil, inlineMarkdown: String? = nil, changedFiles: [String] = [], timeoutSec: Double = 120.0) async -> VerifyOutcome {
+    internal static func isProtectedManifestPath(_ rawPath: String) -> Bool {
+        let lower = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
+        return manifestFileNames.contains(URL(fileURLWithPath: lower).lastPathComponent) || lower == ".cargo/config" || lower == ".cargo/config.toml" || lower.hasSuffix("/.cargo/config") || lower.hasSuffix("/.cargo/config.toml")
+    }
+    public static func run(profile: VerifyProfile, workDir: String?, outputFile: String? = nil, inlineMarkdown: String? = nil, changedFiles: [String] = [], timeoutSec: Double = 120.0, allowHostBuildExecution: Bool = true) async -> VerifyOutcome {
         let start = Date()
         switch profile {
         case .none: return VerifyOutcome(profile: "none", passed: true, summary: "Verification skipped (none).", command: nil, exitCode: nil, outputTail: nil, issues: [], nonReworkable: false, durationSec: 0)
         case .auto:
-            if let wd = workDir, isDirectoryPath(wd), detectSafeCommand(in: URL(fileURLWithPath: wd), buildOnly: false) != nil {
+            if allowHostBuildExecution, let wd = workDir, isDirectoryPath(wd), detectSafeCommand(in: URL(fileURLWithPath: wd), buildOnly: false) != nil {
                 return await runSafeSubprocess(profile: .test, workDir: wd, buildOnly: false, changedFiles: changedFiles, timeoutSec: timeoutSec, start: start)
             }
             return runHTMLCheck(workDir: workDir, outputFile: outputFile, inlineMarkdown: inlineMarkdown, start: start)
         case .build, .test:
+            guard allowHostBuildExecution else { return fail(profile.rawValue, "Security redline: host '\(profile.rawValue)' execution is restricted to 'slot_git' runs (refused for non-git slot).", nonReworkable: true, start: start) }
             guard let wd = workDir, isDirectoryPath(wd) else { return fail(profile.rawValue, "Missing working directory for \(profile.rawValue) verification.", nonReworkable: true, start: start) }
             return await runSafeSubprocess(profile: profile, workDir: wd, buildOnly: profile == .build, changedFiles: changedFiles, timeoutSec: timeoutSec, start: start)
         case .htmlCheck: return runHTMLCheck(workDir: workDir, outputFile: outputFile, inlineMarkdown: inlineMarkdown, explicitRequired: true, start: start)
@@ -61,7 +68,7 @@ public enum VerifyGate {
         return out
     }
     private static func runSafeSubprocess(profile: VerifyProfile, workDir: String, buildOnly: Bool, changedFiles: [String], timeoutSec: Double, start: Date) async -> VerifyOutcome {
-        let touched = changedFiles.filter { manifestFileNames.contains(URL(fileURLWithPath: $0).lastPathComponent.lowercased()) }
+        let touched = changedFiles.filter(isProtectedManifestPath)
         if !touched.isEmpty { return fail(profile.rawValue, "Security redline: build/test manifest modified by slot (\(touched.joined(separator: ", "))); skipped host execution pending human review.", nonReworkable: true, start: start) }
         let wdURL = URL(fileURLWithPath: workDir, isDirectory: true)
         guard let cmd = detectSafeCommand(in: wdURL, buildOnly: buildOnly) else { return fail(profile.rawValue, "No recognized manifest (Package.swift / package.json / tests/) detected.", nonReworkable: true, start: start) }
@@ -105,18 +112,26 @@ public enum VerifyGate {
     private static func htmlResult(_ issues: [String], count: Int, start: Date) -> VerifyOutcome {
         VerifyOutcome(profile: "html_check", passed: issues.isEmpty, summary: issues.isEmpty ? "html_check passed (\(max(1, count)) file(s))." : "html_check failed (\(issues.count) issue(s)).", command: nil, exitCode: nil, outputTail: nil, issues: issues, nonReworkable: false, durationSec: Date().timeIntervalSince(start))
     }
+    private static func collectHTMLFiles(in root: URL) -> [URL] {
+        guard isDirectoryPath(root.path), let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
+        var found: [URL] = []
+        while let u = en.nextObject() as? URL {
+            if Security.isSymlink(u.path) { en.skipDescendants() }
+            else if isHTML(u.lastPathComponent) { found.append(u) }
+        }
+        return found.sorted { $0.path < $1.path }
+    }
     private static func runHTMLCheck(workDir: String?, outputFile: String?, inlineMarkdown: String?, explicitRequired: Bool = false, start: Date) -> VerifyOutcome {
         var files: [URL] = []
-        if let out = outputFile, isHTML(out), !Security.isSymlink(out), !Security.isSensitivePath(out), FileManager.default.fileExists(atPath: out) { files.append(URL(fileURLWithPath: out)) }
-        if files.isEmpty, let wd = workDir {
-            let outSub = URL(fileURLWithPath: wd).appendingPathComponent("outputs", isDirectory: true)
-            if let en = FileManager.default.enumerator(at: isDirectoryPath(outSub.path) ? outSub : URL(fileURLWithPath: wd), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                while let u = en.nextObject() as? URL {
-                    if Security.isSymlink(u.path) { en.skipDescendants() }
-                    else if isHTML(u.lastPathComponent) { files.append(u) }
-                }
-            }
-            files.sort { $0.path < $1.path }
+        if let wd = workDir {
+            let wdURL = URL(fileURLWithPath: wd, isDirectory: true), outSub = wdURL.appendingPathComponent("outputs", isDirectory: true)
+            let sibOut = wdURL.lastPathComponent == "workspace" ? wdURL.deletingLastPathComponent().appendingPathComponent("outputs", isDirectory: true) : nil
+            files = collectHTMLFiles(in: outSub)
+            if files.isEmpty, let sibOut { files = collectHTMLFiles(in: sibOut) }
+            if files.isEmpty { files = collectHTMLFiles(in: wdURL) }
+        }
+        if files.isEmpty, let out = outputFile, isHTML(out), !Security.isSymlink(out), !Security.isSensitivePath(out), FileManager.default.fileExists(atPath: out) {
+            files.append(URL(fileURLWithPath: out))
         }
         if files.isEmpty {
             if let md = inlineMarkdown, md.lowercased().contains("<html") || md.lowercased().contains("<!doctype") { return htmlResult(validateHTML(md, label: "(inline)"), count: 1, start: start) }
@@ -155,9 +170,7 @@ public struct StatusBeacon: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self), leg = try decoder.container(keyedBy: LegacyKeys.self)
         (schema, runNonce, summary) = (try c.decodeIfPresent(String.self, forKey: .schema), try c.decodeIfPresent(String.self, forKey: .runNonce), try c.decodeIfPresent(String.self, forKey: .summary))
         let rawStatus = (try (c.decodeIfPresent(String.self, forKey: .status) ?? leg.decodeIfPresent(String.self, forKey: .state)))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        status = (rawStatus == "completed") ? "done" : rawStatus
-        outputs = try (c.decodeIfPresent([String].self, forKey: .outputs) ?? leg.decodeIfPresent([String].self, forKey: .artifacts))
-        blockingIssues = try (c.decodeIfPresent([String].self, forKey: .blockingIssues) ?? leg.decodeIfPresent([String].self, forKey: .openQuestions))
+        (status, outputs, blockingIssues) = ((rawStatus == "completed") ? "done" : rawStatus, try (c.decodeIfPresent([String].self, forKey: .outputs) ?? leg.decodeIfPresent([String].self, forKey: .artifacts)), try (c.decodeIfPresent([String].self, forKey: .blockingIssues) ?? leg.decodeIfPresent([String].self, forKey: .openQuestions)))
     }
 }
 public struct HarvestReport: Codable, Sendable, Equatable {
@@ -245,11 +258,8 @@ public struct WorkspaceEngine: Sendable {
         return slotStatus(authorizedFolders: authorizedFolders).filter { $0.status == "idle" || $0.isExpired(at: now) }.count
     }
     private func mutateSlot(_ slotId: String, _ body: (inout SlotLeaseRecord) -> Void) {
-        try? ledger.withSlotTransaction { map in
-            guard var rec = map[slotId] else { return }
-            body(&rec)
-            map[slotId] = rec
-        }
+        try? ledger.withSlotTransaction { map in if var rec = map[slotId] { body(&rec)
+            map[slotId] = rec } }
     }
     private func reserveEligibleSlot(mode: String, runId: String, sourceRepo: String?, baseRef: String, preferredSlot: String?, overrideBranch: String? = nil, ttlSec: Double, authorizedFolders: [AuthorizedFolderEntry]?) throws -> ReservedSlot {
         let existing = ledger.loadAllSlots()
@@ -258,24 +268,37 @@ public struct WorkspaceEngine: Sendable {
             try existing.forEach { try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: $0.path, isDirectory: true)) }
         }
         let now = Date().timeIntervalSince1970, leaseId = "lease-\(UUID().uuidString.prefix(10).lowercased())"
-        var expiredDirs: [URL] = [], expiredRuns: [String] = []
+        var otherExpired: [(slotId: String, reclaimLeaseId: String, dir: URL)] = [], expiredRuns: [String] = []
         let (slotId, slotDir, branch) = try ledger.withSlotTransaction { map -> (String, URL, String?) in
-            for (k, rec) in map where rec.isExpired(at: now) {
-                expiredDirs.append(URL(fileURLWithPath: rec.path, isDirectory: true))
-                if let rid = rec.runId { expiredRuns.append(rid) }
-                map[k] = SlotLeaseRecord(slotId: k, path: rec.path, inode: Self.inode(of: rec.path), status: "idle")
-            }
             let matchedAuth = authorizedFolders.flatMap { auth in auth.isEmpty ? nil : Set(map.values.filter { Self.isFolderAuthorized($0.path, in: auth) }.map(\.slotId)) }
             let eligible = (matchedAuth?.isEmpty == false) ? matchedAuth! : Set(map.keys)
-            guard let targetId = (preferredSlot.flatMap { eligible.contains($0) && map[$0]?.status == "idle" ? $0 : nil }) ?? map.keys.sorted().first(where: { eligible.contains($0) && map[$0]?.status == "idle" }) else {
+            func isClaimable(_ sid: String) -> Bool {
+                guard eligible.contains(sid), let rec = map[sid] else { return false }
+                return rec.status == "idle" || (rec.status != "releasing" && rec.status != "acquiring" && rec.isExpired(at: now))
+            }
+            guard let targetId = (preferredSlot.flatMap { isClaimable($0) ? $0 : nil }) ?? map.keys.sorted().first(where: { eligible.contains($0) && map[$0]?.status == "idle" }) ?? map.keys.sorted().first(where: { isClaimable($0) }) else {
                 throw SecurityError.invalidPath("All \(eligible.count) slots are busy; wait for a slot or release one.")
+            }
+            if let prev = map[targetId], prev.isExpired(at: now), let rid = prev.runId { expiredRuns.append(rid) }
+            for (k, rec) in map where k != targetId && rec.status != "releasing" && rec.status != "acquiring" && rec.isExpired(at: now) {
+                let rLease = "reclaim-\(UUID().uuidString.prefix(8).lowercased())"
+                otherExpired.append((k, rLease, URL(fileURLWithPath: rec.path, isDirectory: true)))
+                if let rid = rec.runId { expiredRuns.append(rid) }
+                map[k] = SlotLeaseRecord(slotId: k, path: rec.path, inode: Self.inode(of: rec.path), status: "releasing", leaseId: rLease, acquiredAt: now, expiresAt: now + 120)
             }
             let dir = URL(fileURLWithPath: map[targetId]!.path, isDirectory: true), slug = String(runId.filter { $0.isLetter || $0.isNumber || $0 == "-" }.prefix(24))
             let br = overrideBranch ?? ((mode == "git" || mode == "readonly") ? "gemini/\(targetId)-\(slug)" : nil)
             map[targetId] = SlotLeaseRecord(slotId: targetId, path: dir.path, inode: Self.inode(of: dir.path), status: "acquiring", leaseId: leaseId, mode: mode, owner: "gdd-v4", runId: runId, convId: nil, sourceRepo: sourceRepo, baseRef: baseRef, baseCommit: nil, branch: br, workDir: dir.path, acquiredAt: now, expiresAt: now + max(300, ttlSec))
             return (targetId, dir, br)
         }
-        for d in expiredDirs where d.path != slotDir.path { _ = try? Self.cleanChildrenPreservingRoot(d) }
+        for item in otherExpired {
+            _ = try? Self.cleanChildrenPreservingRoot(item.dir)
+            try? ledger.withSlotTransaction { map in
+                if map[item.slotId]?.status == "releasing" && map[item.slotId]?.leaseId == item.reclaimLeaseId {
+                    map[item.slotId] = SlotLeaseRecord(slotId: item.slotId, path: item.dir.path, inode: Self.inode(of: item.dir.path), status: "idle")
+                }
+            }
+        }
         for rid in expiredRuns { _ = try? ledger.mutateRun(rid) { if !$0.status.isTerminal { ($0.status, $0.errorReason) = (.cancelled, "Slot lease expired and reclaimed.") } } }
         return ReservedSlot(slotId: slotId, leaseId: leaseId, slotDir: slotDir, branch: branch, acquiredAt: now)
     }
@@ -326,8 +349,7 @@ public struct WorkspaceEngine: Sendable {
             }
             var usedNames = Set(stagedInputs.map { URL(fileURLWithPath: $0).lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
-                let valid = try Security.validateInputFile(item.path), baseName = URL(fileURLWithPath: valid).lastPathComponent
-                let dstName = usedNames.contains(baseName) ? "\(idx + 1)-\(baseName)" : baseName
+                let valid = try Security.validateInputFile(item.path), baseName = URL(fileURLWithPath: valid).lastPathComponent, dstName = usedNames.contains(baseName) ? "\(idx + 1)-\(baseName)" : baseName
                 usedNames.insert(dstName)
                 let dst = inputsDir.appendingPathComponent(dstName)
                 try? FileManager.default.removeItem(at: dst)
@@ -366,6 +388,10 @@ public struct WorkspaceEngine: Sendable {
         }
     }
     public func bindConversation(slotId: String, convId: String) { mutateSlot(slotId) { $0.convId = convId } }
+    public func removeStaleBeacon(slotPath: String) {
+        let url = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
+        if !Security.isSymlink(url.path) { try? FileManager.default.removeItem(at: url) }
+    }
     public func updateBriefNonce(slotPath: String, oldNonce: String, newNonce: String) {
         let briefURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("BRIEF.md")
         guard !Security.isSymlink(briefURL.path), var text = try? String(contentsOf: briefURL, encoding: .utf8) else { return }
@@ -376,28 +402,45 @@ public struct WorkspaceEngine: Sendable {
         }
         try? GDDPaths.atomicWritePrivate(Data(text.utf8), to: briefURL)
     }
+    private static func copyCoWSync(from src: String, to dst: String) throws {
+        if src.withCString({ sPtr in dst.withCString { dPtr in posixClonefile(sPtr, dPtr, 0) } }) != 0 { try FileManager.default.copyItem(atPath: src, toPath: dst) }
+    }
     private static func copyCoW(from src: String, to dst: String) async throws {
+        if (try? copyCoWSync(from: src, to: dst)) != nil { return }
         if (try await SubprocessRunner.run(executable: "/bin/cp", arguments: ["-cR", src, dst], timeoutSeconds: 30)).exitCode != 0 { try FileManager.default.copyItem(atPath: src, toPath: dst) }
     }
-    private func snapshotSlot(slotPath: String, runId: String, subdir: String) async throws -> String {
+    private func prepareSnapshotDest(runId: String, subdir: String) throws -> URL {
         let dest = runsRoot.appendingPathComponent(runId, isDirectory: true).appendingPathComponent(subdir, isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(dest.deletingLastPathComponent())
         try? FileManager.default.removeItem(at: dest)
+        return dest
+    }
+    private static func partialSubdir(_ tag: String) -> String {
+        let clean = tag.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        return "partial-\(clean.isEmpty ? "latest" : clean)"
+    }
+    internal func snapshotPartialSync(slotPath: String, runId: String, tag: String) throws -> String {
+        let dest = try prepareSnapshotDest(runId: runId, subdir: Self.partialSubdir(tag))
+        try Self.copyCoWSync(from: slotPath, to: dest.path)
+        return dest.path
+    }
+    public func snapshotStage(slotPath: String, runId: String, stage: String) async throws -> String {
+        let dest = try prepareSnapshotDest(runId: runId, subdir: stage)
         try await Self.copyCoW(from: slotPath, to: dest.path)
         return dest.path
     }
-    public func snapshotStage(slotPath: String, runId: String, stage: String) async throws -> String { try await snapshotSlot(slotPath: slotPath, runId: runId, subdir: stage) }
-    public func snapshotPartial(slotPath: String, runId: String, tag: String) async throws -> String {
-        let cleanTag = tag.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-        return try await snapshotSlot(slotPath: slotPath, runId: runId, subdir: "partial-\(cleanTag.isEmpty ? "latest" : cleanTag)")
+    public func snapshotPartial(slotPath: String, runId: String, tag: String) async throws -> String { try await snapshotStage(slotPath: slotPath, runId: runId, stage: Self.partialSubdir(tag)) }
+    public func renewSlotLease(slotId: String, restoreLeased: Bool = false, ttlSec: Double = defaultTTLSeconds, now: Double = Date().timeIntervalSince1970) {
+        mutateSlot(slotId) {
+            guard $0.status != "idle", $0.status != "releasing" else { return }
+            if restoreLeased { $0.status = "leased" }
+            $0.expiresAt = now + max(300, ttlSec)
+        }
     }
-    public func renewSlotLease(slotId: String, ttlSec: Double = defaultTTLSeconds, now: Double = Date().timeIntervalSince1970) { mutateSlot(slotId) { if $0.status != "idle" { $0.expiresAt = now + max(300, ttlSec) } } }
     public func releaseSlot(_ slotOrLease: String, force: Bool = true) throws -> SlotLeaseRecord {
         let isLease = slotOrLease.hasPrefix("lease-")
         let target = try ledger.withSlotTransaction { map -> (key: String, dir: URL) in
-            guard let key = map.keys.first(where: { isLease ? map[$0]?.leaseId == slotOrLease : ($0 == slotOrLease || map[$0]?.leaseId == slotOrLease) }), var rec = map[key] else {
-                throw SecurityError.invalidPath("Slot or lease '\(slotOrLease)' not found.")
-            }
+            guard let key = map.keys.first(where: { isLease ? map[$0]?.leaseId == slotOrLease : ($0 == slotOrLease || map[$0]?.leaseId == slotOrLease) }), var rec = map[key] else { throw SecurityError.invalidPath("Slot or lease '\(slotOrLease)' not found.") }
             if !force && rec.status == "leased" { throw SecurityError.invalidPath("Slot '\(key)' has not been harvested; pass force=true or harvest first.") }
             rec.status = "releasing"
             map[key] = rec
@@ -416,21 +459,18 @@ public struct WorkspaceEngine: Sendable {
               let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data), beacon.runNonce == expectedNonce else { return nil }
         return beacon
     }
-    private static func isTerminalOrAttentionBeacon(_ beacon: StatusBeacon) -> Bool {
-        beacon.status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) } ?? false
-    }
+    private static func isTerminalOrAttentionBeacon(_ beacon: StatusBeacon) -> Bool { beacon.status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) } ?? false }
     public func waitForBeaconEvent(slotPath: String, expectedNonce: String, maxWait: TimeInterval) async -> StatusBeacon? {
         guard !Task.isCancelled else { return nil }
         await waitForAnyBeaconEvent(slots: [(slotPath, expectedNonce)], maxWait: maxWait)
         return Task.isCancelled ? nil : readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce)
     }
     public func waitForAnyBeaconEvent(slots: [(slotPath: String, expectedNonce: String)], maxWait: TimeInterval) async {
-        guard !slots.isEmpty, !Task.isCancelled else { return }
-        if slots.contains(where: { readValidBeacon(slotPath: $0.slotPath, expectedNonce: $0.expectedNonce).map(Self.isTerminalOrAttentionBeacon) == true }) { return }
+        guard !slots.isEmpty, !Task.isCancelled, !slots.contains(where: { readValidBeacon(slotPath: $0.slotPath, expectedNonce: $0.expectedNonce).map(Self.isTerminalOrAttentionBeacon) == true }) else { return }
         let bounded = max(0.05, maxWait)
         let openedFDs: [(fd: Int32, mask: DispatchSource.FileSystemEvent, slot: (slotPath: String, expectedNonce: String))] = slots.flatMap { s in
-            [(Darwin.open(s.slotPath, O_EVTONLY), DispatchSource.FileSystemEvent([.write, .rename, .extend]), s),
-             (Darwin.open((s.slotPath as NSString).appendingPathComponent("STATUS.json"), O_EVTONLY), DispatchSource.FileSystemEvent([.write, .extend, .attrib, .rename]), s)].filter { $0.0 >= 0 }
+            [(Darwin.open(s.slotPath, O_EVTONLY | O_CLOEXEC), DispatchSource.FileSystemEvent([.write, .rename, .extend]), s),
+             (Darwin.open((s.slotPath as NSString).appendingPathComponent("STATUS.json"), O_EVTONLY | O_CLOEXEC | O_NOFOLLOW), DispatchSource.FileSystemEvent([.write, .extend, .attrib, .rename]), s)].filter { $0.0 >= 0 }
         }
         guard !openedFDs.isEmpty else { return (try? await Task.sleep(nanoseconds: UInt64(bounded * 1_000_000_000))) ?? () }
         let snapshotSlots = slots, box = WatchSettleBox()
@@ -454,6 +494,7 @@ public struct WorkspaceEngine: Sendable {
             }
         } onCancel: { box.state.withLock { $0.onCancel }?() }
     }
+    private static func parseNulPaths(_ data: Data) -> [String] { data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }.filter { !$0.isEmpty } }
     public func harvest(slotPath: String, slotId: String, mode: String, sourceRepo: String?, baseCommit: String?, branch: String?, runId: String, expectedNonce: String) async throws -> HarvestReport {
         var warnings: [String] = [], changedFiles: [String] = [], outputFiles: [String] = [], aheadCommits = 0, patchPath: String?, cleanMergeable: Bool?, primaryMarkdown: String?
         let beacon = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce)
@@ -469,13 +510,21 @@ public struct WorkspaceEngine: Sendable {
             let ws = URL(fileURLWithPath: slotPath).appendingPathComponent("workspace", isDirectory: true)
             let st = try await Self.runGitAsync(cwd: ws, args: ["status", "--porcelain=v1", "-z", "-uall"])
             if st.exitCode == 0 {
-                var safePaths: [String] = []
+                var safePaths: [String] = [], blockedStagingPaths: [String] = []
                 for p in parsePorcelainPaths(st.stdout) {
                     let (norm, kind) = Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: p)
-                    if kind == .ok, let norm { safePaths.append(norm) } else { warnings.append("Blocked unsafe/sensitive path from harvest: '\(p)'.") }
+                    if kind == .ok, let norm { safePaths.append(norm) }
+                    else {
+                        let candidate = norm ?? p.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !candidate.isEmpty && !candidate.contains("\0") { blockedStagingPaths.append(candidate) }
+                        warnings.append("Blocked unsafe/sensitive path from harvest: '\(p)'.")
+                    }
                 }
-                if !safePaths.isEmpty {
-                    _ = try await Self.runGitAsync(cwd: ws, args: ["add", "-A", "--"] + safePaths)
+                if !blockedStagingPaths.isEmpty { _ = try await Self.runGitAsync(cwd: ws, args: ["reset", "-q", "HEAD", "--"] + blockedStagingPaths) }
+                if !safePaths.isEmpty { _ = try await Self.runGitAsync(cwd: ws, args: ["add", "-A", "--"] + safePaths) }
+                if (try await Self.runGitAsync(cwd: ws, args: ["diff", "--cached", "--quiet"])).exitCode == 1 {
+                    let preStagedBlocked = Self.parseNulPaths((try await Self.runGitAsync(cwd: ws, args: ["diff", "--cached", "--name-only", "-z"])).stdout).filter { Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind != .ok }
+                    if !preStagedBlocked.isEmpty { _ = try await Self.runGitAsync(cwd: ws, args: ["reset", "-q", "HEAD", "--"] + preStagedBlocked) }
                     if (try await Self.runGitAsync(cwd: ws, args: ["diff", "--cached", "--quiet"])).exitCode == 1 {
                         _ = try await Self.runGitAsync(cwd: ws, args: ["-c", "user.name=gdd", "-c", "user.email=gdd@local", "commit", "-m", "gdd(\(slotId)): \(runId)"])
                     }
@@ -484,7 +533,7 @@ public struct WorkspaceEngine: Sendable {
             let head = (try await Self.runGitAsync(cwd: ws, args: ["rev-parse", "HEAD"])).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
             aheadCommits = Int((try await Self.runGitAsync(cwd: ws, args: ["rev-list", "--count", "\(base)..\(head)"])).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             if aheadCommits > 0 {
-                changedFiles = (try await Self.runGitAsync(cwd: ws, args: ["diff", "--name-only", "\(base)..\(head)"])).stdoutString.split(whereSeparator: \.isNewline).map(String.init)
+                changedFiles = Self.parseNulPaths((try await Self.runGitAsync(cwd: ws, args: ["diff", "--name-only", "-z", "\(base)..\(head)"])).stdout)
                 let blocked = changedFiles.filter { Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind != .ok }
                 if !blocked.isEmpty { throw SecurityError.sensitivePathBlocked("Refusing to fetch branch with sensitive files: \(blocked.joined(separator: ", "))") }
                 let patchRes = try await Self.runGitAsync(cwd: ws, args: ["diff", "--binary", "\(base)..\(head)"]), patchText = String(decoding: patchRes.stdout, as: UTF8.self)
@@ -511,8 +560,7 @@ public struct WorkspaceEngine: Sendable {
                 while let rel = en.nextObject() as? String {
                     if ignoredDirs.contains(rel.split(separator: "/").first.map(String.init) ?? rel) { en.skipDescendants() }
                     else if !ignoredExts.contains((rel as NSString).pathExtension.lowercased()), let sz = (try? fm.attributesOfItem(atPath: (valid as NSString).appendingPathComponent(rel)))?[.size] as? NSNumber {
-                        total += sz.intValue
-                        sampled += 1
+                        (total, sampled) = (total + sz.intValue, sampled + 1)
                         if total > 128_000 || sampled > 40 { break }
                     }
                 }
@@ -531,15 +579,12 @@ public struct WorkspaceEngine: Sendable {
             if rem > 200 {
                 if text.count > rem { omitted.append("\(name) (truncated)") }
                 let sec = "### File: \(name)\n````text\n\(text.count > rem ? String(text.prefix(rem)) + "\n...[truncated]..." : text)\n````"
-                sections.append(sec)
-                used += sec.count
-                attached.append(valid)
+                (sections, used, attached) = (sections + [sec], used + sec.count, attached + [valid])
             } else { omitted.append(name) }
         }
         if let repoDir, !repoDir.isEmpty, let (safeSpec, scrubbedDiff) = try await fetchValidatedDiff(repoPath: try Security.validateMountFolderPath(repoDir), rawDiff: diff) {
             let sec = "### Git Diff (\(safeSpec))\n````diff\n\(String(scrubbedDiff.prefix(min(40_000, max(500, budgetChars - used)))))\n````"
-            sections.append(sec)
-            used += sec.count
+            (sections, used) = (sections + [sec], used + sec.count)
         }
         let warn = omitted.isEmpty ? nil : "Context budget reached; omitted/truncated: \(omitted.joined(separator: ", ")). Pass slot_mode='git'/'pack' for zero-truncation full read."
         let merged = sections.isEmpty ? Security.scrubSecrets(basePrompt) : Security.scrubSecrets("\(basePrompt)\n\n---\nLocal context (read-only):\n\n\(sections.joined(separator: "\n\n"))")
@@ -590,7 +635,7 @@ public struct WorkspaceEngine: Sendable {
         return "# GDD v4.1 Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
     }
     private static func runGitAsync(cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024) async throws -> SubprocessResult {
-        try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always"] + args, currentDirectory: cwd, environment: ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
+        try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", "-c", "core.quotepath=false"] + args, currentDirectory: cwd, environment: ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
     }
     private func parsePorcelainPaths(_ data: Data) -> [String] {
         var out: [String] = [], i = 0, tokens = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
@@ -598,8 +643,7 @@ public struct WorkspaceEngine: Sendable {
             if tokens[i].count >= 4 {
                 out.append(String(tokens[i].dropFirst(3)))
                 if (tokens[i].prefix(2).contains("R") || tokens[i].prefix(2).contains("C")), i + 1 < tokens.count {
-                    i += 1
-                    out.append(tokens[i])
+                    (i, out) = (i + 1, out + [tokens[i + 1]])
                 }
             }
             i += 1

@@ -1302,4 +1302,361 @@ struct WorkspaceAndPipelineTests {
         #expect(ledger.getRun(launched[3].runId)?.status == .running)
         #expect(await driver.submittedCount() == 3)
     }
+
+    @Test("Pack 1 Security & VerifyGate: SubprocessRunner missing-exec no-crash & cancellation, symlink/parent-perm/dot-git output guards, non-git VerifyGate block, and HTML workDir priority")
+    func pack1SubprocessSecurityAndVerifyGateHardening() async throws {
+        let root = try makeTempDir("gdd-pack1-sec")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. SubprocessRunner missing executable throws cleanly without suspended DispatchSourceTimer crash.
+        let missingBin = "/nonexistent/gdd-missing-exec-\(UUID().uuidString)"
+        var threwMissingExec = false
+        do {
+            _ = try await SubprocessRunner.run(executable: missingBin, arguments: [])
+        } catch {
+            threwMissingExec = true
+        }
+        #expect(threwMissingExec == true)
+
+        // 2. SubprocessRunner task cancellation settles with CancellationError rather than normal exit code 15.
+        let sleepTask = Task {
+            try await SubprocessRunner.run(executable: "/bin/sleep", arguments: ["5"], timeoutSeconds: 10)
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        sleepTask.cancel()
+        var caughtCancellation = false
+        do {
+            _ = try await sleepTask.value
+        } catch is CancellationError {
+            caughtCancellation = true
+        }
+        #expect(caughtCancellation == true)
+
+        // 3. GDDPaths.ensurePrivateDirectory rejects symlinked directory paths via lstat.
+        let realTarget = root.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        let symlinkDir = root.appendingPathComponent("sym-dir")
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realTarget)
+        #expect(throws: SecurityError.symlinkRejected(symlinkDir.path)) {
+            try GDDPaths.ensurePrivateDirectory(symlinkDir)
+        }
+
+        // 4. Security.writeExplicitOutput preserves existing shared 0755 parent directory while writing 0600 file and blocking .git paths.
+        let sharedDir = root.appendingPathComponent("shared-parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(sharedDir.path, 0o755)
+        let outTarget = sharedDir.appendingPathComponent("result.html")
+        _ = try Security.writeExplicitOutput(to: outTarget.path, content: "<!doctype html><html><body>ok</body></html>")
+        var parentSt = Darwin.stat()
+        #expect(Darwin.lstat(sharedDir.path, &parentSt) == 0)
+        #expect((parentSt.st_mode & 0o777) == 0o755)
+        var fileSt = Darwin.stat()
+        #expect(Darwin.lstat(outTarget.path, &fileSt) == 0)
+        #expect((fileSt.st_mode & 0o777) == 0o600)
+
+        var blockedDotGit = false
+        do {
+            _ = try Security.writeExplicitOutput(to: root.appendingPathComponent(".git/hooks/pre-commit").path, content: "evil")
+        } catch SecurityError.forbiddenOutputPath {
+            blockedDotGit = true
+        }
+        #expect(blockedDotGit == true)
+
+        // 5. VerifyGate blocks host build/test when allowHostBuildExecution == false and prioritizes workDir/outputs HTML over pre-existing host outputFile.
+        let packSlot = root.appendingPathComponent("pack-slot", isDirectory: true)
+        let packOut = packSlot.appendingPathComponent("outputs", isDirectory: true)
+        try FileManager.default.createDirectory(at: packOut, withIntermediateDirectories: true)
+        try "// untrusted manifest\n".write(to: packSlot.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try "<!doctype html><html><body><h1>Fresh Slot HTML</h1></body></html>".write(
+            to: packOut.appendingPathComponent("index.html"), atomically: true, encoding: .utf8
+        )
+        let staleBrokenHostHTML = root.appendingPathComponent("stale-host.html")
+        try "<div>broken pre-existing host file</div>".write(to: staleBrokenHostHTML, atomically: true, encoding: .utf8)
+
+        let buildBlocked = await VerifyGate.run(profile: .build, workDir: packSlot.path, allowHostBuildExecution: false)
+        #expect(buildBlocked.passed == false)
+        #expect(buildBlocked.nonReworkable == true)
+        let testBlocked = await VerifyGate.run(profile: .test, workDir: packSlot.path, allowHostBuildExecution: false)
+        #expect(testBlocked.passed == false)
+        #expect(testBlocked.nonReworkable == true)
+        let autoPack = await VerifyGate.run(
+            profile: .auto,
+            workDir: packSlot.path,
+            outputFile: staleBrokenHostHTML.path,
+            allowHostBuildExecution: false
+        )
+        #expect(autoPack.profile == "html_check")
+        #expect(autoPack.passed == true)
+    }
+
+    @Test("Pack 1 Harvest & Pipeline: Chinese filename manifest block, pre-staged .env unstaging, failAndReleaseSlot order, explicit HTML deliverable match, rework lease restore, cancelRun snapshot, and followup guards")
+    func pack1HarvestChineseManifestPipelineLifecycleAndFollowupGuards() async throws {
+        let root = try makeTempDir("gdd-pack1-pipe")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+        let sourceRepo = root.appendingPathComponent("repo", isDirectory: true)
+        try await initSampleGitRepo(at: sourceRepo)
+
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let slots = try ws.initSlots(count: 2)
+        let authSlots = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+
+        // 1. Chinese filename manifest detection (core.quotepath=false + NUL diff) & pre-staged .env unstaging before commit.
+        let acq = try await ws.acquireSlot(
+            mode: "git",
+            runId: "job-zh-manifest",
+            runNonce: "nonce-zh-1",
+            brief: "Test Chinese path and staged env guard",
+            sourceRepo: sourceRepo.path,
+            authorizedFolders: authSlots
+        )
+        let workURL = URL(fileURLWithPath: acq.workDir, isDirectory: true)
+        let zhSubdir = workURL.appendingPathComponent("中文模块", isDirectory: true)
+        let cargoDir = workURL.appendingPathComponent(".cargo", isDirectory: true)
+        try FileManager.default.createDirectory(at: zhSubdir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cargoDir, withIntermediateDirectories: true)
+        try "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".write(to: workURL.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+        try "fn main() {}\n".write(to: zhSubdir.appendingPathComponent("build.rs"), atomically: true, encoding: .utf8)
+        try "[build]\nrustflags = []\n".write(to: cargoDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        try "STAGED_SECRET=1\n".write(to: workURL.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        _ = try await SubprocessRunner.run(executable: "/usr/bin/git", arguments: ["add", "-f", ".env"], currentDirectory: workURL)
+
+        let harvest = try await ws.harvest(
+            slotPath: acq.slotPath,
+            slotId: acq.slotId,
+            mode: acq.mode,
+            sourceRepo: acq.sourceRepo,
+            baseCommit: acq.baseCommit,
+            branch: acq.branch,
+            runId: "job-zh-manifest",
+            expectedNonce: acq.runNonce
+        )
+        #expect(!harvest.changedFiles.contains(".env"))
+        #expect(harvest.changedFiles.contains("中文模块/build.rs"))
+        #expect(harvest.changedFiles.contains(".cargo/config.toml"))
+        let manifestGate = await VerifyGate.run(
+            profile: .build,
+            workDir: acq.workDir,
+            changedFiles: harvest.changedFiles,
+            allowHostBuildExecution: true
+        )
+        #expect(manifestGate.passed == false)
+        #expect(manifestGate.nonReworkable == true)
+        #expect(manifestGate.summary.contains("中文模块/build.rs"))
+        _ = try ws.releaseSlot(acq.leaseId)
+
+        // 2. Fast-fail outputFile validation at entry of launchPlan, resumeRun, and followup.
+        let driver = MockGeminiDriver()
+        await driver.setAuthorizedFolders(authSlots)
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            deadlineOverrideSeconds: 0.25
+        )
+        let badGitOut = root.appendingPathComponent(".git/config").path
+        let sampleTrack = CompiledTrack(
+            roleLabel: "Pack Task",
+            prompt: "Build deliverable",
+            strategy: .slotPack,
+            mode: .task,
+            model: "carbon",
+            level: nil,
+            keepHistory: true,
+            attachDiff: false,
+            downgradeBlocked: false
+        )
+        var launchBlocked = false
+        do {
+            _ = try await pipeline.launchPlan(tracks: [sampleTrack], outputFile: badGitOut, detach: true, authorizedFolders: authSlots)
+        } catch SecurityError.forbiddenOutputPath {
+            launchBlocked = true
+        }
+        #expect(launchBlocked == true)
+
+        var resumeBlocked = false
+        do {
+            _ = try await pipeline.resumeRun(runId: "job-nonexistent", outputFile: badGitOut, noWait: true)
+        } catch SecurityError.forbiddenOutputPath {
+            resumeBlocked = true
+        }
+        #expect(resumeBlocked == true)
+
+        var followupBlocked = false
+        do {
+            _ = try await pipeline.followup(runId: "job-nonexistent", conversationId: nil, prompt: "hi", approveButton: nil, outputFile: badGitOut, noWait: true)
+        } catch SecurityError.forbiddenOutputPath {
+            followupBlocked = true
+        }
+        #expect(followupBlocked == true)
+
+        // 3. failAndReleaseSlot persists .failed + partialSnapshotPath BEFORE invoking shouldAutoDrainProvider.
+        final class OrderProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var targetId = ""
+            var observedStatuses: [(RunStatus?, Bool)] = []
+            func record(status: RunStatus?, hasSnap: Bool) {
+                lock.withLock {
+                    observedStatuses.append((status, hasSnap))
+                }
+            }
+        }
+        let probe = OrderProbe()
+        let (failRuns, _) = try await pipeline.launchPlan(tracks: [sampleTrack], detach: true, authorizedFolders: authSlots)
+        let failJob = try #require(failRuns.first)
+        let failFolder = try #require(failJob.folder)
+        try "partial data\n".write(to: URL(fileURLWithPath: failFolder).appendingPathComponent("outputs/partial.txt"), atomically: true, encoding: .utf8)
+        let failBeacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(failJob.runNonce)","status":"failed","summary":"Controlled failure"}"#
+        try failBeacon.write(to: URL(fileURLWithPath: failFolder).appendingPathComponent("STATUS.json"), atomically: true, encoding: .utf8)
+        probe.targetId = failJob.runId
+        pipeline.setShouldAutoDrainProvider {
+            let snapRec = ledger.getRun(probe.targetId)
+            if snapRec?.status == .failed {
+                probe.record(status: snapRec?.status, hasSnap: snapRec?.partialSnapshotPath != nil)
+            }
+            return false
+        }
+        let waitedFail = try await pipeline.awaitRuns(runIds: [failJob.runId], waitMode: "all", waitSeconds: 15)
+        #expect(waitedFail.runs.first?.status == .failed)
+        let recordedChecks = probe.lock.withLock { probe.observedStatuses }
+        #expect(!recordedChecks.isEmpty)
+        #expect(recordedChecks.allSatisfy { $0.0 == .failed && $0.1 == true })
+        pipeline.setShouldAutoDrainProvider { true }
+
+        // 4. Verify auto-rework removes stale STATUS.json, restores slot lease to "leased", and explicit .html outputFile receives HTML deliverable rather than summary prose.
+        let hostAppHTML = root.appendingPathComponent("exported-app.html")
+        let (htmlRuns, _) = try await pipeline.launchPlan(
+            tracks: [sampleTrack],
+            verifyProfile: .htmlCheck,
+            outputFile: hostAppHTML.path,
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        let htmlJob = try #require(htmlRuns.first)
+        let htmlFolder = try #require(htmlJob.folder)
+        let htmlStatusURL = URL(fileURLWithPath: htmlFolder).appendingPathComponent("STATUS.json")
+        try "<div>broken html without doctype</div>".write(
+            to: URL(fileURLWithPath: htmlFolder).appendingPathComponent("outputs/app.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let round1Beacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(htmlJob.runNonce)","status":"done","summary":"Round 1 summary prose","outputs":["outputs/app.html"]}"#
+        try round1Beacon.write(to: htmlStatusURL, atomically: true, encoding: .utf8)
+
+        final class FlagBox: @unchecked Sendable {
+            let lock = NSLock()
+            var beaconRemovedBeforeReworkSubmit = false
+        }
+        let flagBox = FlagBox()
+        await driver.setSubmitHook { req in
+            if req.prompt.contains("宿主机本地质检未通过") {
+                let existsNow = FileManager.default.fileExists(atPath: htmlStatusURL.path)
+                flagBox.lock.withLock { flagBox.beaconRemovedBeforeReworkSubmit = !existsNow }
+            }
+        }
+        let midWait = try await pipeline.awaitRuns(runIds: [htmlJob.runId], waitMode: "all", waitSeconds: 15)
+        let reworkedRec = try #require(midWait.runs.first)
+        #expect(reworkedRec.status == .running)
+        #expect(reworkedRec.reworkCount == 1)
+        #expect(flagBox.lock.withLock { flagBox.beaconRemovedBeforeReworkSubmit } == true)
+        let leasedSlot = try #require(ws.slotStatus().first(where: { $0.slotId == htmlJob.slotId }))
+        #expect(leasedSlot.status == "leased")
+        await driver.setSubmitHook { _ in }
+
+        try "<!doctype html><html><body><h1>Real HTML Deliverable</h1></body></html>".write(
+            to: URL(fileURLWithPath: htmlFolder).appendingPathComponent("outputs/app.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let round2Beacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(reworkedRec.runNonce)","status":"done","summary":"Summary prose must not overwrite html","outputs":["outputs/app.html"]}"#
+        try round2Beacon.write(to: htmlStatusURL, atomically: true, encoding: .utf8)
+        let doneWait = try await pipeline.awaitRuns(runIds: [htmlJob.runId], waitMode: "all", waitSeconds: 15)
+        let completedHTML = try #require(doneWait.runs.first)
+        #expect(completedHTML.status == .done)
+        let exportedBody = try String(contentsOf: hostAppHTML, encoding: .utf8)
+        #expect(exportedBody.contains("<h1>Real HTML Deliverable</h1>"))
+        #expect(!exportedBody.contains("Summary prose"))
+
+        // Calling cancelRun on an already .done run is idempotent and never clobbers .done or deliveryState.
+        let cancelAfterDone = try pipeline.cancelRun(completedHTML.runId)
+        #expect(cancelAfterDone.status == .done)
+        #expect(cancelAfterDone.deliveryState == .delivered)
+
+        // 5. cancelRun snapshots active slot before release, and followup guards queued/released slots + file-bus needs_approval nonce rotation & rollback.
+        let (batch3, _) = try await pipeline.launchPlan(
+            tracks: [sampleTrack, sampleTrack, sampleTrack],
+            detach: true,
+            authorizedFolders: authSlots
+        )
+        #expect(batch3.count == 3)
+        #expect(batch3[0].status == .running)
+        #expect(batch3[1].status == .running)
+        #expect(batch3[2].status == .queued)
+
+        var queuedFollowupRejected = false
+        do {
+            _ = try await pipeline.followup(runId: batch3[2].runId, conversationId: nil, prompt: "ping", approveButton: nil, noWait: true)
+        } catch {
+            queuedFollowupRejected = error.localizedDescription.contains("currently queued")
+        }
+        #expect(queuedFollowupRejected == true)
+
+        let slot0Folder = try #require(batch3[0].folder)
+        try "work in progress before cancel\n".write(
+            to: URL(fileURLWithPath: slot0Folder).appendingPathComponent("outputs/wip-cancel.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let cancelled0 = try pipeline.cancelRun(batch3[0].runId)
+        #expect(cancelled0.status == .cancelled)
+        let cancelSnap = try #require(cancelled0.partialSnapshotPath)
+        #expect(FileManager.default.fileExists(atPath: (cancelSnap as NSString).appendingPathComponent("outputs/wip-cancel.md")))
+
+        var releasedFollowupRejected = false
+        do {
+            _ = try await pipeline.followup(runId: batch3[0].runId, conversationId: nil, prompt: "followup after release", approveButton: nil, noWait: true)
+        } catch {
+            releasedFollowupRejected = error.localizedDescription.contains("already been released") && error.localizedDescription.contains("resume")
+        }
+        #expect(releasedFollowupRejected == true)
+
+        // File-bus needs_approval followup rollback on submit error, then clean nonce rotation + decision folding on retry.
+        let activeAppr = batch3[1]
+        let apprFolder = try #require(activeAppr.folder)
+        let apprBeaconURL = URL(fileURLWithPath: apprFolder).appendingPathComponent("STATUS.json")
+        let apprBriefURL = URL(fileURLWithPath: apprFolder).appendingPathComponent("BRIEF.md")
+        let apprBeacon = #"{"schema":"gdd-slot-pack/v1","run_nonce":"\#(activeAppr.runNonce)","status":"needs_approval","summary":"Confirm schema migration?","blocking_issues":["批准迁移","取消"]}"#
+        try apprBeacon.write(to: apprBeaconURL, atomically: true, encoding: .utf8)
+
+        await driver.setSubmitErrorOnce(DriverError.unavailable("Transient AX busy"))
+        var submitFailedOnce = false
+        do {
+            _ = try await pipeline.followup(runId: activeAppr.runId, conversationId: nil, prompt: "按主方案执行", approveButton: "批准迁移", noWait: true)
+        } catch {
+            submitFailedOnce = true
+        }
+        #expect(submitFailedOnce == true)
+        let rolledBackBrief = try String(contentsOf: apprBriefURL, encoding: .utf8)
+        #expect(rolledBackBrief.contains(activeAppr.runNonce))
+        #expect(FileManager.default.fileExists(atPath: apprBeaconURL.path))
+
+        let resumedAppr = try await pipeline.followup(
+            runId: activeAppr.runId,
+            conversationId: nil,
+            prompt: "按主方案执行",
+            approveButton: "批准迁移",
+            noWait: true
+        )
+        #expect(resumedAppr.runNonce != activeAppr.runNonce)
+        let rotatedBrief = try String(contentsOf: apprBriefURL, encoding: .utf8)
+        #expect(rotatedBrief.contains(resumedAppr.runNonce))
+        let lastSubmitted = try #require(await driver.allRequests().last)
+        #expect(lastSubmitted.approvalButton == nil)
+        #expect(lastSubmitted.prompt.contains("人工审批决定：批准迁移"))
+        #expect(lastSubmitted.prompt.contains(resumedAppr.runNonce))
+    }
 }
