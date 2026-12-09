@@ -21,6 +21,7 @@ public enum StageShutdownOutcome: Sendable, Equatable {
 public struct StageClient: Sendable {
     public static let maxPayloadBytes = 256 * 1024
     public let socketPath, lockPath: String
+    public let fallbackDaemonSocketPath, fallbackDaemonLockPath: String?
     public let timeoutMilliseconds: Int32
 
     public static func derivedStateDir(socketPath: String?, lockPath: String?) -> URL? {
@@ -31,7 +32,19 @@ public struct StageClient: Sendable {
         let effectiveDir = stateDir ?? Self.derivedStateDir(socketPath: socketPath, lockPath: lockPath)
         self.socketPath = socketPath ?? GDDPaths.stageSocketPath(stateDir: effectiveDir)
         self.lockPath = lockPath ?? GDDPaths.stageLockPath(stateDir: effectiveDir)
+        self.fallbackDaemonSocketPath = (socketPath == nil) ? GDDPaths.daemonSocketPath(stateDir: effectiveDir) : nil
+        self.fallbackDaemonLockPath = (lockPath == nil) ? GDDPaths.daemonLockPath(stateDir: effectiveDir) : nil
         self.timeoutMilliseconds = max(25, timeoutMilliseconds)
+    }
+
+    private func resolveActiveSocketAndLock() -> (socket: String, lock: String) {
+        if !Self.isSocketAbsent(socketPath) {
+            return (socketPath, lockPath)
+        }
+        if let daemonSock = fallbackDaemonSocketPath, !Self.isSocketAbsent(daemonSock) {
+            return (daemonSock, fallbackDaemonLockPath ?? lockPath)
+        }
+        return (socketPath, lockPath)
     }
 
     public func status() -> StageClientResult { send(.status, timeoutOverrideMs: timeoutMilliseconds) }
@@ -93,64 +106,68 @@ public struct StageClient: Sendable {
         pollNanoseconds: UInt64 = 50_000_000,
         stopProbe: (@Sendable () -> StageClientResult)? = nil
     ) async -> StageShutdownOutcome {
+        let target = resolveActiveSocketAndLock()
+        let activeSocketPath = target.socket
+        let activeLockPath = target.lock
         let resp: StageIPCResponse
         switch (stopProbe ?? { self.stop() })() {
         case .response(let r):
             resp = r
         case .unavailable(let detail):
             var sockSt = Darwin.stat()
-            if Darwin.lstat(socketPath, &sockSt) == 0 {
+            if Darwin.lstat(activeSocketPath, &sockSt) == 0 {
                 if (sockSt.st_mode & S_IFMT) != S_IFSOCK || sockSt.st_uid != Darwin.geteuid() {
                     return .error("Failed to stop virtual stage daemon (\(detail)).")
                 }
             } else if errno != ENOENT {
-                return .error("Unable to inspect stage socket at '\(socketPath)' (errno=\(errno)).")
+                return .error("Unable to inspect stage socket at '\(activeSocketPath)' (errno=\(errno)).")
             }
-            switch Self.probeLockReleaseState(at: lockPath) {
+            switch Self.probeLockReleaseState(at: activeLockPath) {
             case .released:
                 return .stopped(StageIPCResponse(ok: true, message: "Virtual stage daemon is already stopped."))
             case .held:
                 return .error("Failed to stop active virtual stage daemon (\(detail)).")
             case .invalid(let err):
-                return .error("Unable to verify stage lock at '\(lockPath)' (errno=\(err)).")
+                return .error("Unable to verify stage lock at '\(activeLockPath)' (errno=\(err)).")
             }
         }
 
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
         while DispatchTime.now().uptimeNanoseconds < deadlineNs {
             var st = Darwin.stat()
-            if Darwin.lstat(socketPath, &st) != 0 {
+            if Darwin.lstat(activeSocketPath, &st) != 0 {
                 let err = errno
                 if err == ENOENT { break }
-                return .error("Unable to verify stage socket cleanup at '\(socketPath)' (errno=\(err)).")
+                return .error("Unable to verify stage socket cleanup at '\(activeSocketPath)' (errno=\(err)).")
             }
             try? await Task.sleep(nanoseconds: pollNanoseconds)
         }
         var lockReleased = false
         while true {
-            switch Self.probeLockReleaseState(at: lockPath) {
+            switch Self.probeLockReleaseState(at: activeLockPath) {
             case .released:
                 lockReleased = true
             case .invalid(let err):
-                return .error("Unable to verify stage lock release at '\(lockPath)' (errno=\(err)).")
+                return .error("Unable to verify stage lock release at '\(activeLockPath)' (errno=\(err)).")
             case .held:
                 break
             }
             if lockReleased || DispatchTime.now().uptimeNanoseconds >= deadlineNs { break }
             try? await Task.sleep(nanoseconds: pollNanoseconds)
         }
-        guard Self.isSocketAbsent(socketPath), lockReleased else {
+        guard Self.isSocketAbsent(activeSocketPath), lockReleased else {
             return .error("Timed out waiting for VirtualStageDaemon to release socket/lock.")
         }
         return .stopped(resp)
     }
 
     public func send(_ request: StageIPCRequest, timeoutOverrideMs: Int32? = nil) -> StageClientResult {
+        let targetSocketPath = resolveActiveSocketAndLock().socket
         var st = Darwin.stat()
-        guard Darwin.lstat(socketPath, &st) == 0 else { return .unavailable("Stage socket not found at '\(socketPath)'.") }
-        guard (st.st_mode & S_IFMT) == S_IFSOCK else { return .unavailable("Path '\(socketPath)' is not a Unix domain socket.") }
-        guard st.st_uid == Darwin.geteuid() else { return .unavailable("Stage socket UID mismatch on '\(socketPath)'.") }
-        guard var addr = Self.makeUnixSockAddr(path: socketPath) else { return .unavailable("Stage socket path exceeds Unix domain sun_path limit.") }
+        guard Darwin.lstat(targetSocketPath, &st) == 0 else { return .unavailable("Stage socket not found at '\(targetSocketPath)'.") }
+        guard (st.st_mode & S_IFMT) == S_IFSOCK else { return .unavailable("Path '\(targetSocketPath)' is not a Unix domain socket.") }
+        guard st.st_uid == Darwin.geteuid() else { return .unavailable("Stage socket UID mismatch on '\(targetSocketPath)'.") }
+        guard var addr = Self.makeUnixSockAddr(path: targetSocketPath) else { return .unavailable("Stage socket path exceeds Unix domain sun_path limit.") }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return .unavailable("socket(AF_UNIX) failed (errno=\(errno)).") }

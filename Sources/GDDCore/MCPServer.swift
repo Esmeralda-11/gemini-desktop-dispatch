@@ -12,9 +12,30 @@ public final class MCPServer: @unchecked Sendable {
     private let injectedHotReloader: BinaryHotReloader?
     private let pollTimeoutMs: Int32
     private let writeLock = NSLock()
+    private let connectionFallbackSessionId: String
+    private let negotiatedClientIdentity: OSAllocatedUnfairLock<DaemonClientIdentity?>
 
-    public init(executor: ToolExecutor, hotReloader: BinaryHotReloader? = nil, pollTimeoutMs: Int32 = 500) {
-        self.executor = executor; self.injectedHotReloader = hotReloader; self.pollTimeoutMs = max(10, pollTimeoutMs)
+    public init(
+        executor: ToolExecutor,
+        hotReloader: BinaryHotReloader? = nil,
+        pollTimeoutMs: Int32 = 500,
+        sessionIdentity: DaemonClientIdentity? = nil
+    ) {
+        self.executor = executor
+        self.injectedHotReloader = hotReloader
+        self.pollTimeoutMs = max(10, pollTimeoutMs)
+        self.connectionFallbackSessionId = "mcp-\(Darwin.getpid())-\(UUID().uuidString.prefix(8).lowercased())"
+        self.negotiatedClientIdentity = OSAllocatedUnfairLock(initialState: sessionIdentity)
+    }
+
+    public var currentClientIdentity: DaemonClientIdentity {
+        if let negotiated = negotiatedClientIdentity.withLock({ $0 }) {
+            return negotiated
+        }
+        return DaemonClientIdentity.resolved(
+            environment: executor.environmentProvider(),
+            fallbackSessionId: connectionFallbackSessionId
+        )
     }
 
     /// Runs the stdio loop until EOF on `input`, flushing each response immediately and hot-reloading via `execv` when idle.
@@ -143,6 +164,19 @@ public final class MCPServer: @unchecked Sendable {
         switch request.method {
         case "initialize":
             let clientVersion = request.params?["protocolVersion"]?.stringValue ?? "2024-11-05"
+            let clientName = request.params?["clientInfo"]?.objectValue?["name"]?.stringValue
+            let explicitSid = request.params?["clientInfo"]?.objectValue?["sessionId"]?.stringValue
+                ?? request.params?["sessionId"]?.stringValue
+            negotiatedClientIdentity.withLock { current in
+                if current == nil {
+                    let resolved = DaemonClientIdentity.resolved(
+                        environment: executor.environmentProvider(),
+                        clientName: clientName,
+                        fallbackSessionId: explicitSid ?? connectionFallbackSessionId
+                    )
+                    current = resolved
+                }
+            }
             return encodeResponse(RPCResponse(id: id, result: .object([
                 "protocolVersion": .string(clientVersion), "capabilities": .object(["tools": .object([:])]),
                 "serverInfo": .object(["name": .string(Self.serverName), "version": .string(Self.serverVersion)]),
@@ -158,7 +192,12 @@ public final class MCPServer: @unchecked Sendable {
             guard let params = request.params, let toolName = params["name"]?.stringValue, !toolName.isEmpty else {
                 return encodeResponse(RPCResponse(id: id, error: RPCErrorPayload(code: RPCCode.invalidParams, message: "Missing tool 'name' in params.")))
             }
-            let outcome = await executor.execute(name: toolName, arguments: params["arguments"] ?? .object([:]))
+            let proxyEnabled = GDDDaemonProxy.isEnabled(environment: executor.environmentProvider())
+            let outcome = await executor.execute(
+                name: toolName,
+                arguments: params["arguments"] ?? .object([:]),
+                boundIdentity: proxyEnabled ? currentClientIdentity : nil
+            )
             return encodeResponse(RPCResponse(id: id, result: .object([
                 "content": .array([.object(["type": .string("text"), "text": .string(outcome.payload.prettyPrintedJSONString())])]),
                 "isError": .bool(outcome.isError),

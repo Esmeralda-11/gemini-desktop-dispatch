@@ -121,6 +121,26 @@ public enum Tools {
 public struct ToolExecutor: Sendable {
     public let pipeline: ExecutionPipeline
     public let profileStateDir: URL?
+    public let daemonClient: DaemonClient?
+    public let environmentProvider: @Sendable () -> [String: String]
+    public let defaultIdentity: DaemonClientIdentity?
+    public let isInsideDaemon: Bool
+
+    private init(
+        pipeline: ExecutionPipeline,
+        profileStateDir: URL?,
+        daemonClient: DaemonClient?,
+        environmentProvider: @escaping @Sendable () -> [String: String],
+        defaultIdentity: DaemonClientIdentity?,
+        isInsideDaemon: Bool
+    ) {
+        self.pipeline = pipeline
+        self.profileStateDir = profileStateDir
+        self.daemonClient = daemonClient
+        self.environmentProvider = environmentProvider
+        self.defaultIdentity = defaultIdentity
+        self.isInsideDaemon = isInsideDaemon
+    }
 
     public init(
         driver: any GeminiDriving,
@@ -132,7 +152,11 @@ public struct ToolExecutor: Sendable {
         deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil,
         profileStateDir: URL? = nil,
-        slotsRoot: URL? = nil
+        slotsRoot: URL? = nil,
+        daemonClient: DaemonClient? = nil,
+        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
+        defaultIdentity: DaemonClientIdentity? = nil,
+        isInsideDaemon: Bool = false
     ) throws {
         let resolvedLedger: LedgerStore
         if let ledger {
@@ -145,7 +169,7 @@ public struct ToolExecutor: Sendable {
             slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL,
             runsRoot: (profileStateDir?.appendingPathComponent("runs", isDirectory: true)) ?? GDDPaths.defaultRunsDirectoryURL
         )
-        self.pipeline = ExecutionPipeline(
+        let resolvedPipeline = ExecutionPipeline(
             driver: driver,
             uiLock: uiLock,
             ledger: resolvedLedger,
@@ -155,10 +179,33 @@ public struct ToolExecutor: Sendable {
             deadlineOverrideSeconds: deadlineOverrideSeconds,
             progressHeartbeatSeconds: progressHeartbeatSeconds
         )
-        self.profileStateDir = profileStateDir
+        self.init(
+            pipeline: resolvedPipeline,
+            profileStateDir: profileStateDir,
+            daemonClient: daemonClient,
+            environmentProvider: environmentProvider,
+            defaultIdentity: defaultIdentity,
+            isInsideDaemon: isInsideDaemon
+        )
     }
 
-    public func execute(name: String, arguments: JSONValue) async -> ToolCallOutcome {
+    /// Returns a copy bound inside `GDDEngine` (`isInsideDaemon == true`) so daemon RPC execution never re-proxies over `gdd.sock`.
+    public func asDaemonInternalExecutor() -> ToolExecutor {
+        ToolExecutor(
+            pipeline: pipeline,
+            profileStateDir: profileStateDir,
+            daemonClient: nil,
+            environmentProvider: environmentProvider,
+            defaultIdentity: defaultIdentity,
+            isInsideDaemon: true
+        )
+    }
+
+    public func execute(
+        name: String,
+        arguments: JSONValue,
+        boundIdentity: DaemonClientIdentity? = nil
+    ) async -> ToolCallOutcome {
         if arguments.containsNulDeep {
             return .error("Security error: arguments contain an illegal NUL byte.")
         }
@@ -178,41 +225,68 @@ public struct ToolExecutor: Sendable {
             }
         }
 
+        let env = environmentProvider()
+        if !isInsideDaemon && GDDDaemonProxy.isEnabled(environment: env) {
+            let activeIdentity = boundIdentity ?? defaultIdentity ?? DaemonClientIdentity.resolved(environment: env)
+            let client = (daemonClient ?? DaemonClient(stateDir: profileStateDir, identity: activeIdentity))
+                .withIdentity(activeIdentity)
+            return await client.executeTool(name: name, arguments: arguments)
+        }
+
+        let effectiveIdentity = boundIdentity ?? defaultIdentity
+
         switch name {
         case "dispatch", "gemini_desktop_batch", "ask":
-            return await handleDispatch(args: args)
+            return await handleDispatch(args: args, boundIdentity: effectiveIdentity)
         case "continue", "gemini_desktop_wait", "wait", "gemini_desktop_followup", "reply":
-            return await handleContinue(args: args, legacyTool: name)
+            return await handleContinue(args: args, legacyTool: name, boundIdentity: effectiveIdentity)
         case "inspect", "gemini_desktop_doctor", "status":
-            return await handleInspect(args: args, legacyTool: name)
+            return await handleInspect(args: args, legacyTool: name, boundIdentity: effectiveIdentity)
         case "gemini_desktop_slot":
             var mapped = args; mapped["scope"] = .string("slots")
             if let act = args["action"]?.stringValue { mapped["slot_action"] = .string(act) }
-            return await handleInspect(args: mapped, legacyTool: name)
+            return await handleInspect(args: mapped, legacyTool: name, boundIdentity: effectiveIdentity)
         case "gemini_desktop_factory":
             let act = (args["action"]?.stringValue ?? "status").lowercased()
-            if act == "enqueue" { return await handleDispatch(args: args) }
+            if act == "enqueue" { return await handleDispatch(args: args, boundIdentity: effectiveIdentity) }
             if act == "tick" || act == "cancel" || act == "resume" {
                 var c = args; c["action"] = .string(act)
-                return await handleContinue(args: c, legacyTool: name)
+                return await handleContinue(args: c, legacyTool: name, boundIdentity: effectiveIdentity)
             }
             var m = args; m["scope"] = .string("factory")
-            return await handleInspect(args: m, legacyTool: name)
+            return await handleInspect(args: m, legacyTool: name, boundIdentity: effectiveIdentity)
         case "gemini_api_run":
             let act = (args["action"]?.stringValue ?? "status").lowercased()
             if act == "run" {
                 var d = args; d["engine"] = .string("api")
-                return await handleDispatch(args: d)
+                return await handleDispatch(args: d, boundIdentity: effectiveIdentity)
             }
-            return await handleInspect(args: ["scope": .string("api")], legacyTool: name)
+            return await handleInspect(args: ["scope": .string("api")], legacyTool: name, boundIdentity: effectiveIdentity)
         default:
             return .error("Unknown tool '\(name)'. Available tools: dispatch, continue, inspect.")
         }
     }
 
+    private func resolveScopedSessionId(for identity: DaemonClientIdentity?) -> String? {
+        guard let identity, !identity.isGlobalAdminScope else { return nil }
+        let clean = identity.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? nil : clean
+    }
+
+    private func validateRunOwnership(_ run: RunRecord, scopedSessionId: String?) -> ToolCallOutcome? {
+        guard let scopedSessionId else { return nil }
+        guard run.sessionId == scopedSessionId else {
+            return .error(
+                "Session namespace isolation: job '\(run.runId)' belongs to another client session.",
+                errorCode: GDDEngine.sessionMismatchErrorCode
+            )
+        }
+        return nil
+    }
+
     // MARK: - Tool 1: dispatch
 
-    private func handleDispatch(args: [String: JSONValue]) async -> ToolCallOutcome {
+    private func handleDispatch(args: [String: JSONValue], boundIdentity: DaemonClientIdentity?) async -> ToolCallOutcome {
         do {
             let rawPrompt = trim(args["prompt"])
             let rawTasks = args["tasks"]?.arrayValue
@@ -251,8 +325,19 @@ public struct ToolExecutor: Sendable {
             let outputFile = try trim(args["output_file"]).map { try Security.validateOutputPath($0) }
             let files = try parseFiles(args["files"] ?? args["context_files"])
             let diff = try parseDiff(args["diff"] ?? args["git_diff"])
-            // Auto-bind active human host conversation when caller omits `session_id`.
-            let sessionId = trim(args["session_id"]) ?? trim(args["conversation_id"]) ?? pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800)
+
+            let scopedSessionId = resolveScopedSessionId(for: boundIdentity)
+            let requestedSessionArg = trim(args["session_id"]) ?? trim(args["conversation_id"])
+            if let scopedSessionId, let requestedSessionArg, requestedSessionArg != scopedSessionId {
+                return .error(
+                    "Session namespace mismatch: client bound to session '\(scopedSessionId)' cannot dispatch into '\(requestedSessionArg)'.",
+                    errorCode: GDDEngine.sessionMismatchErrorCode
+                )
+            }
+            // Auto-bind active human host conversation ONLY when unbound (direct legacy mode) and caller omits `session_id`.
+            let sessionId = scopedSessionId
+                ?? requestedSessionArg
+                ?? pipeline.ledger.latestActiveHumanConversationId(withinSeconds: 1800)
             let profile = ProfileStore.load(stateDir: profileStateDir)
 
             var cleanedPrompt = rawPrompt ?? ""
@@ -273,7 +358,11 @@ public struct ToolExecutor: Sendable {
             } else if let rawPrompt {
                 let parsed = try CommandParser.parse(rawPrompt)
                 if parsed.isStatusCommand {
-                    return await handleInspect(args: ["scope": .string("doctor"), "include_models": .bool(parsed.includeModels)], legacyTool: "inspect")
+                    return await handleInspect(
+                        args: ["scope": .string("doctor"), "include_models": .bool(parsed.includeModels)],
+                        legacyTool: "inspect",
+                        boundIdentity: boundIdentity
+                    )
                 }
                 cleanedPrompt = parsed.cleanedPrompt
                 if effIntent == .auto, let ei = parsed.explicitIntent { effIntent = ei }
@@ -292,7 +381,12 @@ public struct ToolExecutor: Sendable {
             let est = WorkspaceEngine.estimateContext(files: files, repoDir: repoDir ?? sourceRepo)
             let authFolders = await pipeline.currentAuthorizedFolders()
             let idleSlots = pipeline.workspace.idleSlotCount(authorizedFolders: authFolders)
-            let humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: sessionId)
+            let humanIntent: TurnIntentRecord?
+            if let scopedSessionId {
+                humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: scopedSessionId)
+            } else {
+                humanIntent = pipeline.ledger.latestActiveTurnIntent(conversationId: sessionId)
+            }
 
             // Exclude tier-cooled models so rate-limited tiers fall back automatically.
             let activeCools = Set(pipeline.ledger.activeCooldowns().keys.map { $0.lowercased() })
@@ -375,8 +469,13 @@ public struct ToolExecutor: Sendable {
 
     // MARK: - Tool 2: continue (Batch job_ids + all/any + resume)
 
-    private func handleContinue(args: [String: JSONValue], legacyTool: String) async -> ToolCallOutcome {
+    private func handleContinue(
+        args: [String: JSONValue],
+        legacyTool: String,
+        boundIdentity: DaemonClientIdentity?
+    ) async -> ToolCallOutcome {
         do {
+            let scopedSessionId = resolveScopedSessionId(for: boundIdentity)
             let jobId = trim(args["job_id"]) ?? trim(args["task_id"])
             let jobIds = (args["job_ids"]?.arrayValue ?? []).compactMap { trim($0) }
             let convId = trim(args["conversation_id"]) ?? trim(args["conv_id"])
@@ -386,6 +485,21 @@ public struct ToolExecutor: Sendable {
             let waitSec = min(1500, max(15, args["wait_seconds"]?.intValue ?? 100))
             let outputFile = try trim(args["output_file"]).map { try Security.validateOutputPath($0) }
             let noWait = (args["no_wait"]?.boolValue ?? false) || (args["detach"]?.boolValue ?? false)
+
+            // Enforce strict `session_id` namespace ownership on explicit run/conversation references.
+            if let scopedSessionId {
+                for explicitId in ([jobId].compactMap { $0 } + jobIds) {
+                    if let existing = pipeline.ledger.getRun(explicitId),
+                       let mismatch = validateRunOwnership(existing, scopedSessionId: scopedSessionId) {
+                        return mismatch
+                    }
+                }
+                if let convId,
+                   let foundByConv = pipeline.ledger.findRun(byConversationId: convId),
+                   let mismatch = validateRunOwnership(foundByConv, scopedSessionId: scopedSessionId) {
+                    return mismatch
+                }
+            }
 
             let action: String
             if let explicit = trim(args["action"])?.lowercased() {
@@ -414,14 +528,23 @@ public struct ToolExecutor: Sendable {
                     targetIds = [found.runId]
                 }
                 let preferBackgroundCompleted = (action == "harvest" || trim(args["action"]) == nil)
+                let since24h = Date().timeIntervalSince1970 - 86_400
                 if targetIds.isEmpty && preferBackgroundCompleted {
-                    targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: Date().timeIntervalSince1970 - 86_400, limit: 12).backgroundCompletedRuns.map(\.runId)
+                    if let scopedSessionId {
+                        targetIds = pipeline.ledger.sessionPendingAttentionRuns(sessionId: scopedSessionId, sinceEpoch: since24h, limit: 12).backgroundCompletedRuns.map(\.runId)
+                    } else {
+                        targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: since24h, limit: 12).backgroundCompletedRuns.map(\.runId)
+                    }
                 }
                 if targetIds.isEmpty {
-                    targetIds = pipeline.ledger.listRuns(limit: 12, activeOnly: true).map(\.runId)
+                    targetIds = pipeline.ledger.listRuns(limit: 12, activeOnly: true, sessionId: scopedSessionId).map(\.runId)
                 }
                 if targetIds.isEmpty && !preferBackgroundCompleted {
-                    targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: Date().timeIntervalSince1970 - 86_400, limit: 12).backgroundCompletedRuns.map(\.runId)
+                    if let scopedSessionId {
+                        targetIds = pipeline.ledger.sessionPendingAttentionRuns(sessionId: scopedSessionId, sinceEpoch: since24h, limit: 12).backgroundCompletedRuns.map(\.runId)
+                    } else {
+                        targetIds = pipeline.ledger.globalPendingAttentionSummary(sinceEpoch: since24h, limit: 12).backgroundCompletedRuns.map(\.runId)
+                    }
                 }
                 guard !targetIds.isEmpty else {
                     return ToolCallOutcome(payload: .object([
@@ -436,11 +559,14 @@ public struct ToolExecutor: Sendable {
                 guard let prompt else { return .error("Action 'reply' requires non-empty 'prompt'.") }
                 let files = try parseFiles(args["files"] ?? args["context_files"])
                 let repoDir = try (trim(args["repo"]) ?? trim(args["repo_dir"])).map { try Security.validateMountFolderPath($0) }
-                let rec = try await pipeline.followup(
+                var rec = try await pipeline.followup(
                     runId: jobId, conversationId: convId, prompt: prompt, approveButton: nil,
                     files: files, repoDir: repoDir, diff: try parseDiff(args["diff"]),
                     outputFile: outputFile, waitSeconds: waitSec, noWait: noWait
                 )
+                if let scopedSessionId, rec.sessionId == nil {
+                    rec = (try? pipeline.ledger.mutateRun(rec.runId) { $0.sessionId = scopedSessionId }) ?? rec
+                }
                 return consumeContinueRuns([rec], outputFile: outputFile)
 
             case "approve":
@@ -481,7 +607,11 @@ public struct ToolExecutor: Sendable {
 
     // MARK: - Tool 3: inspect (SQLite WAL Summary)
 
-    private func handleInspect(args: [String: JSONValue], legacyTool: String) async -> ToolCallOutcome {
+    private func handleInspect(
+        args: [String: JSONValue],
+        legacyTool: String,
+        boundIdentity: DaemonClientIdentity?
+    ) async -> ToolCallOutcome {
         let scope: String
         if let raw = trim(args["scope"])?.lowercased() { scope = raw }
         else if legacyTool == "gemini_desktop_doctor" || legacyTool == "status" { scope = "doctor" }
@@ -489,12 +619,16 @@ public struct ToolExecutor: Sendable {
         else if args["slot_action"] != nil && args["slot_action"] != .null { scope = "slots" }
         else { scope = "summary" }
 
+        let scopedSessionId = resolveScopedSessionId(for: boundIdentity)
+        let proxyFlag = GDDDaemonProxy.isEnabled(environment: environmentProvider())
+        let execMode = isInsideDaemon ? "daemon" : (proxyFlag ? "daemon_proxy" : "direct")
+
         switch scope {
         case "summary", "factory":
             _ = pipeline.reapStaleRuns()
             let profile = ProfileStore.load(stateDir: profileStateDir)
-            let sum = pipeline.ledger.summary(limit: 20)
-            let queuedTasks = pipeline.ledger.listQueuedRuns(limit: 20).map(runSummaryToJSON)
+            let sum = pipeline.ledger.summary(limit: 20, sessionId: scopedSessionId)
+            let queuedTasks = pipeline.ledger.listQueuedRuns(limit: 20, sessionId: scopedSessionId).map(runSummaryToJSON)
             let slots = pipeline.workspace.slotStatus()
             let now = Date().timeIntervalSince1970
             let idle = slots.filter { $0.effectiveState(at: now) == "idle" }.count
@@ -502,10 +636,12 @@ public struct ToolExecutor: Sendable {
             let busy = slots.filter { $0.effectiveState(at: now) == "busy" }.count
             let approvals = sum.approvalRuns.map { runToJSON($0) }
             let cooldowns = pipeline.ledger.activeCooldowns()
-            return ToolCallOutcome(payload: .object([
+            var payloadObj: [String: JSONValue] = [
                 "ok": .bool(true),
                 "version": .string(Tools.version),
                 "scope": .string(scope),
+                "daemon_proxy_enabled": .bool(proxyFlag),
+                "execution_mode": .string(execMode),
                 "profile": .object([
                     "active": .string(profile.rawValue),
                     "default_concurrency": .int(profile.defaultConcurrency),
@@ -528,12 +664,19 @@ public struct ToolExecutor: Sendable {
                     "expired": .int(expired),
                     "available": .int(idle + expired),
                     "busy": .int(busy),
-                    "slots": .array(slots.map(slotToJSON)),
+                    "slots": .array(slots.map { slotToJSON($0, scopedSessionId: scopedSessionId) }),
                 ]),
                 "tier_cooldowns": .object(cooldowns.mapValues(JSONValue.string)),
                 "api": pipeline.apiClient.statusJSON(),
                 "recent_runs": .array(sum.recentRuns.prefix(10).map(runSummaryToJSON)),
-            ]))
+            ]
+            if let boundIdentity {
+                payloadObj["client_session"] = .object([
+                    "client_kind": .string(boundIdentity.clientKind.rawValue),
+                    "session_id": .string(boundIdentity.sessionId),
+                ])
+            }
+            return ToolCallOutcome(payload: .object(payloadObj))
 
         case "doctor":
             _ = pipeline.reapStaleRuns()
@@ -551,11 +694,13 @@ public struct ToolExecutor: Sendable {
             }
             let slotFolders = doc.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
             let hiddenCount = doc.authorizedFolders.count - slotFolders.count
-            let sum = pipeline.ledger.summary(limit: 10)
+            let sum = pipeline.ledger.summary(limit: 10, sessionId: scopedSessionId)
             return ToolCallOutcome(payload: .object([
                 "ok": .bool(doc.ok),
                 "version": .string(Tools.version),
                 "scope": .string("doctor"),
+                "daemon_proxy_enabled": .bool(proxyFlag),
+                "execution_mode": .string(execMode),
                 "profile": .string(ProfileStore.load(stateDir: profileStateDir).rawValue),
                 "app_installed": .bool(doc.appInstalled),
                 "app_running": .bool(doc.appRunning),
@@ -576,13 +721,30 @@ public struct ToolExecutor: Sendable {
             do {
                 if act == "init" {
                     let slots = try pipeline.workspace.initSlots(count: args["count"]?.intValue ?? WorkspaceEngine.defaultSlotCount)
-                    return ToolCallOutcome(payload: .object(["ok": .bool(true), "version": .string(Tools.version), "action": .string("init"), "slots": .array(slots.map(slotToJSON))]))
+                    return ToolCallOutcome(payload: .object([
+                        "ok": .bool(true), "version": .string(Tools.version), "action": .string("init"),
+                        "slots": .array(slots.map { slotToJSON($0, scopedSessionId: scopedSessionId) }),
+                    ]))
                 }
                 if act == "release" {
                     guard let s = trim(args["slot"]) else { return .error("slot_action='release' requires 'slot'.") }
+                    if let scopedSessionId {
+                        let matchedSlot = pipeline.workspace.slotStatus().first { $0.slotId == s || $0.leaseId == s }
+                        if let activeRunId = matchedSlot?.runId,
+                           let ownerRun = pipeline.ledger.getRun(activeRunId),
+                           ownerRun.sessionId != scopedSessionId {
+                            return .error(
+                                "Session namespace isolation: slot '\(matchedSlot?.slotId ?? s)' is leased by another client session.",
+                                errorCode: GDDEngine.sessionMismatchErrorCode
+                            )
+                        }
+                    }
                     let released = try pipeline.workspace.releaseSlot(s, force: args["force"]?.boolValue ?? true)
                     _ = await pipeline.drainQueueIfPossible()
-                    return ToolCallOutcome(payload: .object(["ok": .bool(true), "version": .string(Tools.version), "action": .string("release"), "slot": slotToJSON(released)]))
+                    return ToolCallOutcome(payload: .object([
+                        "ok": .bool(true), "version": .string(Tools.version), "action": .string("release"),
+                        "slot": slotToJSON(released, scopedSessionId: scopedSessionId),
+                    ]))
                 }
                 let slots = pipeline.workspace.slotStatus()
                 let now = Date().timeIntervalSince1970
@@ -592,7 +754,7 @@ public struct ToolExecutor: Sendable {
                 return ToolCallOutcome(payload: .object([
                     "ok": .bool(true), "version": .string(Tools.version), "action": .string("status"),
                     "total": .int(slots.count), "idle": .int(idle), "expired": .int(expired), "available": .int(idle + expired), "busy": .int(busy),
-                    "slots": .array(slots.map(slotToJSON)),
+                    "slots": .array(slots.map { slotToJSON($0, scopedSessionId: scopedSessionId) }),
                 ]))
             } catch {
                 return .fromError(error)
@@ -791,15 +953,21 @@ public struct ToolExecutor: Sendable {
         return obj
     }
 
-    private func slotToJSON(_ s: SlotLeaseRecord) -> JSONValue {
-        .object([
+    private func slotToJSON(_ s: SlotLeaseRecord, scopedSessionId: String? = nil) -> JSONValue {
+        let belongsToOtherSession: Bool = {
+            guard let scopedSessionId, let rid = s.runId, let owner = pipeline.ledger.getRun(rid) else {
+                return false
+            }
+            return owner.sessionId != scopedSessionId
+        }()
+        return .object([
             "slot_id": .string(s.slotId), "path": .string(s.path),
             "state": .string(s.effectiveState()), "status": .string(s.status),
             "inode": s.inode.map { .int(Int(clamping: $0)) } ?? .null,
-            "lease_id": s.leaseId.map(JSONValue.string) ?? .null,
+            "lease_id": belongsToOtherSession ? .null : (s.leaseId.map(JSONValue.string) ?? .null),
             "mode": s.mode.map(JSONValue.string) ?? .null,
-            "branch": s.branch.map(JSONValue.string) ?? .null,
-            "run_id": s.runId.map(JSONValue.string) ?? .null,
+            "branch": belongsToOtherSession ? .null : (s.branch.map(JSONValue.string) ?? .null),
+            "run_id": belongsToOtherSession ? .null : (s.runId.map(JSONValue.string) ?? .null),
         ])
     }
 

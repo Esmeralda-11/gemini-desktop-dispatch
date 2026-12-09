@@ -196,6 +196,7 @@ public struct GeminiDriver: GeminiDriving {
     private let capabilityProbeOverride: CapabilityProbe?
     private let displayController: any SystemDisplayControlling
     private let windowPositioner: any GeminiWindowPositioning
+    private let stageController: (any StageControlling)?
     private let stageClientOverride: StageClientHook?
     private let environmentProvider: @Sendable () -> [String: String]
     private let runningPIDOverride: (@Sendable () -> pid_t?)?
@@ -210,13 +211,15 @@ public struct GeminiDriver: GeminiDriving {
         ax: AXClient = AXClient(),
         folderProvider: @escaping @Sendable () -> [AuthorizedFolderEntry] = {
             BookmarkReader.readAuthorizedFolders()
-        }
+        },
+        stageController: (any StageControlling)? = nil
     ) {
         self.ax = ax
         self.folderProvider = folderProvider
         self.capabilityProbeOverride = nil
         self.displayController = LiveSystemDisplayController()
         self.windowPositioner = LiveGeminiWindowPositioner(ax: ax)
+        self.stageController = stageController
         self.stageClientOverride = nil
         self.environmentProvider = { ProcessInfo.processInfo.environment }
         self.runningPIDOverride = nil
@@ -236,6 +239,7 @@ public struct GeminiDriver: GeminiDriving {
         capabilityProbeOverride: CapabilityProbe? = nil,
         displayController: (any SystemDisplayControlling)? = nil,
         windowPositioner: (any GeminiWindowPositioning)? = nil,
+        stageController: (any StageControlling)? = nil,
         stageClientOverride: StageClientHook? = nil,
         environmentProvider: @escaping @Sendable () -> [String: String] = {
             ProcessInfo.processInfo.environment
@@ -253,6 +257,7 @@ public struct GeminiDriver: GeminiDriving {
         self.capabilityProbeOverride = capabilityProbeOverride
         self.displayController = displayController ?? LiveSystemDisplayController()
         self.windowPositioner = windowPositioner ?? LiveGeminiWindowPositioner(ax: ax)
+        self.stageController = stageController
         self.stageClientOverride = stageClientOverride
         self.environmentProvider = environmentProvider
         self.runningPIDOverride = runningPIDOverride
@@ -693,6 +698,9 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     private func sendStageIPCAsync(_ request: StageIPCRequest, timeoutMilliseconds: Int32) async -> StageClientResult {
+        if let stageController {
+            return .response(await stageController.handle(request))
+        }
         if let stageClientOverride {
             return stageClientOverride(request, timeoutMilliseconds)
         }
@@ -1066,7 +1074,13 @@ public struct GeminiDriver: GeminiDriving {
         let window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 1)
         await state.setCachedWindow(AXElementHandle(window), pid: pid)
 
-        if !conv.isTemporary && !conv.id.hasPrefix("pending-") {
+        if !conv.isTemporary {
+            if conv.id.isEmpty || conv.id.hasPrefix("pending-") {
+                // Never read arbitrary visible DOM (e.g. a concurrent Temporary Ask view) before target conv_id is confirmed!
+                throw DriverError.transientWindowLost(
+                    "Cannot verify target conversation selection for unconfirmed ID '\(conv.id)'; refusing cross-conversation DOM read."
+                )
+            }
             do {
                 try await ensureConversationSelected(conv.id, in: window, pid: pid)
             } catch DriverError.conversationNotFound(let message) {
@@ -2087,6 +2101,15 @@ public struct GeminiDriver: GeminiDriving {
 
     /// Ensures the Gemini.app window is completely contained inside an online display (and satisfies
     /// the 24px safe window inset when parked on a secondary display) before opening a popup `NSMenu`.
+    private static func intersectionArea(_ a: StageRect, _ b: StageRect) -> Double {
+        let ix0 = max(a.minX, b.minX)
+        let iy0 = max(a.minY, b.minY)
+        let ix1 = min(a.maxX, b.maxX)
+        let iy1 = min(a.maxY, b.maxY)
+        guard ix1 > ix0, iy1 > iy0 else { return 0 }
+        return (ix1 - ix0) * (iy1 - iy0)
+    }
+
     @discardableResult
     internal func clampWindowForPopupMenuIfNeeded(
         force: Bool = false,
@@ -2120,21 +2143,75 @@ public struct GeminiDriver: GeminiDriving {
             return false
         }
 
-        guard let targetDisplay = displays.first(where: { $0.frame.contains(winFrame.center) })
+        // Resolve target display cleanly across both IPC and `gdd daemon` direct in-memory `stageController` paths:
+        // 1) Display containing window center -> 2) Active in-memory virtual stage display intersecting window ->
+        // 3) Display with largest non-zero intersection -> 4) Primary display.
+        var resolvedTarget: DisplayInfo? = displays.first(where: { $0.frame.contains(winFrame.center) })
+        if resolvedTarget == nil, let stageController {
+            let snap = await stageController.statusSnapshot(daemonRunning: true)
+            if snap.activeMode == .virtualStage,
+               snap.recallHoldReason == nil,
+               !windowPositioner.isGeminiFrontmost(),
+               let sDisp = snap.stageDisplay,
+               let liveStage = displays.first(where: { $0.id == sDisp.id }),
+               liveStage.frame.intersects(winFrame) {
+                resolvedTarget = liveStage
+            }
+        }
+        if resolvedTarget == nil {
+            if let bestOverlap = displays
+                .map({ (disp: $0, area: Self.intersectionArea(winFrame, $0.frame)) })
+                .filter({ $0.area > 0 })
+                .max(by: { $0.area < $1.area })?.disp {
+                resolvedTarget = bestOverlap
+            }
+        }
+        guard let targetDisplay = resolvedTarget
             ?? displays.first(where: \.isMain)
             ?? displays.first else {
             return false
         }
 
+        let inset = StageTopologyPlanner.safeWindowInset
+        let maxSafeWidth = max(StageWindowPrefsStore.minimumValidWidth, targetDisplay.frame.width - inset * 2.0)
+        let maxSafeHeight = max(StageWindowPrefsStore.minimumValidHeight, targetDisplay.frame.height - inset * 2.0)
+        var effectiveSize = winFrame.size
+        if !targetDisplay.isMain,
+           (effectiveSize.width > maxSafeWidth || effectiveSize.height > maxSafeHeight) {
+            let fitted = StageSize(
+                width: min(effectiveSize.width, maxSafeWidth),
+                height: min(effectiveSize.height, maxSafeHeight)
+            )
+            if windowPositioner.setGeminiWindowSize(fitted) {
+                effectiveSize = fitted
+            }
+        }
+
         let clampedOrigin = StageTopologyPlanner.clampWindowOrigin(
-            winFrame.size,
+            effectiveSize,
             within: targetDisplay.frame,
             preferredOrigin: winFrame.origin,
-            inset: StageTopologyPlanner.safeWindowInset
+            inset: inset
         )
         _ = windowPositioner.setGeminiWindowOrigin(clampedOrigin)
         if settleNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: settleNanoseconds)
+        }
+
+        // Verify read-back containment; if WindowServer partially clamped a cross-display move, enforce once more.
+        let requiredInset = targetDisplay.isMain ? 0.0 : inset
+        if let afterFrame = windowPositioner.readGeminiWindowFrame(),
+           !StageTopologyPlanner.isWindowFullyContained(afterFrame, within: targetDisplay.frame, inset: requiredInset) {
+            let retryOrigin = StageTopologyPlanner.clampWindowOrigin(
+                afterFrame.size,
+                within: targetDisplay.frame,
+                preferredOrigin: clampedOrigin,
+                inset: inset
+            )
+            _ = windowPositioner.setGeminiWindowOrigin(retryOrigin)
+            if settleNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: settleNanoseconds)
+            }
         }
         return true
     }
@@ -2441,6 +2518,39 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     private func buildSyncOutlineSnapshot(_ outline: AXUIElement, rowLimit: Int) throws -> AXNode? {
+        // Preserve parent `AXRow.selected` alongside child `AXButton.selected` so SwiftUI sidebar selection
+        // is accurately detected regardless of whether `kAXSelectedAttribute` lives on the row or the button.
+        let rows = ax.findAllElements(
+            in: outline,
+            maxDepth: 2,
+            outlineRowLimit: rowLimit,
+            skipMessageListRows: false
+        ) { node in
+            node.role == "AXRow"
+        }
+        if !rows.isEmpty {
+            var rowNodes: [AXNode] = []
+            for rowEl in rows.prefix(rowLimit) {
+                let rowShallow = ax.readShallowNode(rowEl)
+                if let btnEl = ax.findFirstElement(
+                    in: rowEl,
+                    maxDepth: 3,
+                    outlineRowLimit: 1,
+                    skipMessageListRows: true,
+                    matching: { $0.role == "AXButton" && ($0.identifier?.hasPrefix("sidebar.conversation.") ?? false) }
+                ) {
+                    var btnShallow = ax.readShallowNode(btnEl)
+                    let combinedSelected = (rowShallow.selected == true) || (btnShallow.selected == true)
+                    if combinedSelected && btnShallow.selected != true {
+                        btnShallow.selected = true
+                    }
+                    rowNodes.append(AXNode(role: "AXRow", selected: combinedSelected, children: [btnShallow]))
+                }
+            }
+            if !rowNodes.isEmpty {
+                return AXNode(role: kAXOutlineRole, children: rowNodes)
+            }
+        }
         let buttons = ax.findAllElements(
             in: outline,
             maxDepth: 4,
@@ -2479,40 +2589,105 @@ public struct GeminiDriver: GeminiDriving {
             .first { !previousIDs.contains($0.id) }
     }
 
-    private func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t) async throws {
-        var conversations = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-        if conversations.isEmpty {
-            _ = try await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
-            conversations = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-        }
-        if let existing = conversations.first(where: { $0.id == convID }), existing.selected {
-            return
-        }
-        let targetIdent = "sidebar.conversation.\(convID)"
-        var btn = ax.findFirstElement(
-            in: window,
-            maxDepth: 8,
-            outlineRowLimit: Self.sidebarOutlineRowLimit,
-            skipMessageListRows: true,
-            matching: { $0.role == "AXButton" && $0.identifier == targetIdent }
-        )
-        if btn == nil {
-            _ = try await ensureSidebarExpandedIfNeeded(in: window, pid: pid)
-            btn = ax.findFirstElement(
-                in: window,
-                maxDepth: 8,
-                outlineRowLimit: Self.sidebarOutlineRowLimit,
-                skipMessageListRows: true,
-                matching: { $0.role == "AXButton" && $0.identifier == targetIdent }
+    /// Pure testable state machine ensuring target `convID` is strictly confirmed `selected == true` in the sidebar
+    /// and Temporary Chat is NOT active before any DOM read/followup proceeds.
+    internal static func verifyAndSelectSidebarConversation(
+        convID: String,
+        maxVerifyPolls: Int = 6,
+        pollIntervalNanoseconds: UInt64 = 75_000_000,
+        readState: @Sendable () async -> (conversations: [SidebarConversation], tempChatActive: Bool),
+        expandSidebar: @Sendable () async throws -> Void,
+        exitTemporaryChatIfActive: @Sendable () async throws -> Void,
+        pressTargetButton: @Sendable () async -> Bool
+    ) async throws {
+        guard !convID.isEmpty, !convID.hasPrefix("pending-") else {
+            throw DriverError.transientWindowLost(
+                "Cannot verify sidebar selection for unconfirmed conversation ID '\(convID)'."
             )
         }
-        guard let btn else {
+        var stateSnap = await readState()
+        if stateSnap.conversations.isEmpty {
+            try await expandSidebar()
+            stateSnap = await readState()
+        }
+        if let existing = stateSnap.conversations.first(where: { $0.id == convID }),
+           existing.selected,
+           !stateSnap.tempChatActive {
+            return
+        }
+        if stateSnap.tempChatActive {
+            try? await exitTemporaryChatIfActive()
+            stateSnap = await readState()
+            if let existing = stateSnap.conversations.first(where: { $0.id == convID }),
+               existing.selected,
+               !stateSnap.tempChatActive {
+                return
+            }
+        }
+        var pressed = await pressTargetButton()
+        if !pressed {
+            try await expandSidebar()
+            pressed = await pressTargetButton()
+        }
+        guard pressed else {
             throw DriverError.conversationNotFound("Conversation '\(convID)' not found in Gemini.app sidebar.")
         }
-        let err = ax.press(btn)
-        if err == .success || err == .attributeUnsupported || err == .cannotComplete {
-            await settleAfterAction(pid: pid, element: window, duration: 0.35)
+        let polls = max(1, maxVerifyPolls)
+        for idx in 0..<polls {
+            try Task.checkCancellation()
+            if pollIntervalNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+            }
+            stateSnap = await readState()
+            if let hit = stateSnap.conversations.first(where: { $0.id == convID }),
+               hit.selected,
+               !stateSnap.tempChatActive {
+                return
+            }
+            if idx == polls / 2 {
+                if stateSnap.tempChatActive {
+                    try? await exitTemporaryChatIfActive()
+                }
+                _ = await pressTargetButton()
+            }
         }
+        throw DriverError.transientWindowLost(
+            "Target conversation '\(convID)' could not be confirmed selected in Gemini.app sidebar (refusing cross-conversation DOM read)."
+        )
+    }
+
+    private func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t) async throws {
+        let targetIdent = "sidebar.conversation.\(convID)"
+        try await Self.verifyAndSelectSidebarConversation(
+            convID: convID,
+            readState: {
+                let convs = self.readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
+                let tempActive = (try? await self.detectTempChatActive(in: window)) ?? false
+                return (convs, tempActive)
+            },
+            expandSidebar: {
+                _ = try await self.ensureSidebarExpandedIfNeeded(in: window, pid: pid)
+            },
+            exitTemporaryChatIfActive: {
+                try await self.ensureTemporaryChat(active: false, in: window, pid: pid)
+            },
+            pressTargetButton: {
+                guard let btn = self.ax.findFirstElement(
+                    in: window,
+                    maxDepth: 8,
+                    outlineRowLimit: Self.sidebarOutlineRowLimit,
+                    skipMessageListRows: true,
+                    matching: { $0.role == "AXButton" && $0.identifier == targetIdent }
+                ) else {
+                    return false
+                }
+                let err = self.ax.press(btn)
+                if err == .success || err == .attributeUnsupported || err == .cannotComplete {
+                    await self.settleAfterAction(pid: pid, element: window, duration: 0.20)
+                }
+                return true
+            }
+        )
     }
 
     // MARK: - Live Element Finders

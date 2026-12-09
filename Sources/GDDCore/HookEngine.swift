@@ -69,6 +69,9 @@ public enum HookEngine {
             guard invNum == 0 || invNum == 4 else { return encodeJSON(.object([:])) }
             let userInput = (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !userInput.isEmpty else { return encodeJSON(.object([:])) }
+            if invNum == 4, let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) {
+                return handlePreInvocation(inputObj, invNum: 4, userInput: userInput, ledger: roLedger, stateDir: stateDir, slotsRoot: slotsRoot)
+            }
             guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
                 return encodeJSON(.object([:]))
             }
@@ -80,10 +83,10 @@ public enum HookEngine {
             }
             let sessionId = (inputObj["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !sessionId.isEmpty else { return encodeJSON(.object([:])) }
-            guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
+            guard let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
                 return encodeJSON(.object([:]))
             }
-            return handleCodexStop(sessionId: sessionId, ledger: ledger, slotsRoot: slotsRoot)
+            return handleCodexStop(sessionId: sessionId, ledger: roLedger, stateDir: stateDir, slotsRoot: slotsRoot)
 
         case "stop":
             if isCodexSchema {
@@ -92,10 +95,10 @@ public enum HookEngine {
                 }
                 let sessionId = (inputObj["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !sessionId.isEmpty else { return encodeJSON(.object([:])) }
-                guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
+                guard let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
                     return encodeJSON(.object([:]))
                 }
-                return handleCodexStop(sessionId: sessionId, ledger: ledger, slotsRoot: slotsRoot)
+                return handleCodexStop(sessionId: sessionId, ledger: roLedger, stateDir: stateDir, slotsRoot: slotsRoot)
             }
             if inputObj["continuationActive"]?.boolValue == true {
                 return encodeJSON(.object(["decision": .string("stop")]))
@@ -104,10 +107,10 @@ public enum HookEngine {
             if reason == "USER_CANCELED" || reason == "ERROR" || reason == "MAX_INVOCATIONS" || reason == "MAX_FORCED_INVOCATIONS" {
                 return encodeJSON(.object(["decision": .string("stop")]))
             }
-            guard let ledger = try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50) else {
+            guard let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
                 return encodeJSON(.object(["decision": .string("stop")]))
             }
-            return handleStop(inputObj, ledger: ledger, slotsRoot: slotsRoot)
+            return handleStop(inputObj, ledger: roLedger, stateDir: stateDir, slotsRoot: slotsRoot)
 
         default:
             return encodeJSON(.object([:]))
@@ -195,7 +198,9 @@ public enum HookEngine {
             guard sticky.midTurnKey != turnKey else { return encodeJSON(.object([:])) }
             sticky.midTurnKey = turnKey
             sticky.updatedAt = now
-            try? ledger.upsertStickySession(sticky)
+            if let rw = writableLedger(for: ledger, stateDir: stateDir) {
+                try? rw.upsertStickySession(sticky)
+            }
             let midHint = "[gdd] 本轮已连续执行 5 步且桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)（\(profile.rawValue) 档）。若后续仍需写长报告/原型/多文件改造或深度盲审，请立即免建子代理直调 dispatch 整包转交桌面端。"
             return injectSystemMessage(midHint)
         }
@@ -330,9 +335,26 @@ public enum HookEngine {
     ///    blocks early stop and directs Codex to finish waiting via a single long MCP `continue(wait)` call.
     /// 3. Never blocks when 0 tasks in the session have finished yet (allows intentional background detach chat)
     ///    and respects `stop_hook_active` + digest deduplication so it can never loop.
+    /// Pure `SQLITE_OPEN_READONLY` WAL status inspection helper (zero socket, zero AppKit, zero AX).
+    public static func inspectReadOnlySummary(
+        stateDir: URL? = nil,
+        sessionId: String? = nil
+    ) -> QuickAttentionSummary {
+        guard let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
+            return QuickAttentionSummary(approvalRuns: [], unharvestedDoneRuns: 0)
+        }
+        return ro.quickAttentionSummary(sessionId: sessionId)
+    }
+
+    private static func writableLedger(for ledger: LedgerStore, stateDir: URL?) -> LedgerStore? {
+        if !ledger.isReadOnly { return ledger }
+        return try? LedgerStore.persistent(stateDir: stateDir, busyTimeoutMs: 50)
+    }
+
     private static func handleCodexStop(
         sessionId: String,
         ledger: LedgerStore,
+        stateDir: URL?,
         slotsRoot: URL?
     ) -> Data {
         let now = Date().timeIntervalSince1970
@@ -383,8 +405,10 @@ public enum HookEngine {
             }
             sticky.lastStopDigest = digest
             sticky.updatedAt = now
-            try? ledger.upsertStickySession(sticky)
-            _ = try? ledger.mutateRun(first.runId) { $0.notifiedStop = true }
+            if let rw = writableLedger(for: ledger, stateDir: stateDir) {
+                try? rw.upsertStickySession(sticky)
+                _ = try? rw.mutateRun(first.runId) { $0.notifiedStop = true }
+            }
 
             let reason: String
             if first.status == .needsApproval {
@@ -445,7 +469,9 @@ public enum HookEngine {
         }
         sticky.lastStopDigest = digest
         sticky.updatedAt = now
-        try? ledger.upsertStickySession(sticky)
+        if let rw = writableLedger(for: ledger, stateDir: stateDir) {
+            try? rw.upsertStickySession(sticky)
+        }
 
         let quoted = sortedPending.map { "\"\($0)\"" }.joined(separator: ", ")
         let reason = "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，但仍有 \(sortedPending.count) 路正在运行/排队（\(sortedPending.joined(separator: ", "))）。请先调用单条 MCP 工具 `continue(action: \"wait\", job_ids: [\(quoted)], wait_mode: \"all\", wait_seconds: 1500)` 零轮询一口气等齐全部并发路（直到 `all_terminal: true`），汇总比对全部结果后再回复用户，勿提前结束会话。"
@@ -455,7 +481,7 @@ public enum HookEngine {
         ]))
     }
 
-    private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, slotsRoot: URL?) -> Data {
+    private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, stateDir: URL?, slotsRoot: URL?) -> Data {
         let convId = input["conversationId"]?.stringValue ?? "default"
         // Strictly isolate Stop hook attention queries to the current conversationId.
         var attention = ledger.unnotifiedAttentionRuns(sessionId: convId)
@@ -495,8 +521,10 @@ public enum HookEngine {
 
         sticky.lastStopDigest = digest
         sticky.updatedAt = Date().timeIntervalSince1970
-        try? ledger.upsertStickySession(sticky)
-        _ = try? ledger.mutateRun(first.runId) { $0.notifiedStop = true }
+        if let rw = writableLedger(for: ledger, stateDir: stateDir) {
+            try? rw.upsertStickySession(sticky)
+            _ = try? rw.mutateRun(first.runId) { $0.notifiedStop = true }
+        }
 
         let msg: String
         if first.status == .needsApproval {

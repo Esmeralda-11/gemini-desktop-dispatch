@@ -14,9 +14,16 @@ if cliArgs.first == "hook" {
     exit(0)
 }
 
-// MARK: - Real Main-Thread AppKit (.prohibited) Daemon Entry (`gdd stage serve`)
+// MARK: - Real Main-Thread AppKit (.prohibited) Daemon Entries (`gdd daemon` & `gdd stage serve`)
 // Must run synchronously on the OS main thread BEFORE Swift's top-level `await` enters `dispatch_main()`,
-// so `NSApplication.shared.run()` and `CFRunLoopGetMain()` deliver `NSWorkspace` & `AXObserver` events reliably.
+// so `NSApplication.shared.run()` and `CFRunLoopGetMain()` deliver `NSEvent` Cursor Electronic Fence,
+// `NSWorkspace`, `didChangeScreenParameters`, and `AXObserver` events reliably.
+if cliArgs.first == "daemon" {
+    let daemonArgs = Array(cliArgs.dropFirst())
+    if DaemonCommand.isForegroundServeInvocation(args: daemonArgs) {
+        exit(DaemonCommand.runServeSynchronouslyOnMainThread(args: daemonArgs))
+    }
+}
 if cliArgs.first == "stage", cliArgs.dropFirst().first == "serve" {
     exit(StageCommand.runServeSynchronouslyOnMainThread(args: Array(cliArgs.dropFirst(2))))
 }
@@ -56,6 +63,7 @@ func printUsage() {
       gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>]
                                                         Zero-token background wait for 1..12 runs (auto-drains queue, 60s stderr heartbeat & writes output_file)
       gdd slot (--stdin-json | status | init)           Manage ~/gemini-slots/slot-1..6 natively
+      gdd daemon [serve|status|ping|stop] [--json]      Unified resident engine, virtual stage, cursor fence & queue keeper
       gdd stage <serve|status|on|off|park|recall> [--json]
                                                         Manage zero-disturbance off-corner virtual stage
       gdd api (--stdin-json | status)                   Check official Gemini API multimedia status
@@ -546,6 +554,8 @@ case "api":
         print(ToolCallOutcome.fromError(error).payload.prettyPrintedJSONString())
         exit(1)
     }
+case "daemon":
+    exit(await DaemonCommand.run(args: subArgs))
 case "stage":
     exit(await StageCommand.run(args: subArgs))
 case "-h", "--help", "help":

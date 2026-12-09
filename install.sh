@@ -334,6 +334,7 @@ if [[ "${STAGE_DAEMON_RUNNING}" == "true" || "${STAGE_DAEMON_RUNNING}" == "1" ]]
     LOADED_STAGE_LABEL=""
     CURRENT_UID="$(id -u)"
     for plist_candidate in \
+      "${HOME}/Library/LaunchAgents/"*gdd*daemon*.plist \
       "${HOME}/Library/LaunchAgents/"*gdd-virtual-stage*.plist \
       "${HOME}/Library/LaunchAgents/"*gdd*stage*.plist; do
       [[ -f "${plist_candidate}" ]] || continue

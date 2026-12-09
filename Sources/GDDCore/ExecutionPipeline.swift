@@ -1050,8 +1050,9 @@ public struct ExecutionPipeline: Sendable {
             }
         }
 
-        // 2. Skip redundant SQLite writes on unchanged slot ticks (update in-memory elapsedSeconds only).
-        if current.strategy.usesSlot && !checkAXNow {
+        // 2. Skip redundant SQLite writes on unchanged slot ticks, or when target slot `conversationId`
+        //    is unconfirmed (`""` or `"pending-..."`) where reading visible DOM risks cross-conversation false completion.
+        if current.strategy.usesSlot && (!checkAXNow || current.conversationId.isEmpty || current.conversationId.hasPrefix("pending-")) {
             var copy = current
             copy.elapsedSeconds = wallElapsed
             return copy
@@ -1201,21 +1202,73 @@ public struct ExecutionPipeline: Sendable {
         case .done(let markdown, let steps):
             let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
             if current.strategy.usesSlot {
-                if cleaned.isEmpty && steps.isEmpty,
-                   let slotPath = current.folder,
-                   workspace.readValidBeacon(slotPath: slotPath, expectedNonce: current.runNonce) == nil,
-                   !Self.slotOutputsContainAnyFile(slotPath: slotPath) {
-                    return try await handleSlotInterruptionFailure(
-                        current,
-                        reason: "empty_response_after_completion: slot turn ended without STATUS.json or readable output.",
-                        forceNewConversation: false,
-                        wallElapsed: wallElapsed,
-                        autoDrain: autoDrain
-                    )
+                let validBeacon = current.folder.flatMap { workspace.readValidBeacon(slotPath: $0, expectedNonce: current.runNonce) }
+                if validBeacon == nil {
+                    // Anti-cross-conversation false completion guard:
+                    // 1) Reject immediately if visible DOM markdown explicitly carries another run's `run_nonce`
+                    //    or if `STATUS.json` on disk belongs to a different `run_nonce`.
+                    let hasDiskNonceMismatch = current.folder.map { Self.hasMismatchedBeaconOnDisk(slotPath: $0, expectedNonce: current.runNonce) } ?? false
+                    if Self.containsMismatchedRunNonce(in: markdown, expectedNonce: current.runNonce) || hasDiskNonceMismatch {
+                        let guardNote = "ignored_cross_conversation_mismatched_run_nonce"
+                        if current.note == guardNote && (now - current.updatedAt) < 60 {
+                            var copy = current
+                            copy.elapsedSeconds = wallElapsed
+                            return copy
+                        }
+                        if let sid = current.slotId, (now - current.updatedAt) >= 60 {
+                            workspace.renewSlotLease(slotId: sid)
+                        }
+                        return try ledger.mutateRun(current.runId) {
+                            $0.status = .running
+                            $0.elapsedSeconds = wallElapsed
+                            $0.lastProgressAt = now
+                            $0.note = guardNote
+                        } ?? current
+                    }
+                    // 2) Reject unverified DOM `.done` when `STATUS.json` is absent AND zero slot outputs or git
+                    //    changes exist (e.g. an interleaved Ask switched Gemini.app away while `slot_git` has 0 edits).
+                    let hasDeliverableOnDisk: Bool
+                    if let slotPath = current.folder {
+                        if Self.slotOutputsContainAnyFile(slotPath: slotPath) {
+                            hasDeliverableOnDisk = true
+                        } else if current.strategy == .slotGit {
+                            hasDeliverableOnDisk = await Self.slotGitHasAnyChanges(slotPath: slotPath, baseCommit: current.baseCommit)
+                        } else {
+                            hasDeliverableOnDisk = false
+                        }
+                    } else {
+                        hasDeliverableOnDisk = false
+                    }
+                    if !hasDeliverableOnDisk {
+                        if cleaned.isEmpty && steps.isEmpty {
+                            return try await handleSlotInterruptionFailure(
+                                current,
+                                reason: "empty_response_after_completion: slot turn ended without STATUS.json or readable output.",
+                                forceNewConversation: false,
+                                wallElapsed: wallElapsed,
+                                autoDrain: autoDrain
+                            )
+                        }
+                        let guardNote = "ignored_dom_done_without_status_beacon"
+                        if current.note == guardNote && (now - current.updatedAt) < 60 {
+                            var copy = current
+                            copy.elapsedSeconds = wallElapsed
+                            return copy
+                        }
+                        if let sid = current.slotId, (now - current.updatedAt) >= 60 {
+                            workspace.renewSlotLease(slotId: sid)
+                        }
+                        return try ledger.mutateRun(current.runId) {
+                            $0.status = .running
+                            $0.elapsedSeconds = wallElapsed
+                            $0.lastProgressAt = now
+                            $0.note = guardNote
+                        } ?? current
+                    }
                 }
                 return try await finalizeSlotRun(
                     current,
-                    beaconMarkdown: markdown,
+                    beaconMarkdown: validBeacon?.summary ?? markdown,
                     verifyProfile: verifyProfile,
                     wallElapsed: wallElapsed,
                     autoDrain: autoDrain
@@ -1523,6 +1576,86 @@ public struct ExecutionPipeline: Sendable {
         let outURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("outputs", isDirectory: true)
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: outURL.path) else { return false }
         return !items.filter { !$0.hasPrefix(".") }.isEmpty
+    }
+
+    /// Returns `true` when `workspace/` inside a `slot_git` directory has at least one commit ahead of `baseCommit`
+    /// or any uncommitted/untracked working-tree modifications.
+    internal static func slotGitHasAnyChanges(slotPath: String, baseCommit: String?) async -> Bool {
+        let ws = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("workspace", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: ws.appendingPathComponent(".git").path) else {
+            return false
+        }
+        let gitEnv = ["PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"]
+        let baseArgs = ["--no-optional-locks", "-c", "core.hooksPath=/dev/null"]
+        if let base = baseCommit?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty,
+           let headRes = try? await SubprocessRunner.run(
+               executable: "/usr/bin/git",
+               arguments: baseArgs + ["rev-parse", "HEAD"],
+               currentDirectory: ws,
+               environment: gitEnv,
+               timeoutSeconds: 10
+           ),
+           headRes.exitCode == 0 {
+            let head = headRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty && head != base {
+                return true
+            }
+        }
+        if let statusRes = try? await SubprocessRunner.run(
+            executable: "/usr/bin/git",
+            arguments: baseArgs + ["status", "--porcelain=v1", "-unormal"],
+            currentDirectory: ws,
+            environment: gitEnv,
+            timeoutSeconds: 10
+        ), statusRes.exitCode == 0 {
+            return !statusRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
+
+    /// Returns `true` when `STATUS.json` exists on disk with a non-empty `run_nonce` that does NOT match `expectedNonce`.
+    public static func hasMismatchedBeaconOnDisk(slotPath: String, expectedNonce: String) -> Bool {
+        let url = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
+        guard !Security.isSymlink(url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty,
+              let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data),
+              let diskNonce = beacon.runNonce?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !diskNonce.isEmpty else {
+            return false
+        }
+        return diskNonce.lowercased() != expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Returns `true` when `text` explicitly mentions one or more `run_nonce` tokens (e.g. from another historical
+    /// slot conversation) and NONE of them matches `expectedNonce`.
+    public static func containsMismatchedRunNonce(in text: String, expectedNonce: String) -> Bool {
+        let cleanExpected = expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanExpected.isEmpty else { return false }
+        let lowerText = text.lowercased()
+        if lowerText.contains(cleanExpected) {
+            return false
+        }
+        let patterns = [
+            #"run_nonce[`"'\s:=]+[`"']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"#,
+            #"\"run_nonce\"\s*:\s*\"([a-z0-9_\-]{6,64})\""#,
+            #"run_nonce`?\s*[:=]\s*`([a-z0-9_\-]{6,64})`"#
+        ]
+        var extracted: Set<String> = []
+        let nsRange = NSRange(lowerText.startIndex..<lowerText.endIndex, in: lowerText)
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for match in regex.matches(in: lowerText, range: nsRange) where match.numberOfRanges >= 2 {
+                if let tokenRange = Range(match.range(at: 1), in: lowerText) {
+                    let token = String(lowerText[tokenRange])
+                    if token != "run_nonce" {
+                        extracted.insert(token)
+                    }
+                }
+            }
+        }
+        guard !extracted.isEmpty else { return false }
+        return !extracted.contains(cleanExpected)
     }
 
     /// Stage-leased harvest + Host VerifyGate + Deadlock-Free Quality Flywheel (`Carbon` -> `VerifyGate` -> `Neon High` Blind Review -> max-1 rework).

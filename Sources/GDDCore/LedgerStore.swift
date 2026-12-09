@@ -390,33 +390,43 @@ public struct QuickAttentionSummary: Sendable, Equatable {
 public final class LedgerStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 3
     public let databaseURL: URL
+    public let isReadOnly: Bool
     private let lock = NSLock()
     private var db: OpaquePointer?
     private var didPruneExpired = false
     private var walPermissionsTightened = false
     private var shmPermissionsTightened = false
 
-    public init(databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, busyTimeoutMs: Int32 = 5_000) throws {
+    public init(databaseURL: URL = GDDPaths.defaultLedgerDatabaseURL, readOnly: Bool = false, busyTimeoutMs: Int32 = 5_000) throws {
         self.databaseURL = databaseURL
-        try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
+        self.isReadOnly = readOnly
+        if !readOnly {
+            try GDDPaths.ensurePrivateDirectory(databaseURL.deletingLastPathComponent())
+        }
         var handle: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let flags = readOnly
+            ? (SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+            : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX)
         let rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
         guard rc == SQLITE_OK, let handle else {
             let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open failed (\(rc))"
             if let handle { sqlite3_close(handle) }
             throw NSError(domain: "GDDLedger", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        _ = Darwin.chmod(databaseURL.path, 0o600)
         self.db = handle
         // Set busy_timeout before PRAGMA/DDL so short-lived hooks never stall on lock contention.
         sqlite3_busy_timeout(handle, busyTimeoutMs)
-        try configureAndMigrate(handle)
-        tightenSidecarPermissions()
+        if readOnly {
+            _ = try? execUnlocked(handle, sql: "PRAGMA query_only=ON;")
+        } else {
+            _ = Darwin.chmod(databaseURL.path, 0o600)
+            try configureAndMigrate(handle)
+            tightenSidecarPermissions()
+        }
     }
 
     private func tightenSidecarPermissions() {
-        if walPermissionsTightened && shmPermissionsTightened {
+        if isReadOnly || (walPermissionsTightened && shmPermissionsTightened) {
             return
         }
         let walPath = databaseURL.path + "-wal"
@@ -438,7 +448,16 @@ public final class LedgerStore: @unchecked Sendable {
 
     public static func persistent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 5_000) throws -> LedgerStore {
         let url = stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL
-        return try LedgerStore(databaseURL: url, busyTimeoutMs: busyTimeoutMs)
+        return try LedgerStore(databaseURL: url, readOnly: false, busyTimeoutMs: busyTimeoutMs)
+    }
+
+    /// Pure `SQLITE_OPEN_READONLY` WAL reader for 3~5ms `gdd hook` fast paths (never creates files or mutates disk).
+    public static func openReadOnlyIfPresent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 50) -> LedgerStore? {
+        let url = stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL
+        guard FileManager.default.fileExists(atPath: url.path), !Security.isSymlink(url.path) else {
+            return nil
+        }
+        return try? LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs)
     }
 
     private func queryInt32Unlocked(_ handle: OpaquePointer, sql: String) -> Int32 {
@@ -770,14 +789,23 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? 0
     }
 
-    /// Returns queued runs in strict FIFO order (`created_at ASC, rowid ASC`).
-    public func listQueuedRuns(limit: Int = 50) -> [RunRecord] {
+    /// Returns queued runs in strict FIFO order (`created_at ASC, rowid ASC`), optionally scoped strictly to `sessionId`.
+    public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {
         (try? withDB { handle in
-            let sql = "SELECT payload_json FROM runs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?;"
+            let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasSession = (scoped?.isEmpty == false)
+            let sql = hasSession
+                ? "SELECT payload_json FROM runs WHERE status = 'queued' AND session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?;"
+                : "SELECT payload_json FROM runs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            if hasSession, let sid = scoped {
+                bindText(stmt, 1, sid)
+                sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
+            } else {
+                sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            }
             return decodeRunRows(stmt)
         }) ?? []
     }
@@ -830,32 +858,113 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? nil
     }
 
-    public func listRuns(limit: Int = 50, activeOnly: Bool = false) -> [RunRecord] {
+    public func listRuns(limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil) -> [RunRecord] {
         (try? withDB { handle in
-            let sql = activeOnly
-                ? "SELECT payload_json FROM runs WHERE status IN ('queued','running','needs_approval') ORDER BY updated_at DESC LIMIT ?;"
-                : "SELECT payload_json FROM runs ORDER BY updated_at DESC LIMIT ?;"
+            let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasSession = (scoped?.isEmpty == false)
+            let sql: String
+            switch (activeOnly, hasSession) {
+            case (true, true):
+                sql = "SELECT payload_json FROM runs WHERE session_id = ? AND status IN ('queued','running','needs_approval') ORDER BY updated_at DESC LIMIT ?;"
+            case (true, false):
+                sql = "SELECT payload_json FROM runs WHERE status IN ('queued','running','needs_approval') ORDER BY updated_at DESC LIMIT ?;"
+            case (false, true):
+                sql = "SELECT payload_json FROM runs WHERE session_id = ? ORDER BY updated_at DESC LIMIT ?;"
+            case (false, false):
+                sql = "SELECT payload_json FROM runs ORDER BY updated_at DESC LIMIT ?;"
+            }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            if hasSession, let sid = scoped {
+                bindText(stmt, 1, sid)
+                sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
+            } else {
+                sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            }
             return decodeRunRows(stmt)
         }) ?? []
     }
 
-    public func summary(limit: Int = 20) -> LedgerSummary {
-        let recent = listRuns(limit: limit, activeOnly: false)
+    /// Strictly session-scoped pending attention runs (`session_id = ?`, never NULL) for isolated multi-client RPC.
+    public func sessionPendingAttentionRuns(
+        sessionId: String,
+        sinceEpoch: Double,
+        limit: Int = 12
+    ) -> (approvalRuns: [RunRecord], backgroundCompletedRuns: [RunRecord]) {
+        let cleanSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSid.isEmpty else { return ([], []) }
+        return (try? withDB { handle in
+            let cap = Int32(max(1, limit))
+            var approvals: [RunRecord] = [], bgDone: [RunRecord] = []
+            var aStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "SELECT payload_json FROM runs WHERE session_id = ? AND updated_at >= ? AND status = 'needs_approval' AND notified_stop = 0 ORDER BY updated_at DESC LIMIT ?;", -1, &aStmt, nil) == SQLITE_OK, let aStmt {
+                defer { sqlite3_finalize(aStmt) }
+                bindText(aStmt, 1, cleanSid); sqlite3_bind_double(aStmt, 2, sinceEpoch); sqlite3_bind_int(aStmt, 3, cap)
+                approvals = decodeRunRows(aStmt)
+            }
+            let doneSQL = "SELECT payload_json FROM runs WHERE session_id = ? AND updated_at >= ? AND status = 'done' AND notified_stop = 0 AND ((harvested = 0 AND strategy IN ('slot_git','slot_pack','slot_readonly')) OR json_extract(payload_json, '$.backgroundCompleted') = 1) ORDER BY updated_at DESC LIMIT ?;"
+            var dStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, doneSQL, -1, &dStmt, nil) == SQLITE_OK, let dStmt {
+                defer { sqlite3_finalize(dStmt) }
+                bindText(dStmt, 1, cleanSid); sqlite3_bind_double(dStmt, 2, sinceEpoch); sqlite3_bind_int(dStmt, 3, cap)
+                bgDone = decodeRunRows(dStmt)
+            }
+            return (approvals, bgDone)
+        }) ?? ([], [])
+    }
+
+    private func queryInt32ScopedUnlocked(_ handle: OpaquePointer, sql: String, sessionId: String?) -> Int32 {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        if let sid = sessionId { bindText(stmt, 1, sid) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return sqlite3_column_int(stmt, 0)
+    }
+
+    public func summary(limit: Int = 20, sessionId: String? = nil) -> LedgerSummary {
+        let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effSid: String? = (scoped?.isEmpty == false) ? scoped : nil
+        let recent = listRuns(limit: limit, activeOnly: false, sessionId: effSid)
         let stats: (total: Int, queued: Int, running: Int, unharvested: Int, bgCompleted: Int, approvals: [RunRecord]) = (try? withDB { handle in
-            let total = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs;"))
-            let queued = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'queued';"))
-            let running = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'running';"))
-            let unharvested = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0;"))
-            let bgCompleted = Int(queryInt32Unlocked(handle, sql: "SELECT COUNT(*) FROM runs WHERE status = 'done' AND json_extract(payload_json, '$.backgroundCompleted') = 1;"))
+            let total = Int(queryInt32ScopedUnlocked(
+                handle,
+                sql: effSid != nil ? "SELECT COUNT(*) FROM runs WHERE session_id = ?;" : "SELECT COUNT(*) FROM runs;",
+                sessionId: effSid
+            ))
+            let queued = Int(queryInt32ScopedUnlocked(
+                handle,
+                sql: effSid != nil ? "SELECT COUNT(*) FROM runs WHERE session_id = ? AND status = 'queued';" : "SELECT COUNT(*) FROM runs WHERE status = 'queued';",
+                sessionId: effSid
+            ))
+            let running = Int(queryInt32ScopedUnlocked(
+                handle,
+                sql: effSid != nil ? "SELECT COUNT(*) FROM runs WHERE session_id = ? AND status = 'running';" : "SELECT COUNT(*) FROM runs WHERE status = 'running';",
+                sessionId: effSid
+            ))
+            let unharvested = Int(queryInt32ScopedUnlocked(
+                handle,
+                sql: effSid != nil
+                    ? "SELECT COUNT(*) FROM runs WHERE session_id = ? AND status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0;"
+                    : "SELECT COUNT(*) FROM runs WHERE status = 'done' AND strategy IN ('slot_git','slot_pack','slot_readonly') AND harvested = 0;",
+                sessionId: effSid
+            ))
+            let bgCompleted = Int(queryInt32ScopedUnlocked(
+                handle,
+                sql: effSid != nil
+                    ? "SELECT COUNT(*) FROM runs WHERE session_id = ? AND status = 'done' AND json_extract(payload_json, '$.backgroundCompleted') = 1;"
+                    : "SELECT COUNT(*) FROM runs WHERE status = 'done' AND json_extract(payload_json, '$.backgroundCompleted') = 1;",
+                sessionId: effSid
+            ))
             var approvals: [RunRecord] = []
-            let sql = "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20;"
+            let sql = effSid != nil
+                ? "SELECT payload_json FROM runs WHERE session_id = ? AND status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20;"
+                : "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at DESC LIMIT 20;"
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 defer { sqlite3_finalize(stmt) }
+                if let sid = effSid { bindText(stmt, 1, sid) }
                 approvals = decodeRunRows(stmt)
             }
             return (total, queued, running, unharvested, bgCompleted, approvals)

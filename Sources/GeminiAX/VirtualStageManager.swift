@@ -11,7 +11,7 @@ public struct CursorFenceGeometry: Sendable, Equatable {
     }
 }
 
-public actor VirtualStageManager {
+public actor VirtualStageManager: StageControlling {
     public static let sideBySideVisibleRatioThreshold: Double = 0.40
 
     private struct CursorFenceSyncState: Sendable {

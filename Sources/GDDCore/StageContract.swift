@@ -186,6 +186,13 @@ public struct StageIPCResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Pure AppKit-free protocol abstracting virtual stage lifecycle and window parking/recall
+/// so `GDDEngine` and `GeminiDriver` can run deterministically in memory without real sockets or CGVirtualDisplay.
+public protocol StageControlling: Sendable {
+    func handle(_ request: StageIPCRequest) async -> StageIPCResponse
+    func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot
+}
+
 public enum StageTopologyPlanner {
     public static let safeWindowInset: Double = 24.0
 

@@ -35,6 +35,50 @@ public enum GDDPaths {
         stageSocketPath(stateDir: nil)
     }
 
+    public static var defaultDaemonLockFilePath: String {
+        daemonLockPath(stateDir: nil)
+    }
+
+    public static var defaultDaemonSocketFilePath: String {
+        daemonSocketPath(stateDir: nil)
+    }
+
+    /// Canonical signed LSUIElement app bundle (`~/Applications/gdd.app`).
+    public static var canonicalAppBundleURL: URL {
+        if let override = ProcessInfo.processInfo.environment["GDD_APP_BUNDLE_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            let expanded = NSString(string: override).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications", isDirectory: true)
+            .appendingPathComponent("gdd.app", isDirectory: true)
+    }
+
+    /// Resolves `<state_dir>/gdd.lock` for single-instance `gdd daemon` mutual exclusion.
+    public static func daemonLockPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        return base.appendingPathComponent("gdd.lock").path
+    }
+
+    /// Resolves `<state_dir>/gdd.sock`, falling back deterministically to a `0700` per-UID `/tmp`
+    /// directory ONLY when `<state_dir>/gdd.sock` exceeds the 103-byte BSD `sockaddr_un.sun_path` limit.
+    public static func daemonSocketPath(stateDir: URL? = nil) -> String {
+        let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
+        let direct = base.appendingPathComponent("gdd.sock").path
+        if direct.utf8.count < 104 {
+            return direct
+        }
+        var fnv: UInt64 = 14_695_981_039_346_656_037
+        for byte in base.path.utf8 {
+            fnv ^= UInt64(byte)
+            fnv &*= 1_099_511_628_211
+        }
+        let hex = String(format: "%016llx", fnv)
+        return "/tmp/gdd-\(Darwin.getuid())/gdd-\(hex.prefix(12)).sock"
+    }
+
     /// Resolves `<state_dir>/stage.lock` for single-instance `VirtualStageDaemon` mutual exclusion.
     public static func stageLockPath(stateDir: URL? = nil) -> String {
         let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
@@ -125,6 +169,20 @@ public enum GDDPaths {
                 )
             }
         }
+    }
+}
+
+/// Strangler-fig M1 feature flag (`GDD_DAEMON_PROXY=1`) controlling whether `gdd mcp` / CLI
+/// tool execution forwards through `DaemonClient` (`gdd.sock`) or runs directly in-process.
+public enum GDDDaemonProxy {
+    public static let envKey = "GDD_DAEMON_PROXY"
+
+    public static func isEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard let raw = environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(raw)
     }
 }
 
