@@ -45,7 +45,9 @@ public actor VirtualStageManager {
         let displays = displayController.onlineDisplays(), mainDisp = displays.first(where: \.isMain) ?? displays.first
         let stageDisp = activeStageDisplayID.flatMap { id in displays.first(where: { $0.id == id }) }
         let winFrame = windowPositioner.readGeminiWindowFrame()
-        let parked = (stageDisp != nil && winFrame != nil) ? stageDisp!.frame.contains(winFrame!.center) : false
+        let parked = (stageDisp != nil && winFrame != nil)
+            ? StageTopologyPlanner.isWindowFullyContained(winFrame!, within: stageDisp!.frame, inset: StageTopologyPlanner.safeWindowInset)
+            : false
         return StageStatusSnapshot(
             daemonRunning: daemonRunning, daemonPID: daemonRunning ? (daemonPID ?? Darwin.getpid()) : nil,
             virtualDisplayAvailable: displayController.isVirtualDisplayAvailable, activeMode: (stageDisp != nil) ? .virtualStage : activeMode,
@@ -60,8 +62,10 @@ public actor VirtualStageManager {
         guard !isWindowTransactionInFlight, StageWindowPrefsStore.isValidMainScreenFrame(frame) else { return false }
         let displays = displayController.onlineDisplays()
         guard let mainDisp = selectRecallTargetDisplay(from: displays, excludingOwnedForTeardown: false) ?? displays.first(where: \.isMain),
-              mainDisp.frame.contains(frame.center) else { return false }
-        if let stageID = activeStageDisplayID, displays.first(where: { $0.id == stageID })?.frame.contains(frame.center) == true { return false }
+              StageTopologyPlanner.isWindowFullyContained(frame, within: mainDisp.frame, inset: 0.0) else { return false }
+        if let stageID = activeStageDisplayID,
+           let stageFrame = displays.first(where: { $0.id == stageID })?.frame,
+           (stageFrame.contains(frame.center) || stageFrame.intersects(frame)) { return false }
         if let clamped = transientClampedMainFrame, Self.approximatelyEqual(clamped, frame, tolerance: 2.0), lastMainScreenFrame != nil { return false }
         if let end = lastWindowTransactionEndedAtUptimeNs, DispatchTime.now().uptimeNanoseconds &- end < 600_000_000, lastMainScreenFrame != nil { return false }
         (transientClampedMainFrame, lastMainScreenFrame) = (nil, frame)
@@ -89,7 +93,8 @@ public actor VirtualStageManager {
                     activateStageState(stageID: activeID, mainID: expectedMainDisplayID, reused: false)
                     return okResp("Reconfigured virtual stage to \(Int(requiredSize.width))x\(Int(requiredSize.height)).")
                 } catch {
-                    if let winFrame = windowPositioner.readGeminiWindowFrame(), existing.frame.contains(winFrame.center),
+                    if let winFrame = windowPositioner.readGeminiWindowFrame(),
+                       (StageTopologyPlanner.isWindowFullyContained(winFrame, within: existing.frame, inset: StageTopologyPlanner.safeWindowInset) || existing.frame.intersects(winFrame)),
                        let survivingMain = selectRecallTargetDisplay(from: displays, excludingOwnedForTeardown: true) {
                         _ = await rescueWindowToMain(winFrame: winFrame, targetMain: survivingMain)
                     }
@@ -125,7 +130,11 @@ public actor VirtualStageManager {
             }
             if windowPositioner.isGeminiFrontmost() {
                 let alreadyParked = activeStageDisplayID.flatMap { id in displayController.onlineDisplays().first(where: { $0.id == id }) }
-                    .map { disp in initialFrame.map { disp.frame.contains($0.center) } ?? false } ?? false
+                    .map { disp in
+                        initialFrame.map {
+                            StageTopologyPlanner.isWindowFullyContained($0, within: disp.frame, inset: StageTopologyPlanner.safeWindowInset)
+                        } ?? false
+                    } ?? false
                 windowState = alreadyParked ? .cloakedOnStage : .foregroundMain
                 return okResp("Skipped automatic park because Gemini.app is currently frontmost.")
             }
@@ -147,16 +156,39 @@ public actor VirtualStageManager {
             resetStageState(degraded: StageFallbackReason.displayConfigurationFailed.rawValue)
             return errResp("Virtual stage display is not online.", code: StageFallbackReason.displayConfigurationFailed.rawValue)
         }
-        if stageDisplay.frame.contains(winFrame.center) {
+        if StageTopologyPlanner.isWindowFullyContained(winFrame, within: stageDisplay.frame, inset: StageTopologyPlanner.safeWindowInset) {
             windowState = .cloakedOnStage
             return okResp("Gemini.app window is already parked on virtual stage.")
         }
-        let targetOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: stageDisplay.frame, windowSize: winFrame.size)
+        let maxSafeSize = StageSize(
+            width: max(StageWindowPrefsStore.minimumValidWidth, stageDisplay.frame.width - StageTopologyPlanner.safeWindowInset * 2.0),
+            height: max(StageWindowPrefsStore.minimumValidHeight, stageDisplay.frame.height - StageTopologyPlanner.safeWindowInset * 2.0)
+        )
         let parked = await withWindowTransaction { _ in
+            var currentSize = winFrame.size
             for _ in 0..<maxWindowMoveAttempts {
+                if currentSize.width > maxSafeSize.width || currentSize.height > maxSafeSize.height {
+                    let fitted = StageSize(
+                        width: min(currentSize.width, maxSafeSize.width),
+                        height: min(currentSize.height, maxSafeSize.height)
+                    )
+                    if windowPositioner.setGeminiWindowSize(fitted) {
+                        currentSize = fitted
+                    }
+                }
+                let targetOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: stageDisplay.frame, windowSize: currentSize)
                 _ = windowPositioner.setGeminiWindowOrigin(targetOrigin)
                 await sleepIfNeeded(moveVerifyDelayNanoseconds)
-                if let verified = windowPositioner.readGeminiWindowFrame(), stageDisplay.frame.contains(verified.center) { return true }
+                if let verified = windowPositioner.readGeminiWindowFrame() {
+                    currentSize = verified.size
+                    if StageTopologyPlanner.isWindowFullyContained(
+                        verified,
+                        within: stageDisplay.frame,
+                        inset: StageTopologyPlanner.safeWindowInset
+                    ) {
+                        return true
+                    }
+                }
             }
             return false
         }
@@ -208,7 +240,7 @@ public actor VirtualStageManager {
             windowState = .foregroundMain
             return okResp("Summoned Gemini.app (\(source)); no open window frame reported yet.")
         }
-        if targetMain.frame.contains(winFrame.center) {
+        if StageTopologyPlanner.isWindowFullyContained(winFrame, within: targetMain.frame, inset: 0.0) {
             _ = windowPositioner.revealAndRaiseGeminiWindow()
             windowState = .foregroundMain
             _ = recordMainScreenWindowFrameIfValid(winFrame)
@@ -238,7 +270,11 @@ public actor VirtualStageManager {
         if let stageID = activeStageDisplayID, let stageDisp = displays.first(where: { $0.id == stageID }) {
             let others = displays.filter { $0.id != stageID }
             if others.contains(where: { $0.frame.intersects(stageDisp.frame) }) {
-                let winBefore = windowPositioner.readGeminiWindowFrame(), wasParked = winBefore.map { stageDisp.frame.contains($0.center) } ?? false
+                let winBefore = windowPositioner.readGeminiWindowFrame()
+                let wasParked = winBefore.map {
+                    StageTopologyPlanner.isWindowFullyContained($0, within: stageDisp.frame, inset: StageTopologyPlanner.safeWindowInset)
+                        || stageDisp.frame.intersects($0)
+                } ?? false
                 if let ownedStage = ownedStageAllocation, ownedStage.displayID == stageID, let mainDisp = others.first(where: \.isMain) ?? others.first {
                     let newOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(avoiding: others, fallbackMain: mainDisp.frame)
                     if (try? displayController.configureDisplayOrigins([(mainDisp.id, mainDisp.frame.origin), (stageID, newOrigin)])) != nil {
@@ -287,7 +323,10 @@ public actor VirtualStageManager {
         var recalledCleanly = true
         if let winFrame = windowPositioner.readGeminiWindowFrame() {
             let displays = displayController.onlineDisplays(), ownedStageID = ownedStageAllocation?.displayID
-            let isOnStage = (activeStageDisplayID ?? ownedStageID).flatMap { id in displays.first(where: { $0.id == id }) }?.frame.contains(winFrame.center) ?? false
+            let isOnStage = (activeStageDisplayID ?? ownedStageID).flatMap { id in displays.first(where: { $0.id == id }) }.map { disp in
+                StageTopologyPlanner.isWindowFullyContained(winFrame, within: disp.frame, inset: StageTopologyPlanner.safeWindowInset)
+                    || disp.frame.intersects(winFrame)
+            } ?? false
             let survivingFrames = displays.filter { $0.id != ownedStageID && $0.id != ownedPrimaryAllocation?.displayID }.map(\.frame)
             if isOnStage || (!survivingFrames.isEmpty && StageTopologyPlanner.isWindowOffscreen(windowFrame: winFrame, onlineDisplayFrames: survivingFrames)),
                let survivingMain = selectRecallTargetDisplay(from: displays, excludingOwnedForTeardown: true) {
@@ -402,13 +441,14 @@ public actor VirtualStageManager {
         return StageTopologyPlanner.clampFrame(StageRect(origin: StageTopologyPlanner.computeRecallWindowOrigin(mainFrame: targetMain.frame, windowSize: clampedSize), size: clampedSize), toVisibleMain: visibleMain)
     }
     private func applyMainWindowFrame(winFrame: StageRect, targetMain: DisplayInfo, precomputedDesired: StageRect? = nil, skipIfAlreadyOnMain: Bool = false, revealFirst: Bool = false) async -> Bool {
-        if skipIfAlreadyOnMain, targetMain.frame.contains(winFrame.center) { return true }
+        if skipIfAlreadyOnMain, StageTopologyPlanner.isWindowFullyContained(winFrame, within: targetMain.frame, inset: 0.0) { return true }
         let desiredRect = precomputedDesired ?? computeTargetMainWindowRect(currentWindowFrame: winFrame, targetMain: targetMain)
         transientClampedMainFrame = (lastMainScreenFrame != nil && !Self.approximatelyEqual(desiredRect, lastMainScreenFrame!, tolerance: 2.0)) ? desiredRect : nil
         return await withWindowTransaction { _ in
             let sizeChanged = abs(desiredRect.width - winFrame.width) > 0.5 || abs(desiredRect.height - winFrame.height) > 0.5
             if sizeChanged { _ = windowPositioner.setGeminiWindowSize(desiredRect.size) }
-            if !(abs(desiredRect.x - winFrame.x) > 1.0 || abs(desiredRect.y - winFrame.y) > 1.0), targetMain.frame.contains(winFrame.center) {
+            if !(abs(desiredRect.x - winFrame.x) > 1.0 || abs(desiredRect.y - winFrame.y) > 1.0),
+               StageTopologyPlanner.isWindowFullyContained(winFrame, within: targetMain.frame, inset: 0.0) {
                 if revealFirst { _ = windowPositioner.revealAndRaiseGeminiWindow() }
                 return true
             }
@@ -417,7 +457,8 @@ public actor VirtualStageManager {
                 _ = windowPositioner.setGeminiWindowOrigin(desiredRect.origin)
                 if revealFirst && attempt == 0 { _ = windowPositioner.revealAndRaiseGeminiWindow() }
                 await sleepIfNeeded(moveVerifyDelayNanoseconds)
-                if let actual = windowPositioner.readGeminiWindowFrame(), targetMain.frame.contains(actual.center) { return true }
+                if let actual = windowPositioner.readGeminiWindowFrame(),
+                   StageTopologyPlanner.isWindowFullyContained(actual, within: targetMain.frame, inset: 0.0) { return true }
             }
             return false
         }

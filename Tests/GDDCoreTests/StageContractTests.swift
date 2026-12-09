@@ -511,4 +511,114 @@ struct StageContractTests {
             #expect(decoded == ipcReq)
         }
     }
+
+    @Test("Whole-window containment, 24px safeWindowInset clamping, and x=1498 half-hanging offscreen detection")
+    func wholeWindowContainmentSafeInsetAnd1498HalfHangingOffscreenRegression() {
+        #expect(StageTopologyPlanner.safeWindowInset == 24.0)
+
+        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let stageRect = StageRect(x: 1920, y: 1080, width: 1440, height: 900)
+
+        // 1. Live x=1498 regression: center (2141, 1530) sits inside stageRect, while left 422px hangs offscreen!
+        let halfHanging1498 = StageRect(x: 1498, y: 1154, width: 1286, height: 752)
+        #expect(stageRect.contains(halfHanging1498.center) == true)
+        #expect(StageTopologyPlanner.isWindowFullyContained(halfHanging1498, within: stageRect, inset: 0.0) == false)
+        #expect(StageTopologyPlanner.isWindowFullyContained(halfHanging1498, within: stageRect, inset: 24.0) == false)
+        #expect(
+            StageTopologyPlanner.isWindowOffscreen(
+                windowFrame: halfHanging1498,
+                onlineDisplayFrames: [mainRect, stageRect]
+            ) == true
+        )
+
+        // 2. Border-hugging secondary-display window (4px left margin < 24px safeWindowInset):
+        //    on-screen with inset=0, rejected by 24px safeWindowInset!
+        let borderHugging = StageRect(x: 1924, y: 1086, width: 1286, height: 752)
+        #expect(StageTopologyPlanner.isWindowFullyContained(borderHugging, within: stageRect, inset: 0.0) == true)
+        #expect(StageTopologyPlanner.isWindowFullyContained(borderHugging, within: stageRect, inset: 24.0) == false)
+        #expect(
+            StageTopologyPlanner.isWindowOffscreen(
+                windowFrame: borderHugging,
+                onlineDisplayFrames: [mainRect, stageRect]
+            ) == false
+        )
+
+        // 3. Nearest clamp (`preferredOrigin: (1498, 1154)`) pulls window cleanly to x=1944 (>= 24px margin on all 4 sides).
+        let nearestClamped = StageTopologyPlanner.clampWindowOrigin(
+            halfHanging1498.size,
+            within: stageRect,
+            preferredOrigin: halfHanging1498.origin,
+            inset: StageTopologyPlanner.safeWindowInset
+        )
+        #expect(nearestClamped == StagePoint(x: 1944, y: 1154))
+        let clampedRect = StageRect(origin: nearestClamped, size: halfHanging1498.size)
+        #expect(StageTopologyPlanner.isWindowFullyContained(clampedRect, within: stageRect, inset: 24.0) == true)
+        #expect(clampedRect.minX - stageRect.minX >= 24.0)
+        #expect(stageRect.maxX - clampedRect.maxX >= 24.0)
+        #expect(clampedRect.minY - stageRect.minY >= 24.0)
+        #expect(stageRect.maxY - clampedRect.maxY >= 24.0)
+
+        // 4. Centered park origin (`computeParkWindowOrigin`) satisfies 24px safeWindowInset.
+        let centeredPark = StageTopologyPlanner.computeParkWindowOrigin(
+            stageFrame: stageRect,
+            windowSize: halfHanging1498.size
+        )
+        #expect(centeredPark == StagePoint(x: 1997, y: 1154))
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                StageRect(origin: centeredPark, size: halfHanging1498.size),
+                within: stageRect,
+                inset: 24.0
+            ) == true
+        )
+
+        // 5. Adaptive inset for tight windows (1410x870 inside 1440x900 -> 15px margin) & oversized windows (1600x960 -> anchored at origin).
+        let tightSize = StageSize(width: 1410, height: 870)
+        let tightOrigin = StageTopologyPlanner.clampWindowOrigin(tightSize, within: stageRect, inset: 24.0)
+        #expect(tightOrigin == StagePoint(x: 1935, y: 1095))
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                StageRect(origin: tightOrigin, size: tightSize),
+                within: stageRect,
+                inset: 24.0
+            ) == true
+        )
+
+        let oversizedSize = StageSize(width: 1600, height: 960)
+        let oversizedOrigin = StageTopologyPlanner.clampWindowOrigin(
+            oversizedSize,
+            within: stageRect,
+            preferredOrigin: StagePoint(x: 1500, y: 900),
+            inset: 24.0
+        )
+        #expect(oversizedOrigin == StagePoint(x: 1920, y: 1080))
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                StageRect(origin: oversizedOrigin, size: oversizedSize),
+                within: stageRect,
+                inset: 24.0
+            ) == true
+        )
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                StageRect(x: 1850, y: 1080, width: 1600, height: 960),
+                within: stageRect,
+                inset: 0.0
+            ) == false
+        )
+
+        // 6. Non-finite / zero-size safety guards.
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                StageRect(x: .nan, y: 0, width: 800, height: 600),
+                within: mainRect
+            ) == false
+        )
+        #expect(
+            StageTopologyPlanner.isWindowOffscreen(
+                windowFrame: StageRect(x: .infinity, y: 0, width: 800, height: 600),
+                onlineDisplayFrames: [mainRect]
+            ) == true
+        )
+    }
 }

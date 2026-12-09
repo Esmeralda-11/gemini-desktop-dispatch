@@ -26,6 +26,8 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
         case immediateSuccess
         /// First `count` calls to `setGeminiWindowOrigin` return `true` (`AXError.success`) while silently leaving window unmoved!
         case silentRejectFirst(count: Int)
+        /// First call clamps window to an intermediate half-hanging origin (e.g. `x=1498`); subsequent retry lands cleanly!
+        case clampFirstMoveTo(StagePoint)
         /// Every `setGeminiWindowOrigin` call returns `true` (`AXError.success`) while clamping window onto primary screen!
         case alwaysSilentlyRejected
     }
@@ -218,6 +220,17 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
                 frame.y = origin.y
                 s.windowFrame = frame
                 return true
+            case .clampFirstMoveTo(let clampedOrigin):
+                if attempt == 1 {
+                    frame.x = clampedOrigin.x
+                    frame.y = clampedOrigin.y
+                    s.windowFrame = frame
+                    return true
+                }
+                frame.x = origin.x
+                frame.y = origin.y
+                s.windowFrame = frame
+                return true
             case .alwaysSilentlyRejected:
                 // Always lies with `true` (AXError.success) without moving the window off the primary screen.
                 return true
@@ -312,16 +325,32 @@ struct VirtualStageAndFocusTests {
 
     @Test("CVirtualDisplayBridge safe null/dimension guards and runtime probe do not crash or leak")
     func cVirtualDisplayBridgeNullAndBoundsSafety() {
-        let _ = gdd_vd_is_available()
+        let avail1 = gdd_vd_is_available()
+        let avail2 = gdd_vd_is_available()
+        #expect(avail1 == avail2)
         #expect(gdd_vd_display_id(nil) == kCGNullDirectDisplay)
         gdd_vd_destroy(nil)
 
-        var outID: CGDirectDisplayID = 99
-        var rawErr: UnsafePointer<CChar>? = nil
-        let handle = gdd_vd_create("InvalidTest", 0, 0, 60.0, true, 1, 1, 1, &outID, &rawErr)
-        #expect(handle == nil)
-        #expect(outID == kCGNullDirectDisplay)
-        #expect(rawErr != nil)
+        // Verify lower/upper dimension bounds (320..7680 x 240..4320) & null out-pointer safety.
+        for (badW, badH) in [(0 as UInt32, 0 as UInt32), (319, 240), (320, 239), (7681, 1080), (1920, 4321)] {
+            var outID: CGDirectDisplayID = 99
+            var rawErr: UnsafePointer<CChar>? = nil
+            let handle = gdd_vd_create("InvalidTest", badW, badH, .nan, true, 1, 1, 1, &outID, &rawErr)
+            #expect(handle == nil)
+            #expect(outID == kCGNullDirectDisplay)
+            #expect(rawErr != nil)
+        }
+        #expect(gdd_vd_create("NullOutPtrs", 100, 100, -10.0, false, 1, 1, 1, nil, nil) == nil)
+
+        // Reconfigure boundary checks reject invalid dimensions without dereferencing handle.
+        if let dummyPtr = OpaquePointer(bitPattern: 0x1) {
+            var reconfigErr: UnsafePointer<CChar>? = nil
+            #expect(gdd_vd_reconfigure(dummyPtr, 319, 240, 60.0, false, &reconfigErr) == false)
+            #expect(reconfigErr != nil)
+            reconfigErr = nil
+            #expect(gdd_vd_reconfigure(dummyPtr, 7681, 1080, 60.0, false, &reconfigErr) == false)
+            #expect(reconfigErr != nil)
+        }
     }
 
     @Test("Dual-display anti-usurpation guard recovers within 2 retries and rolls back virtual display immediately on persistent usurpation")
@@ -1977,26 +2006,149 @@ struct VirtualStageAndFocusTests {
             queueKeeper: nil,
             autoEnsureOnStart: true
         )
-        let runTask = Task { try await daemon.run(installSignalHandlers: false, useAppKitRunLoop: false) }
-        defer {
-            daemon.requestStop()
-            runTask.cancel()
-        }
+        #expect(daemon.autoEnsureOnStart == true)
 
-        let client = StageClient(stateDir: tempDir, socketPath: sockPath, lockPath: lockPath, timeoutMilliseconds: 500)
-        var activated = false
-        for _ in 0..<40 {
-            if case .response(let r) = client.status(),
-               r.status?.activeMode == .virtualStage,
-               r.status?.isGeminiParked == true {
-                activated = true
-                break
+        if isFilesystemUnixBindAllowed(in: tempDir) {
+            let runTask = Task { try await daemon.run(installSignalHandlers: false, useAppKitRunLoop: false) }
+            defer {
+                daemon.requestStop()
+                runTask.cancel()
             }
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
-        #expect(activated == true)
 
-        _ = client.stop()
-        try await runTask.value
+            let client = StageClient(stateDir: tempDir, socketPath: sockPath, lockPath: lockPath, timeoutMilliseconds: 500)
+            var activated = false
+            for _ in 0..<40 {
+                if case .response(let r) = client.status(),
+                   r.status?.activeMode == .virtualStage,
+                   r.status?.isGeminiParked == true {
+                    activated = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(activated == true)
+
+            _ = client.stop()
+            try await runTask.value
+        } else {
+            try daemon.acquireSingleInstanceLock()
+            defer { daemon.cleanupDescriptors() }
+
+            let ensureResp = try await sendOverUnixSocketPair(.ensure(), to: daemon)
+            #expect(ensureResp.ok == true)
+            let parkResp = try await sendOverUnixSocketPair(.park(respectRecallHold: true), to: daemon)
+            #expect(parkResp.ok == true)
+            #expect(parkResp.status?.activeMode == .virtualStage)
+            #expect(parkResp.status?.isGeminiParked == true)
+            let stopResp = try await sendOverUnixSocketPair(.stop, to: daemon)
+            #expect(stopResp.ok == true)
+        }
+    }
+
+    @Test("x=1498 half-hanging window never short-circuits parkGeminiWindow, statusSnapshot reports isGeminiParked=false, and retry loop clamps inside 24px safe inset")
+    func halfHanging1498WindowNeverShortCircuitsAndRetriesIntoSafeInset() async throws {
+        let mainDisp = DisplayInfo(
+            id: 20,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "Main1080p"
+        )
+        let crispStage = DisplayInfo(
+            id: 22,
+            frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "GeminiStage"
+        )
+
+        // 1. Window starts already half-hanging at x=1498 (center (2141, 1530) is inside crispStage, left 422px hangs offscreen):
+        //    statusSnapshot MUST report isGeminiParked=false, and parkGeminiWindow MUST NOT short-circuit!
+        let halfHangingFrame = StageRect(x: 1498, y: 1154, width: 1286, height: 752)
+        let harness = MockStageHarness(
+            displays: [mainDisp, crispStage],
+            mainID: 20,
+            windowFrame: halfHangingFrame
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            maxWindowMoveAttempts: 3,
+            daemonPID: 7373
+        )
+
+        let ensureResp = await manager.ensureStage(requestedWindowSize: halfHangingFrame.size)
+        #expect(ensureResp.ok == true)
+        #expect(ensureResp.status?.isGeminiParked == false)
+
+        let parkResp = await manager.parkGeminiWindow()
+        #expect(parkResp.ok == true)
+        #expect(parkResp.message != "Gemini.app window is already parked on virtual stage.")
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 1)
+        let parkedFrame = try #require(harness.readGeminiWindowFrame())
+        #expect(parkedFrame == StageRect(x: 1997, y: 1154, width: 1286, height: 752))
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                parkedFrame,
+                within: crispStage.frame,
+                inset: StageTopologyPlanner.safeWindowInset
+            ) == true
+        )
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
+
+        // Subsequent parkGeminiWindow DOES short-circuit cleanly once inside 24px safe inset.
+        let alreadyParkedResp = await manager.parkGeminiWindow()
+        #expect(alreadyParkedResp.ok == true)
+        #expect(alreadyParkedResp.message == "Gemini.app window is already parked on virtual stage.")
+        #expect(harness.state.withLock { $0.setOriginCallCount } == 1)
+
+        // 2. First cross-diagonal move clamped by WindowServer to x=1498 -> retry loop catches half-hanging state and lands on attempt #2!
+        let firstClampHarness = MockStageHarness(
+            displays: [mainDisp, crispStage],
+            mainID: 20,
+            windowFrame: StageRect(x: 140, y: 90, width: 1286, height: 752),
+            moveBehavior: .clampFirstMoveTo(StagePoint(x: 1498, y: 1154))
+        )
+        let retryManager = VirtualStageManager(
+            displayController: firstClampHarness,
+            windowPositioner: firstClampHarness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            maxWindowMoveAttempts: 3,
+            daemonPID: 7374
+        )
+        let retryPark = await retryManager.parkGeminiWindow()
+        #expect(retryPark.ok == true)
+        #expect(retryPark.status?.isGeminiParked == true)
+        #expect(firstClampHarness.state.withLock { $0.setOriginCallCount } == 2)
+        let retryFinalFrame = try #require(firstClampHarness.readGeminiWindowFrame())
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(
+                retryFinalFrame,
+                within: crispStage.frame,
+                inset: StageTopologyPlanner.safeWindowInset
+            ) == true
+        )
+
+        // 3. Offline GeminiDriver.rescueWindowIfOffscreen rescues x=1498 half-hanging window onto primary display!
+        firstClampHarness.state.withLock {
+            $0.moveBehavior = .immediateSuccess
+            $0.windowFrame = halfHangingFrame
+            $0.setOriginCallCount = 0
+        }
+        let offlineDriver = GeminiDriver(
+            displayController: firstClampHarness,
+            windowPositioner: firstClampHarness,
+            stageClientOverride: { _, _ in .unavailable("offline") },
+            stageMoveVerifyDelayNanoseconds: 0
+        )
+        await offlineDriver.rescueWindowIfOffscreen()
+        #expect(firstClampHarness.state.withLock { $0.setOriginCallCount } == 1)
+        let rescued = try #require(firstClampHarness.readGeminiWindowFrame())
+        #expect(StageTopologyPlanner.isWindowFullyContained(rescued, within: mainDisp.frame, inset: 0.0) == true)
     }
 }

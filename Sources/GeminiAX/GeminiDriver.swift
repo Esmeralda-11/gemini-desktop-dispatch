@@ -876,7 +876,7 @@ public struct GeminiDriver: GeminiDriving {
         guard let mainDisplay = displays.first(where: \.isMain) ?? displays.first else {
             return
         }
-        guard !mainDisplay.frame.contains(winFrame.center) else {
+        guard !StageTopologyPlanner.isWindowFullyContained(winFrame, within: mainDisplay.frame, inset: 0.0) else {
             return
         }
         let localManager = VirtualStageManager(
@@ -2072,6 +2072,136 @@ public struct GeminiDriver: GeminiDriving {
         )
     }
 
+    internal static let folderMenuPollIntervalsNanoseconds: [UInt64] = [
+        20_000_000,
+        20_000_000,
+        25_000_000,
+        30_000_000,
+        40_000_000,
+        50_000_000,
+        80_000_000,
+        100_000_000,
+        150_000_000,
+        200_000_000,
+    ]
+
+    /// Ensures the Gemini.app window is completely contained inside an online display (and satisfies
+    /// the 24px safe window inset when parked on a secondary display) before opening a popup `NSMenu`.
+    @discardableResult
+    internal func clampWindowForPopupMenuIfNeeded(
+        force: Bool = false,
+        settleNanoseconds: UInt64 = 40_000_000
+    ) async -> Bool {
+        guard let winFrame = windowPositioner.readGeminiWindowFrame(),
+              winFrame.width > 0,
+              winFrame.height > 0 else {
+            return false
+        }
+        let displays = displayController.onlineDisplays().filter {
+            $0.frame.width > 0 && $0.frame.height > 0
+        }
+        guard !displays.isEmpty else { return false }
+        let onlineFrames = displays.map(\.frame)
+
+        let isOffscreen = StageTopologyPlanner.isWindowOffscreen(
+            windowFrame: winFrame,
+            onlineDisplayFrames: onlineFrames
+        )
+        let isSafelyContained = !isOffscreen && displays.contains { disp in
+            let requiredInset = disp.isMain ? 0.0 : StageTopologyPlanner.safeWindowInset
+            return StageTopologyPlanner.isWindowFullyContained(
+                winFrame,
+                within: disp.frame,
+                inset: requiredInset
+            )
+        }
+
+        guard force || !isSafelyContained else {
+            return false
+        }
+
+        guard let targetDisplay = displays.first(where: { $0.frame.contains(winFrame.center) })
+            ?? displays.first(where: \.isMain)
+            ?? displays.first else {
+            return false
+        }
+
+        let clampedOrigin = StageTopologyPlanner.clampWindowOrigin(
+            winFrame.size,
+            within: targetDisplay.frame,
+            preferredOrigin: winFrame.origin,
+            inset: StageTopologyPlanner.safeWindowInset
+        )
+        _ = windowPositioner.setGeminiWindowOrigin(clampedOrigin)
+        if settleNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: settleNanoseconds)
+        }
+        return true
+    }
+
+    /// Coordinates pre-open whole-window containment clamping, popup menu polling, and a single
+    /// clamp + 60ms settle retry when the first popup menu is completely empty (swallowed by WindowServer).
+    internal func driveFolderPopupSelection<Button, Item>(
+        initialButton: Button,
+        pollIntervalsNanoseconds: [UInt64] = folderMenuPollIntervalsNanoseconds,
+        preOpenSettleNanoseconds: UInt64 = 40_000_000,
+        retrySettleNanoseconds: UInt64 = 60_000_000,
+        refreshButton: () -> Button?,
+        openMenu: (Button) -> AXAsyncPressToken,
+        pollMenu: (Button) -> (menuCount: Int, matchedItem: Item?),
+        cleanupFailedAttempt: (Button, AXAsyncPressToken) -> Void
+    ) async throws -> (matchedItem: Item?, finalButton: Button, finalToken: AXAsyncPressToken?) {
+        var activeButton = initialButton
+        if await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: preOpenSettleNanoseconds) {
+            if let refreshed = refreshButton() {
+                activeButton = refreshed
+            }
+        }
+
+        for attempt in 0..<2 {
+            let token = openMenu(activeButton)
+            var sawAnyPopupMenu = false
+
+            for delayNs in pollIntervalsNanoseconds {
+                try Task.checkCancellation()
+                if delayNs > 0 {
+                    try await Task.sleep(nanoseconds: delayNs)
+                }
+                let (menuCount, matched) = pollMenu(activeButton)
+                if menuCount > 0 {
+                    sawAnyPopupMenu = true
+                }
+                if let matched {
+                    return (matched, activeButton, token)
+                }
+                if token.isFinished && menuCount == 0 {
+                    break
+                }
+            }
+
+            // Retry once if `popupMenus.isEmpty` across the entire first attempt (menu swallowed by WindowServer).
+            if attempt == 0 && !sawAnyPopupMenu {
+                cleanupFailedAttempt(activeButton, token)
+                _ = await clampWindowForPopupMenuIfNeeded(force: true, settleNanoseconds: retrySettleNanoseconds)
+                if let refreshed = refreshButton() {
+                    activeButton = refreshed
+                }
+                continue
+            }
+
+            return (nil, activeButton, token)
+        }
+
+        return (nil, activeButton, nil)
+    }
+
+    private func findFolderAttachLiveButton(in window: AXUIElement) -> AXUIElement? {
+        let refreshedPane = ax.findRightPaneElement(in: window) ?? window
+        return ax.findFirstElement(in: refreshedPane, maxDepth: 6, skipMessageListRows: true, matching: {
+            $0.role == "AXButton" && ["folder", "folders", "文件夹"].contains(($0.primaryLabel ?? "").lowercased())
+        })
+    }
+
     private func selectFolderFromPopupMenu(
         targetEntry: AuthorizedFolderEntry,
         folderBtn: AXUIElement,
@@ -2086,69 +2216,69 @@ public struct GeminiDriver: GeminiDriving {
         var activeFolderBtn = folderBtn
         if let app = ax.runningApp(), FocusGuard.isAppHidden(app) {
             try await unhidePreservingFocusIfNeeded(appEl: appEl, focusSnap: menuFocusSnap, delayNanoseconds: 100_000_000)
-            let refreshedPane = ax.findRightPaneElement(in: window) ?? window
-            if let refreshedBtn = ax.findFirstElement(in: refreshedPane, maxDepth: 6, skipMessageListRows: true, matching: {
-                $0.role == "AXButton" && ["folder", "folders", "文件夹"].contains(($0.primaryLabel ?? "").lowercased())
-            }) {
+            if let refreshedBtn = findFolderAttachLiveButton(in: window) {
                 activeFolderBtn = refreshedBtn
             }
         }
 
-        // Dispatch `AXPress` asynchronously so modal `CarbonMenuTrack` NEVER blocks Swift concurrency or `UILock`.
-        let pressToken = ax.pressAsync(activeFolderBtn, timeout: 2.0)
+        var activePressToken: AXAsyncPressToken?
         var menuClosedCleanly = false
 
         defer {
-            if !menuClosedCleanly || !pressToken.isFinished {
-                ax.dismissMenuSafely(
-                    appEl: appEl,
-                    window: window,
-                    anchor: activeFolderBtn,
-                    pid: pid,
-                    alwaysSendEscapeFallback: true
-                )
-            } else {
-                _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: activeFolderBtn)
+            if activePressToken != nil {
+                if !menuClosedCleanly || !(activePressToken?.isFinished ?? true) {
+                    ax.dismissMenuSafely(
+                        appEl: appEl,
+                        window: window,
+                        anchor: activeFolderBtn,
+                        pid: pid,
+                        alwaysSendEscapeFallback: true
+                    )
+                } else {
+                    _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: activeFolderBtn)
+                }
             }
             // Immediately hand WindowServer focus back to the user's app right after the NSMenu closes,
             // BEFORE prompt insertion and sidebar polling begin.
             FocusGuard.restoreIfStolen(menuFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
         }
 
-        // Poll tightly so NSMenu open -> select -> close minimizes focus flash (~80-120ms).
-        let pollIntervalsNs: [UInt64] = [
-            20_000_000,
-            20_000_000,
-            25_000_000,
-            30_000_000,
-            40_000_000,
-            50_000_000,
-            80_000_000,
-            100_000_000,
-            150_000_000,
-            200_000_000,
-        ]
-
-        var matchedElement: AXUIElement?
-        for delayNs in pollIntervalsNs {
-            try Task.checkCancellation()
-            try await Task.sleep(nanoseconds: delayNs)
-
-            // Strictly scoped to open popup `AXMenu` surfaces (NEVER scanning top macOS `AXMenuBar`).
-            let popupMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeFolderBtn)
-            let items = ax.findPopupMenuItems(in: popupMenus)
-            if let hit = items.first(where: {
-                GeminiSelectors.matchFolderMenuItem($0.node, normalizedTargetPath: normalizedTarget)
-            }) {
-                matchedElement = hit.element
-                break
+        let selection = try await driveFolderPopupSelection(
+            initialButton: activeFolderBtn,
+            refreshButton: {
+                findFolderAttachLiveButton(in: window)
+            },
+            openMenu: { btn in
+                activeFolderBtn = btn
+                // Dispatch `AXPress` asynchronously so modal `CarbonMenuTrack` NEVER blocks Swift concurrency or `UILock`.
+                let tok = ax.pressAsync(btn, timeout: 2.0)
+                activePressToken = tok
+                return tok
+            },
+            pollMenu: { btn -> (menuCount: Int, matchedItem: AXUIElement?) in
+                // Strictly scoped to open popup `AXMenu` surfaces (NEVER scanning top macOS `AXMenuBar`).
+                let popupMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn)
+                let items = ax.findPopupMenuItems(in: popupMenus)
+                let matched = items.first(where: {
+                    GeminiSelectors.matchFolderMenuItem($0.node, normalizedTargetPath: normalizedTarget)
+                })?.element
+                return (popupMenus.count, matched)
+            },
+            cleanupFailedAttempt: { btn, _ in
+                ax.dismissMenuSafely(
+                    appEl: appEl,
+                    window: window,
+                    anchor: btn,
+                    pid: pid,
+                    alwaysSendEscapeFallback: true
+                )
+                activePressToken = nil
             }
-            if pressToken.isFinished && popupMenus.isEmpty {
-                break
-            }
-        }
+        )
+        activeFolderBtn = selection.finalButton
+        activePressToken = selection.finalToken
 
-        guard let matchedElement else {
+        guard let matchedElement = selection.matchedItem else {
             throw DriverError.unauthorizedFolder(
                 "Folder '\(targetEntry.path)' was not found in Gemini.app's Folder attach menu."
             )
@@ -2164,7 +2294,8 @@ public struct GeminiDriver: GeminiDriving {
 
         // Briefly allow `NSMenu` tracking to complete cleanly so `defer` knows whether fallback Escape is needed.
         try await Task.sleep(nanoseconds: 15_000_000)
-        if pressToken.isFinished && ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeFolderBtn).isEmpty {
+        if (activePressToken?.isFinished ?? true)
+            && ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeFolderBtn).isEmpty {
             menuClosedCleanly = true
         }
     }

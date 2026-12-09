@@ -187,9 +187,97 @@ public struct StageIPCResponse: Codable, Sendable, Equatable {
 }
 
 public enum StageTopologyPlanner {
+    public static let safeWindowInset: Double = 24.0
+
     private static let headlessNameMarkers = ["headless", "dummy", "placeholder", "offline", "unplugged", "virtual framebuffer", "none"]
     private static let reusableVirtualDisplayNameMarkers = ["crisp", "geministage", "gdd virtual stage", "virtual stage", "virtual display", "virtual", "deskpad", "fluffydisplay", "betterdisplay virtual"]
     private static func finite(_ v: Double, fallback: Double = 0.0, min minV: Double = 0.0) -> Double { v.isFinite ? max(minV, v) : fallback }
+
+    public static func isWindowFullyContained(
+        _ windowFrame: StageRect,
+        within displayFrame: StageRect,
+        inset: Double = 0.0,
+        tolerance: Double = 2.0
+    ) -> Bool {
+        guard windowFrame.x.isFinite, windowFrame.y.isFinite,
+              windowFrame.width.isFinite, windowFrame.height.isFinite,
+              windowFrame.width > 0, windowFrame.height > 0,
+              displayFrame.x.isFinite, displayFrame.y.isFinite,
+              displayFrame.width.isFinite, displayFrame.height.isFinite,
+              displayFrame.width > 0, displayFrame.height > 0 else {
+            return false
+        }
+        let cleanInset = (inset.isFinite && inset > 0) ? inset : 0.0
+        let cleanTol = (tolerance.isFinite && tolerance >= 0) ? tolerance : 0.0
+
+        let okX: Bool
+        if windowFrame.width <= displayFrame.width {
+            let effInsetX = (displayFrame.width >= windowFrame.width + cleanInset * 2.0)
+                ? cleanInset
+                : max(0.0, floor((displayFrame.width - windowFrame.width) / 2.0))
+            okX = windowFrame.minX >= displayFrame.minX + effInsetX - cleanTol
+                && windowFrame.maxX <= displayFrame.maxX - effInsetX + cleanTol
+        } else {
+            let maxAllowedMinX = max(displayFrame.minX, displayFrame.maxX - windowFrame.width)
+            okX = windowFrame.minX >= displayFrame.minX - cleanTol
+                && windowFrame.minX <= maxAllowedMinX + cleanTol
+        }
+
+        let okY: Bool
+        if windowFrame.height <= displayFrame.height {
+            let effInsetY = (displayFrame.height >= windowFrame.height + cleanInset * 2.0)
+                ? cleanInset
+                : max(0.0, floor((displayFrame.height - windowFrame.height) / 2.0))
+            okY = windowFrame.minY >= displayFrame.minY + effInsetY - cleanTol
+                && windowFrame.maxY <= displayFrame.maxY - effInsetY + cleanTol
+        } else {
+            let maxAllowedMinY = max(displayFrame.minY, displayFrame.maxY - windowFrame.height)
+            okY = windowFrame.minY >= displayFrame.minY - cleanTol
+                && windowFrame.minY <= maxAllowedMinY + cleanTol
+        }
+
+        return okX && okY
+    }
+
+    public static func clampWindowOrigin(
+        _ windowSize: StageSize,
+        within displayFrame: StageRect,
+        preferredOrigin: StagePoint? = nil,
+        inset: Double = safeWindowInset
+    ) -> StagePoint {
+        let w = finite(windowSize.width, fallback: StageDisplayConstants.defaultWindowSize.width, min: 1.0)
+        let h = finite(windowSize.height, fallback: StageDisplayConstants.defaultWindowSize.height, min: 1.0)
+        guard displayFrame.x.isFinite, displayFrame.y.isFinite,
+              displayFrame.width.isFinite, displayFrame.height.isFinite,
+              displayFrame.width > 0, displayFrame.height > 0 else {
+            if let preferredOrigin, preferredOrigin.x.isFinite, preferredOrigin.y.isFinite {
+                return preferredOrigin
+            }
+            return StagePoint(x: 0.0, y: 0.0)
+        }
+        let cleanInset = (inset.isFinite && inset > 0) ? inset : 0.0
+        let effInsetX: Double = (w <= displayFrame.width)
+            ? ((displayFrame.width >= w + cleanInset * 2.0) ? cleanInset : max(0.0, floor((displayFrame.width - w) / 2.0)))
+            : 0.0
+        let effInsetY: Double = (h <= displayFrame.height)
+            ? ((displayFrame.height >= h + cleanInset * 2.0) ? cleanInset : max(0.0, floor((displayFrame.height - h) / 2.0)))
+            : 0.0
+
+        let minAllowedX = displayFrame.minX + effInsetX
+        let maxAllowedX = max(minAllowedX, displayFrame.maxX - effInsetX - w)
+        let minAllowedY = displayFrame.minY + effInsetY
+        let maxAllowedY = max(minAllowedY, displayFrame.maxY - effInsetY - h)
+
+        let centeredX = displayFrame.minX + max(0.0, floor((displayFrame.width - w) / 2.0))
+        let centeredY = displayFrame.minY + max(0.0, floor((displayFrame.height - h) / 2.0))
+        let desiredX = (preferredOrigin?.x.isFinite == true) ? preferredOrigin!.x : centeredX
+        let desiredY = (preferredOrigin?.y.isFinite == true) ? preferredOrigin!.y : centeredY
+
+        return StagePoint(
+            x: min(max(desiredX, minAllowedX), maxAllowedX),
+            y: min(max(desiredY, minAllowedY), maxAllowedY)
+        )
+    }
 
     public static func isHeadlessEnvironment(displays: [DisplayInfo]) -> Bool {
         displays.isEmpty || (displays.count == 1 && isHeadlessPlaceholderDisplay(displays[0]))
@@ -222,9 +310,7 @@ public enum StageTopologyPlanner {
     }
 
     public static func computeParkWindowOrigin(stageFrame: StageRect, windowSize: StageSize) -> StagePoint {
-        let w = finite(windowSize.width, fallback: StageDisplayConstants.defaultWindowSize.width, min: 1.0)
-        let h = finite(windowSize.height, fallback: StageDisplayConstants.defaultWindowSize.height, min: 1.0)
-        return StagePoint(x: stageFrame.minX + max(0.0, floor((stageFrame.width - w) / 2.0)), y: stageFrame.minY + max(0.0, floor((stageFrame.height - h) / 2.0)))
+        clampWindowOrigin(windowSize, within: stageFrame, preferredOrigin: nil, inset: safeWindowInset)
     }
 
     public static func computeRecallWindowOrigin(mainFrame: StageRect, windowSize: StageSize) -> StagePoint {
@@ -235,8 +321,13 @@ public enum StageTopologyPlanner {
     }
 
     public static func isWindowOffscreen(windowFrame: StageRect, onlineDisplayFrames: [StageRect]) -> Bool {
-        guard windowFrame.width > 0, windowFrame.height > 0, !onlineDisplayFrames.isEmpty else { return true }
-        return !onlineDisplayFrames.contains { $0.contains(windowFrame.center) }
+        guard windowFrame.x.isFinite, windowFrame.y.isFinite,
+              windowFrame.width.isFinite, windowFrame.height.isFinite,
+              windowFrame.width > 0, windowFrame.height > 0,
+              !onlineDisplayFrames.isEmpty else { return true }
+        return !onlineDisplayFrames.contains {
+            isWindowFullyContained(windowFrame, within: $0, inset: 0.0, tolerance: 2.0)
+        }
     }
 
     public static func findReusableExternalStage(displays: [DisplayInfo], minSize: StageSize) -> DisplayInfo? {

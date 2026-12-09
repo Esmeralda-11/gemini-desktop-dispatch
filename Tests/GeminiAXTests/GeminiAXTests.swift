@@ -2275,4 +2275,194 @@ struct GeminiAXTests {
         #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.unauthorizedFolder("blocked"), isHidden: true) == false)
         #expect(GeminiDriver.shouldLazyUnhideRetryOnHiddenSubmitError(.conversationNotFound("missing"), isHidden: false) == false)
     }
+
+    // MARK: - Folder Popup Pre-Press Whole-Window Clamping & Empty-Menu Single Retry
+
+    private final class FolderMenuPositionHarness: SystemDisplayControlling, GeminiWindowPositioning, Sendable {
+        struct State {
+            var displays: [DisplayInfo]
+            var windowFrame: StageRect?
+            var setOriginHistory: [StagePoint] = []
+        }
+
+        let state: OSAllocatedUnfairLock<State>
+
+        init(displays: [DisplayInfo], windowFrame: StageRect?) {
+            self.state = OSAllocatedUnfairLock(initialState: State(displays: displays, windowFrame: windowFrame))
+        }
+
+        var isVirtualDisplayAvailable: Bool { false }
+        func onlineDisplays() -> [DisplayInfo] { state.withLock { $0.displays } }
+        func mainDisplayID() -> UInt32 { state.withLock { $0.displays.first(where: \.isMain)?.id ?? 1 } }
+        func createVirtualDisplay(_ spec: VirtualDisplaySpec) throws -> VirtualDisplayAllocation {
+            throw VirtualStageError.virtualDisplayUnavailable("stub")
+        }
+        func reconfigureVirtualDisplay(token: UUID, width: Int, height: Int, refreshRate: Double, hiDPI: Bool) throws {}
+        func destroyVirtualDisplay(token: UUID) {}
+        func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws {}
+
+        func readGeminiWindowFrame() -> StageRect? { state.withLock { $0.windowFrame } }
+        @discardableResult
+        func setGeminiWindowOrigin(_ origin: StagePoint) -> Bool {
+            state.withLock { s in
+                s.setOriginHistory.append(origin)
+                s.windowFrame?.x = origin.x
+                s.windowFrame?.y = origin.y
+                return true
+            }
+        }
+        @discardableResult
+        func setGeminiWindowSize(_ size: StageSize) -> Bool {
+            state.withLock { s in
+                s.windowFrame?.width = size.width
+                s.windowFrame?.height = size.height
+                return true
+            }
+        }
+        func visibleMainDisplayFrame() -> StageRect? { nil }
+        func isGeminiFrontmost() -> Bool { false }
+        @discardableResult
+        func revealAndRaiseGeminiWindow() -> Bool { true }
+    }
+
+    @Test("selectFolderFromPopupMenu coordinator clamps x=1498 & <24px secondary-stage windows before AXPress and retries once on empty swallowed menu")
+    func folderPopupPreClampsOutOfBoundsWindowAndRetriesOnceOnEmptyMenu() async throws {
+        let mainDisplay = DisplayInfo(
+            id: 1,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            name: "Main"
+        )
+        let stageDisplay = DisplayInfo(
+            id: 22,
+            frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "GeminiStage"
+        )
+
+        // 1. Half-hanging x=1498 window: MUST clamp to x=1944 (24px safe inset on stageDisplay) and refresh button BEFORE 1st AXPress!
+        let harness1498 = FolderMenuPositionHarness(
+            displays: [mainDisplay, stageDisplay],
+            windowFrame: StageRect(x: 1498, y: 1154, width: 1286, height: 752)
+        )
+        let driver1498 = GeminiDriver(displayController: harness1498, windowPositioner: harness1498)
+        let openedButtons1 = OSAllocatedUnfairLock<[(btn: String, frameAtPress: StageRect?)]>(initialState: [])
+
+        let res1 = try await driver1498.driveFolderPopupSelection(
+            initialButton: "folder-btn-stale",
+            pollIntervalsNanoseconds: [0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            refreshButton: { "folder-btn-refreshed" },
+            openMenu: { btn in
+                let liveFrame = harness1498.readGeminiWindowFrame()
+                openedButtons1.withLock { $0.append((btn, liveFrame)) }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in (menuCount: 1, matchedItem: "slot-2-item") },
+            cleanupFailedAttempt: { _, _ in }
+        )
+        #expect(res1.matchedItem == "slot-2-item")
+        #expect(res1.finalButton == "folder-btn-refreshed")
+        #expect(harness1498.state.withLock { $0.setOriginHistory } == [StagePoint(x: 1944, y: 1154)])
+        let recordedPress1 = try #require(openedButtons1.withLock { $0.first })
+        #expect(recordedPress1.btn == "folder-btn-refreshed")
+        #expect(recordedPress1.frameAtPress?.origin == StagePoint(x: 1944, y: 1154))
+
+        // 2. Secondary-stage window violating 24px safe inset (x=1925, y=1086) also pre-clamps to (1944, 1104) before menu open.
+        let harnessEdge = FolderMenuPositionHarness(
+            displays: [mainDisplay, stageDisplay],
+            windowFrame: StageRect(x: 1925, y: 1086, width: 1286, height: 752)
+        )
+        let driverEdge = GeminiDriver(displayController: harnessEdge, windowPositioner: harnessEdge)
+        let clampedEdge = await driverEdge.clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 0)
+        #expect(clampedEdge == true)
+        #expect(harnessEdge.readGeminiWindowFrame()?.origin == StagePoint(x: 1944, y: 1104))
+
+        // 3. First menu open swallowed by WindowServer (`popupMenus.isEmpty` / `menuCount == 0`):
+        //    cleans up attempt 1, runs forced clamp + settle, refreshes button, retries 1 time, and succeeds on attempt 2!
+        let harnessEmptyRetry = FolderMenuPositionHarness(
+            displays: [mainDisplay, stageDisplay],
+            windowFrame: StageRect(x: 1997, y: 1154, width: 1286, height: 752)
+        )
+        let driverEmptyRetry = GeminiDriver(displayController: harnessEmptyRetry, windowPositioner: harnessEmptyRetry)
+        let openAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cleanupCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let resRetry = try await driverEmptyRetry.driveFolderPopupSelection(
+            initialButton: "btn-attempt-1",
+            pollIntervalsNanoseconds: [0, 0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            refreshButton: { "btn-attempt-2" },
+            openMenu: { _ in
+                openAttempts.withLock { $0 += 1 }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in
+                let attempt = openAttempts.withLock { $0 }
+                if attempt == 1 {
+                    return (menuCount: 0, matchedItem: nil as String?)
+                }
+                return (menuCount: 1, matchedItem: "slot-2-recovered")
+            },
+            cleanupFailedAttempt: { _, _ in
+                cleanupCount.withLock { $0 += 1 }
+            }
+        )
+        #expect(resRetry.matchedItem == "slot-2-recovered")
+        #expect(resRetry.finalButton == "btn-attempt-2")
+        #expect(openAttempts.withLock { $0 } == 2)
+        #expect(cleanupCount.withLock { $0 } == 1)
+        // Pre-open skipped (already at 1997,1154 inside 24px inset), retry forced exactly 1 clamp write.
+        #expect(harnessEmptyRetry.state.withLock { $0.setOriginHistory.count } == 1)
+
+        // 4. Non-empty menu (`menuCount == 1`) without target folder does NOT trigger empty-menu retry (only 1 open).
+        let nonEmptyOpens = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let resMissing = try await driverEmptyRetry.driveFolderPopupSelection(
+            initialButton: "btn-only-once",
+            pollIntervalsNanoseconds: [0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            refreshButton: { "btn-refreshed" },
+            openMenu: { _ in
+                nonEmptyOpens.withLock { $0 += 1 }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in (menuCount: 1, matchedItem: nil as String?) },
+            cleanupFailedAttempt: { _, _ in }
+        )
+        #expect(resMissing.matchedItem == nil)
+        #expect(nonEmptyOpens.withLock { $0 } == 1)
+
+        // 5. Persistent empty menu across both attempts stops after 1 retry (total 2 opens) and returns nil so caller throws unauthorizedFolder.
+        let persistentEmptyOpens = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let resBothEmpty = try await driverEmptyRetry.driveFolderPopupSelection(
+            initialButton: "btn-empty",
+            pollIntervalsNanoseconds: [0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            refreshButton: { "btn-empty-2" },
+            openMenu: { _ in
+                persistentEmptyOpens.withLock { $0 += 1 }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in (menuCount: 0, matchedItem: nil as String?) },
+            cleanupFailedAttempt: { _, _ in }
+        )
+        #expect(resBothEmpty.matchedItem == nil)
+        #expect(persistentEmptyOpens.withLock { $0 } == 2)
+    }
 }

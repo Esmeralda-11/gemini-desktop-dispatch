@@ -140,6 +140,14 @@ mkdir -p "${USER_APPS_DIR}"
 APP_STAGE="${USER_APPS_DIR}/.gdd.app.stage.$$"
 APP_PREV="${USER_APPS_DIR}/.gdd.app.prev.$$"
 rm -rf "${APP_STAGE}" "${APP_PREV}"
+cleanup_canonical_app() {
+  rm -rf "${APP_STAGE}"
+  if [[ ( -e "${APP_PREV}" || -L "${APP_PREV}" ) && ! -e "${CANONICAL_APP}" && ! -L "${CANONICAL_APP}" ]]; then
+    mv "${APP_PREV}" "${CANONICAL_APP}" 2>/dev/null || true
+  fi
+}
+trap cleanup_canonical_app EXIT
+
 mkdir -p "${APP_STAGE}/Contents/MacOS"
 cp "${SCRIPT_DIR}/bin/gdd" "${APP_STAGE}/Contents/MacOS/gdd"
 chmod +x "${APP_STAGE}/Contents/MacOS/gdd"
@@ -178,20 +186,27 @@ if command -v xattr >/dev/null 2>&1; then
 fi
 SIGN_ID="${GDD_CODESIGN_IDENTITY:-}"
 if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -i "Apple Development:.*$(whoami)" | head -n 1 | awk '{print $2}' || true)"
+  CODESIGN_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  SIGN_ID="$(printf '%s\n' "${CODESIGN_IDENTITIES}" | { grep -i "Apple Development:.*$(whoami)" || true; } | head -n 1 | awk '{print $2}')"
+  if [[ -z "${SIGN_ID}" ]]; then
+    SIGN_ID="$(printf '%s\n' "${CODESIGN_IDENTITIES}" | { grep -i "Apple Development:" || true; } | head -n 1 | awk '{print $2}')"
+  fi
 fi
 if [[ -n "${SIGN_ID}" ]] && command -v codesign >/dev/null 2>&1; then
   if codesign --force --sign "${SIGN_ID}" "${APP_STAGE}" >/dev/null 2>&1; then
     echo "✓ 已使用本机开发者证书稳定签名 gdd.app (identifier=com.gdd.cli)，后续重编免重授权限"
+  else
+    codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
   fi
 elif command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
 fi
-if [[ -e "${CANONICAL_APP}" ]]; then
+if [[ -e "${CANONICAL_APP}" || -L "${CANONICAL_APP}" ]]; then
   mv "${CANONICAL_APP}" "${APP_PREV}"
 fi
 mv "${APP_STAGE}" "${CANONICAL_APP}"
 rm -rf "${APP_PREV}"
+trap - EXIT
 
 if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
@@ -291,6 +306,67 @@ else
     echo "   请检查：① Gemini.app 是否已登录；②『系统设置 → 隐私与安全性 → 辅助功能』是否已勾选终端与 Antigravity。"
     echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
     exit 1
+  fi
+fi
+
+# 6. Smoothly restart resident virtual stage daemon when online and completely idle (zero Python dependency)
+STAGE_STATUS_JSON="$("${TARGET_DIR}/bin/gdd" stage status --json 2>/dev/null || true)"
+STAGE_DAEMON_RUNNING="false"
+if [[ -n "${STAGE_STATUS_JSON}" ]]; then
+  if [[ -x "/usr/bin/plutil" ]]; then
+    STAGE_DAEMON_RUNNING="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.daemonRunning raw - 2>/dev/null || echo "false")"
+  fi
+  if [[ "${STAGE_DAEMON_RUNNING}" != "true" && "${STAGE_DAEMON_RUNNING}" != "1" ]]; then
+    if printf '%s' "${STAGE_STATUS_JSON}" | grep -Eq '"daemonRunning"[[:space:]]*:[[:space:]]*true'; then
+      STAGE_DAEMON_RUNNING="true"
+    fi
+  fi
+fi
+
+if [[ "${STAGE_DAEMON_RUNNING}" == "true" || "${STAGE_DAEMON_RUNNING}" == "1" ]]; then
+  echo ""
+  SUMMARY_JSON="$("${TARGET_DIR}/bin/gdd" inspect summary --json 2>/dev/null || true)"
+  COUNT_RUNNING="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.running raw - 2>/dev/null || echo "unknown")"
+  COUNT_APPROVAL="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.needs_approval raw - 2>/dev/null || echo "unknown")"
+  COUNT_QUEUED="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.queued raw - 2>/dev/null || echo "unknown")"
+
+  if [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
+    LOADED_STAGE_LABEL=""
+    CURRENT_UID="$(id -u)"
+    for plist_candidate in \
+      "${HOME}/Library/LaunchAgents/"*gdd-virtual-stage*.plist \
+      "${HOME}/Library/LaunchAgents/"*gdd*stage*.plist; do
+      [[ -f "${plist_candidate}" ]] || continue
+      CANDIDATE_LABEL="$(/usr/bin/plutil -extract Label raw "${plist_candidate}" 2>/dev/null || true)"
+      if [[ -n "${CANDIDATE_LABEL}" ]] && launchctl print "gui/${CURRENT_UID}/${CANDIDATE_LABEL}" >/dev/null 2>&1; then
+        LOADED_STAGE_LABEL="${CANDIDATE_LABEL}"
+        break
+      fi
+    done
+
+    if [[ -n "${LOADED_STAGE_LABEL}" ]]; then
+      "${TARGET_DIR}/bin/gdd" stage off >/dev/null 2>&1 || true
+      if launchctl kickstart "gui/${CURRENT_UID}/${LOADED_STAGE_LABEL}" >/dev/null 2>&1; then
+        echo "✓ 检测到系统空闲，已通过 LaunchAgent (${LOADED_STAGE_LABEL}) 平滑重启常驻虚拟舞台守护进程（新版 gdd.app 已生效）。"
+      else
+        sleep 0.3
+        RECHECK_JSON="$("${TARGET_DIR}/bin/gdd" stage status --json 2>/dev/null || true)"
+        RECHECK_RUNNING="$(printf '%s' "${RECHECK_JSON}" | /usr/bin/plutil -extract status.daemonRunning raw - 2>/dev/null || echo "false")"
+        if [[ "${RECHECK_RUNNING}" == "true" || "${RECHECK_RUNNING}" == "1" ]]; then
+          echo "✓ 检测到系统空闲，常驻虚拟舞台守护进程已由 LaunchAgent (${LOADED_STAGE_LABEL}) 平滑重启并加载新版 gdd.app。"
+        else
+          echo "⚠️  LaunchAgent (${LOADED_STAGE_LABEL}) 重启后尚未就绪，可按需执行：launchctl kickstart gui/${CURRENT_UID}/${LOADED_STAGE_LABEL}"
+        fi
+      fi
+    else
+      if "${TARGET_DIR}/bin/gdd" stage off >/dev/null 2>&1 && "${TARGET_DIR}/bin/gdd" stage on >/dev/null 2>&1; then
+        echo "✓ 检测到系统空闲，已完成常驻虚拟舞台后台守护进程平滑重启（新版 gdd.app 已生效）。"
+      else
+        echo "⚠️  常驻虚拟舞台后台守护进程平滑重启未完成，可手动执行：\"${TARGET_DIR}/bin/gdd\" stage on"
+      fi
+    fi
+  else
+    echo "ℹ️  检测到当前仍有活跃或排队任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，已跳过重启常驻虚拟舞台守护进程；请待空闲后再重启。"
   fi
 fi
 
