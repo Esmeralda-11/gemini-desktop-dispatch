@@ -29,7 +29,7 @@ func printUsage() {
       gdd [mcp]                                         Run thin MCP JSON-RPC 2.0 client over stdio -> gdd.sock
       gdd hook <PreInvocation|Stop|PreToolUse|codex-prompt|codex-stop>
                                                         Zero-AppKit / Zero-Socket read-only WAL hook (~3-5ms)
-      gdd daemon [serve|status|ping|stop|stage ...] [--json]
+      gdd daemon [serve|status|ping|health|stop|stage-status|stage-on|stage-off|park|recall] [--json]
                                                         Single resident engine, virtual stage, cursor fence & background keeper
       gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json]
                                                         Interactive onboarding & 6-slot readiness wizard
@@ -211,29 +211,104 @@ func runAsk(args: [String], client: DaemonClient) async -> Int32 {
     return outcome.isError ? 1 : 0
 }
 
+struct DaemonBackedDoctorDriver: GeminiDriving {
+    let client: DaemonClient
+
+    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+        let outcome = await client.executeTool(
+            name: "inspect",
+            arguments: .object([
+                "scope": .string("doctor"),
+                "include_models": .bool(includeModels),
+                "list_folders": .bool(includeFolders),
+            ])
+        )
+        let errCode = outcome.payload["error_code"]?.stringValue ?? ""
+        if errCode != "daemon_unavailable", errCode != "daemon_timeout",
+           let obj = outcome.payload.objectValue, obj["app_installed"] != nil {
+            let models = (obj["available_models"]?.arrayValue ?? []).compactMap(\.stringValue)
+            var levels: [String: [String]] = [:]
+            if let lvlObj = obj["available_levels_by_model"]?.objectValue {
+                for (k, v) in lvlObj { levels[k] = (v.arrayValue ?? []).compactMap(\.stringValue) }
+            }
+            let folders: [AuthorizedFolderEntry] = includeFolders
+                ? BookmarkReader.readAuthorizedFolders()
+                : (obj["authorized_folders"]?.arrayValue ?? []).compactMap { item in
+                    guard let p = item["path"]?.stringValue else { return nil }
+                    return AuthorizedFolderEntry(path: p, name: item["name"]?.stringValue)
+                }
+            return DoctorReport(
+                ok: obj["ok"]?.boolValue ?? false,
+                version: obj["version"]?.stringValue ?? Tools.version,
+                appInstalled: obj["app_installed"]?.boolValue ?? false,
+                appRunning: obj["app_running"]?.boolValue ?? false,
+                axTrusted: obj["ax_trusted"]?.boolValue ?? false,
+                focusPreserved: obj["focus_preserved"]?.boolValue ?? true,
+                availableModels: models,
+                availableLevelsByModel: levels,
+                authorizedFolders: folders,
+                notes: (obj["notes"]?.arrayValue ?? []).compactMap(\.stringValue)
+            )
+        }
+        var fallback = await GeminiDriver().doctor(includeModels: includeModels, includeFolders: includeFolders)
+        fallback.notes.append("daemon_unreachable_local_readonly_fallback")
+        return fallback
+    }
+
+    func submit(_ req: SubmitRequest) async throws -> SubmitResult {
+        throw DriverError.notImplemented("Thin CLI shell does not submit directly.")
+    }
+
+    func read(_ conv: ConversationRef) async throws -> TurnState {
+        throw DriverError.notImplemented("Thin CLI shell does not read directly.")
+    }
+
+    func recallWindowToMainDisplay(reason: String) async {
+        _ = try? await client.stage(.recall(reason: reason))
+    }
+}
+
 func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
     let includeModels = args.contains("--models") || args.contains("--include-models")
     let includePrivateFolders = args.contains("--include-private-folders")
     let listFolders = args.contains("--list-folders") || includePrivateFolders
     let outputJSON = args.contains("--json")
+    let doctorDriver = DaemonBackedDoctorDriver(client: client)
     if args.contains("--self-test") {
-        return await runSelfTest(listFolders: true, outputJSON: outputJSON)
+        return await runSelfTest(listFolders: true, outputJSON: outputJSON, driver: doctorDriver)
     }
     if outputJSON {
         let outcome = await client.executeTool(
             name: "inspect",
             arguments: .object(["scope": .string("doctor"), "include_models": .bool(includeModels), "list_folders": .bool(listFolders)])
         )
+        let errCode = outcome.payload["error_code"]?.stringValue ?? ""
+        if errCode == "daemon_unavailable" || errCode == "daemon_timeout" {
+            let fallback = await doctorDriver.doctor(includeModels: includeModels, includeFolders: listFolders)
+            let shown = includePrivateFolders ? fallback.authorizedFolders : fallback.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
+            let payload = JSONValue.object([
+                "ok": .bool(fallback.ok), "version": .string(fallback.version), "scope": .string("doctor"),
+                "execution_mode": .string("local_fallback"),
+                "app_installed": .bool(fallback.appInstalled), "app_running": .bool(fallback.appRunning),
+                "ax_trusted": .bool(fallback.axTrusted), "focus_preserved": .bool(fallback.focusPreserved),
+                "available_models": .array(fallback.availableModels.map(JSONValue.string)),
+                "available_levels_by_model": .object(fallback.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
+                "authorized_folders": .array(shown.map { .object(["name": .string($0.name), "path": .string($0.path)]) }),
+                "notes": .array(fallback.notes.map { .string(Security.scrubSecrets($0)) }),
+            ])
+            print(payload.prettyPrintedJSONString())
+            return fallback.ok ? 0 : 1
+        }
         var payload = outcome.payload
         if listFolders, includePrivateFolders, var obj = payload.objectValue {
-            let fullDoc = await GeminiDriver().doctor(includeModels: false, includeFolders: true)
-            obj["authorized_folders"] = .array(fullDoc.authorizedFolders.map { .object(["name": .string($0.name), "path": .string($0.path)]) })
+            let diskFolders = BookmarkReader.readAuthorizedFolders()
+            obj["authorized_folders"] = .array(diskFolders.map { .object(["name": .string($0.name), "path": .string($0.path)]) })
             payload = .object(obj)
         }
         print(payload.prettyPrintedJSONString())
         return (payload["ok"]?.boolValue ?? false) ? 0 : 1
     }
-    let report = await GeminiDriver().doctor(includeModels: includeModels, includeFolders: listFolders)
+    let report = await doctorDriver.doctor(includeModels: includeModels, includeFolders: listFolders)
     print("Gemini Desktop Dispatch Doctor (v\(report.version))")
     print("  ok:              \(report.ok)")
     print("  app_installed:   \(report.appInstalled)")
@@ -256,7 +331,7 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
     return report.ok ? 0 : 1
 }
 
-func runSelfTest(listFolders: Bool, outputJSON: Bool) async -> Int32 {
+func runSelfTest(listFolders: Bool, outputJSON: Bool, driver: any GeminiDriving) async -> Int32 {
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdd-selftest-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tmpDir) }
     var sqliteOK = false, hookOK = false, hookLatencyMs = 0.0
@@ -268,7 +343,7 @@ func runSelfTest(listFolders: Bool, outputJSON: Bool) async -> Int32 {
         hookLatencyMs = (Date().timeIntervalSince(t0) * 1000.0).rounded()
         hookOK = !preOut.isEmpty && String(decoding: stopOut, as: UTF8.self).contains(#""stop""#) && ledger.latestActiveTurnIntent(conversationId: "selftest")?.allowDowngrade == true
     }
-    let report = await GeminiDriver().doctor(includeModels: false, includeFolders: listFolders)
+    let report = await driver.doctor(includeModels: false, includeFolders: listFolders)
     let slotsRoot = GDDPaths.defaultSlotsRootURL, totalSlots = WorkspaceEngine.defaultSlotCount
     let slotIds = (1...totalSlots).map { "slot-\($0)" }
     let existingSlots = slotIds.filter { FileManager.default.fileExists(atPath: slotsRoot.appendingPathComponent($0).path) }
@@ -307,7 +382,7 @@ case "mcp":
 case "daemon":
     exit(await DaemonCommand.run(args: subArgs))
 case "setup":
-    exit(await SetupWizard.run(args: subArgs, driver: GeminiDriver()))
+    exit(await SetupWizard.run(args: subArgs, driver: DaemonBackedDoctorDriver(client: client)))
 case "profile":
     exit(await runProfile(args: subArgs, client: client))
 case "dispatch", "batch":

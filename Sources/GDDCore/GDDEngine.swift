@@ -7,38 +7,29 @@ private func enginePosixStat(_ path: UnsafePointer<CChar>, _ buf: UnsafeMutableP
 
 public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable {
     case antigravity, codex, cli
-
     public static func detect(environment: [String: String] = ProcessInfo.processInfo.environment, clientName: String? = nil) -> DaemonClientKind {
         if let raw = environment["GDD_CLIENT_KIND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            let parsed = DaemonClientKind(rawValue: raw) { return parsed }
-        if let name = clientName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !name.isEmpty {
-            if name.contains("codex") { return .codex }
-            if name.contains("antigravity") || name.contains("gemini") { return .antigravity }
-            if name.contains("cli") { return .cli }
+        if let n = clientName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !n.isEmpty {
+            if n.contains("codex") { return .codex }
+            if n.contains("antigravity") || n.contains("gemini") { return .antigravity }
+            if n.contains("cli") { return .cli }
         }
         if environment["CODEX_SESSION_ID"] != nil || environment["CODEX_HOME"] != nil || environment["CODEX_ENV"] != nil { return .codex }
-        if environment["ANTIGRAVITY_SESSION_ID"] != nil || environment["ANTIGRAVITY_AGENT"] != nil { return .antigravity }
-        return .cli
+        return (environment["ANTIGRAVITY_SESSION_ID"] != nil || environment["ANTIGRAVITY_AGENT"] != nil) ? .antigravity : .cli
     }
 }
 
 public struct DaemonClientIdentity: Codable, Sendable, Equatable {
-    public var clientKind: DaemonClientKind
-    public var sessionId: String
-    public var clientPID: Int32?
-    public var isSyntheticSession: Bool
+    public var clientKind: DaemonClientKind, sessionId: String, clientPID: Int32?, isSyntheticSession: Bool
     enum CodingKeys: String, CodingKey {
         case clientKind = "client_kind", sessionId = "session_id", clientPID = "client_pid", isSyntheticSession = "is_synthetic_session"
     }
-
     public init(clientKind: DaemonClientKind, sessionId: String, clientPID: Int32? = Darwin.getpid(), isSyntheticSession: Bool = false) {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.clientKind = clientKind
+        (self.clientKind, self.clientPID, self.isSyntheticSession) = (clientKind, clientPID, isSyntheticSession)
         self.sessionId = trimmed.isEmpty ? "\(clientKind.rawValue)-pid-\(clientPID ?? Darwin.getpid())" : trimmed
-        self.clientPID = clientPID
-        self.isSyntheticSession = isSyntheticSession
     }
-
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         clientKind = try c.decode(DaemonClientKind.self, forKey: .clientKind)
@@ -46,24 +37,17 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
         clientPID = try c.decodeIfPresent(Int32.self, forKey: .clientPID)
         isSyntheticSession = try c.decodeIfPresent(Bool.self, forKey: .isSyntheticSession) ?? Self.looksLikeSyntheticMCPFallback(sessionId)
     }
-
     public static func looksLikeSyntheticMCPFallback(_ sessionId: String) -> Bool {
         let p = sessionId.split(separator: "-")
         return p.count == 3 && p[0] == "mcp" && Int32(p[1]) != nil && p[2].count >= 6 && p[2].allSatisfy(\.isHexDigit)
     }
-
-    public static func resolved(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        clientName: String? = nil, fallbackSessionId: String? = nil, fallbackIsSynthetic: Bool = false
-    ) -> DaemonClientIdentity {
-        let kind = DaemonClientKind.detect(environment: environment, clientName: clientName)
-        let pid = Darwin.getpid()
+    public static func resolved(environment: [String: String] = ProcessInfo.processInfo.environment, clientName: String? = nil, fallbackSessionId: String? = nil, fallbackIsSynthetic: Bool = false) -> DaemonClientIdentity {
+        let kind = DaemonClientKind.detect(environment: environment, clientName: clientName), pid = Darwin.getpid()
         if kind == .cli {
             let sid = (environment["GDD_SESSION_ID"] ?? fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return DaemonClientIdentity(clientKind: .cli, sessionId: sid.isEmpty ? "global" : sid, clientPID: pid)
         }
-        if let envSid = [environment["GDD_SESSION_ID"], environment["CODEX_SESSION_ID"], environment["ANTIGRAVITY_SESSION_ID"]]
-            .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+        if let envSid = [environment["GDD_SESSION_ID"], environment["CODEX_SESSION_ID"], environment["ANTIGRAVITY_SESSION_ID"]].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
             return DaemonClientIdentity(clientKind: kind, sessionId: envSid, clientPID: pid)
         }
         let clean = (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,7 +55,6 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
             ? DaemonClientIdentity(clientKind: kind, sessionId: "\(kind.rawValue)-\(pid)", clientPID: pid, isSyntheticSession: true)
             : DaemonClientIdentity(clientKind: kind, sessionId: clean, clientPID: pid, isSyntheticSession: fallbackIsSynthetic || Self.looksLikeSyntheticMCPFallback(clean))
     }
-
     public var isGlobalAdminScope: Bool { clientKind == .cli && sessionId == "global" }
 }
 
@@ -83,12 +66,10 @@ public struct DaemonCLIOptions: Sendable, Equatable {
         if let raw = stateDirPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true).standardizedFileURL
         }
-        if let lp = lockPath?.trimmingCharacters(in: .whitespacesAndNewlines), !lp.isEmpty, lp != GDDPaths.defaultDaemonLockFilePath {
-            return URL(fileURLWithPath: NSString(string: lp).expandingTildeInPath).deletingLastPathComponent().standardizedFileURL
-        }
-        if let sp = socketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !sp.isEmpty,
-           sp != GDDPaths.defaultDaemonSocketFilePath, !GDDPaths.isShortSocketFallbackPath(sp) {
-            return URL(fileURLWithPath: NSString(string: sp).expandingTildeInPath).deletingLastPathComponent().standardizedFileURL
+        for (raw, defPath, skipShort) in [(lockPath, GDDPaths.defaultDaemonLockFilePath, false), (socketPath, GDDPaths.defaultDaemonSocketFilePath, true)] {
+            if let p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty, p != defPath, !(skipShort && GDDPaths.isShortSocketFallbackPath(p)) {
+                return URL(fileURLWithPath: NSString(string: p).expandingTildeInPath).deletingLastPathComponent().standardizedFileURL
+            }
         }
         return nil
     }
@@ -105,43 +86,37 @@ public enum DaemonCLIParser {
     }
     public static func parse(args: [String]) -> DaemonCLIParseResult {
         var opts = DaemonCLIOptions(), i = 0
-        func assign(_ key: String, _ val: String) -> Bool {
-            switch key {
-            case "--socket": opts.socketPath = val; return true
-            case "--lock": opts.lockPath = val; return true
-            case "--state-dir": opts.stateDirPath = val; return true
-            default: return false
-            }
+        func assign(_ k: String, _ v: String) -> Bool {
+            if k == "--socket" { opts.socketPath = v } else if k == "--lock" { opts.lockPath = v } else if k == "--state-dir" { opts.stateDirPath = v } else { return false }
+            return true
         }
         while i < args.count {
             let a = args[i]
-            if a == "--json" { opts.outputJSON = true; i += 1 }
-            else if a == "--no-queue-keeper" || a == "--no-keeper" { opts.noBackgroundKeeper = true; i += 1 }
-            else if a == "--auto-ensure" { opts.autoEnsure = true; i += 1 }
+            if a == "--json" { opts.outputJSON = true }
+            else if a == "--no-queue-keeper" || a == "--no-keeper" { opts.noBackgroundKeeper = true }
+            else if a == "--auto-ensure" { opts.autoEnsure = true }
             else if ["-h", "--help", "help"].contains(a) { return .helpRequested }
-            else if let eq = a.firstIndex(of: "="), assign(String(a[..<eq]), String(a[a.index(after: eq)...])) { i += 1 }
+            else if let eq = a.firstIndex(of: "="), assign(String(a[..<eq]), String(a[a.index(after: eq)...])) {}
             else if ["--socket", "--lock", "--state-dir"].contains(a) {
                 guard i + 1 < args.count else { return .error(message: "Missing value for \(a).", outputJSON: opts.outputJSON) }
-                _ = assign(a, args[i + 1]); i += 2
-            } else if !a.hasPrefix("-"), opts.subcommand == nil { opts.subcommand = a.lowercased(); i += 1 }
+                _ = assign(a, args[i + 1])
+                i += 1
+            } else if !a.hasPrefix("-"), opts.subcommand == nil { opts.subcommand = a.lowercased() }
             else { return .error(message: "Unknown argument '\(a)' for `gdd daemon`.", outputJSON: opts.outputJSON) }
+            i += 1
         }
         return .options(opts)
     }
 }
 
 public enum DaemonEngineLifecycleState: String, Codable, Sendable, Equatable {
-    case running, drainingForUpgrade = "draining_for_upgrade", stopped
+    case running, draining, drainingForUpgrade = "draining_for_upgrade", stopped
 }
 
 public struct DaemonHealthSnapshot: Codable, Sendable, Equatable {
-    public var ok: Bool
-    public var version: String = Tools.version
-    public var pid: Int32 = Darwin.getpid()
-    public var lifecycleState: DaemonEngineLifecycleState
+    public var ok: Bool, version: String = Tools.version, pid: Int32 = Darwin.getpid(), lifecycleState: DaemonEngineLifecycleState
     public var inFlightOperations, activeSessionCount, queuedRuns, runningRuns, needsApprovalRuns, recoveredInFlightCount: Int
-    public var bootInode: UInt64?
-    public var stageStatus: StageStatusSnapshot?
+    public var bootInode: UInt64?, stageStatus: StageStatusSnapshot?
 }
 
 public enum DaemonRPCMethod: String, Codable, Sendable, Equatable {
@@ -149,34 +124,22 @@ public enum DaemonRPCMethod: String, Codable, Sendable, Equatable {
 }
 
 public struct DaemonRPCRequest: Codable, Sendable, Equatable {
-    public var requestId: String
-    public var method: DaemonRPCMethod
-    public var identity: DaemonClientIdentity
-    public var toolName: String?
-    public var arguments: JSONValue?
-    public var stageDirective: StageDirective?
+    public var requestId: String, method: DaemonRPCMethod, identity: DaemonClientIdentity
+    public var toolName: String?, arguments: JSONValue?, stageDirective: StageDirective?
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id", method, identity, toolName = "tool_name", arguments, stageDirective = "stage_directive"
     }
-    public init(
-        requestId: String = "rpc-\(UUID().uuidString.prefix(12).lowercased())",
-        method: DaemonRPCMethod, identity: DaemonClientIdentity,
-        toolName: String? = nil, arguments: JSONValue? = nil, stageDirective: StageDirective? = nil
-    ) {
-        (self.requestId, self.method, self.identity) = (requestId, method, identity)
-        (self.toolName, self.arguments, self.stageDirective) = (toolName, arguments, stageDirective)
+    public init(requestId: String = "rpc-\(UUID().uuidString.prefix(12).lowercased())", method: DaemonRPCMethod, identity: DaemonClientIdentity, toolName: String? = nil, arguments: JSONValue? = nil, stageDirective: StageDirective? = nil) {
+        (self.requestId, self.method, self.identity, self.toolName, self.arguments, self.stageDirective) = (requestId, method, identity, toolName, arguments, stageDirective)
     }
     public var isIdempotent: Bool {
         let obj = arguments?.objectValue ?? [:]
         switch method {
         case .ping, .health: return true
         case .stage: return stageDirective.map { [.status, .ensure, .park, .recall, .releaseHold].contains($0.action) } ?? false
-        case .inspect:
-            return (obj["set_profile"] == nil || obj["set_profile"] == .null)
-                && !["init", "release"].contains(obj["slot_action"]?.stringValue?.lowercased() ?? "")
+        case .inspect: return (obj["set_profile"] == nil || obj["set_profile"] == .null) && !["init", "release"].contains(obj["slot_action"]?.stringValue?.lowercased() ?? "")
         case .continueTool:
-            guard (obj["approve_button"] == nil || obj["approve_button"] == .null)
-                && (obj["prompt"] == nil || obj["prompt"] == .null) else { return false }
+            guard (obj["approve_button"] == nil || obj["approve_button"] == .null) && (obj["prompt"] == nil || obj["prompt"] == .null) else { return false }
             let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return act == nil || ["wait", "tick", "harvest"].contains(act)
         case .dispatch, .shutdown: return false
@@ -185,64 +148,40 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
     public var isBlockingReadOnlyWait: Bool {
         guard method == .continueTool, isIdempotent else { return false }
         if (toolName ?? "continue").lowercased() == "wait" { return true }
-        let obj = arguments?.objectValue ?? [:]
-        let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let obj = arguments?.objectValue ?? [:], act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return act == "wait" || (act == nil && ["job_id", "task_id", "job_ids", "conversation_id", "conv_id"].contains(where: { obj[$0] != nil }))
     }
 }
 
 public struct DaemonRPCResponse: Codable, Sendable, Equatable {
-    public var requestId: String?
-    public var ok: Bool
-    public var lifecycleState: DaemonEngineLifecycleState
-    public var health: DaemonHealthSnapshot?
-    public var toolPayload: JSONValue?
-    public var toolIsError: Bool?
-    public var stageOutcome: StageOutcome?
-    public var errorCode, errorMessage: String?
+    public var requestId: String?, ok: Bool, lifecycleState: DaemonEngineLifecycleState, health: DaemonHealthSnapshot?
+    public var toolPayload: JSONValue?, toolIsError: Bool?, stageOutcome: StageOutcome?, errorCode: String?, errorMessage: String?
     enum CodingKeys: String, CodingKey {
-        case requestId = "request_id", ok, lifecycleState = "lifecycle_state", health
-        case toolPayload = "tool_payload", toolIsError = "tool_is_error", stageOutcome = "stage_outcome"
-        case errorCode = "error_code", errorMessage = "error_message"
+        case requestId = "request_id", ok, lifecycleState = "lifecycle_state", health, toolPayload = "tool_payload"
+        case toolIsError = "tool_is_error", stageOutcome = "stage_outcome", errorCode = "error_code", errorMessage = "error_message"
     }
-    public init(
-        requestId: String? = nil, ok: Bool, lifecycleState: DaemonEngineLifecycleState,
-        health: DaemonHealthSnapshot? = nil, toolPayload: JSONValue? = nil, toolIsError: Bool? = nil,
-        stageOutcome: StageOutcome? = nil, errorCode: String? = nil, errorMessage: String? = nil
-    ) {
+    public init(requestId: String? = nil, ok: Bool, lifecycleState: DaemonEngineLifecycleState, health: DaemonHealthSnapshot? = nil, toolPayload: JSONValue? = nil, toolIsError: Bool? = nil, stageOutcome: StageOutcome? = nil, errorCode: String? = nil, errorMessage: String? = nil) {
         (self.requestId, self.ok, self.lifecycleState, self.health) = (requestId, ok, lifecycleState, health)
-        (self.toolPayload, self.toolIsError, self.stageOutcome) = (toolPayload, toolIsError, stageOutcome)
-        (self.errorCode, self.errorMessage) = (errorCode, errorMessage)
+        (self.toolPayload, self.toolIsError, self.stageOutcome, self.errorCode, self.errorMessage) = (toolPayload, toolIsError, stageOutcome, errorCode, errorMessage)
     }
 }
 
 public struct BinaryFingerprint: Sendable, Equatable {
-    public var dev: dev_t
-    public var ino: UInt64
-    public var size: Int64
-    public var mtimeSec, mtimeNsec: Int
+    public var dev: dev_t, ino: UInt64, size: Int64, mtimeSec: Int, mtimeNsec: Int
     public var mtimeEpochNs: Int64 { Int64(mtimeSec) * 1_000_000_000 + Int64(mtimeNsec) }
     public init(dev: dev_t = 0, ino: UInt64, size: Int64, mtimeSec: Int, mtimeNsec: Int = 0) {
         (self.dev, self.ino, self.size, self.mtimeSec, self.mtimeNsec) = (dev, ino, size, mtimeSec, mtimeNsec)
     }
-    public init(stat st: Darwin.stat) {
-        self.init(dev: st.st_dev, ino: st.st_ino, size: st.st_size, mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
-    }
+    public init(stat st: Darwin.stat) { self.init(dev: st.st_dev, ino: st.st_ino, size: st.st_size, mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec) }
 }
 
 public enum BinaryStatOutcome: Sendable { case stat(Darwin.stat), missing, failed(Int32) }
 
 public final class DaemonUpgradeWatcher: Sendable {
-    public static let defaultCheckIntervalNanoseconds: UInt64 = 5_000_000_000
-    public static let settleWindowNanoseconds: Int64 = 250_000_000
+    public static let defaultCheckIntervalNanoseconds: UInt64 = 5_000_000_000, settleWindowNanoseconds: Int64 = 250_000_000
     public typealias StatProvider = @Sendable (String) -> BinaryStatOutcome
-
-    private let rawExecPath: String
-    public let execPath: String
-    public let bootFingerprint: BinaryFingerprint
-    private let expectedUID: uid_t, bootUID: uid_t?
-    private let nowEpochNs: @Sendable () -> Int64
-    private let statProvider: StatProvider
+    private let rawExecPath: String, expectedUID: uid_t, bootUID: uid_t?, nowEpochNs: @Sendable () -> Int64, statProvider: StatProvider
+    public let execPath: String, bootFingerprint: BinaryFingerprint
 
     public static func resolveExecutablePath() -> String? {
         var size: UInt32 = 0
@@ -263,15 +202,9 @@ public final class DaemonUpgradeWatcher: Sendable {
         var st = Darwin.stat()
         return path.withCString { enginePosixStat($0, &st) } == 0 ? .stat(st) : (errno == ENOENT ? .missing : .failed(errno))
     }
-    public init(
-        execPath: String, bootFingerprint: BinaryFingerprint, expectedUID: uid_t = Darwin.geteuid(),
-        bootUID: uid_t? = nil, nowEpochNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
-        statProvider: @escaping StatProvider = DaemonUpgradeWatcher.liveStat
-    ) {
-        self.rawExecPath = URL(fileURLWithPath: execPath).standardizedFileURL.path
-        self.execPath = Self.resolveCanonicalExecutablePath(execPath)
-        (self.bootFingerprint, self.expectedUID, self.bootUID) = (bootFingerprint, expectedUID, bootUID)
-        (self.nowEpochNs, self.statProvider) = (nowEpochNs, statProvider)
+    public init(execPath: String, bootFingerprint: BinaryFingerprint, expectedUID: uid_t = Darwin.geteuid(), bootUID: uid_t? = nil, nowEpochNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) }, statProvider: @escaping StatProvider = DaemonUpgradeWatcher.liveStat) {
+        (self.rawExecPath, self.execPath) = (URL(fileURLWithPath: execPath).standardizedFileURL.path, Self.resolveCanonicalExecutablePath(execPath))
+        (self.bootFingerprint, self.expectedUID, self.bootUID, self.nowEpochNs, self.statProvider) = (bootFingerprint, expectedUID, bootUID, nowEpochNs, statProvider)
     }
     public static func liveForCurrentProcess(environment: [String: String] = ProcessInfo.processInfo.environment) -> DaemonUpgradeWatcher? {
         guard environment["GDD_DISABLE_DAEMON_UPGRADE_WATCH"] != "1", let path = resolveExecutablePath(),
@@ -279,55 +212,38 @@ public final class DaemonUpgradeWatcher: Sendable {
         return DaemonUpgradeWatcher(execPath: path, bootFingerprint: BinaryFingerprint(stat: st), expectedUID: Darwin.geteuid(), bootUID: st.st_uid)
     }
     public func probeUpgradedBinary() -> BinaryFingerprint? {
-        guard case .stat(let st) = statProvider(Self.resolveCanonicalExecutablePath(rawExecPath)) else { return nil }
-        let uidOK = (st.st_uid == expectedUID) || (bootUID.map { st.st_uid == $0 } ?? false)
-        guard (st.st_mode & S_IFMT) == S_IFREG, uidOK, (st.st_mode & 0o022) == 0, (st.st_mode & 0o111) != 0, st.st_size > 0 else { return nil }
+        guard case .stat(let st) = statProvider(Self.resolveCanonicalExecutablePath(rawExecPath)),
+              (st.st_mode & S_IFMT) == S_IFREG, (st.st_uid == expectedUID) || (bootUID.map { st.st_uid == $0 } ?? false),
+              (st.st_mode & 0o022) == 0, (st.st_mode & 0o111) != 0, st.st_size > 0 else { return nil }
         let cand = BinaryFingerprint(stat: st)
         return (cand != bootFingerprint && (nowEpochNs() - cand.mtimeEpochNs) >= Self.settleWindowNanoseconds) ? cand : nil
     }
 }
 
 public struct SessionNamespaceRecord: Codable, Sendable, Equatable {
-    public var clientKind: DaemonClientKind
-    public var sessionId: String
-    public var firstSeenAt, lastSeenAt: Double
-    public var requestCount: Int
+    public var clientKind: DaemonClientKind, sessionId: String, firstSeenAt: Double, lastSeenAt: Double, requestCount: Int
 }
 
 public final class GDDEngine: Sendable {
-    public static let drainingErrorCode = "DAEMON_DRAINING_FOR_UPGRADE"
-    public static let sessionMismatchErrorCode = "SESSION_NAMESPACE_MISMATCH"
+    public static let drainingErrorCode = "DAEMON_DRAINING_FOR_UPGRADE", stoppingErrorCode = "DAEMON_STOPPING"
+    public static let sessionMismatchErrorCode = "SESSION_NAMESPACE_MISMATCH", maxTrackedSessions = 256
 
     private struct EngineState {
-        var lifecycle: DaemonEngineLifecycleState = .running
-        var atomicWriteInFlight = 0, recoveredInFlightCount = 0
+        var lifecycle: DaemonEngineLifecycleState = .running, atomicWriteInFlight = 0, recoveredInFlightCount = 0
         var detectedUpgradeFingerprint: BinaryFingerprint?
-        var sessions: [String: SessionNamespaceRecord] = [:]
-        var waiterTasks: [UUID: Task<ToolCallOutcome, Never>] = [:]
+        var sessions: [String: SessionNamespaceRecord] = [:], waiterTasks: [UUID: Task<ToolCallOutcome, Never>] = [:]
     }
 
-    public let executor: ToolExecutor
-    public let stageController: (any StageControlling)?
-    public let upgradeWatcher: DaemonUpgradeWatcher?
-    public let daemonPID: Int32
+    public let executor: ToolExecutor, stageController: (any StageControlling)?, upgradeWatcher: DaemonUpgradeWatcher?, daemonPID: Int32
     private let state = OSAllocatedUnfairLock<EngineState>(initialState: EngineState())
 
     public init(executor: ToolExecutor, stageController: (any StageControlling)? = nil, upgradeWatcher: DaemonUpgradeWatcher? = nil, daemonPID: Int32 = Darwin.getpid()) {
         (self.executor, self.stageController, self.upgradeWatcher, self.daemonPID) = (executor, stageController, upgradeWatcher, daemonPID)
+        executor.pipeline.uiActor.installAtomicWriteHooks(begin: { [weak self] in self?.adjustInFlight(1) }, end: { [weak self] in self?.adjustInFlight(-1) })
     }
-    public convenience init(
-        driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
-        stageController: (any StageControlling)? = nil, uiActor: UIActor = UIActor(),
-        apiClient: ApiMediaClient = ApiMediaClient(), upgradeWatcher: DaemonUpgradeWatcher? = nil,
-        pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
-        unreadVerifyDelayNanoseconds: UInt64 = 150_000_000,
-        profileStateDir: URL? = nil, slotsRoot: URL? = nil, daemonPID: Int32 = Darwin.getpid(),
-        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment }
-    ) throws {
-        self.init(
-            executor: try ToolExecutor(driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace, apiClient: apiClient, pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds, unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, profileStateDir: profileStateDir, slotsRoot: slotsRoot, environmentProvider: environmentProvider),
-            stageController: stageController, upgradeWatcher: upgradeWatcher, daemonPID: daemonPID
-        )
+    public convenience init(driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil, stageController: (any StageControlling)? = nil, uiActor: UIActor = UIActor(), apiClient: ApiMediaClient = ApiMediaClient(), upgradeWatcher: DaemonUpgradeWatcher? = nil, pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000, profileStateDir: URL? = nil, slotsRoot: URL? = nil, daemonPID: Int32 = Darwin.getpid(), environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment }) throws {
+        let exec = try ToolExecutor(driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace, apiClient: apiClient, pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds, unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, profileStateDir: profileStateDir, slotsRoot: slotsRoot, environmentProvider: environmentProvider)
+        self.init(executor: exec, stageController: stageController, upgradeWatcher: upgradeWatcher, daemonPID: daemonPID)
     }
 
     public var lifecycleState: DaemonEngineLifecycleState { state.withLock { $0.lifecycle } }
@@ -335,16 +251,15 @@ public final class GDDEngine: Sendable {
     public var activeWaiterCount: Int { state.withLock { $0.waiterTasks.count } }
     public var isDrainingForUpgrade: Bool { state.withLock { $0.lifecycle == .drainingForUpgrade } }
     public func activeSessions() -> [SessionNamespaceRecord] { state.withLock { Array($0.sessions.values).sorted { $0.sessionId < $1.sessionId } } }
+    private func adjustInFlight(_ delta: Int) { state.withLock { $0.atomicWriteInFlight = max(0, $0.atomicWriteInFlight + delta) } }
 
     @discardableResult
     public func recoverInFlightRunsOnStartup(triggerContinuation: Bool = true) async -> Int {
-        let ledger = executor.pipeline.ledger
-        let activeIds = Set(executor.pipeline.workspace.slotStatus().compactMap { $0.status != "idle" ? $0.runId : nil })
+        let ledger = executor.pipeline.ledger, activeIds = Set(executor.pipeline.workspace.slotStatus().compactMap { $0.status != "idle" ? $0.runId : nil })
         for q in ledger.listQueuedRuns(limit: 64) where q.slotId == "claiming" && !activeIds.contains(q.runId) {
             _ = try? ledger.mutateRun(q.runId) { if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil } }
         }
-        let counts = ledger.activeRunningAndQueuedCounts()
-        let recovered = counts.running + counts.queued
+        let counts = ledger.activeRunningAndQueuedCounts(), recovered = counts.running + counts.queued
         state.withLock { $0.recoveredInFlightCount = recovered }
         if triggerContinuation && recovered > 0 && lifecycleState == .running { _ = await tickBackgroundKeeper() }
         return recovered
@@ -353,7 +268,7 @@ public final class GDDEngine: Sendable {
     @discardableResult
     public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
         guard beginOperation(allowDuringDrain: false) else { return BackgroundKeeperTickReport(shortCircuited: true) }
-        defer { endOperation() }
+        defer { adjustInFlight(-1) }
         let report = await executor.pipeline.tickBackgroundKeeper(now: now)
         await executor.pipeline.flushPendingUnreadDotsIfIdle()
         return report
@@ -362,18 +277,22 @@ public final class GDDEngine: Sendable {
     @discardableResult
     public func evaluateBinaryUpgrade() -> BinaryFingerprint? {
         guard let upgraded = upgradeWatcher?.probeUpgradedBinary() else { return nil }
-        beginDrainingForUpgrade(detectedFingerprint: upgraded)
+        beginDraining(forUpgrade: true, detectedFingerprint: upgraded)
         return upgraded
     }
 
-    public func beginDrainingForUpgrade(detectedFingerprint: BinaryFingerprint? = nil) { transitionToNonRunning(target: .drainingForUpgrade, fingerprint: detectedFingerprint, forceStop: false) }
+    public func beginDraining(forUpgrade: Bool, detectedFingerprint: BinaryFingerprint? = nil) {
+        transitionToNonRunning(target: forUpgrade ? .drainingForUpgrade : .draining, fingerprint: detectedFingerprint, forceStop: false)
+    }
+    public func beginDrainingForUpgrade(detectedFingerprint: BinaryFingerprint? = nil) { beginDraining(forUpgrade: true, detectedFingerprint: detectedFingerprint) }
     public func markStopped() { transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true) }
 
     private func transitionToNonRunning(target: DaemonEngineLifecycleState, fingerprint: BinaryFingerprint?, forceStop: Bool) {
         state.withLock { s -> [Task<ToolCallOutcome, Never>] in
-            if forceStop || s.lifecycle == .running { s.lifecycle = target }
+            if forceStop || s.lifecycle == .running || (target == .drainingForUpgrade && s.lifecycle == .draining) { s.lifecycle = target }
             if let fingerprint { s.detectedUpgradeFingerprint = fingerprint }
-            let active = Array(s.waiterTasks.values); s.waiterTasks.removeAll(); return active
+            defer { s.waiterTasks.removeAll() }
+            return Array(s.waiterTasks.values)
         }.forEach { $0.cancel() }
     }
 
@@ -386,45 +305,49 @@ public final class GDDEngine: Sendable {
     }
 
     public func healthSnapshot() async -> DaemonHealthSnapshot {
-        let snap = state.withLock { ($0.lifecycle, $0.atomicWriteInFlight, $0.sessions.count, $0.recoveredInFlightCount) }
-        let sum = executor.pipeline.ledger.summary(limit: 1)
-        return DaemonHealthSnapshot(
-            ok: snap.0 != .stopped, version: Tools.version, pid: daemonPID, lifecycleState: snap.0,
-            inFlightOperations: snap.1, activeSessionCount: snap.2, queuedRuns: sum.queuedRuns,
-            runningRuns: sum.runningRuns, needsApprovalRuns: sum.needsApprovalRuns,
-            recoveredInFlightCount: snap.3, bootInode: upgradeWatcher.map { $0.bootFingerprint.ino },
-            stageStatus: await stageController?.statusSnapshot(daemonRunning: snap.0 != .stopped)
-        )
+        let snap = state.withLock { ($0.lifecycle, $0.atomicWriteInFlight, $0.sessions.count, $0.recoveredInFlightCount) }, sum = executor.pipeline.ledger.summary(limit: 1)
+        return DaemonHealthSnapshot(ok: snap.0 != .stopped, version: Tools.version, pid: daemonPID, lifecycleState: snap.0, inFlightOperations: snap.1, activeSessionCount: snap.2, queuedRuns: sum.queuedRuns, runningRuns: sum.runningRuns, needsApprovalRuns: sum.needsApprovalRuns, recoveredInFlightCount: snap.3, bootInode: upgradeWatcher?.bootFingerprint.ino, stageStatus: await stageController?.statusSnapshot(daemonRunning: snap.0 != .stopped))
+    }
+
+    private func recordSession(_ identity: DaemonClientIdentity, now: Double) {
+        state.withLock { s in
+            if s.sessions[identity.sessionId] == nil && s.sessions.count >= Self.maxTrackedSessions {
+                s.sessions = s.sessions.filter { now - $0.value.lastSeenAt <= 86_400 }
+                while s.sessions.count >= Self.maxTrackedSessions, let oldest = s.sessions.min(by: { $0.value.lastSeenAt < $1.value.lastSeenAt })?.key {
+                    s.sessions.removeValue(forKey: oldest)
+                }
+            }
+            let prev = s.sessions[identity.sessionId]
+            s.sessions[identity.sessionId] = SessionNamespaceRecord(clientKind: identity.clientKind, sessionId: identity.sessionId, firstSeenAt: prev?.firstSeenAt ?? now, lastSeenAt: now, requestCount: (prev?.requestCount ?? 0) + 1)
+        }
     }
 
     public func handleRPC(_ request: DaemonRPCRequest) async -> DaemonRPCResponse {
-        let now = Date().timeIntervalSince1970
-        state.withLock { s in
-            var cur = s.sessions[request.identity.sessionId] ?? SessionNamespaceRecord(clientKind: request.identity.clientKind, sessionId: request.identity.sessionId, firstSeenAt: now, lastSeenAt: now, requestCount: 0)
-            cur.clientKind = request.identity.clientKind; cur.lastSeenAt = now; cur.requestCount += 1
-            s.sessions[request.identity.sessionId] = cur
-        }
+        recordSession(request.identity, now: Date().timeIntervalSince1970)
         switch request.method {
         case .ping, .health:
             let h = await healthSnapshot()
             return DaemonRPCResponse(requestId: request.requestId, ok: h.ok, lifecycleState: h.lifecycleState, health: h)
         case .shutdown:
-            beginDrainingForUpgrade()
+            beginDraining(forUpgrade: false)
             _ = await waitForInFlightDrain(timeoutNanoseconds: 5_000_000_000)
-            let out = await stageController?.handle(.stop); markStopped()
+            let out = await stageController?.handle(.stop)
+            markStopped()
             return DaemonRPCResponse(requestId: request.requestId, ok: out?.ok ?? true, lifecycleState: .stopped, stageOutcome: out)
         case .stage:
             let dir = request.stageDirective ?? .status
             guard beginOperation(allowDuringDrain: [.status, .stop, .recall, .releaseHold].contains(dir.action)) else { return drainingRejectionResponse(for: request) }
-            defer { endOperation() }
-            var out = await stageController?.handle(dir)
-                ?? (dir.action == .stop ? StageOutcome(ok: true, message: "Stage stopped.") : StageOutcome(ok: false, message: "Stage controller unavailable.", errorCode: "STAGE_UNAVAILABLE"))
-            if dir.action == .stop, lifecycleState != .stopped, var st = out.status { st.daemonRunning = true; st.daemonPID = st.daemonPID ?? daemonPID; out.status = st }
+            defer { adjustInFlight(-1) }
+            var out = await stageController?.handle(dir) ?? (dir.action == .stop ? StageOutcome(ok: true, message: "Stage stopped.") : StageOutcome(ok: false, message: "Stage controller unavailable.", errorCode: "STAGE_UNAVAILABLE"))
+            if dir.action == .stop, lifecycleState != .stopped, var st = out.status {
+                (st.daemonRunning, st.daemonPID) = (true, st.daemonPID ?? daemonPID)
+                out.status = st
+            }
             return DaemonRPCResponse(requestId: request.requestId, ok: out.ok, lifecycleState: lifecycleState, stageOutcome: out, errorCode: out.errorCode, errorMessage: out.ok ? nil : out.message)
         case .dispatch, .continueTool, .inspect:
             if request.method == .continueTool && request.isBlockingReadOnlyWait { return await executeCancellableWaitRPC(request) }
-            guard beginOperation(allowDuringDrain: request.method != .dispatch && request.isIdempotent) else { return drainingRejectionResponse(for: request) }
-            defer { endOperation() }
+            guard beginOperation(allowDuringDrain: false) else { return drainingRejectionResponse(for: request) }
+            defer { adjustInFlight(-1) }
             let defTool = request.method == .dispatch ? "dispatch" : (request.method == .continueTool ? "continue" : "inspect")
             return makeToolResponse(request.requestId, await executor.execute(name: request.toolName ?? defTool, arguments: request.arguments ?? .object([:]), boundIdentity: request.identity))
         }
@@ -440,19 +363,19 @@ public final class GDDEngine: Sendable {
     }
 
     private func makeToolResponse(_ requestId: String, _ outcome: ToolCallOutcome) -> DaemonRPCResponse {
-        DaemonRPCResponse(
-            requestId: requestId, ok: !outcome.isError, lifecycleState: lifecycleState,
-            toolPayload: outcome.payload, toolIsError: outcome.isError,
-            errorCode: outcome.isError ? outcome.payload["error_code"]?.stringValue : nil,
-            errorMessage: outcome.isError ? outcome.payload["error"]?.stringValue : nil
-        )
+        DaemonRPCResponse(requestId: requestId, ok: !outcome.isError, lifecycleState: lifecycleState, toolPayload: outcome.payload, toolIsError: outcome.isError, errorCode: outcome.isError ? outcome.payload["error_code"]?.stringValue : nil, errorMessage: outcome.isError ? outcome.payload["error"]?.stringValue : nil)
     }
 
     private func executeCancellableWaitRPC(_ request: DaemonRPCRequest) async -> DaemonRPCResponse {
         let id = UUID()
         let task = Task { [self] in await self.executor.execute(name: request.toolName ?? "continue", arguments: request.arguments ?? .object([:]), boundIdentity: request.identity) }
-        guard state.withLock({ s -> Bool in guard s.lifecycle == .running else { return false }; s.waiterTasks[id] = task; return true }) else {
-            task.cancel(); return drainingRejectionResponse(for: request)
+        guard state.withLock({ s -> Bool in
+            guard s.lifecycle == .running else { return false }
+            s.waiterTasks[id] = task
+            return true
+        }) else {
+            task.cancel()
+            return drainingRejectionResponse(for: request)
         }
         let out = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         _ = state.withLock { $0.waiterTasks.removeValue(forKey: id) }
@@ -464,13 +387,14 @@ public final class GDDEngine: Sendable {
 
     private func beginOperation(allowDuringDrain: Bool) -> Bool {
         state.withLock { s in
-            guard s.lifecycle == .running || (s.lifecycle == .drainingForUpgrade && allowDuringDrain) else { return false }
-            s.atomicWriteInFlight += 1; return true
+            guard s.lifecycle == .running || ((s.lifecycle == .drainingForUpgrade || s.lifecycle == .draining) && allowDuringDrain) else { return false }
+            s.atomicWriteInFlight += 1
+            return true
         }
     }
-    private func endOperation() { state.withLock { $0.atomicWriteInFlight = max(0, $0.atomicWriteInFlight - 1) } }
+
     private func drainingRejectionResponse(for request: DaemonRPCRequest) -> DaemonRPCResponse {
-        let cur = lifecycleState
-        return DaemonRPCResponse(requestId: request.requestId, ok: false, lifecycleState: cur == .running ? .drainingForUpgrade : cur, errorCode: Self.drainingErrorCode, errorMessage: "gdd daemon is draining in-flight operations for binary upgrade; reconnect and retry.")
+        let cur = lifecycleState, stopping = cur == .draining || cur == .stopped
+        return DaemonRPCResponse(requestId: request.requestId, ok: false, lifecycleState: cur == .running ? .drainingForUpgrade : cur, errorCode: stopping ? Self.stoppingErrorCode : Self.drainingErrorCode, errorMessage: stopping ? "gdd daemon is shutting down." : "gdd daemon is draining in-flight operations for binary upgrade, reconnect and retry.")
     }
 }

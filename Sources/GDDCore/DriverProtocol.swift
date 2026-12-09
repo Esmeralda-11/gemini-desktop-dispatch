@@ -12,7 +12,9 @@ public struct ConversationRef: Codable, Sendable, Hashable, Equatable {
     public var isTemporary: Bool
 
     public init(id: String, title: String? = nil, isTemporary: Bool = true) {
-        (self.id, self.title, self.isTemporary) = (id, title, isTemporary)
+        self.id = id
+        self.title = title
+        self.isTemporary = isTemporary
     }
 }
 
@@ -37,8 +39,14 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         conversation: ConversationRef? = nil,
         approvalButton: String? = nil
     ) {
-        self.prompt = prompt; self.mode = mode; self.model = model; self.level = level
-        self.keepHistory = keepHistory; self.folder = folder; self.conversation = conversation; self.approvalButton = approvalButton
+        self.prompt = prompt
+        self.mode = mode
+        self.model = model
+        self.level = level
+        self.keepHistory = keepHistory
+        self.folder = folder
+        self.conversation = conversation
+        self.approvalButton = approvalButton
     }
 }
 
@@ -59,8 +67,12 @@ public struct SubmitResult: Codable, Sendable, Equatable {
         appliedFolder: String? = nil,
         note: String? = nil
     ) {
-        self.conversation = conversation; self.appliedModel = appliedModel; self.appliedLevel = appliedLevel
-        self.appliedMode = appliedMode; self.appliedFolder = appliedFolder; self.note = note
+        self.conversation = conversation
+        self.appliedModel = appliedModel
+        self.appliedLevel = appliedLevel
+        self.appliedMode = appliedMode
+        self.appliedFolder = appliedFolder
+        self.note = note
     }
 }
 
@@ -105,9 +117,16 @@ public struct DoctorReport: Codable, Sendable, Equatable {
         authorizedFolders: [AuthorizedFolderEntry] = [],
         notes: [String] = []
     ) {
-        self.ok = ok; self.version = version; self.appInstalled = appInstalled; self.appRunning = appRunning
-        self.axTrusted = axTrusted; self.focusPreserved = focusPreserved; self.availableModels = availableModels
-        self.availableLevelsByModel = availableLevelsByModel; self.authorizedFolders = authorizedFolders; self.notes = notes
+        self.ok = ok
+        self.version = version
+        self.appInstalled = appInstalled
+        self.appRunning = appRunning
+        self.axTrusted = axTrusted
+        self.focusPreserved = focusPreserved
+        self.availableModels = availableModels
+        self.availableLevelsByModel = availableLevelsByModel
+        self.authorizedFolders = authorizedFolders
+        self.notes = notes
     }
 }
 
@@ -150,14 +169,27 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
 
 /// Pure machine check for Gemini.app sidebar unread blue-dot suffix (`准备就绪` / `ready`).
 public enum UnreadSidebarInspector {
-    public static func hasUnreadReadySuffix(_ description: String) -> Bool {
-        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed.contains("，准备就绪") || trimmed.contains(", 准备就绪") || trimmed.hasSuffix("准备就绪") {
-            return true
+    private static let trailingReadyRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[,，]\s*)(?:准备就绪|ready)$"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func stripTrailingShortcutSuffix(_ raw: String) -> String {
+        var cleaned = raw.replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for marker in ["，键盘快捷键为", ", 键盘快捷键为", ", keyboard shortcut", "，keyboard shortcut"] {
+            if let range = cleaned.range(of: marker, options: [.caseInsensitive, .backwards]) {
+                cleaned = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
-        let lower = trimmed.lowercased()
-        return lower.contains(", ready") || lower.contains("，ready") || lower == "ready"
+        return cleaned
+    }
+
+    public static func hasUnreadReadySuffix(_ description: String) -> Bool {
+        let cleaned = stripTrailingShortcutSuffix(description)
+        guard !cleaned.isEmpty, let regex = trailingReadyRegex else { return false }
+        let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+        return regex.firstMatch(in: cleaned, options: [], range: range) != nil
     }
 }
 
@@ -171,6 +203,8 @@ public protocol GeminiDriving: Sendable {
     func currentAttachedFolderHint() async -> String?
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
+    func hasRecallHold() async -> Bool
+    func hasActiveTemporaryConversation() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
     func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
@@ -178,6 +212,7 @@ public protocol GeminiDriving: Sendable {
     func readSidebarConversationDescription(_ convId: String) async -> String?
     func pressSidebarConversation(_ convId: String) async -> Bool
     func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool
+    func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async -> Bool
     func deleteManagedConversation(_ convId: String) async -> Bool
 }
 
@@ -201,6 +236,8 @@ public extension GeminiDriving {
     func currentAttachedFolderHint() async -> String? { nil }
     func isUserActivelyUsingGeminiForeground() async -> Bool { false }
     func isGeminiWindowFrontmost() async -> Bool { await isUserActivelyUsingGeminiForeground() }
+    func hasRecallHold() async -> Bool { false }
+    func hasActiveTemporaryConversation() async -> Bool { false }
     func recallWindowToMainDisplay(reason: String) async {}
     func releaseRecallHold(reason: String?) async {}
     func parkWindowOnStageIfEnabled() async {}
@@ -208,6 +245,9 @@ public extension GeminiDriving {
     func readSidebarConversationDescription(_ convId: String) async -> String? { nil }
     func pressSidebarConversation(_ convId: String) async -> Bool { false }
     func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool { false }
+    func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async -> Bool {
+        await pressBounceAwayForUnreadClear(excluding: targetConvId)
+    }
     func deleteManagedConversation(_ convId: String) async -> Bool { false }
 }
 
@@ -226,12 +266,7 @@ public enum FailureReasonSanitizer {
         .union(.punctuationCharacters).union(.symbols).union(.controlCharacters).union(.nonBaseCharacters)
 
     public static func isVagueOrIconOnly(_ raw: String) -> Bool {
-        var withoutObj = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        for marker in ["，键盘快捷键为", ", keyboard shortcut"] {
-            if let range = withoutObj.range(of: marker, options: .caseInsensitive) {
-                withoutObj = String(withoutObj[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
+        let withoutObj = UnreadSidebarInspector.stripTrailingShortcutSuffix(raw)
         guard !withoutObj.isEmpty else { return true }
         let lowerFull = withoutObj.lowercased()
         if vagueOrIconTokens.contains(lowerFull) || sfSymbolPrefixes.contains(where: { lowerFull == $0 || lowerFull.hasPrefix($0) }) {

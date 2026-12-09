@@ -38,6 +38,11 @@ public enum GDDPaths {
         (stateDir ?? stateDirectoryURL).standardizedFileURL.appendingPathComponent("hook_state.json")
     }
 
+    /// Resolves `<state_dir>/.hook_state.lock` (`0600`) for cross-process `flock` serialization of `HookStateStore.mutate`.
+    public static func hookStateLockFileURL(stateDir: URL? = nil) -> URL {
+        (stateDir ?? stateDirectoryURL).standardizedFileURL.appendingPathComponent(".hook_state.lock")
+    }
+
     /// Resolves `<state_dir>/stage_window_prefs.json` for persisting user's preferred primary-display frame.
     public static func stageWindowPrefsPath(stateDir: URL? = nil) -> String {
         (stateDir ?? stateDirectoryURL).standardizedFileURL.appendingPathComponent("stage_window_prefs.json").path
@@ -107,7 +112,16 @@ public enum GDDPaths {
     public static func atomicWritePrivate(_ data: Data, to url: URL) throws {
         try ensurePrivateDirectory(url.deletingLastPathComponent())
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
+        errno = 0
+        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            let code = errno != 0 ? errno : EIO
+            try? FileManager.default.removeItem(at: tmp)
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(code),
+                userInfo: [NSLocalizedDescriptionKey: "Atomic createFile failed for \(url.path): errno \(code)"]
+            )
+        }
         _ = Darwin.chmod(tmp.path, 0o600)
         if Darwin.rename(tmp.path, url.path) != 0 {
             let code = errno

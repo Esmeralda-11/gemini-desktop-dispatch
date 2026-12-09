@@ -446,11 +446,11 @@ struct LedgerAndHookTests {
         await withTaskGroup(of: Void.self) { group in
             for idx in 0..<5 {
                 group.addTask {
-                    await uiActor.withSerialUI {
-                        await counter.enter(idx)
-                        try? await Task.sleep(nanoseconds: 10_000_000)
-                        await counter.leave()
-                    }
+                try? await uiActor.withSerialUI {
+                    await counter.enter(idx)
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    await counter.leave()
+                }
                 }
             }
         }

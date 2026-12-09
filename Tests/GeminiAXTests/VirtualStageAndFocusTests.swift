@@ -1815,7 +1815,10 @@ struct VirtualStageAndFocusTests {
         let symlinkLock = tempDir.appendingPathComponent("symlink.lock")
         try Data().write(to: realLockTarget)
         try FileManager.default.createSymbolicLink(at: symlinkLock, withDestinationURL: realLockTarget)
-        #expect(GDDDaemon.isLockHeld(at: symlinkLock.path) == false)
+        let symlinkDaemon = try makeTestDaemon(stateDir: tempDir, lockPath: symlinkLock.path, manager: rescueMgr)
+        #expect(throws: VirtualStageError.self) {
+            try symlinkDaemon.acquireSingleInstanceLock()
+        }
 
         let heldLockPath = tempDir.appendingPathComponent("held.lock").path
         let heldFD = Darwin.open(heldLockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -1825,10 +1828,14 @@ struct VirtualStageAndFocusTests {
             _ = Darwin.close(heldFD)
         }
         #expect(testPosixFlock(heldFD, LOCK_EX | LOCK_NB) == 0)
-        #expect(GDDDaemon.isLockHeld(at: heldLockPath) == true)
+        let contenderDaemon = try makeTestDaemon(stateDir: tempDir, lockPath: heldLockPath, manager: rescueMgr)
+        #expect(throws: VirtualStageError.self) {
+            try contenderDaemon.acquireSingleInstanceLock()
+        }
 
         _ = testPosixFlock(heldFD, LOCK_UN)
-        #expect(GDDDaemon.isLockHeld(at: heldLockPath) == false)
+        try contenderDaemon.acquireSingleInstanceLock()
+        contenderDaemon.cleanupDescriptors()
     }
 
     @Test("GDDDaemon autoEnsureOnStart activates virtual stage and parks background Gemini window automatically on boot")
@@ -2080,16 +2087,22 @@ struct VirtualStageAndFocusTests {
         #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
         #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079)])
 
+        // Carbon P1-5 regression: rapid high-Hz second crossing 5ms later MUST ALSO warp (never dropped by throttle!)
+        // so stopping hand at t=5ms never leaves cursor stranded inside the virtual display.
         sim.withLock {
             $0.cursor = StagePoint(x: 1955, y: 1120)
             $0.nowNs = 205_000_000
         }
-        #expect(monitor.evaluateCursorFence() == nil)
-        #expect(sim.withLock { $0.warpedPoints.count } == 1)
-
-        sim.withLock { $0.nowNs = 213_000_000 }
         #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
         #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079), StagePoint(x: 1919, y: 1079)])
+
+        // Once cursor is back inside main screen at t=213ms, zero spurious warps happen:
+        sim.withLock {
+            $0.cursor = StagePoint(x: 1919, y: 1079)
+            $0.nowNs = 213_000_000
+        }
+        #expect(monitor.evaluateCursorFence() == nil)
+        #expect(sim.withLock { $0.warpedPoints.count } == 2)
 
         let externalDell = DisplayInfo(
             id: 77,

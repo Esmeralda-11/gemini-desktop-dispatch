@@ -481,17 +481,39 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             #expect(msg.contains("refusing blind DOM read"))
         }
 
-        //    - Persistent sidebar conversation selected (`selectedSidebarConvId != nil`) -> refuses blind DOM read!
+        //    - Active Temporary Chat with residual `NSOutlineView` selection does NOT false-kill (Carbon P1-4):
+        try GeminiDriver.validateTemporaryConversationView(
+            requestedConvId: "ephemeral-ask-1",
+            trackedState: .active("ephemeral-ask-1"),
+            isTempChatUIActive: true,
+            selectedSidebarConvId: "c_slot_1"
+        )
+
+        //    - Unknown-after-restart state with persistent sidebar conversation selected -> refuses blind DOM read!
         do {
             try GeminiDriver.validateTemporaryConversationView(
                 requestedConvId: "ephemeral-ask-1",
-                trackedActiveTempConvId: "ephemeral-ask-1",
+                trackedState: .unknownAfterRestart,
                 isTempChatUIActive: true,
                 selectedSidebarConvId: "c_slot_1"
             )
-            Issue.record("Expected conversationNotFound when sidebar conversation stole view focus")
+            Issue.record("Expected conversationNotFound when sidebar conversation stole view focus after restart")
         } catch let DriverError.conversationNotFound(msg) {
             #expect(msg.contains("c_slot_1"))
+            #expect(msg.contains("refusing blind DOM read"))
+        }
+
+        //    - Tombstone `.exitedToPersistent` blocks stale temp handle even if user manually opened a new personal temp chat!
+        do {
+            try GeminiDriver.validateTemporaryConversationView(
+                requestedConvId: "ephemeral-ask-1",
+                trackedState: .exitedToPersistent,
+                isTempChatUIActive: true,
+                selectedSidebarConvId: nil
+            )
+            Issue.record("Expected conversationNotFound when Temporary Chat was exited to persistent")
+        } catch let DriverError.conversationNotFound(msg) {
+            #expect(msg.contains("exited to a persistent conversation"))
             #expect(msg.contains("refusing blind DOM read"))
         }
 

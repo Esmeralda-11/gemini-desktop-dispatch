@@ -564,7 +564,11 @@ public struct ToolExecutor: Sendable {
             let listFolders = args["list_folders"]?.boolValue ?? false
             let doc: DoctorReport
             if incModels {
-                doc = await pipeline.uiActor.withSerialUI { await pipeline.driver.doctor(includeModels: true, includeFolders: listFolders) }
+                if let serialized = try? await pipeline.uiActor.withSerialUI({ await pipeline.driver.doctor(includeModels: true, includeFolders: listFolders) }) {
+                    doc = serialized
+                } else {
+                    doc = await pipeline.driver.doctor(includeModels: false, includeFolders: listFolders)
+                }
             } else {
                 doc = await pipeline.driver.doctor(includeModels: false, includeFolders: listFolders)
             }

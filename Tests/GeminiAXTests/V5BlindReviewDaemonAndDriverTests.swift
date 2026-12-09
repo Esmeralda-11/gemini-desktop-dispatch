@@ -184,52 +184,39 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(GDDDaemon.reservedControlPlaneConnections == 16)
         #expect(GDDDaemon.clientRequestReadTimeoutNanoseconds == 10_000_000_000)
 
-        // 7A. `acquireSingleInstanceLock()` holds exclusive `gdd.lock` with 0600 permissions!
-        try daemon.acquireSingleInstanceLock()
-        #expect(GDDDaemon.isLockHeld(at: daemon.lockPath) == true)
-
-        // 9A. `withPrivateSocketUmask` creates files/inodes atomically with `0600` (`(st_mode & 0o077) == 0`)
-        //     even when process default `umask` is `0o022`, and restores `0o022` cleanly afterwards!
+        // 7A. `acquireSingleInstanceLock()` holds exclusive `gdd.lock` with 0600 permissions without modifying global `umask`!
         let savedMask = Darwin.umask(0o022)
         defer { _ = Darwin.umask(savedMask) }
-        let atomicPath = root.appendingPathComponent("atomic-private-inode").path
-        let createdFD = GDDDaemon.withPrivateSocketUmask {
-            Darwin.open(atomicPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o777)
-        }
-        #expect(createdFD >= 0)
-        if createdFD >= 0 { _ = Darwin.close(createdFD) }
-        var inodeStat = Darwin.stat()
-        #expect(Darwin.lstat(atomicPath, &inodeStat) == 0)
-        #expect((inodeStat.st_mode & 0o077) == 0)
-        let restoredProbe = Darwin.umask(0o022)
-        #expect(restoredProbe == 0o022)
+        try daemon.acquireSingleInstanceLock()
+        var lockStat = Darwin.stat()
+        #expect(Darwin.lstat(daemon.lockPath, &lockStat) == 0)
+        #expect((lockStat.st_mode & 0o077) == 0)
+        #expect(Darwin.umask(0o022) == 0o022)
 
-        // 9B. `isUnixSocketActivelyListening` returns `false` for absent paths & regular files (and `true` for live bound sockets when permitted):
-        #expect(GDDDaemon.isUnixSocketActivelyListening(at: root.appendingPathComponent("absent.sock").path) == false)
-        #expect(GDDDaemon.isUnixSocketActivelyListening(at: atomicPath) == false)
-        let probeSockPath = root.appendingPathComponent("probe.sock").path
-        let probeListenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        if probeListenFD >= 0 {
-            defer {
-                _ = Darwin.close(probeListenFD)
-                _ = Darwin.unlink(probeSockPath)
-            }
-            if var addr = UnixSocketIO.makeSockAddr(path: probeSockPath) {
-                let brc = GDDDaemon.withPrivateSocketUmask {
-                    withUnsafePointer(to: &addr) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            Darwin.bind(probeListenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-                        }
-                    }
-                }
-                if brc == 0 && Darwin.listen(probeListenFD, 4) == 0 {
-                    var sockStat = Darwin.stat()
-                    #expect(Darwin.lstat(probeSockPath, &sockStat) == 0)
-                    #expect((sockStat.st_mode & 0o077) == 0)
-                    #expect(GDDDaemon.isUnixSocketActivelyListening(at: probeSockPath) == true)
-                }
-            }
+        let duplicateDaemon = try GDDDaemon(
+            stateDir: stateDir,
+            slotsRoot: slotsRoot,
+            manager: manager,
+            driver: DaemonWaitStubDriver(),
+            upgradeWatcher: nil,
+            enableBackgroundKeeper: false,
+            autoEnsureOnStart: false,
+            recoverOnStart: false
+        )
+        #expect(throws: VirtualStageError.self) {
+            try duplicateDaemon.acquireSingleInstanceLock()
         }
+
+        // 9A. `UnixSocketIO.verifyPeerUID` validates live `AF_UNIX` peer UID against `Darwin.getuid()` / `Darwin.geteuid()`!
+        var uidPair: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &uidPair) == 0)
+        defer {
+            _ = Darwin.close(uidPair[0])
+            _ = Darwin.close(uidPair[1])
+        }
+        #expect(UnixSocketIO.verifyPeerUID(uidPair[1], expectedUID: Darwin.getuid()) == true)
+        #expect(UnixSocketIO.verifyPeerUID(uidPair[0], expectedUID: Darwin.geteuid()) == true)
+        #expect(UnixSocketIO.verifyPeerUID(uidPair[1], expectedUID: Darwin.getuid() &+ 1) == false)
 
         // 3B. Client `Ctrl-C` / peer disconnect cancellation over `AF_UNIX` `socketpair`:
         //     Client sends blocking `continue(wait, wait_seconds: 120)` and calls `shutdown(cfd, SHUT_WR)` (normal half-close).
@@ -287,7 +274,8 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(mainDisp.frame.contains(recalledFrame.center))
 
         daemon.cleanupDescriptors()
-        #expect(GDDDaemon.isLockHeld(at: daemon.lockPath) == false)
+        try duplicateDaemon.acquireSingleInstanceLock()
+        duplicateDaemon.cleanupDescriptors()
     }
 
     // MARK: - Group 10: 24px Clamp Stage Lock Priority, Move-Before-Resize, Visible Main Bounds & Sidebar Selection Merge
@@ -343,8 +331,8 @@ struct V5BlindReviewDaemonAndDriverTests {
             inset: StageTopologyPlanner.safeWindowInset
         ))
         let log = harness.state.withLock { $0.actionLog }
-        #expect(log.first == "origin")
-        #expect(log.contains("size"))
+        #expect(log.first == "size")
+        #expect(log.contains("origin"))
 
         // 10B. Honest `false` return when WindowServer refuses to move/resize an out-of-bounds window:
         harness.state.withLock { s in
@@ -356,7 +344,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         harness.state.withLock { $0.refuseAllWindowMutations = false }
 
         // 10C. When virtual stage is disabled (`.keepBehind`), main-screen fallback uses `visibleMainDisplayFrame`
-        //      so a window hanging into the bottom Dock (`y=340, h=720 -> maxY=1060 > 1005`) is clamped into `visibleMain`!
+        //      with 24px safe inset so a window hanging into the bottom Dock (`y=340, h=720 -> maxY=1060 > 1005`) is clamped!
         _ = await manager.handle(.stop)
         harness.state.withLock { s in
             s.windowFrame = StageRect(x: 100, y: 340, width: 1200, height: 720)
@@ -364,7 +352,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         let clampedMainVis = await driver.clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 0)
         #expect(clampedMainVis == true)
         let mainFrameAfter = try #require(harness.readGeminiWindowFrame())
-        #expect(StageTopologyPlanner.isWindowFullyContained(mainFrameAfter, within: visibleMain, inset: 0.0))
+        #expect(StageTopologyPlanner.isWindowFullyContained(mainFrameAfter, within: visibleMain, inset: StageTopologyPlanner.safeWindowInset))
 
         // 10D. `GeminiDriver.mergeSidebarRowSelection` merges `outline.selectedRows`, `AXRow.selected`, `AXCell.selected`, and `AXButton.selected`:
         #expect(GeminiDriver.mergeSidebarRowSelection(
@@ -385,5 +373,53 @@ struct V5BlindReviewDaemonAndDriverTests {
             cellSelectedStates: [false, nil],
             buttonSelected: nil
         ) == false)
+    }
+
+    @Test("M2 Dual-Model Blind-Review Driver & Daemon Regressions: default auto-mode lazy stage activation (no chicken-and-egg deadlock), 3-state temporary tombstone vs stale sidebar highlight, and activeBlockingWaits limit")
+    func m2BlindReviewDriverAndDaemonRegressions() async throws {
+        // 1. [Carbon P0-2] Fresh VirtualStageManager starts in `.keepBehind` (autoEnsureOnStart=false);
+        //    `GeminiDriver.parkWindowOnStageIfEnabled` in default `auto` mode MUST lazily trigger `.park` -> `.virtualStage`!
+        let mainDisp = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true, isBuiltin: true, name: "Main")
+        let harness = ReviewDaemonDisplayHarness(displays: [mainDisp], windowFrame: StageRect(x: 120, y: 120, width: 1280, height: 760))
+        let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 8181)
+        let beforeSnap = await manager.statusSnapshot(daemonRunning: true)
+        #expect(beforeSnap.activeMode == .keepBehind)
+        #expect(beforeSnap.virtualDisplayAvailable == true)
+
+        let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, environmentProvider: { [:] }, stageMoveVerifyDelayNanoseconds: 0)
+        await driver.parkWindowOnStageIfEnabled()
+        let afterSnap = await manager.statusSnapshot(daemonRunning: true)
+        #expect(afterSnap.activeMode == .virtualStage)
+        #expect(afterSnap.isGeminiParked == true)
+
+        // 2. [Carbon P1-4] 3-state temporary conversation view guard:
+        //    (a) `.exitedToPersistent` tombstone blocks blind read even if user manually opens a new temp chat (`isTempChatUIActive == true, selectedSidebar == nil`)
+        #expect(throws: DriverError.self) {
+            try GeminiDriver.validateTemporaryConversationView(
+                requestedConvId: "ephemeral-old",
+                trackedState: .exitedToPersistent,
+                isTempChatUIActive: true,
+                selectedSidebarConvId: nil
+            )
+        }
+        //    (b) `.active("ephemeral-live")` with `isTempChatUIActive == true` MUST NOT false-kill when NSOutlineView leaves stale `selectedSidebarConvId`!
+        try GeminiDriver.validateTemporaryConversationView(
+            requestedConvId: "ephemeral-live",
+            trackedState: .active("ephemeral-live"),
+            isTempChatUIActive: true,
+            selectedSidebarConvId: "c_stale_outline_highlight"
+        )
+        //    (c) `.unknownAfterRestart` conservatively rejects when `selectedSidebarConvId` is non-nil:
+        #expect(throws: DriverError.self) {
+            try GeminiDriver.validateTemporaryConversationView(
+                requestedConvId: "ephemeral-restarted",
+                trackedState: .unknownAfterRestart,
+                isTempChatUIActive: true,
+                selectedSidebarConvId: "c_other_chat"
+            )
+        }
+
+        // 3. [Carbon P1-2] Dedicated blocking-wait backpressure counter starts at 0 with 48 budget:
+        #expect(GDDDaemon.maxConcurrentBlockingWaits == 48)
     }
 }

@@ -1352,8 +1352,26 @@ struct GeminiAXTests {
             previousAppPID: 1234,
             previousBundleIdentifier: "com.google.antigravity",
             previousWindow: nil,
+            geminiWasHidden: false
+        )
+        let originallyHiddenSnap = FocusSnapshot(
+            previousAppPID: 1234,
+            previousBundleIdentifier: "com.google.antigravity",
+            previousWindow: nil,
             geminiWasHidden: true
         )
+        let rehideOriginalHidden = FocusGuard.restorationPlan(
+            snapshot: originallyHiddenSnap,
+            currentFrontmostBundleID: AXClient.geminiBundleIdentifier,
+            currentFrontmostPID: 9999,
+            geminiPID: 9999,
+            geminiAbovePreviousWindow: true,
+            rehideIfWasHidden: true,
+            autoHideEnabled: false
+        )
+        #expect(rehideOriginalHidden.shouldRestoreFrontmost == true)
+        #expect(rehideOriginalHidden.shouldRaisePreviousWindow == true)
+        #expect(rehideOriginalHidden.shouldHideGemini == true)
 
         // 1. Default keepBehind mode (autoHideEnabled == false): user stayed in previousApp AND Gemini stayed
         //    behind user's window (geminiAbovePreviousWindow == false) -> ZERO operations (false, false, false),

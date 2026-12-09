@@ -605,18 +605,27 @@ public struct AXClient: Sendable {
         AXUIElementPerformAction(element, kAXPressAction as CFString)
     }
 
-    /// Dispatches `kAXPressAction` asynchronously on a background `DispatchQueue` so modal menus
-    /// (`ConnectedFolderNSMenu` / `CarbonMenuTrack`) NEVER block Swift concurrency or `UIActor`.
+    /// Dispatches an AX action asynchronously on a background `DispatchQueue` so modal menus NEVER block `UIActor`.
     @discardableResult
-    public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
+    public func performActionAsync(_ element: AXUIElement, action: String, timeout: Float = 2.0) -> AXAsyncPressToken {
         let token = AXAsyncPressToken()
         let handle = AXElementHandle(element)
         Self.asyncPressQueue.async {
             AXUIElementSetMessagingTimeout(handle.element, timeout)
-            let err = AXUIElementPerformAction(handle.element, kAXPressAction as CFString)
+            let err = AXUIElementPerformAction(handle.element, action as CFString)
             token.complete(with: err)
         }
         return token
+    }
+
+    @discardableResult
+    public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
+        performActionAsync(element, action: kAXPressAction as String, timeout: timeout)
+    }
+
+    @discardableResult
+    public func showMenuAsync(_ element: AXUIElement, timeout: Float = 1.5) -> AXAsyncPressToken {
+        performActionAsync(element, action: kAXShowMenuAction as String, timeout: timeout)
     }
 
     @discardableResult
@@ -686,9 +695,7 @@ public struct AXClient: Sendable {
     }
 
     /// Reads `AXMenuItem` entries strictly inside the given popup `AXMenu` elements (never the global menu bar).
-    /// Descends through non-path wrapper `AXMenuItem`s (such as scrollable `ConnectedFolderNSMenu` wrappers
-    /// `AXMenu -> AXMenuItem -> AXScrollArea -> AXMenuItem`) so nested folder items are never pruned.
-    public func findPopupMenuItems(in menus: [AXUIElement]) -> [(element: AXUIElement, node: AXNode)] {
+    public func findPopupMenuItems(in menus: [AXUIElement], requirePathValue: Bool = true) -> [(element: AXUIElement, node: AXNode)] {
         var results: [(element: AXUIElement, node: AXNode)] = []
         let skipRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
         for menu in menus {
@@ -702,16 +709,47 @@ public struct AXClient: Sendable {
             ) { el, node in
                 if node.role == "AXMenuItem" {
                     let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if val.hasPrefix("/") || val.hasPrefix("~") {
-                        results.append((el, node))
-                        return false
+                    if requirePathValue {
+                        if val.hasPrefix("/") || val.hasPrefix("~") {
+                            results.append((el, node))
+                            return false
+                        }
+                        return true
                     }
-                    return true
+                    let label = (node.primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !label.isEmpty && node.enabled != false {
+                        results.append((el, node))
+                    }
                 }
                 return true
             }
         }
         return results
+    }
+
+    /// Finds open modal confirmation containers (`AXSheet` or `AXDialog`) scoped to `window` or `appEl`.
+    public func findOpenModalContainers(appEl: AXUIElement, window: AXUIElement) -> [AXUIElement] {
+        var found: [AXUIElement] = []
+        func appendUnique(_ el: AXUIElement) {
+            if !found.contains(where: { CFEqual($0, el) }) { found.append(el) }
+        }
+        let inWindow = findAllElements(
+            in: window,
+            maxDepth: 5,
+            outlineRowLimit: 1,
+            skipMessageListRows: true,
+            skipRoles: ["AXMenuBar", "AXMenuBarItem", kAXOutlineRole, "AXScrollBar"]
+        ) { node in
+            node.role == "AXSheet" || node.role == "AXDialog" || node.subrole == "AXDialog" || node.subrole == "AXSystemDialog"
+        }
+        for m in inWindow { appendUnique(m) }
+        for child in copyChildren(appEl) where !CFEqual(child, window) {
+            let node = readShallowNode(child)
+            if node.role == "AXSheet" || node.role == "AXDialog" || node.subrole == "AXDialog" || node.subrole == "AXSystemDialog" {
+                appendUnique(child)
+            }
+        }
+        return found
     }
 
     /// Cancels any open popup `AXMenu` or `AXPopover` inside `Gemini.app` via semantic `AXCancel`.

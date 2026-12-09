@@ -1086,4 +1086,110 @@ struct GDDEngineAndDaemonClientTests {
         #expect(finished.deliveryState == .delivered)
         #expect(ws.slotStatus().first(where: { $0.slotId == slotRun.slotId })?.status == "idle")
     }
+
+    @Test("M2 Dual-Model Blind-Review P0/P1 Regressions: HookStateStore flock, V4->V5 delivery_state migration backfill, active-run delete guard, wait_seconds overflow clamp, drainingForUpgrade reject, strict unread suffix & cancellable UIActor")
+    func m2BlindReviewCoreP0P1Regressions() async throws {
+        let root = try makeTempDir("gdd-m2-p0p1")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(stateDir)
+
+        // 1. [Neon P0-1] Concurrent `HookStateStore.mutate` protected by cross-process `flock` preserves all updates:
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<12 {
+                group.addTask {
+                    HookStateStore.mutate(stateDir: stateDir) { st in
+                        st.stickySessions["sess-\(i)"] = SessionStickyRecord(
+                            conversationId: "sess-\(i)",
+                            stickyActive: true,
+                            lastStopDigest: "stop-\(i)",
+                            updatedAt: Date().timeIntervalSince1970
+                        )
+                    }
+                }
+            }
+        }
+        let mergedHook = HookStateStore.load(stateDir: stateDir)
+        #expect(mergedHook.stickySessions.count == 12)
+        #expect(FileManager.default.fileExists(atPath: GDDPaths.hookStateLockFileURL(stateDir: stateDir).path))
+
+        // 2. [Neon P0-2] Legacy V4 JSON decoding maps `backgroundCompleted` / `notifiedStop` / `harvested` accurately:
+        let bgPendingJSON = Data(#"{"runId":"job-v4-bg","conversationId":"c_v4_bg","mode":"task","strategy":"slot_pack","status":"done","harvestJSON":"{\"ok\":true}","backgroundCompleted":true,"notifiedStop":false,"harvested":true}"#.utf8)
+        let bgRec = try JSONDecoder().decode(RunRecord.self, from: bgPendingJSON)
+        #expect(bgRec.deliveryState == .pendingDelivery)
+        let notifiedJSON = Data(#"{"runId":"job-v4-done","conversationId":"c_v4_done","mode":"task","strategy":"slot_pack","status":"done","harvestJSON":"{\"ok\":true}","backgroundCompleted":true,"notifiedStop":true,"harvested":true}"#.utf8)
+        let notifiedRec = try JSONDecoder().decode(RunRecord.self, from: notifiedJSON)
+        #expect(notifiedRec.deliveryState == .delivered)
+
+        // 3. [Neon P0-3] `isManagedCompletedConversation` rejects conversations with ANY active follow-up run:
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ephemeralAsk, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        #expect(ledger.isManagedCompletedConversation("c_active_followup") == true)
+        #expect(ledger.isManagedAutoDeletableAskConversation("c_active_followup") == true)
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r2", conversationId: "c_active_followup", mode: .ask, strategy: .ephemeralAsk, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        #expect(ledger.isManagedCompletedConversation("c_active_followup") == false)
+        #expect(ledger.isManagedAutoDeletableAskConversation("c_active_followup") == false)
+        try ledger.upsertRun(RunRecord(runId: "job-c2-slot", conversationId: "c_slot_conv", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        #expect(ledger.isManagedAutoDeletableAskConversation("c_slot_conv") == false)
+        #expect(ledger.hasPendingApprovalRuns() == false)
+        try ledger.upsertRun(RunRecord(runId: "job-appr", conversationId: "c_appr_only", mode: .task, strategy: .slotPack, status: .needsApproval, deliveryState: .running, keepHistory: true, isTemporary: false))
+        #expect(ledger.hasPendingApprovalRuns() == true)
+
+        // 4. [Neon P1-2] `parseRequestedWaitSeconds` clamps extreme finite floats without Int overflow trap:
+        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["wait_seconds": .double(1e30)])) == 86_400)
+        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["timeout": .string("1e300")])) == 86_400)
+        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["wait_seconds": .double(-42.5)])) == 1)
+
+        // 5. [Neon P1-3] `drainingForUpgrade` rejects `harvest`, `tick`, and `inspect` with `DAEMON_DRAINING_FOR_UPGRADE`:
+        let driver = V5MockDriver()
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let engine = try GDDEngine(driver: driver, ledger: ledger, workspace: ws, profileStateDir: stateDir, slotsRoot: slotsRoot)
+        engine.beginDraining(forUpgrade: true)
+        let id = DaemonClientIdentity(clientKind: .cli, sessionId: "sess-drain")
+        for req in [
+            DaemonRPCRequest(method: .continueTool, identity: id, toolName: "continue", arguments: .object(["action": .string("harvest")])),
+            DaemonRPCRequest(method: .continueTool, identity: id, toolName: "continue", arguments: .object(["action": .string("tick")])),
+            DaemonRPCRequest(method: .inspect, identity: id, toolName: "inspect", arguments: .object(["scope": .string("summary")])),
+        ] {
+            let resp = await engine.handleRPC(req)
+            #expect(resp.ok == false)
+            #expect(resp.errorCode == GDDEngine.drainingErrorCode)
+        }
+        let pingResp = await engine.handleRPC(DaemonRPCRequest(method: .ping, identity: id))
+        #expect(pingResp.ok == true)
+
+        // 6. [Neon P1-5] `UnreadSidebarInspector.hasUnreadReadySuffix` strictly matches trailing suffixes only:
+        #expect(UnreadSidebarInspector.hasUnreadReadySuffix("“任务报告”，准备就绪") == true)
+        #expect(UnreadSidebarInspector.hasUnreadReadySuffix("\"Blind Review\", ready") == true)
+        #expect(UnreadSidebarInspector.hasUnreadReadySuffix("\"Blind Review\",ready, keyboard shortcut ⌘1") == true)
+        #expect(UnreadSidebarInspector.hasUnreadReadySuffix("“任务报告”，准备就绪，键盘快捷键为 ⌘2") == true)
+        #expect(UnreadSidebarInspector.hasUnreadReadySuffix("PR #42, ready for deploy") == false)
+        #expect(UnreadSidebarInspector.hasUnreadReadySuffix("方案整理，准备就绪待发") == false)
+
+        // 7. [Neon P1-6] `UIActor.withSerialUI` wakes and exits cleanly when a queued waiter Task is cancelled:
+        let actor = UIActor()
+        let holderStarted = OSAllocatedUnfairLock(initialState: false)
+        let cancelledBodyRan = OSAllocatedUnfairLock(initialState: false)
+        let holder = Task {
+            try await actor.withSerialUI {
+                holderStarted.withLock { $0 = true }
+                try await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+        for _ in 0..<40 where !holderStarted.withLock({ $0 }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let waiter = Task {
+            try await actor.withSerialUI {
+                cancelledBodyRan.withLock { $0 = true }
+            }
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        waiter.cancel()
+        let waiterOutcome = await waiter.result
+        if case .success = waiterOutcome { Issue.record("Expected cancelled waiter to throw CancellationError") }
+        #expect(cancelledBodyRan.withLock { $0 } == false)
+        _ = try await holder.value
+    }
 }

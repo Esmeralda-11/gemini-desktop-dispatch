@@ -326,19 +326,10 @@ if [[ -n "${DAEMON_STATUS_JSON}" ]]; then
   fi
 fi
 
-STAGE_STATUS_JSON="$("${TARGET_DIR}/bin/gdd" stage status --json 2>/dev/null || true)"
-STAGE_DAEMON_RUNNING="false"
+STAGE_STATUS_JSON="$("${TARGET_DIR}/bin/gdd" daemon stage-status --json 2>/dev/null || true)"
 STAGE_MODE_ACTIVE=""
-if [[ -n "${STAGE_STATUS_JSON}" ]]; then
-  if [[ -x "/usr/bin/plutil" ]]; then
-    STAGE_DAEMON_RUNNING="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.daemonRunning raw - 2>/dev/null || echo "false")"
-    STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
-  fi
-  if [[ "${STAGE_DAEMON_RUNNING}" != "true" && "${STAGE_DAEMON_RUNNING}" != "1" ]]; then
-    if printf '%s' "${STAGE_STATUS_JSON}" | grep -Eq '"daemonRunning"[[:space:]]*:[[:space:]]*true'; then
-      STAGE_DAEMON_RUNNING="true"
-    fi
-  fi
+if [[ -n "${STAGE_STATUS_JSON}" ]] && [[ -x "/usr/bin/plutil" ]]; then
+  STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
 fi
 
 LOADED_DAEMON_LABEL=""
@@ -365,9 +356,11 @@ for plist_candidate in \
   fi
 done
 
-# When unified `gdd daemon` is active or managed by LaunchAgent, retire any loaded legacy `*gdd-virtual-stage*.plist`
-# so two LaunchAgents never compete over virtual displays and locks.
-if [[ ( "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" || -n "${LOADED_DAEMON_LABEL}" ) && -n "${LOADED_LEGACY_STAGE_LABEL}" ]]; then
+# Unconditionally retire any loaded legacy `*gdd-virtual-stage*.plist` LaunchAgent so legacy stage daemons
+# never stay resident or compete with the unified single-engine `gdd daemon`.
+HAD_LEGACY_STAGE_AGENT="false"
+if [[ -n "${LOADED_LEGACY_STAGE_LABEL}" ]]; then
+  HAD_LEGACY_STAGE_AGENT="true"
   launchctl bootout "gui/${CURRENT_UID}" "${LOADED_LEGACY_STAGE_PLIST}" >/dev/null 2>&1 \
     || launchctl bootout "gui/${CURRENT_UID}/${LOADED_LEGACY_STAGE_LABEL}" >/dev/null 2>&1 \
     || true
@@ -375,76 +368,49 @@ if [[ ( "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == 
   LOADED_LEGACY_STAGE_LABEL=""
 fi
 
-if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" || "${STAGE_DAEMON_RUNNING}" == "true" || "${STAGE_DAEMON_RUNNING}" == "1" ]]; then
+if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
   echo ""
   SUMMARY_JSON="$("${TARGET_DIR}/bin/gdd" inspect summary --json 2>/dev/null || true)"
   COUNT_RUNNING="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.running raw - 2>/dev/null || echo "unknown")"
   COUNT_APPROVAL="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.needs_approval raw - 2>/dev/null || echo "unknown")"
   COUNT_QUEUED="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.queued raw - 2>/dev/null || echo "unknown")"
 
-  if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
-    if [[ -n "${LOADED_DAEMON_LABEL}" ]]; then
-      # Unified daemon has a built-in 5s `DaemonUpgradeWatcher` (`drainingForUpgrade`) that drains atomic writes
-      # and exits cleanly for `launchd KeepAlive` respawn; wait briefly for natural drain rollover instead of
-      # double-restarting via immediate `kickstart -k`.
-      ROLLED_OVER="false"
-      for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        sleep 0.5
-        NEW_DAEMON_JSON="$("${TARGET_DIR}/bin/gdd" daemon status --json 2>/dev/null || true)"
-        NEW_PID="$(printf '%s' "${NEW_DAEMON_JSON}" | /usr/bin/plutil -extract pid raw - 2>/dev/null || echo "")"
-        if [[ -n "${NEW_PID}" && "${NEW_PID}" != "${UNIFIED_DAEMON_PID}" ]]; then
-          ROLLED_OVER="true"
-          break
-        fi
-      done
-      if [[ "${ROLLED_OVER}" == "true" ]]; then
-        echo "✓ 常驻单引擎 gdd daemon 已通过 drainingForUpgrade 自动排空并由 LaunchAgent (${LOADED_DAEMON_LABEL}) 拉起新版进程 (PID=${NEW_PID})。"
-      elif [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
-        "${TARGET_DIR}/bin/gdd" daemon stop >/dev/null 2>&1 || true
-        launchctl kickstart "gui/${CURRENT_UID}/${LOADED_DAEMON_LABEL}" >/dev/null 2>&1 || true
-        echo "✓ 检测到系统空闲，已通过 LaunchAgent (${LOADED_DAEMON_LABEL}) 平滑重启单引擎 gdd daemon。"
-      else
-        echo "ℹ️  单引擎 gdd daemon 正在运行在途任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，将由内置 5 秒升级监视器在排空原子操作后无感交接。"
+  if [[ -n "${LOADED_DAEMON_LABEL}" ]]; then
+    ROLLED_OVER="false"
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      sleep 0.5
+      NEW_DAEMON_JSON="$("${TARGET_DIR}/bin/gdd" daemon status --json 2>/dev/null || true)"
+      NEW_PID="$(printf '%s' "${NEW_DAEMON_JSON}" | /usr/bin/plutil -extract pid raw - 2>/dev/null || echo "")"
+      if [[ -n "${NEW_PID}" && "${NEW_PID}" != "${UNIFIED_DAEMON_PID}" ]]; then
+        ROLLED_OVER="true"
+        break
       fi
+    done
+    if [[ "${ROLLED_OVER}" == "true" ]]; then
+      echo "✓ 常驻单引擎 gdd daemon 已通过 drainingForUpgrade 自动排空并由 LaunchAgent (${LOADED_DAEMON_LABEL}) 拉起新版进程 (PID=${NEW_PID})。"
+    elif [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
+      "${TARGET_DIR}/bin/gdd" daemon stop >/dev/null 2>&1 || true
+      launchctl kickstart "gui/${CURRENT_UID}/${LOADED_DAEMON_LABEL}" >/dev/null 2>&1 || true
+      echo "✓ 检测到系统空闲，已通过 LaunchAgent (${LOADED_DAEMON_LABEL}) 平滑重启单引擎 gdd daemon。"
     else
-      # Unmanaged on-demand `gdd daemon`: let `DaemonUpgradeWatcher` drain cleanly, or stop when idle so next thin-client call auto-bootstraps the new bundle.
-      if [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
-        "${TARGET_DIR}/bin/gdd" daemon stop >/dev/null 2>&1 || true
-        if [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" ]]; then
-          "${TARGET_DIR}/bin/gdd" daemon start --ensure-stage >/dev/null 2>&1 || true
-          echo "✓ 检测到系统空闲，已完成常驻单引擎 gdd daemon 及虚拟舞台平滑重启（新版 gdd.app 已生效）。"
-        else
-          echo "✓ 检测到系统空闲，已优雅停机旧版按需守护进程；下次请求将自动按需拉起新版 gdd.app。"
-        fi
-      else
-        echo "ℹ️  按需单引擎 gdd daemon 正在处理在途任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，内置 5 秒升级监视器将在原子操作排空后自动退场并由客户端无感重连拉起新版。"
-      fi
-    fi
-  elif [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
-    if [[ -n "${LOADED_LEGACY_STAGE_LABEL}" ]]; then
-      "${TARGET_DIR}/bin/gdd" stage off >/dev/null 2>&1 || true
-      if launchctl kickstart "gui/${CURRENT_UID}/${LOADED_LEGACY_STAGE_LABEL}" >/dev/null 2>&1; then
-        echo "✓ 检测到系统空闲，已通过 LaunchAgent (${LOADED_LEGACY_STAGE_LABEL}) 平滑重启常驻虚拟舞台守护进程（新版 gdd.app 已生效）。"
-      else
-        sleep 0.3
-        RECHECK_JSON="$("${TARGET_DIR}/bin/gdd" stage status --json 2>/dev/null || true)"
-        RECHECK_RUNNING="$(printf '%s' "${RECHECK_JSON}" | /usr/bin/plutil -extract status.daemonRunning raw - 2>/dev/null || echo "false")"
-        if [[ "${RECHECK_RUNNING}" == "true" || "${RECHECK_RUNNING}" == "1" ]]; then
-          echo "✓ 检测到系统空闲，常驻虚拟舞台守护进程已由 LaunchAgent (${LOADED_LEGACY_STAGE_LABEL}) 平滑重启并加载新版 gdd.app。"
-        else
-          echo "⚠️  LaunchAgent (${LOADED_LEGACY_STAGE_LABEL}) 重启后尚未就绪，可按需执行：launchctl kickstart gui/${CURRENT_UID}/${LOADED_LEGACY_STAGE_LABEL}"
-        fi
-      fi
-    else
-      if "${TARGET_DIR}/bin/gdd" stage off >/dev/null 2>&1 && "${TARGET_DIR}/bin/gdd" stage on >/dev/null 2>&1; then
-        echo "✓ 检测到系统空闲，已完成常驻虚拟舞台后台守护进程平滑重启（新版 gdd.app 已生效）。"
-      else
-        echo "⚠️  常驻虚拟舞台后台守护进程平滑重启未完成，可手动执行：\"${TARGET_DIR}/bin/gdd\" stage on"
-      fi
+      echo "ℹ️  单引擎 gdd daemon 正在运行在途任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，将由内置 5 秒升级监视器在排空原子操作后无感交接。"
     fi
   else
-    echo "ℹ️  检测到当前仍有活跃或排队任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，已跳过重启常驻虚拟舞台守护进程；请待空闲后再重启。"
+    if [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
+      "${TARGET_DIR}/bin/gdd" daemon stop >/dev/null 2>&1 || true
+      if [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" ]]; then
+        "${TARGET_DIR}/bin/gdd" daemon stage-on >/dev/null 2>&1 || true
+        echo "✓ 检测到系统空闲，已完成常驻单引擎 gdd daemon 及虚拟舞台平滑重启（新版 gdd.app 已生效）。"
+      else
+        echo "✓ 检测到系统空闲，已优雅停机旧版按需守护进程；下次请求将自动按需拉起新版 gdd.app。"
+      fi
+    else
+      echo "ℹ️  按需单引擎 gdd daemon 正在处理在途任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，内置 5 秒升级监视器将在原子操作排空后自动退场并由客户端无感重连拉起新版。"
+    fi
   fi
+elif [[ "${HAD_LEGACY_STAGE_AGENT}" == "true" ]]; then
+  "${TARGET_DIR}/bin/gdd" daemon stage-on >/dev/null 2>&1 || true
+  echo "✓ 已由新版单引擎 gdd daemon 自动接管虚拟舞台服务。"
 fi
 
 echo ""

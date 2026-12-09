@@ -77,50 +77,27 @@ public enum FocusGuard {
         var activeTokens: [UUID] = []
         var rootSnapshot: FocusSnapshot? = nil
     }
-    private struct StageProbeCache {
-        var active: Bool = false
-        var expiresAtUptimeNs: UInt64 = 0
-        var generation: UInt64 = 0
-    }
-
     private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
-    private static let stageProbeLock = OSAllocatedUnfairLock<StageProbeCache>(initialState: StageProbeCache())
+    private static let stageActiveFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     public static func isVirtualStageCurrentlyActive(
         ttlNanoseconds: UInt64 = defaultStageProbeTTLNanoseconds,
         stateDir: URL? = nil,
         probeOverride: (() -> Bool)? = nil
     ) -> Bool {
-        if probeOverride == nil, stateDir == nil, let hooks = testHooks {
-            return hooks.virtualStageActive?() ?? false
-        }
-        let useSharedCache = (stateDir == nil && probeOverride == nil)
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let snapshot: (cached: Bool?, generation: UInt64) = useSharedCache
-            ? stageProbeLock.withLock { ($0.expiresAtUptimeNs > nowNs ? $0.active : nil, $0.generation) }
-            : (nil, 0)
-        if let cached = snapshot.cached { return cached }
-        let active: Bool = probeOverride?() ?? stageProbeLock.withLock { $0.active && $0.expiresAtUptimeNs > 0 }
-        if useSharedCache && ttlNanoseconds > 0 {
-            let expiry = DispatchTime.now().uptimeNanoseconds &+ ttlNanoseconds
-            stageProbeLock.withLock {
-                if $0.generation == snapshot.generation { $0.active = active; $0.expiresAtUptimeNs = expiry }
-            }
-        }
-        return active
+        _ = ttlNanoseconds
+        if let probeOverride { return probeOverride() }
+        if stateDir == nil, let hooks = testHooks { return hooks.virtualStageActive?() ?? false }
+        return stageActiveFlag.withLock { $0 }
     }
 
     internal static func updateVirtualStageActiveCache(_ active: Bool, ttlNanoseconds: UInt64 = defaultStageProbeTTLNanoseconds) {
-        let expiry = active ? (DispatchTime.now().uptimeNanoseconds &+ max(ttlNanoseconds, 60_000_000_000)) : 0
-        stageProbeLock.withLock {
-            $0.generation &+= 1
-            $0.active = active
-            $0.expiresAtUptimeNs = expiry
-        }
+        _ = ttlNanoseconds
+        stageActiveFlag.withLock { $0 = active }
     }
 
     internal static func clearVirtualStageActiveCache() {
-        stageProbeLock.withLock { $0.generation &+= 1; $0.active = false; $0.expiresAtUptimeNs = 0 }
+        stageActiveFlag.withLock { $0 = false }
     }
 
     public static func backgroundWindowStrategy(
@@ -475,7 +452,8 @@ public enum FocusGuard {
             if let prevBundle = snapshot.previousBundleIdentifier { return currentFrontmostBundleID == prevBundle }
             return false
         }()
-        return (geminiStoleFocus, geminiStoleFocus || (stillInPreviousApp && geminiAbovePreviousWindow), rehideIfWasHidden && autoHideEnabled)
+        let shouldHide = rehideIfWasHidden && (autoHideEnabled || snapshot.geminiWasHidden)
+        return (geminiStoleFocus, geminiStoleFocus || (stillInPreviousApp && geminiAbovePreviousWindow), shouldHide)
     }
 
     public static func restoreIfStolen(_ snapshot: FocusSnapshot, geminiApp: NSRunningApplication?, rehideIfWasHidden: Bool = false) {
