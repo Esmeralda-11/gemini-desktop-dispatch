@@ -69,6 +69,8 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
         var revealAndRaiseCallCount: Int = 0
         var failNextReconfigure: Bool = false
         var failNextConfigureOrigins: Bool = false
+        var failNextCreateVirtualDisplay: Bool = false
+        var destroyedDisplayIDs: [UInt32] = []
         var eventLog: [String] = []
     }
 
@@ -113,7 +115,15 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
     }
 
     func createVirtualDisplay(_ spec: VirtualDisplaySpec) throws -> VirtualDisplayAllocation {
-        state.withLock { s in
+        let shouldFail = state.withLock { s -> Bool in
+            guard s.failNextCreateVirtualDisplay else { return false }
+            s.failNextCreateVirtualDisplay = false
+            return true
+        }
+        if shouldFail {
+            throw VirtualStageError.virtualDisplayCreateFailed("Simulated 2nd virtual display creation failure.")
+        }
+        return state.withLock { s in
             let newID = s.nextGeneratedDisplayID
             s.nextGeneratedDisplayID += 1
             let token = UUID()
@@ -154,6 +164,7 @@ private final class MockStageHarness: SystemDisplayControlling, GeminiWindowPosi
     func destroyVirtualDisplay(token: UUID) {
         state.withLock { s in
             guard let id = s.activeTokens.removeValue(forKey: token) else { return }
+            s.destroyedDisplayIDs.append(id)
             s.displays.removeAll { $0.id == id }
             if s.mainID == id, let first = s.displays.first {
                 s.mainID = first.id
@@ -2046,5 +2057,124 @@ struct VirtualStageAndFocusTests {
         }
         #expect(manager.cursorFenceObserverCountForTesting == 0)
         #expect(sim.withLock { $0.warpedPoints.count } == 3)
+    }
+
+    @Test("Remote single-display stage collision Scenario A: physical disconnect promotes sole stage to primary without destroying it, creates 2nd isolated stage, and migrates parked Gemini window")
+    func testRemoteSingleDisplayStageCollisionScenarioAPromotesAndCreatesSecondStage() async throws {
+        let physicalMain = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1512, height: 982), isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Built-in Retina Display")
+        let harness = MockStageHarness(displays: [physicalMain], mainID: 1, windowFrame: StageRect(x: 100, y: 120, width: 1200, height: 800))
+        let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 1234)
+
+        let parked = await manager.parkGeminiWindow()
+        #expect(parked.ok == true)
+        let originalStage = try #require(parked.status?.stageDisplay)
+        #expect(originalStage.id != physicalMain.id)
+        #expect(parked.status?.isGeminiParked == true)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
+
+        // Simulate physical display disconnect (ToDesk remote single-display): macOS promotes originalStage to sole main at (0,0)
+        harness.state.withLock { s in
+            s.displays = [DisplayInfo(id: originalStage.id, frame: StageRect(x: 0, y: 0, width: originalStage.frame.width, height: originalStage.frame.height), isMain: true, isBuiltin: false, vendorNumber: StageDisplayConstants.gddVendorID, modelNumber: StageDisplayConstants.gddStageProductID, serialNumber: StageDisplayConstants.gddStageSerialNumber, name: StageDisplayConstants.stageDisplayName)]
+            s.mainID = originalStage.id
+            s.windowFrame = StageRect(x: 40, y: 40, width: 1200, height: 800)
+        }
+
+        // Before reconcile: statusSnapshot MUST reject main-stage collision immediately!
+        let preReconcile = await manager.statusSnapshot(daemonRunning: true)
+        #expect(preReconcile.activeMode == .keepBehind)
+        #expect(preReconcile.stageDisplay == nil)
+        #expect(preReconcile.isGeminiParked == false)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
+
+        // Trigger topology reconcile: MUST NOT destroy originalStage; promotes it to primary & creates 2nd diagonal stage!
+        let rec = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
+        #expect(rec.ok == true)
+        let destroyed = harness.state.withLock { $0.destroyedDisplayIDs }
+        #expect(!destroyed.contains(originalStage.id))
+
+        let post = try #require(rec.status)
+        #expect(post.onlineDisplayCount == 2)
+        #expect(post.mainDisplay?.id == originalStage.id)
+        let newStage = try #require(post.stageDisplay)
+        #expect(newStage.id != originalStage.id)
+        #expect(newStage.isMain == false)
+        #expect(post.activeMode == .virtualStage)
+        #expect(post.isGeminiParked == true)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
+        let migratedWin = try #require(harness.state.withLock { $0.windowFrame })
+        #expect(StageTopologyPlanner.isWindowFullyContained(migratedWin, within: newStage.frame, inset: StageTopologyPlanner.safeWindowInset))
+    }
+
+    @Test("Remote single-display stage collision Scenario B: 2nd virtual display creation failure preserves sole main display (no black screen) and degrades cleanly to keep_behind")
+    func testRemoteSingleDisplayStageCollisionScenarioBDegradesSafelyWithoutDestroyingSoleMain() async throws {
+        let physicalMain = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1512, height: 982), isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Built-in Retina Display")
+        let harness = MockStageHarness(displays: [physicalMain], mainID: 1, windowFrame: StageRect(x: 100, y: 120, width: 1200, height: 800))
+        let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 1234)
+
+        let parked = await manager.parkGeminiWindow()
+        #expect(parked.ok == true)
+        let originalStage = try #require(parked.status?.stageDisplay)
+
+        // Disconnect physical display AND simulate 2nd virtual display creation failure:
+        harness.state.withLock { s in
+            s.displays = [DisplayInfo(id: originalStage.id, frame: StageRect(x: 0, y: 0, width: originalStage.frame.width, height: originalStage.frame.height), isMain: true, isBuiltin: false, vendorNumber: StageDisplayConstants.gddVendorID, modelNumber: StageDisplayConstants.gddStageProductID, serialNumber: StageDisplayConstants.gddStageSerialNumber, name: StageDisplayConstants.stageDisplayName)]
+            s.mainID = originalStage.id
+            s.failNextCreateVirtualDisplay = true
+            s.windowFrame = StageRect(x: 40, y: 40, width: 1200, height: 800)
+        }
+
+        _ = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
+        let destroyed = harness.state.withLock { $0.destroyedDisplayIDs }
+        #expect(!destroyed.contains(originalStage.id))
+        #expect(harness.onlineDisplays().map(\.id) == [originalStage.id])
+
+        let snap = await manager.statusSnapshot(daemonRunning: true)
+        #expect(snap.activeMode == .keepBehind)
+        #expect(snap.stageDisplay == nil)
+        #expect(snap.isGeminiParked == false)
+        #expect(snap.degradedReason == StageFallbackReason.stageBecameMainDisplay.rawValue)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
+
+        // Subsequent ensureStage while sole promoted primary is alive MUST still not destroy originalStage if creation fails again:
+        harness.state.withLock { $0.failNextCreateVirtualDisplay = true }
+        let retry = await manager.ensureStage()
+        #expect(retry.ok == false)
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(originalStage.id))
+        #expect(retry.status?.activeMode == .keepBehind)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
+    }
+
+    @Test("Remote single-display stage collision Scenario C: statusSnapshot and parkGeminiWindow never report .virtualStage or .cloakedOnStage when stageDisplay.id == mainDisplay.id")
+    func testRemoteSingleDisplayStageCollisionScenarioCRejectsMainCollisionInStatusAndPark() async throws {
+        let physicalMain = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1696, height: 960), isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Built-in")
+        let harness = MockStageHarness(displays: [physicalMain], mainID: 1, windowFrame: StageRect(x: 50, y: 50, width: 1200, height: 800))
+        let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 1234)
+
+        let ensured = await manager.ensureStage()
+        #expect(ensured.ok == true)
+        let stageID = try #require(ensured.status?.stageDisplay?.id)
+
+        // Force stageID to collide with mainDisplay (online_displays == 1, virtualDisplayAvailable == false so park cannot build a 2nd screen):
+        harness.state.withLock { s in
+            s.displays = [DisplayInfo(id: stageID, frame: StageRect(x: 0, y: 0, width: 1696, height: 960), isMain: true, isBuiltin: false, vendorNumber: StageDisplayConstants.gddVendorID, modelNumber: StageDisplayConstants.gddStageProductID, serialNumber: StageDisplayConstants.gddStageSerialNumber, name: StageDisplayConstants.stageDisplayName)]
+            s.mainID = stageID
+            s.virtualDisplayAvailable = false
+            s.windowFrame = StageRect(x: 50, y: 50, width: 1200, height: 800)
+        }
+
+        let snap = await manager.statusSnapshot(daemonRunning: true)
+        #expect(snap.activeMode == .keepBehind)
+        #expect(snap.stageDisplay == nil)
+        #expect(snap.isGeminiParked == false)
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
+
+        let parkOut = await manager.parkGeminiWindow(respectRecallHold: false)
+        #expect(parkOut.ok == false)
+        #expect(parkOut.status?.activeMode == .keepBehind)
+        #expect(parkOut.status?.stageDisplay == nil)
+        #expect(parkOut.status?.isGeminiParked == false)
+        #expect(parkOut.status?.windowState != .cloakedOnStage)
+        #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stageID))
+        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
     }
 }

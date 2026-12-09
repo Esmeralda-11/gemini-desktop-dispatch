@@ -84,7 +84,7 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
     }
 }
 public enum StageFallbackReason: String, Codable, Sendable, Equatable {
-    case virtualDisplayAPIUnavailable = "virtual_display_api_unavailable", primaryDisplayMissing = "primary_display_missing", usurpedMainDisplayRollback = "usurped_main_display_rollback", displayConfigurationFailed = "display_configuration_failed", windowParkVerificationFailed = "window_park_verification_failed"
+    case virtualDisplayAPIUnavailable = "virtual_display_api_unavailable", primaryDisplayMissing = "primary_display_missing", usurpedMainDisplayRollback = "usurped_main_display_rollback", displayConfigurationFailed = "display_configuration_failed", windowParkVerificationFailed = "window_park_verification_failed", stageBecameMainDisplay = "stage_became_main_display"
 }
 public enum StageTopologyAction: Codable, Sendable, Equatable {
     case reuseExistingStage(display: DisplayInfo, parkOrigin: StagePoint), createSingleStage(mainDisplay: DisplayInfo, stageSize: StageSize, stageOrigin: StagePoint), createHeadlessPair(primarySize: StageSize, stageSize: StageSize, stageOrigin: StagePoint), fallbackKeepBehind(reason: StageFallbackReason)
