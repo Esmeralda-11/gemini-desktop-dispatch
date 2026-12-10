@@ -31,6 +31,7 @@ public actor UIActor {
     private var isBusy = false, isFlushingUnread = false,
         waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     private nonisolated let harvestLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+    private nonisolated let uiApprovalTimestamps = OSAllocatedUnfairLock<[String: Double]>(initialState: [:])
     private nonisolated let writeGuardHooks = OSAllocatedUnfairLock<
         (begin: (@Sendable () -> Void)?, end: (@Sendable () -> Void)?)
     >(initialState: (nil, nil))
@@ -97,6 +98,21 @@ public actor UIActor {
     public nonisolated func releaseHarvestSync(_ runId: String) { _ = harvestLock.withLock { $0.remove(runId) } }
 
     public func isHarvestInFlight(_ runId: String) -> Bool { harvestLock.withLock { $0.contains(runId) } }
+
+    public nonisolated func recordUIApprovalSync(runId: String, at timestamp: Double) {
+        uiApprovalTimestamps.withLock { map in
+            if map[runId] == nil && map.count >= 512,
+                let oldest = map.min(by: { $0.value < $1.value })?.key
+            {
+                map.removeValue(forKey: oldest)
+            }
+            map[runId] = timestamp
+        }
+    }
+
+    public nonisolated func lastUIApprovalSync(for runId: String) -> Double? {
+        uiApprovalTimestamps.withLock { $0[runId] }
+    }
 
     public func enqueuePostCompletionSidebarCleanup(convId: String, autoDeleteManagedAsk: Bool = false) {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1043,11 +1059,7 @@ public struct ExecutionPipeline: Sendable {
             for (idx, id) in runIds.enumerated() {
                 let prevStatus = states[id]?.status
                 let prevNonce = states[id]?.runNonce
-                if let latest = ledger.getRun(id),
-                    states[id]?.status == .queued || latest.status != states[id]?.status
-                {
-                    states[id] = latest
-                }
+                if let latest = ledger.getRun(id) { states[id] = latest }
                 guard let current = states[id] else { continue }
                 if current.status.isTerminal {
                     anyTerminalOrApproval = true
@@ -1150,20 +1162,32 @@ public struct ExecutionPipeline: Sendable {
         if current.strategy.usesSlot, let sid = current.slotId {
             workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId)
         }
-        if current.status != .needsApproval { await driver.recallWindowToMainDisplay(reason: "needs_approval") }
-        return try ledger.mutateRun(current.runId) {
-            guard !$0.status.isTerminal, $0.createdAt == current.createdAt, $0.runNonce == current.runNonce else {
-                return
-            }
-            if $0.updatedAt > current.updatedAt && $0.status == .running && $0.approvalPrompt == nil { return }
-            $0.status = .needsApproval
-            $0.deliveryState = .running
-            $0.elapsedSeconds = wallElapsed
-            $0.lastProgressAt = now
-            $0.ignoredDomDoneCount = 0
-            $0.approvalPrompt = scrubbed
-            $0.approvalButtons = scrubbedButtons
-        } ?? current
+        var didEnterApproval = false
+        let updated =
+            try ledger.mutateRun(current.runId) {
+                guard !$0.status.isTerminal, $0.createdAt == current.createdAt, $0.runNonce == current.runNonce else {
+                    return
+                }
+                if current.status == .needsApproval && $0.status == .running { return }
+                if let approvedAt = uiActor.lastUIApprovalSync(for: current.runId),
+                    approvedAt >= now && $0.status == .running && $0.approvalPrompt == nil
+                {
+                    return
+                }
+                didEnterApproval = ($0.status != .needsApproval)
+                $0.status = .needsApproval
+                $0.deliveryState = .running
+                $0.elapsedSeconds = wallElapsed
+                $0.lastProgressAt = now
+                $0.ignoredDomDoneCount = 0
+                $0.approvalPrompt = scrubbed
+                $0.approvalButtons = scrubbedButtons
+            } ?? current
+        if didEnterApproval {
+            await driver.recallWindowToMainDisplay(reason: "needs_approval")
+            if !hasPendingApprovalRuns() { await releaseApprovalHoldIfCleared(wasNeedsApproval: true) }
+        }
+        return updated
     }
 
     private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) throws -> RunRecord {
@@ -1285,7 +1309,7 @@ public struct ExecutionPipeline: Sendable {
                         return Self.withElapsed(active, wallElapsed)
                     }
                     if active.strategy.usesSlot, let sid = active.slotId, (now - active.updatedAt) >= 60 {
-                        workspace.renewSlotLease(slotId: sid)
+                        workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId)
                     }
                     return try ledger.mutateRun(active.runId) {
                         guard !$0.status.isTerminal, $0.createdAt == active.createdAt, $0.runNonce == active.runNonce
@@ -1314,7 +1338,9 @@ public struct ExecutionPipeline: Sendable {
                 switch turn {
                 case .running(let elapsed):
                     let renewSlot = active.strategy.usesSlot && active.slotId != nil && (now - active.updatedAt) >= 60
-                    if renewSlot, let sid = active.slotId { workspace.renewSlotLease(slotId: sid) }
+                    if renewSlot, let sid = active.slotId {
+                        workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId)
+                    }
                     guard
                         renewSlot || active.status != .running || active.approvalPrompt != nil
                             || active.ignoredDomDoneCount > 0
@@ -2147,6 +2173,9 @@ public struct ExecutionPipeline: Sendable {
                             $0.runNonce = newNonce
                         } else if cleanApproveBtn != nil && !ex.strategy.usesSlot {
                             $0.runNonce = UUID().uuidString.lowercased()
+                        }
+                        if cleanApproveBtn != nil {
+                            uiActor.recordUIApprovalSync(runId: ex.runId, at: now)
                         }
                         if let validatedOut {
                             $0.outputFile = validatedOut
