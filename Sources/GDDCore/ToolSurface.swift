@@ -757,10 +757,13 @@ public struct ToolExecutor: Sendable {
                 }
                 if let out = outputFile {
                     let ext = URL(fileURLWithPath: out).pathExtension.lowercased()
-                    let isExistingImgRun = singleId.flatMap(pipeline.ledger.getRun)?.strategy == .askImage
+                    let existingRun = singleId.flatMap(pipeline.ledger.getRun)
+                        ?? convId.flatMap(pipeline.ledger.findRun(byConversationId:))
+                    let isExistingImgRun = existingRun?.strategy == .askImage
+                    let isUnrecordedConv = existingRun == nil && singleId == nil && convId != nil
                     let wantsImageOut = !replyInputFiles.isEmpty || trim(args["aspect_ratio"]) != nil
                         || (isExistingImgRun && WorkspaceEngine.isKnownBinaryExtension(out))
-                        || (singleId == nil && convId != nil && WorkspaceEngine.isKnownBinaryExtension(out))
+                        || (isUnrecordedConv && WorkspaceEngine.isKnownBinaryExtension(out))
                     if wantsImageOut, !ext.isEmpty, !Security.isSupportedDesktopImageOutputExtension(out) {
                         return .error(
                             "Unsupported image output format '.\(ext)'; use '.png', '.jpg', '.jpeg', or '.tiff'.",

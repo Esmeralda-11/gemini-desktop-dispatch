@@ -1964,9 +1964,7 @@ public struct GeminiDriver: GeminiDriving {
         }
         let findRatioBtn: () -> AXUIElement? = {
             let p = self.ax.findRightPaneElement(in: window) ?? window
-            return self.ax.findFirstElement(
-                in: p, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: GeminiSelectors.isAspectRatioButton)
+            return self.findComposerToolbarLiveButton(in: p, matching: GeminiSelectors.isAspectRatioButton)
         }
         guard let activeRatioBtn = try await Self.awaitCondition(
             timeout: 1.8, pollNanoseconds: 60_000_000, { findRatioBtn() })
@@ -2476,6 +2474,25 @@ public struct GeminiDriver: GeminiDriving {
                 ($0.role == "AXButton" || $0.role == "AXMenuButton")
                     && GeminiSelectors.modelKeywords.contains(where: ($0.primaryLabel ?? "").lowercased().contains)
             }
+    }
+
+    private func findComposerToolbarLiveButton(
+        in rightPane: AXUIElement, matching predicate: (AXNode) -> Bool
+    ) -> AXUIElement? {
+        if let composer = findComposerLiveElement(in: rightPane) {
+            var current: AXUIElement? = ax.parentElement(of: composer)
+            for _ in 0..<4 {
+                guard let container = current, !CFEqual(container, rightPane) else { break }
+                if let hit = ax.findFirstElement(
+                    in: container, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true, matching: predicate)
+                {
+                    return hit
+                }
+                current = ax.parentElement(of: container)
+            }
+        }
+        return ax.findFirstElement(
+            in: rightPane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, matching: predicate)
     }
 
     private func findComposerLiveElement(in root: AXUIElement) -> AXUIElement? {

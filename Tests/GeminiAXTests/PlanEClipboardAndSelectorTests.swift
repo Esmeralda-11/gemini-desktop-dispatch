@@ -597,4 +597,48 @@ struct PlanEClipboardAndSelectorTests {
         // Lock must remain usable after cancelled waiter
         _ = try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
     }
+
+    @Test("Round-3 P1-R3-1: ClipboardGuard encodes true TIFF magic bytes and blocks non-whitelist formats")
+    func round3TiffEncodingAndWhitelistGuard() async throws {
+        let mock = MockPasteboardAccess()
+        let guardActor = ClipboardGuard(pasteboard: mock, idleTimeProvider: { 10.0 }, sleepFn: { _ in })
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-r3-tiff-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let largePNG = try makeSolidPNGData(width: 1024, height: 1024)
+        let tiffOut = root.appendingPathComponent("lossless.tiff")
+        let extracted = try await guardActor.extractImageToFile(
+            outputPath: tiffOut.path,
+            minShortEdge: 1024
+        ) {
+            mock.simulateGeminiCopyImage(largePNG)
+        }
+        #expect(extracted.result.width == 1024)
+        let tiffBytes = try Data(contentsOf: tiffOut)
+        let isLittleEndianTIFF = tiffBytes.starts(with: [0x49, 0x49, 0x2A, 0x00])
+        let isBigEndianTIFF = tiffBytes.starts(with: [0x4D, 0x4D, 0x00, 0x2A])
+        #expect(isLittleEndianTIFF || isBigEndianTIFF)
+        #expect(!tiffBytes.starts(with: [0x89, 0x50, 0x4E, 0x47]))
+
+        for badName in ["bad.gif", "notes.md"] {
+            let badOut = root.appendingPathComponent(badName)
+            do {
+                _ = try await guardActor.extractImageToFile(
+                    outputPath: badOut.path,
+                    minShortEdge: 1024
+                ) {
+                    mock.simulateGeminiCopyImage(largePNG)
+                }
+                Issue.record("Expected encodingFailed for \(badName)")
+            } catch let err as ClipboardGuardError {
+                if case .encodingFailed = err {
+                    #expect(!FileManager.default.fileExists(atPath: badOut.path))
+                } else {
+                    Issue.record("Unexpected ClipboardGuardError for \(badName): \(err)")
+                }
+            }
+        }
+    }
 }

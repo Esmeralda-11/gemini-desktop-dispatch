@@ -251,6 +251,10 @@ public actor ClipboardGuard {
         let waiterId = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
                 if !isLocked {
                     isLocked = true
                     cont.resume(returning: ())
@@ -476,14 +480,15 @@ public actor ClipboardGuard {
                     width: width, height: height, minShortEdge: minShortEdge)
             }
             let ext = targetURL.pathExtension.lowercased()
-            if ext == "webp" {
+            if !ext.isEmpty && !Security.isSupportedDesktopImageOutputExtension(targetURL.path) {
                 throw ClipboardGuardError.encodingFailed(
-                    "Output format '.webp' is not supported by macOS ImageIO; use '.png' or '.jpg'."
+                    "Unsupported image output format '.\(ext)'; use '.png', '.jpg', '.jpeg', or '.tiff'."
                 )
             }
             let (utType, quality): (UTType, Double?) =
                 switch ext {
                 case "jpg", "jpeg": (UTType.jpeg, 0.92)
+                case "tiff", "tif": (UTType.tiff, nil)
                 default: (UTType.png, nil)
                 }
             let encoded = try encodeImage(cgImage, utType: utType, quality: quality)

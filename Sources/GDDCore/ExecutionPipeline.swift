@@ -1674,9 +1674,25 @@ public struct ExecutionPipeline: Sendable {
                                 return live
                             }
                             if imageCardCount > 0 {
-                                let targetPath: String
+                                let explicitImageOut: String?
+                                let explicitTextOut: String?
                                 if let explicitOut = active.outputFile {
-                                    targetPath = explicitOut
+                                    let ext = URL(fileURLWithPath: explicitOut).pathExtension.lowercased()
+                                    if ext.isEmpty || Security.isSupportedDesktopImageOutputExtension(explicitOut) {
+                                        explicitImageOut = explicitOut
+                                        explicitTextOut = nil
+                                    } else {
+                                        explicitImageOut = nil
+                                        explicitTextOut =
+                                            WorkspaceEngine.isKnownBinaryExtension(explicitOut) ? nil : explicitOut
+                                    }
+                                } else {
+                                    explicitImageOut = nil
+                                    explicitTextOut = nil
+                                }
+                                let targetPath: String
+                                if let explicitImageOut {
+                                    targetPath = explicitImageOut
                                 } else {
                                     let defaultDir = workspace.runsRoot
                                         .appendingPathComponent(active.runId, isDirectory: true)
@@ -1703,6 +1719,19 @@ public struct ExecutionPipeline: Sendable {
                                     {
                                         return live
                                     }
+                                    let textSideNote: String?
+                                    if let explicitTextOut {
+                                        if !cleaned.isEmpty {
+                                            let (textSaved, textErr) = Self.writeExplicitOutputSafely(
+                                                to: explicitTextOut, existingSavedTo: nil, content: cleaned)
+                                            textSideNote = textErr
+                                                ?? textSaved.map { "text_output_saved_to:\($0)" }
+                                        } else {
+                                            textSideNote = "explicit_text_output_skipped_image_returned"
+                                        }
+                                    } else {
+                                        textSideNote = nil
+                                    }
                                     let completedImg = try ledger.mutateRun(active.runId) {
                                         guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
                                             $0.runNonce == active.runNonce
@@ -1717,6 +1746,9 @@ public struct ExecutionPipeline: Sendable {
                                         $0.imageHeight = extracted.height
                                         $0.imageByteCount = extracted.byteCount
                                         $0.imageSha256Prefix = extracted.sha256Prefix
+                                        if let textSideNote {
+                                            $0.note = Self.joinNotes($0.note, textSideNote)
+                                        }
                                         $0.elapsedSeconds = wallElapsed
                                         $0.lastProgressAt = now
                                         $0.ignoredDomDoneCount = 0

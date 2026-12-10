@@ -757,6 +757,10 @@ public struct AXClient: Sendable {
         copyElementArrayAttribute(element, attribute: kAXChildrenAttribute)
     }
 
+    public func parentElement(of element: AXUIElement) -> AXUIElement? {
+        copyParentElement(element)
+    }
+
     private func copyParentElement(_ element: AXUIElement) -> AXUIElement? {
         guard let raw = copyAttributeWithError(element, kAXParentAttribute).0,
             CFGetTypeID(raw) == AXUIElementGetTypeID()

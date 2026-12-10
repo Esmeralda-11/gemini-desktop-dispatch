@@ -1042,4 +1042,78 @@ struct PlanEImagePipelineTests {
         let badGif = await exec.execute(name: "dispatch", arguments: gifArgs)
         #expect(badGif.isError == true)
     }
+
+    @Test("Round-3 P1-R3-1 & Carbon P2-4: text output_file protected on unexpected image and convId slot pdf reply")
+    func round3AskImageTextOutputProtectionAndConvIdSlotReply() async throws {
+        let root = try makeTempDir("gdd-plane-r3-guards")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. Plain-text followup on ask_image with .md output_file where model STILL returns an image card:
+        //    must NEVER overwrite .md with PNG bytes; must write clean text to .md and save PNG separately.
+        let r1Png = root.appendingPathComponent("base.png")
+        let imgRes = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw orange cat"),
+                "output_file": .string(r1Png.path),
+            ])
+        )
+        #expect(imgRes.isError == false)
+        let jobId = try #require(imgRes.payload["job_id"]?.stringValue)
+        let convId = try #require(exec.pipeline.ledger.getRun(jobId)?.conversationId)
+
+        let notesMd = root.appendingPathComponent("unexpected-img.md")
+        await driver.setResponses(
+            for: convId,
+            states: [.done(markdown: "Palette summary: warm amber", steps: [], imageCardCount: 1)]
+        )
+        let replyRes = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("Summarize color palette"),
+                "output_file": .string(notesMd.path),
+            ])
+        )
+        #expect(replyRes.isError == false)
+        let mdContent = try String(contentsOf: notesMd, encoding: .utf8)
+        #expect(mdContent == "Palette summary: warm amber")
+        let savedImgPath = try #require(replyRes.payload["saved_to"]?.stringValue)
+        #expect(savedImgPath != notesMd.path)
+        #expect(savedImgPath.hasSuffix(".png"))
+        #expect(FileManager.default.fileExists(atPath: savedImgPath))
+
+        // 2. Active slot run replied via conversation_id only with .pdf output_file is NOT misclassified as askImage.
+        let slotRes = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Export brochure"),
+                "slot_mode": .string("pack"),
+                "detach": .bool(true),
+            ])
+        )
+        let slotJobId = try #require(slotRes.payload["job_id"]?.stringValue)
+        let slotConvId = try #require(exec.pipeline.ledger.getRun(slotJobId)?.conversationId)
+        let pdfOut = root.appendingPathComponent("brochure.pdf")
+        let slotReplyByConv = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "conversation_id": .string(slotConvId),
+                "prompt": .string("Regenerate pdf"),
+                "output_file": .string(pdfOut.path),
+                "no_wait": .bool(true),
+            ])
+        )
+        #expect(slotReplyByConv.isError == false)
+    }
 }
