@@ -383,9 +383,11 @@ public enum SidebarGCPlanner {
                     ))
             }
         }
+        // Sort eligible candidates newest-eligible-first (DESC) to match Gemini.app's top-down sidebar order,
+        // so both auto-GC and `gdd gc --limit N` immediately hit visible rows and pull deeper old rows up into view.
         eligible.sort {
-            if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt < $1.lastActivityAt }
-            return $0.conversationId < $1.conversationId
+            if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt > $1.lastActivityAt }
+            return $0.conversationId > $1.conversationId
         }
         plan.totalEligibleBeforeLimit = eligible.count
         let effectiveLimit: Int? =

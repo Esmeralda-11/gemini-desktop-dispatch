@@ -117,10 +117,10 @@ struct SidebarGCTests {
         let cfg = SidebarGCConfig()
         let autoPlan = SidebarGCPlanner.selectCandidates(
             runs: runs, now: now, config: cfg, request: SidebarGCRequest(), isBackgroundAuto: true)
-        // Oldest-first, capped at backgroundMaxDeletesPerTick=3:
+        // Newest-eligible-first (DESC, matching Gemini.app top-down sidebar), capped at 3:
         // c_img_17 became newest due to followup -> newest 15 (c_img_17 + c_img_01..14) protected,
-        // leaving 4 eligible: c_img_16, c_img_15, c_task_old, c_ask_old.
-        #expect(autoPlan.candidates.map(\.conversationId) == ["c_img_16", "c_img_15", "c_task_old"])
+        // leaving 4 eligible: c_ask_old (-1900s), c_task_old (-2400s), c_img_15 (-91500s), c_img_16 (-91600s).
+        #expect(autoPlan.candidates.map(\.conversationId) == ["c_ask_old", "c_task_old", "c_img_15"])
         #expect(autoPlan.totalEligibleBeforeLimit == 4)
         #expect(autoPlan.skippedActiveCount == 2)
         #expect(autoPlan.skippedPendingDeliveryCount == 1)
@@ -254,28 +254,26 @@ struct SidebarGCTests {
         #expect(await driver.recordedDeleteCalls().isEmpty)
         await driver.setDeferBackgroundCleanup(false)
 
-        // 3. First active tick processes at most 3 oldest candidates:
-        //    c_gc_notvis (notVisible -> NOT marked cleaned, 15m backoff),
-        //    c_gc_missing (absentFromFull -> marked "missing"),
-        //    c_gc_1 (deleted -> marked "deleted", updatedAt preserved!).
+        // 3. First active tick processes newest 3 eligible candidates (top-down sidebar order):
+        //    c_gc_5, c_gc_4, c_gc_3 (deleted -> marked "deleted", updatedAt preserved!).
         let tick1 = await pipeline.tickBackgroundKeeper(now: baseNow)
         #expect(tick1.shortCircuited == false)
-        #expect(tick1.gcDeletedIds == ["c_gc_1"])
-        let recNotVis = try #require(ledger.getRun("job-gc-notvis"))
-        #expect(recNotVis.sidebarCleanedAt == nil)
+        #expect(tick1.gcDeletedIds == ["c_gc_5", "c_gc_4", "c_gc_3"])
+        let rec5 = try #require(ledger.getRun("job-gc-5"))
+        #expect(rec5.sidebarCleanupState == "deleted")
+        #expect(rec5.updatedAt == baseNow - 5000.0 + 50.0)
+
+        // 4. Second tick processes next 3: c_gc_2, c_gc_1 (deleted) and c_gc_missing (marked "missing").
+        let tick2 = await pipeline.tickBackgroundKeeper(now: baseNow + 60)
+        #expect(tick2.gcDeletedIds == ["c_gc_2", "c_gc_1"])
         let recMissing = try #require(ledger.getRun("job-gc-missing"))
         #expect(recMissing.sidebarCleanupState == "missing")
-        let rec1 = try #require(ledger.getRun("job-gc-1"))
-        #expect(rec1.sidebarCleanupState == "deleted")
-        #expect(rec1.updatedAt == baseNow - 5000.0 + 10.0)
 
-        // 4. Second tick skips backed-off c_gc_notvis and deletes next 3 (c_gc_2, c_gc_3, c_gc_4).
-        let tick2 = await pipeline.tickBackgroundKeeper(now: baseNow + 60)
-        #expect(tick2.gcDeletedIds == ["c_gc_2", "c_gc_3", "c_gc_4"])
-
-        // 5. Third tick deletes c_gc_5.
+        // 5. Third tick hits c_gc_notvis (notVisible -> NOT marked cleaned, 15m backoff).
         let tick3 = await pipeline.tickBackgroundKeeper(now: baseNow + 120)
-        #expect(tick3.gcDeletedIds == ["c_gc_5"])
+        #expect(tick3.gcDeletedIds.isEmpty)
+        let recNotVis = try #require(ledger.getRun("job-gc-notvis"))
+        #expect(recNotVis.sidebarCleanedAt == nil)
 
         // 6. Fourth tick short-circuits with ZERO extra AX calls (c_gc_notvis still backed off!).
         let beforeIdleCalls = await driver.recordedDeleteCalls().count
@@ -337,9 +335,9 @@ struct SidebarGCTests {
         #expect(!ledger.listAllManagedSidebarRuns().contains(where: { $0.conversationId == "conv-not-managed" }))
 
         let tick1 = await pipeline.tickBackgroundKeeper(now: now)
-        #expect(tick1.gcDeletedIds == ["c_term_1", "c_term_2", "c_term_3"])
+        #expect(tick1.gcDeletedIds == ["c_done_after", "c_term_3", "c_term_2"])
         let tick2 = await pipeline.tickBackgroundKeeper(now: now + 60)
-        #expect(tick2.gcDeletedIds == ["c_done_after"])
+        #expect(tick2.gcDeletedIds == ["c_term_1"])
         let tick3 = await pipeline.tickBackgroundKeeper(now: now + 120)
         #expect(tick3.shortCircuited == true)
     }
