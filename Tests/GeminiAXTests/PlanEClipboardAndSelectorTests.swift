@@ -727,5 +727,34 @@ struct PlanEClipboardAndSelectorTests {
             ]
         )
         #expect(GeminiSelectors.hasActiveGenerateImageChip(in: realGalleryComposer) == true)
+
+        // 5. R5 P0-1: isSidebarImagesButton accepts native sidebar nav "图片"/"Images"
+        //    and strictly rejects personal conversation rows with matching titles or shortcut suffixes.
+        let navImagesZh = AXNode(role: "AXButton", description: "图片", enabled: true)
+        let navImagesEn = AXNode(role: "AXButton", description: "Images", enabled: true)
+        let personalChatTitle = AXNode(
+            role: "AXButton", identifier: "sidebar.conversation.c_personal123",
+            description: "图片", enabled: true)
+        let personalChatShortcut = AXNode(
+            role: "AXButton", description: "图片, 键盘快捷键为 ⌘1", enabled: true)
+        let personalChatUnread = AXNode(
+            role: "AXButton", description: "Images, unread", enabled: true)
+        #expect(GeminiSelectors.isSidebarImagesButton(navImagesZh) == true)
+        #expect(GeminiSelectors.isSidebarImagesButton(navImagesEn) == true)
+        #expect(GeminiSelectors.isSidebarImagesButton(personalChatTitle) == false)
+        #expect(GeminiSelectors.isSidebarImagesButton(personalChatShortcut) == false)
+        #expect(GeminiSelectors.isSidebarImagesButton(personalChatUnread) == false)
+
+        // 6. R5 P1-3: countComposerImageAttachments ignores "移除工具"/"Remove tool" chip button
+        //    so 0 attachments returns 0 and AXImage thumbnail fallback is never short-circuited.
+        #expect(GeminiSelectors.countComposerImageAttachments(in: realGalleryComposer) == 0)
+        let galleryWithThumb = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "移除工具", enabled: true, help: "移除工具"),
+                AXNode(role: "AXImage", identifier: "attachment_thumb_0", description: "图片附件"),
+            ]
+        )
+        #expect(GeminiSelectors.countComposerImageAttachments(in: galleryWithThumb) == 1)
     }
 }

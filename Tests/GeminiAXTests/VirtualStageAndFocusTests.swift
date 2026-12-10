@@ -2811,5 +2811,36 @@ struct VirtualStageAndFocusTests {
         #expect(explicitParkWhileOff.errorCode == "STAGE_DISABLED_BY_PREFS")
         #expect(explicitParkWhileOff.status?.stageDisplay == nil)
         #expect(prefsStore.loadSavedPrefs()?.backend == StageBackendPreference.none)
+
+        // R5 P1-4: Headless stage supports in-place `gdd stage edge left|corner|right` migration.
+        let headlessPrefsDir = URL(
+            fileURLWithPath: "/tmp/gdd-r5-headless-edge-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: headlessPrefsDir) }
+        let headlessEdgeHarness = MockStageHarness(
+            displays: [], mainID: 0, windowFrame: StageRect(x: 120, y: 120, width: 1286, height: 800))
+        let headlessEdgeMgr = VirtualStageManager(
+            displayController: headlessEdgeHarness,
+            windowPositioner: headlessEdgeHarness,
+            stagePrefsStore: StageUserPrefsStore(stateDir: headlessPrefsDir),
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let hEnsure = await headlessEdgeMgr.ensureStage()
+        #expect(hEnsure.ok == true)
+        #expect(hEnsure.status?.attachedEdge == .right)
+        #expect(hEnsure.status?.stageDisplay?.frame.x == 1920)
+        #expect(hEnsure.status?.stageDisplay?.frame.y == 108)
+
+        let hLeft = await headlessEdgeMgr.handle(.configure(edge: .left, reason: "cli_stage_edge"))
+        #expect(hLeft.ok == true)
+        #expect(hLeft.status?.attachedEdge == .left)
+        #expect((hLeft.status?.stageDisplay?.frame.x ?? 0) < 0)
+        #expect(hLeft.status?.stageDisplay?.frame.y == 108)
+
+        let hCorner = await headlessEdgeMgr.handle(.configure(edge: .corner, reason: "cli_stage_edge"))
+        #expect(hCorner.ok == true)
+        #expect(hCorner.status?.attachedEdge == .diagonalCorner)
+        #expect(hCorner.status?.stageDisplay?.frame.x == 1920)
+        #expect(hCorner.status?.stageDisplay?.frame.y == 1080)
     }
 }

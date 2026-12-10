@@ -539,8 +539,8 @@ public enum RouteCompiler {
                 resolvedSourceRepo = useGit ? repoDir : nil
                 escalated = true
                 escalationReason = "task mode auto-routed to isolated slot"
-            } else if explicitMode != .ask && effIdle > 0 && estimatedContextBytes > autoSlotEscalationBytes
-                && (repoDir != nil || hasFiles)
+            } else if explicitMode != .ask && !hasReferenceImages && effIdle > 0
+                && estimatedContextBytes > autoSlotEscalationBytes && (repoDir != nil || hasFiles)
             {
                 (strategy, resolvedSourceRepo, escalated, escalationReason) = (
                     useGit ? .slotReadOnly : .slotPack, useGit ? repoDir : nil, true,

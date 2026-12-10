@@ -433,7 +433,8 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
         if parsed.help {
             print(
                 """
-                Usage: gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
+                Usage: gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>]
+                              [--state-dir <path>] [--socket <path>] [--json]
                   Recycles expired gdd-managed Gemini.app sidebar conversations strictly from the SQLite ledger.
                   User personal chats are never touched.
                   Defaults: task/ask >= 30m, ask_image >= 24h AND outside latest 15.
@@ -441,7 +442,16 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
                 """)
             return 0
         }
-        let out = await client.gc(parsed.request)
+        let gcClient: DaemonClient
+        if parsed.stateDirPath != nil || parsed.socketPath != nil {
+            let sd = parsed.stateDirPath.map {
+                URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
+            }
+            gcClient = DaemonClient(stateDir: sd, socketPath: parsed.socketPath)
+        } else {
+            gcClient = client
+        }
+        let out = await gcClient.gc(parsed.request)
         if parsed.json {
             print(out.payload.prettyPrintedJSONString())
         } else if out.isError {

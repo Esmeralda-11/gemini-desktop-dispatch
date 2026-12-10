@@ -939,7 +939,7 @@ public final class LedgerStore: @unchecked Sendable {
             .first
     }
 
-    private func completedConversationRows(_ convId: String) -> [RunRecord]? {
+    private func conversationRowsForCleanup(_ convId: String, requireLatestDone: Bool) -> [RunRecord]? {
         let t = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !t.hasPrefix("pending-"), !t.hasPrefix("ephemeral-") else { return nil }
         return
@@ -947,22 +947,24 @@ public final class LedgerStore: @unchecked Sendable {
                 guard
                     queryIntUnlocked(
                         handle,
-                        "SELECT COUNT(*) FROM runs WHERE conversation_id = ? AND status IN ('queued','running','needs_approval')",
+                        "SELECT COUNT(*) FROM runs WHERE conversation_id = ? "
+                            + "AND status IN ('queued','running','needs_approval')",
                         [t]) == 0
                 else { return nil }
                 let rows: [RunRecord] = queryJSONUnlocked(
                     handle,
                     "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC", [t])
-                return rows.first?.status == .done ? rows : nil
+                guard !rows.isEmpty else { return nil }
+                return requireLatestDone ? (rows.first?.status == .done ? rows : nil) : rows
             }) ?? nil
     }
 
     public func isManagedCompletedConversation(_ convId: String) -> Bool {
-        completedConversationRows(convId)?.first.map { !$0.isTemporary } ?? false
+        conversationRowsForCleanup(convId, requireLatestDone: true)?.first.map { !$0.isTemporary } ?? false
     }
 
     public func isManagedAutoDeletableAskConversation(_ convId: String) -> Bool {
-        completedConversationRows(convId)?.allSatisfy {
+        conversationRowsForCleanup(convId, requireLatestDone: true)?.allSatisfy {
             !$0.isTemporary && $0.mode == .ask && !$0.strategy.usesSlot && $0.strategy != .askImage
         } ?? false
     }
@@ -970,16 +972,16 @@ public final class LedgerStore: @unchecked Sendable {
     public func isManagedConversationSafeForGC(_ convId: String) -> Bool {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return false }
-        guard let rows = completedConversationRows(clean), !rows.isEmpty else { return false }
+        guard let rows = conversationRowsForCleanup(clean, requireLatestDone: false) else { return false }
         return rows.allSatisfy {
             !$0.isTemporary && $0.status.isTerminal
                 && !($0.status == .done && $0.deliveryState == .pendingDelivery)
         }
     }
 
-    public func listAllManagedSidebarRuns(limit: Int = 5000) -> [RunRecord] {
+    public func listAllManagedSidebarRuns(limit: Int = 10_000) -> [RunRecord] {
         queryRuns(
-            "SELECT payload_json FROM runs WHERE conversation_id LIKE 'c_%' "
+            "SELECT payload_json FROM runs WHERE conversation_id GLOB 'c_*' "
                 + "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
             [max(1, limit)])
     }

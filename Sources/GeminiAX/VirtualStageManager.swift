@@ -386,18 +386,7 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
             let appEl = providedAppEl ?? ax.runningApp().map({ ax.appElement(for: $0.processIdentifier) })
         else { return nil }
         let wins = ax.copyElementArrayAttribute(appEl, attribute: kAXWindowsAttribute)
-        let cands = wins.enumerated().map {
-            AXClient.WindowCandidate(
-                index: $0, size: copyAXValue($1, kAXSizeAttribute, .cgSize, .zero),
-                isMinimized: copyAXBool($1, kAXMinimizedAttribute) ?? false)
-        }
-        return wins.isEmpty
-            ? nil
-            : (AXClient.selectBestWindowIndex(from: cands).map { wins[$0] }
-                ?? (allowFallback
-                    ? wins[
-                        cands.first(where: { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false })?.index ?? 0
-                    ] : nil))
+        return ax.selectBestWindowElement(in: wins, allowFallback: allowFallback)
     }
 
     private func setWindowAXValue(_ type: AXValueType, _ ptr: UnsafeRawPointer, _ attr: String) -> Bool {
@@ -1298,6 +1287,10 @@ public actor VirtualStageManager: StageControlling {
                 } else {
                     resizedOK = true
                 }
+                let winBeforeEnsure = windowPositioner.readGeminiWindowFrame()
+                let wasParkedBeforeEnsure =
+                    shouldTreatWindowAsParked(winFrame: winBeforeEnsure, on: existing)
+                    && (winBeforeEnsure.map { Self.isWindowOnDisplay($0, existing) } ?? false)
                 if resizedOK {
                     let mainPair: (id: UInt32, origin: StagePoint)? =
                         switch desiredPlacement.action {
@@ -1307,9 +1300,15 @@ public actor VirtualStageManager: StageControlling {
                                 ?? expectedMainDisplayID.map { ($0, StagePoint(x: 0, y: 0)) }
                         default: nil
                         }
-                    if let desiredOrigin = desiredOriginOpt, let mainPair,
-                        abs(existing.frame.x - desiredOrigin.x) > 1.0 || abs(existing.frame.y - desiredOrigin.y) > 1.0
-                    {
+                    let liveStageFrame =
+                        needsResize
+                        ? (displayController.onlineDisplays().first(where: { $0.id == existing.id })?.frame
+                            ?? existing.frame)
+                        : existing.frame
+                    let originChanged = desiredOriginOpt.map {
+                        abs(liveStageFrame.x - $0.x) > 1.0 || abs(liveStageFrame.y - $0.y) > 1.0
+                    } ?? false
+                    if let desiredOrigin = desiredOriginOpt, let mainPair, needsResize || originChanged {
                         _ = await configureAndProtectMain(
                             [(mainPair.id, mainPair.origin), (existing.id, desiredOrigin)],
                             mainID: mainPair.id, mainOrigin: mainPair.origin,
@@ -1320,6 +1319,12 @@ public actor VirtualStageManager: StageControlling {
                     lastAttachedEdge = desiredPlacement.attachedEdge ?? lastAttachedEdge
                     lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainPair?.id ?? lastHostDisplayID
                     lastCornerMargins = desiredPlacement.cornerMargins ?? lastCornerMargins
+                    if wasParkedBeforeEnsure && (needsResize || originChanged),
+                        let rel = activeStage(in: displayController.onlineDisplays()),
+                        let w = windowPositioner.readGeminiWindowFrame() ?? winBeforeEnsure
+                    {
+                        _ = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
+                    }
                     return setStage(
                         id: existing.id, mainID: expectedMainDisplayID,
                         msg: "Reconfigured virtual stage to \(Int(desiredSize.width))x\(Int(desiredSize.height)).")
@@ -1630,29 +1635,42 @@ public actor VirtualStageManager: StageControlling {
             let onStage = winBefore.map { Self.isWindowOnDisplay($0, stageDisp) } ?? false
             let wasParked = shouldTreatWindowAsParked(winFrame: winBefore, on: stageDisp) && onStage
 
-            if let ownedStage = ownedStageAllocation, ownedStage.displayID == stageID, ownedPrimaryAllocation == nil {
+            if let ownedStage = ownedStageAllocation, ownedStage.displayID == stageID {
                 let targetWinSize = winBefore?.size ?? StageDisplayConstants.defaultWindowSize
+                let nonOwned = displays.filter {
+                    $0.id != stageID && $0.id != ownedPrimaryAllocation?.displayID
+                }
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
-                    displays: others, windowSize: targetWinSize, preferReuseExternal: false,
+                    displays: nonOwned, windowSize: targetWinSize, preferReuseExternal: false,
                     virtualDisplayAvailable: true,
-                    context: currentPlacementContext(for: others))
-                if case .createSingleStage(let mainDisp, let desiredSize, let desiredOrigin) = desiredPlacement.action {
+                    context: currentPlacementContext(for: nonOwned))
+                let migrationTarget: (mainID: UInt32, mainOrigin: StagePoint, size: StageSize, origin: StagePoint)? =
+                    switch desiredPlacement.action {
+                    case .createSingleStage(let mainDisp, let sz, let orig):
+                        (mainDisp.id, mainDisp.frame.origin, sz, orig)
+                    case .createHeadlessPair(_, let sz, let orig):
+                        (ownedPrimaryAllocation?.displayID ?? expectedMainDisplayID ?? others.first?.id).map {
+                            ($0, StagePoint(x: 0, y: 0), sz, orig)
+                        }
+                    default: nil
+                    }
+                if let mt = migrationTarget {
                     let sizeChanged =
-                        abs(stageDisp.frame.width - desiredSize.width) > 1.0
-                        || abs(stageDisp.frame.height - desiredSize.height) > 1.0
+                        abs(stageDisp.frame.width - mt.size.width) > 1.0
+                        || abs(stageDisp.frame.height - mt.size.height) > 1.0
                     let originChanged =
-                        abs(stageDisp.frame.x - desiredOrigin.x) > 1.0 || abs(stageDisp.frame.y - desiredOrigin.y) > 1.0
+                        abs(stageDisp.frame.x - mt.origin.x) > 1.0 || abs(stageDisp.frame.y - mt.origin.y) > 1.0
                     if isOverlapping || sizeChanged || originChanged {
                         if sizeChanged {
                             try? displayController.reconfigureVirtualDisplay(
-                                token: ownedStage.token, width: Int(desiredSize.width),
-                                height: Int(desiredSize.height), refreshRate: 60.0, hiDPI: false)
+                                token: ownedStage.token, width: Int(mt.size.width),
+                                height: Int(mt.size.height), refreshRate: 60.0, hiDPI: false)
                             await sleepIfNeeded(topologySettleDelayNanoseconds)
                         }
                         if let fail = await configureAndProtectMain(
-                            [(mainDisp.id, mainDisp.frame.origin), (stageID, desiredOrigin)],
-                            mainID: mainDisp.id, mainOrigin: mainDisp.frame.origin,
-                            stageID: stageID, stageOrigin: desiredOrigin)
+                            [(mt.mainID, mt.mainOrigin), (stageID, mt.origin)],
+                            mainID: mt.mainID, mainOrigin: mt.mainOrigin,
+                            stageID: stageID, stageOrigin: mt.origin)
                         {
                             if isOverlapping || fail.0 == .usurpedMainDisplayRollback {
                                 await teardownOwned(
@@ -1666,7 +1684,7 @@ public actor VirtualStageManager: StageControlling {
                             }
                         } else {
                             lastAttachedEdge = desiredPlacement.attachedEdge
-                            lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainDisp.id
+                            lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mt.mainID
                             lastCornerMargins = desiredPlacement.cornerMargins
                             let syncedEdge = lastAttachedEdge
                             let syncedHost = lastHostDisplayID
@@ -1690,7 +1708,7 @@ public actor VirtualStageManager: StageControlling {
                         }
                     } else {
                         lastAttachedEdge = desiredPlacement.attachedEdge
-                        lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainDisp.id
+                        lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mt.mainID
                         lastCornerMargins = desiredPlacement.cornerMargins
                     }
                 } else if isOverlapping {
@@ -1919,9 +1937,29 @@ public actor VirtualStageManager: StageControlling {
                 )
             )
         }
-        let stageSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize)
-        let stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
-            avoiding: [primaryDisp], fallbackMain: primaryDisp.frame)
+        let resolved = StageTopologyPlanner.resolvePlacement(
+            displays: [primaryDisp], windowSize: targetSize, preferReuseExternal: false,
+            virtualDisplayAvailable: true, context: currentPlacementContext(for: [primaryDisp]))
+        let stageSize: StageSize
+        let stageOrigin: StagePoint
+        let attachedEdge: StageAttachedEdge
+        let cornerMargins: StageCornerMargins
+        switch resolved.action {
+        case .createSingleStage(_, let sz, let orig):
+            (stageSize, stageOrigin) = (sz, orig)
+            attachedEdge = resolved.attachedEdge ?? .diagonalCorner
+            cornerMargins = resolved.cornerMargins ?? StageCornerMargins()
+        case .createHeadlessPair(_, let sz, let orig):
+            (stageSize, stageOrigin) = (sz, orig)
+            attachedEdge = resolved.attachedEdge ?? .diagonalCorner
+            cornerMargins = resolved.cornerMargins ?? StageCornerMargins()
+        default:
+            stageSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize)
+            stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
+                avoiding: [primaryDisp], fallbackMain: primaryDisp.frame)
+            attachedEdge = .diagonalCorner
+            cornerMargins = StageCornerMargins()
+        }
         let stageSerial =
             (primaryDisp.serialNumber == StageDisplayConstants.gddStageSerialNumber)
             ? (StageDisplayConstants.gddStageSerialNumber &+ 1) : StageDisplayConstants.gddStageSerialNumber
@@ -1948,9 +1986,9 @@ public actor VirtualStageManager: StageControlling {
                 )
             }
             ownedStageAllocation = alloc
-            lastAttachedEdge = .diagonalCorner
-            lastHostDisplayID = primaryDisp.id
-            lastCornerMargins = StageCornerMargins()
+            lastAttachedEdge = attachedEdge
+            lastHostDisplayID = resolved.hostDisplay?.id ?? primaryDisp.id
+            lastCornerMargins = cornerMargins
             let res = setStage(
                 id: alloc.displayID, mainID: primaryDisp.id,
                 msg: "Promoted sole display to primary and created isolated 2nd virtual stage display.")

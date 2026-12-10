@@ -420,10 +420,9 @@ public struct DaemonClient: Sendable {
 
     public func gc(_ request: SidebarGCRequest, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
         let args = request.toJSON()
-        if request.dryRun && transportOverride == nil && !FileManager.default.fileExists(atPath: socketPath) {
+        func runOfflineDryRun() -> ToolCallOutcome {
             let config = SidebarGCConfig.fromEnvironment(ProcessInfo.processInfo.environment)
-            let runs = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)?
-                .listAllManagedSidebarRuns(limit: 5000) ?? []
+            let runs = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)?.listAllManagedSidebarRuns() ?? []
             let plan = SidebarGCPlanner.selectCandidates(
                 runs: runs, now: Date().timeIntervalSince1970, config: config, request: request,
                 isBackgroundAuto: false)
@@ -445,6 +444,25 @@ public struct DaemonClient: Sendable {
             timeoutOverrideMs
             ?? Self.resolveEffectiveTimeoutMilliseconds(
                 method: .gc, toolName: "gc", arguments: args, baseTimeoutMs: timeoutMilliseconds)
+        if request.dryRun && transportOverride == nil {
+            guard FileManager.default.fileExists(atPath: socketPath) else { return runOfflineDryRun() }
+            let probe = await Self.sendOverFilesystemSocketAsync(
+                req, socketPath: socketPath, timeoutMilliseconds: min(effMs, 5_000))
+            switch probe {
+            case .success(let resp):
+                if let payload = resp.toolPayload {
+                    return ToolCallOutcome(payload: payload, isError: resp.toolIsError ?? !resp.ok)
+                }
+                return runOfflineDryRun()
+            case .failure(.socketAbsent), .failure(.connectionRefused):
+                return runOfflineDryRun()
+            case .failure(let err):
+                return .error(
+                    "Daemon error: \(err.localizedDescription)",
+                    errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
+                    recoverable: err.isTransientReconnectable)
+            }
+        }
         do {
             let resp = try await call(req, timeoutOverrideMs: effMs)
             if let payload = resp.toolPayload {

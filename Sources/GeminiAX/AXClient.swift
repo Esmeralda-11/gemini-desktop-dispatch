@@ -245,6 +245,23 @@ public struct AXClient: Sendable {
         }
     }
 
+    internal func selectBestWindowElement(
+        in windows: [AXUIElement], allowFallback: Bool = false
+    ) -> AXUIElement? {
+        guard !windows.isEmpty else { return nil }
+        let cands = makeCandidates(for: windows)
+        if let idx = Self.selectBestWindowIndex(from: cands) { return windows[idx] }
+        guard allowFallback else { return nil }
+        let fallbackIdx =
+            cands.first(where: {
+                $0.subrole != "AXUnknown" && $0.childCount > 0
+                    && ($0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false)
+            })?.index
+            ?? cands.first(where: { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false })?.index
+            ?? 0
+        return windows[fallbackIdx]
+    }
+
     private func windowCandidates(for appEl: AXUIElement) -> (windows: [AXUIElement], candidates: [WindowCandidate]) {
         let windows = copyElementArrayAttribute(appEl, attribute: kAXWindowsAttribute)
         return windows.isEmpty ? ([], []) : (windows, makeCandidates(for: windows))

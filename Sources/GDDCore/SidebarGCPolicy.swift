@@ -406,11 +406,21 @@ public enum SidebarGCCLIParser {
         public var request: SidebarGCRequest
         public var json: Bool
         public var help: Bool
+        public var stateDirPath: String?
+        public var socketPath: String?
 
-        public init(request: SidebarGCRequest, json: Bool = false, help: Bool = false) {
+        public init(
+            request: SidebarGCRequest,
+            json: Bool = false,
+            help: Bool = false,
+            stateDirPath: String? = nil,
+            socketPath: String? = nil
+        ) {
             self.request = request
             self.json = json
             self.help = help
+            self.stateDirPath = stateDirPath
+            self.socketPath = socketPath
         }
     }
 
@@ -418,6 +428,8 @@ public enum SidebarGCCLIParser {
         var req = SidebarGCRequest()
         var json = false
         var help = false
+        var stateDirPath: String?
+        var socketPath: String?
         var idx = 0
         while idx < args.count {
             let arg = args[idx]
@@ -454,6 +466,26 @@ public enum SidebarGCCLIParser {
                         "Invalid '--limit' value '\(args[idx])'. Expected integer in 1..200.")
                 }
                 req.limit = n
+            case "--state-dir":
+                guard idx + 1 < args.count else {
+                    throw CommandParseError.invalidInput("Option '--state-dir' requires a directory path.")
+                }
+                idx += 1
+                let clean = args[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else {
+                    throw CommandParseError.invalidInput("Option '--state-dir' requires a non-empty directory path.")
+                }
+                stateDirPath = clean
+            case "--socket":
+                guard idx + 1 < args.count else {
+                    throw CommandParseError.invalidInput("Option '--socket' requires a socket path.")
+                }
+                idx += 1
+                let clean = args[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else {
+                    throw CommandParseError.invalidInput("Option '--socket' requires a non-empty socket path.")
+                }
+                socketPath = clean
             default:
                 if arg.hasPrefix("--older-than=") {
                     let raw = String(arg.dropFirst("--older-than=".count))
@@ -471,12 +503,29 @@ public enum SidebarGCCLIParser {
                             "Invalid '--limit' value '\(raw)'. Expected integer in 1..200.")
                     }
                     req.limit = n
+                } else if arg.hasPrefix("--state-dir=") {
+                    let raw = String(arg.dropFirst("--state-dir=".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else {
+                        throw CommandParseError.invalidInput(
+                            "Option '--state-dir' requires a non-empty directory path.")
+                    }
+                    stateDirPath = raw
+                } else if arg.hasPrefix("--socket=") {
+                    let raw = String(arg.dropFirst("--socket=".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else {
+                        throw CommandParseError.invalidInput(
+                            "Option '--socket' requires a non-empty socket path.")
+                    }
+                    socketPath = raw
                 } else {
                     throw CommandParseError.invalidInput("Unknown option or argument '\(arg)' for `gdd gc`.")
                 }
             }
             idx += 1
         }
-        return ParsedOptions(request: req, json: json, help: help)
+        return ParsedOptions(
+            request: req, json: json, help: help, stateDirPath: stateDirPath, socketPath: socketPath)
     }
 }

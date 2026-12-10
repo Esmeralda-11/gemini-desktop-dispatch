@@ -2024,12 +2024,11 @@ public struct GeminiDriver: GeminiDriving {
             menuError = DriverError.unavailable("Gemini Tools menu button not found for Generate image.")
         }
         if menuError != nil {
-            // Zero-menu fallback on blank chats: click native sidebar "图片 / Images" entry directly.
+            // Zero-menu fallback on blank chats: click native sidebar "图片 / Images" nav row ONLY
+            // (strictly scanning rows before any `sidebar.conversation.*` entry so personal chats are untouchable).
             let activePane = ax.findRightPaneElement(in: window) ?? window
             if !hasActiveMessageRows(in: activePane, window: window),
-                let sidebarImgBtn = ax.findFirstElement(
-                    in: window, maxDepth: 10, outlineRowLimit: 12, skipMessageListRows: true,
-                    matching: GeminiSelectors.isSidebarImagesButton),
+                let sidebarImgBtn = findSafeSidebarImagesNavButton(in: window),
                 Self.isPressAccepted(ax.press(sidebarImgBtn))
             {
                 menuError = nil
@@ -2046,6 +2045,33 @@ public struct GeminiDriver: GeminiDriving {
         guard activated == true else {
             throw DriverError.submissionFailed("Generate image tool did not activate after clicking menu item.")
         }
+        let postPane = ax.findRightPaneElement(in: window) ?? window
+        if hasActiveMessageRows(in: postPane, window: window),
+            let selectedConv = readSidebarConversations(in: window, rowLimit: 16).first(where: \.selected)
+        {
+            throw DriverError.submissionFailed(
+                "Aborted image-tool activation because existing conversation '\(selectedConv.id)' became active.")
+        }
+    }
+
+    private func findSafeSidebarImagesNavButton(in window: AXUIElement) -> AXUIElement? {
+        guard let outline = findSidebarOutlineElement(in: window) else { return nil }
+        let rows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute).prefix(12)
+        for row in rows {
+            if ax.findFirstElement(
+                in: row, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true,
+                matching: { ($0.identifier ?? "").hasPrefix("sidebar.conversation.") }) != nil
+            {
+                break
+            }
+            if let btn = ax.findFirstElement(
+                in: row, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true,
+                matching: GeminiSelectors.isSidebarImagesButton)
+            {
+                return btn
+            }
+        }
+        return nil
     }
 
     private func ensureAspectRatioSelected(

@@ -522,6 +522,11 @@ public struct ToolExecutor: Sendable {
             var stringTasks: [String]?
             var explicitTrackInputs: [ExplicitTrackInput]?
             if let rawTasks = args["tasks"]?.arrayValue, !rawTasks.isEmpty {
+                if isApiMediaCmd {
+                    return .error(
+                        "Parameter 'tasks' is not supported for API media commands; pass a single 'prompt'.",
+                        errorCode: "validation_error")
+                }
                 guard rawTasks.count <= 12 else { return .error("Maximum 12 parallel tasks allowed.") }
                 explicitTrackInputs = try rawTasks.enumerated().map { idx, item in
                     if let s = trim(item) {
@@ -764,6 +769,11 @@ public struct ToolExecutor: Sendable {
                     outputFile: outputFile)
             case "reply":
                 guard let prompt else { return .error("Action 'reply' requires non-empty 'prompt'.") }
+                if trim(args["output_dir"]) != nil {
+                    return .error(
+                        "Parameter 'output_dir' is not supported on continue(action: 'reply'); use 'output_file'.",
+                        errorCode: "validation_error")
+                }
                 let replyInputFiles: [String]
                 if let rawIn = args["input_files"], rawIn != .null {
                     replyInputFiles = try parseReferenceImageFiles(rawIn)
@@ -776,7 +786,16 @@ public struct ToolExecutor: Sendable {
                         ?? convId.flatMap(pipeline.ledger.findRun(byConversationId:))
                     let isExistingImgRun = existingRun?.strategy == .askImage
                     let isUnrecordedConv = existingRun == nil && singleId == nil && convId != nil
-                    let wantsImageOut = trim(args["aspect_ratio"]) != nil
+                    let replyRatio = trim(args["aspect_ratio"])
+                    if existingRun?.strategy == .ask && replyRatio == nil
+                        && WorkspaceEngine.isKnownBinaryExtension(out)
+                    {
+                        return .error(
+                            "Plain Ask reply cannot write text to binary output_file '.\(ext)'; "
+                                + "use a text path (.md/.txt) or pass 'aspect_ratio' for image generation.",
+                            errorCode: "validation_error")
+                    }
+                    let wantsImageOut = replyRatio != nil
                         || (isExistingImgRun && WorkspaceEngine.isKnownBinaryExtension(out))
                         || (isUnrecordedConv && WorkspaceEngine.isKnownBinaryExtension(out))
                     if wantsImageOut, !ext.isEmpty, !Security.isSupportedDesktopImageOutputExtension(out) {

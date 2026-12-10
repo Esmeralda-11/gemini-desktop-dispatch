@@ -502,7 +502,7 @@ public struct ExecutionPipeline: Sendable {
             return SidebarGCResult(dryRun: request.dryRun)
         }
         let excluded: Set<String> = isBackgroundAuto ? await uiActor.activeGCBackoffIds(now: tickNow) : []
-        let managedRuns = ledger.listAllManagedSidebarRuns(limit: 5000)
+        let managedRuns = ledger.listAllManagedSidebarRuns()
         let plan = SidebarGCPlanner.selectCandidates(
             runs: managedRuns, now: tickNow, config: config, request: request, isBackgroundAuto: isBackgroundAuto,
             excludedConversationIds: excluded)
@@ -535,7 +535,13 @@ public struct ExecutionPipeline: Sendable {
                     yielded.append(contentsOf: candidates[idx...].map(\.conversationId))
                     break
                 }
-                guard ledger.isManagedConversationSafeForGC(cid) else { continue }
+                guard ledger.isManagedConversationSafeForGC(cid) else {
+                    if isBackgroundAuto {
+                        await uiActor.recordGCBackoff(convId: cid, until: tickNow + 120)
+                    }
+                    yielded.append(cid)
+                    continue
+                }
                 let step = await driver.deleteManagedConversationDetailed(cid)
                 switch step {
                 case .deleted:
@@ -652,7 +658,7 @@ public struct ExecutionPipeline: Sendable {
             guard gcConfig.enabled else { return BackgroundKeeperTickReport(shortCircuited: true) }
             let excluded = await uiActor.activeGCBackoffIds(now: now)
             let preview = SidebarGCPlanner.selectCandidates(
-                runs: ledger.listAllManagedSidebarRuns(limit: 5000),
+                runs: ledger.listAllManagedSidebarRuns(),
                 now: now, config: gcConfig, request: SidebarGCRequest(), isBackgroundAuto: true,
                 excludedConversationIds: excluded)
             if preview.candidates.isEmpty {

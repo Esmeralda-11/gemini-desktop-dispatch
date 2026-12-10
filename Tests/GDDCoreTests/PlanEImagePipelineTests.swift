@@ -1239,5 +1239,59 @@ struct PlanEImagePipelineTests {
             ])
         )
         #expect(badPerTaskRatio.isError == true)
+
+        // 4. R5 P1-5: Plain Ask with input_files + >16KB text file stays `.ask` (never auto-escalates to slot).
+        let bigLog = root.appendingPathComponent("big-context.txt")
+        try String(repeating: "log line 0123456789abcdef\n", count: 800)
+            .write(to: bigLog, atomically: true, encoding: .utf8)
+        await driver.setResponses(
+            for: "conv-img-5", states: [.done(markdown: "Big context image review ok", steps: [])])
+        let bigAsk = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Check screenshot against log"),
+                "input_files": .array([.string(ref1.path)]),
+                "files": .array([.string(bigLog.path)]),
+            ])
+        )
+        #expect(bigAsk.isError == false)
+        #expect(bigAsk.payload["strategy"]?.stringValue == "ask")
+
+        // 5. R5 P2-1 & P2-4: Plain Ask reply rejects .png output_file & output_dir upfront; API media rejects tasks.
+        let badPlainBinOut = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("Summarize"),
+                "output_file": .string(root.appendingPathComponent("nope.png").path),
+            ])
+        )
+        #expect(badPlainBinOut.isError == true)
+
+        let badReplyOutDir = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("Summarize"),
+                "output_dir": .string(root.path),
+            ])
+        )
+        #expect(badReplyOutDir.isError == true)
+
+        let badApiTasks = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("analyze"),
+                "tasks": .array([
+                    .object([
+                        "prompt": .string("Analyze clip"),
+                        "input_files": .array([.string("https://youtu.be/dQw4w9WgXcQ")]),
+                    ]),
+                ]),
+            ])
+        )
+        #expect(badApiTasks.isError == true)
     }
 }

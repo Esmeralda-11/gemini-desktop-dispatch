@@ -174,12 +174,15 @@ struct SidebarGCTests {
         #expect(SidebarGCPlanner.parseDuration("10w") == nil)
 
         let parsed = try SidebarGCCLIParser.parse(args: [
-            "--dry-run", "--older-than", "2h", "--include-images", "--limit=12", "--json",
+            "--dry-run", "--older-than", "2h", "--include-images", "--limit=12",
+            "--state-dir=/tmp/gdd-custom", "--socket", "/tmp/gdd-custom.sock", "--json",
         ])
         #expect(parsed.request.dryRun == true)
         #expect(parsed.request.olderThanSeconds == 7200)
         #expect(parsed.request.includeImages == true)
         #expect(parsed.request.limit == 12)
+        #expect(parsed.stateDirPath == "/tmp/gdd-custom")
+        #expect(parsed.socketPath == "/tmp/gdd-custom.sock")
         #expect(parsed.json == true)
         #expect(parsed.help == false)
 
@@ -287,5 +290,53 @@ struct SidebarGCTests {
         #expect(Tools.definitions.count == 3)
         let schemaBytes = try JSONEncoder().encode(Tools.definitions).count
         #expect(schemaBytes < 7500)
+    }
+
+    @Test("R5 P1-1 & P2-3: failed/cancelled runs pass GC safety without starving done runs, and GLOB excludes conv-*")
+    func failedCancelledGCNoStarvationAndGlobFilter() async throws {
+        let root = try makeTempDir("gdd-gc-r5-p11")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let driver = GCMockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(
+            ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let now = Date().timeIntervalSince1970
+        let exec = try ToolExecutor(
+            driver: driver, ledger: ledger, workspace: ws,
+            profileStateDir: stateDir, slotsRoot: slotsRoot)
+        let pipeline = exec.pipeline
+
+        // Seed 3 expired failed/cancelled chats older than 1 expired done chat, plus a non-c_ row.
+        for i in 1...3 {
+            let st: RunStatus = (i == 2) ? .cancelled : .failed
+            try ledger.upsertRun(
+                RunRecord(
+                    runId: "job-term-\(i)", conversationId: "c_term_\(i)",
+                    mode: .ask, strategy: .ask, status: st, deliveryState: .running,
+                    createdAt: now - 6000 + Double(i), updatedAt: now - 6000 + Double(i)))
+        }
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-done-after", conversationId: "c_done_after",
+                mode: .task, strategy: .slotPack, status: .done, deliveryState: .delivered,
+                createdAt: now - 4000, updatedAt: now - 4000))
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-non-c", conversationId: "conv-not-managed",
+                mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered,
+                createdAt: now - 9000, updatedAt: now - 9000))
+
+        #expect(ledger.isManagedConversationSafeForGC("c_term_1") == true)
+        #expect(ledger.isManagedConversationSafeForGC("c_term_2") == true)
+        #expect(!ledger.listAllManagedSidebarRuns().contains(where: { $0.conversationId == "conv-not-managed" }))
+
+        let tick1 = await pipeline.tickBackgroundKeeper(now: now)
+        #expect(tick1.gcDeletedIds == ["c_term_1", "c_term_2", "c_term_3"])
+        let tick2 = await pipeline.tickBackgroundKeeper(now: now + 60)
+        #expect(tick2.gcDeletedIds == ["c_done_after"])
+        let tick3 = await pipeline.tickBackgroundKeeper(now: now + 120)
+        #expect(tick3.shortCircuited == true)
     }
 }

@@ -1032,9 +1032,24 @@ public enum GeminiSelectors {
 
     public static func isSidebarImagesButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton", node.enabled != false else { return false }
+        if let ident = node.identifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !ident.isEmpty {
+            if ident.hasPrefix("sidebar.conversation.") || ident.contains("conversation")
+                || ident.contains("notebook")
+            {
+                return false
+            }
+        }
+        for cand in node.textCandidates {
+            let lower = cand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower.contains("键盘快捷键") || lower.contains("keyboard shortcut")
+                || lower.contains("未读") || lower.contains("unread")
+            {
+                return false
+            }
+        }
         return node.textCandidates.contains { cand in
             let norm = normalizeControlLabel(cand)
-            return ["图片", "圖片", "images", "image", "create image", "生成图片"].contains(norm)
+            return ["图片", "圖片", "images"].contains(norm)
         }
     }
 
@@ -1249,6 +1264,7 @@ public enum GeminiSelectors {
         }
         var removeCount = 0
         for (idx, btn) in composerButtons.enumerated() {
+            if isRemoveImageToolButton(btn) || isGenerateImageActiveChip(btn) { continue }
             let norm = normalizeControlLabel(btn.primaryLabel ?? "")
             let ident = (btn.identifier ?? "").lowercased()
             let isRemoveBtn = norm == "remove" || norm == "移除" || norm.hasPrefix("remove ")

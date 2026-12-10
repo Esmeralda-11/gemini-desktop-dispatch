@@ -621,7 +621,9 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("GeminiDriver doctor(includeModels:includeFolders:) v5.3.0 zero-popover passive capability report and unauthorized folder zero-UI guard")
+    @Test(
+        "GeminiDriver doctor(includeModels:includeFolders:) v5.3.0 zero-popover passive report & unauthorized guard"
+    )
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
