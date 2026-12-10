@@ -23,6 +23,7 @@ public enum DeliveryState: String, Codable, Sendable, Equatable {
 
 public enum RunStrategyKind: String, Codable, Sendable, Equatable {
     case ask = "ask"
+    case askImage = "ask_image"
     case slotGit = "slot_git"
     case slotPack = "slot_pack"
     case slotReadOnly = "slot_readonly"
@@ -71,6 +72,12 @@ public struct RunRecord: Codable, Sendable, Equatable {
         keepHistory, isTemporary: Bool
     public var approvalButtons, steps: [String], createdAt, updatedAt, elapsedSeconds: Double, lastProgressAt: Double?,
         ownerClientPID: Int32?
+    public var imageGenerated: Bool?
+    public var imageWidth: Int?
+    public var imageHeight: Int?
+    public var aspectRatio: String?
+    public var beforeImageCardCount: Int?
+    public var imageInputFiles: [String]?
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title)
     }
@@ -91,7 +98,9 @@ public struct RunRecord: Codable, Sendable, Equatable {
         updatedAt: Double = Date().timeIntervalSince1970, elapsedSeconds: Double = 0, queuedSpecJSON: String? = nil,
         autoResumeCount: Int = 0, maxAutoResume: Int = 2, partialSnapshotPath: String? = nil,
         lastProgressAt: Double? = nil, ownerClientKind: String? = nil, ownerClientPID: Int32? = nil,
-        ignoredDomDoneCount: Int = 0
+        ignoredDomDoneCount: Int = 0, imageGenerated: Bool? = nil, imageWidth: Int? = nil,
+        imageHeight: Int? = nil, aspectRatio: String? = nil, beforeImageCardCount: Int? = nil,
+        imageInputFiles: [String]? = nil
     ) {
         self.runId = runId
         self.conversationId = conversationId
@@ -144,6 +153,12 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.ownerClientKind = ownerClientKind
         self.ownerClientPID = ownerClientPID
         self.ignoredDomDoneCount = ignoredDomDoneCount
+        self.imageGenerated = imageGenerated
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.aspectRatio = aspectRatio
+        self.beforeImageCardCount = beforeImageCardCount
+        self.imageInputFiles = imageInputFiles
     }
 
     enum CodingKeys: String, CodingKey {
@@ -154,6 +169,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
             requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, createdAt, updatedAt, elapsedSeconds,
             queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, ownerClientKind,
             ownerClientPID, ignoredDomDoneCount
+        case imageGenerated, imageWidth, imageHeight, aspectRatio, beforeImageCardCount, imageInputFiles
     }
 
     public init(from decoder: Decoder) throws {
@@ -206,14 +222,20 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.createdAt = try val(.createdAt, 0)
         self.updatedAt = try val(.updatedAt, 0)
         self.elapsedSeconds = try val(.elapsedSeconds, 0)
-        (self.queuedSpecJSON, self.autoResumeCount, self.maxAutoResume, self.partialSnapshotPath, self.lastProgressAt) =
-            (
-                try opt(.queuedSpecJSON), try val(.autoResumeCount, 0), try val(.maxAutoResume, 2),
-                try opt(.partialSnapshotPath), try opt(.lastProgressAt)
-            )
+        self.queuedSpecJSON = try opt(.queuedSpecJSON)
+        self.autoResumeCount = try val(.autoResumeCount, 0)
+        self.maxAutoResume = try val(.maxAutoResume, 2)
+        self.partialSnapshotPath = try opt(.partialSnapshotPath)
+        self.lastProgressAt = try opt(.lastProgressAt)
         self.ownerClientKind = try opt(.ownerClientKind)
         self.ownerClientPID = try opt(.ownerClientPID)
         self.ignoredDomDoneCount = try val(.ignoredDomDoneCount, 0)
+        self.imageGenerated = try opt(.imageGenerated)
+        self.imageWidth = try opt(.imageWidth)
+        self.imageHeight = try opt(.imageHeight)
+        self.aspectRatio = try opt(.aspectRatio)
+        self.beforeImageCardCount = try opt(.beforeImageCardCount)
+        self.imageInputFiles = try opt(.imageInputFiles)
 
         enum LegacyKeys: String, CodingKey { case backgroundCompleted, notifiedStop, harvested }
         if let explicit: DeliveryState = try opt(.deliveryState) {
@@ -921,8 +943,9 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func isManagedAutoDeletableAskConversation(_ convId: String) -> Bool {
-        completedConversationRows(convId)?.allSatisfy { !$0.isTemporary && $0.mode == .ask && !$0.strategy.usesSlot }
-            ?? false
+        completedConversationRows(convId)?.allSatisfy {
+            !$0.isTemporary && $0.mode == .ask && !$0.strategy.usesSlot && $0.strategy != .askImage
+        } ?? false
     }
 
     public func managedUnreadClearableUpdatedAt(_ convId: String) -> Double? {

@@ -578,6 +578,8 @@ public struct AXClient: Sendable {
 
     public func postNewChatShortcutToPid(_ pid: pid_t) { postKey(31, flags: [.maskCommand, .maskShift], to: pid) }
 
+    public func postPasteShortcutToPid(_ pid: pid_t) { postKey(9, flags: [.maskCommand], to: pid) }
+
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
         alwaysSendEscapeFallback: Bool = true

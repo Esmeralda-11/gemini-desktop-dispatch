@@ -737,7 +737,8 @@ public enum GeminiSelectors {
         }
         if hasResponseCopyButton(in: activeRows) {
             let (markdown, steps) = extractMarkdownAndSteps(from: activeRows)
-            return .done(markdown: markdown, steps: steps)
+            let imageCardCount = countImageCards(in: activeRows)
+            return .done(markdown: markdown, steps: steps, imageCardCount: imageCardCount)
         }
         return findApprovalInfo(in: activeRows).map { .needsApproval(prompt: $0.prompt, buttons: $0.buttons) }
             ?? .running(elapsed: elapsed)
@@ -760,7 +761,11 @@ public enum GeminiSelectors {
 
     private static func hasAssistantMarkers(in row: AXNode) -> Bool {
         row.firstDescendant { node in
-            if isThinkingOrTaskStepNode(node) || isCodeWidgetButton(node) || isResponseCopyButton(node) { return true }
+            if isThinkingOrTaskStepNode(node) || isCodeWidgetButton(node) || isResponseCopyButton(node)
+                || isRichImageCard(node)
+            {
+                return true
+            }
             guard let ident = node.identifier else { return false }
             return ident == "copy-button" || ident == "chat.failedTurnErrorView" || ident.hasPrefix("thumb-up-")
                 || ident.hasPrefix("thumb-down-")
@@ -969,5 +974,199 @@ public enum GeminiSelectors {
         }
         for row in rows { walk(row) }
         return (parts.joined(separator: "\n\n"), steps)
+    }
+
+    // MARK: - Image Generation & Reference Attachment Selectors
+
+    public static let richImageCardIdentifierPrefix = "tab_stop_rich_image_card_"
+
+    private static let toolsMenuLabels: Set<String> = [
+        "tools", "tool", "more tools", "工具", "更多工具", "add", "attach", "添加", "附加",
+    ]
+    private static let generateImageLabels: Set<String> = [
+        "generate image", "create image", "image generation", "imagen",
+        "生成图片", "生成图像", "创建图片", "创建图像", "生成圖片", "生成圖像",
+    ]
+    private static let aspectRatioLabels: Set<String> = [
+        "aspect ratio", "ratio", "image ratio", "宽高比", "纵横比", "图片比例", "比例", "長寬比",
+    ]
+    private static let copyImageLabels: Set<String> = [
+        "copy image", "复制图片", "复制图像", "复制照片", "複製圖片", "複製圖像", "拷貝圖片",
+    ]
+    private static let pasteMenuLabels: Set<String> = ["paste", "粘贴", "貼上"]
+    private static let knownAspectRatios: Set<String> = [
+        "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9",
+    ]
+    private static let uploadingKeywords: [String] = [
+        "uploading", "processing image", "正在上传", "上传中", "正在处理", "處理中",
+    ]
+    private static let attachmentSkipRoles: Set<String> = [
+        "AXRow", "AXOutline", "AXMenuBar", "AXMenuBarItem", "AXScrollBar",
+    ]
+
+    public static func isRichImageCard(_ node: AXNode) -> Bool {
+        guard let ident = node.identifier else { return false }
+        return ident.hasPrefix(richImageCardIdentifierPrefix)
+    }
+
+    public static func countImageCards(in rows: [AXNode]) -> Int {
+        rows.reduce(0) { acc, row in
+            acc + row.descendants(where: isRichImageCard).count
+        }
+    }
+
+    public static func countAllImageCards(in root: AXNode) -> Int {
+        root.descendants(where: isRichImageCard).count
+    }
+
+    public static func countTrailingTurnImageCards(
+        in root: AXNode,
+        expectedPromptPrefix: String? = nil
+    ) -> Int {
+        let rows = collectMessageRows(from: root)
+        guard !rows.isEmpty else { return countAllImageCards(in: root) }
+        let activeRows = sliceTrailingAssistantRows(from: rows, expectedPromptPrefix: expectedPromptPrefix)
+            .filter { !isDisclaimerOrEmptyRow($0) }
+        return countImageCards(in: activeRows)
+    }
+
+    public static func isToolsMenuButton(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton" || node.role == "AXMenuButton" || node.role == "AXPopUpButton",
+            node.enabled != false
+        else { return false }
+        if let ident = node.identifier?.lowercased(),
+            ident.contains("tools") || ident.contains("tool_picker") || ident.contains("attach")
+        {
+            return true
+        }
+        return node.textCandidates.contains { toolsMenuLabels.contains(normalizeControlLabel($0)) }
+    }
+
+    public static func isGenerateImageMenuItem(_ node: AXNode) -> Bool {
+        guard node.role == "AXMenuItem" || node.role == "AXButton" || node.role == "AXCheckBox",
+            node.enabled != false
+        else { return false }
+        if let ident = node.identifier?.lowercased(),
+            ident.contains("image_gen") || ident.contains("generate_image") || ident.contains("imagen")
+        {
+            return true
+        }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return generateImageLabels.contains { norm == $0 || norm.contains($0) }
+        }
+    }
+
+    public static func isGenerateImageActiveChip(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton" || node.role == "AXGroup" || node.role == "AXStaticText" else {
+            return false
+        }
+        if let ident = node.identifier?.lowercased(),
+            ident.contains("image_gen") || ident.contains("generate_image")
+        {
+            return true
+        }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return generateImageLabels.contains { norm == $0 || norm.contains($0) }
+        }
+    }
+
+    public static func normalizeAspectRatio(_ raw: String) -> String? {
+        let normalized = raw.replacingOccurrences(of: "：", with: ":")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for ratio in knownAspectRatios where normalized.contains(ratio) {
+            return ratio
+        }
+        let parts = normalized.split(separator: ":")
+        if parts.count == 2,
+            let w = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+            let h = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+            w > 0, h > 0
+        {
+            return "\(w):\(h)"
+        }
+        return nil
+    }
+
+    public static func isAspectRatioButton(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton" || node.role == "AXMenuButton" || node.role == "AXPopUpButton",
+            node.enabled != false
+        else { return false }
+        if let ident = node.identifier?.lowercased(), ident.contains("aspect") || ident.contains("ratio") {
+            return true
+        }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            if aspectRatioLabels.contains(where: { norm == $0 || norm.contains($0) }) { return true }
+            return normalizeAspectRatio(norm) != nil
+        }
+    }
+
+    public static func matchesAspectRatioOption(_ node: AXNode, targetRatio: String) -> Bool {
+        guard node.role == "AXMenuItem" || node.role == "AXButton" || node.role == "AXRadioButton",
+            node.enabled != false
+        else { return false }
+        guard let canonicalTarget = normalizeAspectRatio(targetRatio) else { return false }
+        return node.textCandidates.contains { cand in
+            normalizeAspectRatio(cand) == canonicalTarget
+        }
+    }
+
+    public static func isCopyImageMenuItem(_ node: AXNode) -> Bool {
+        guard node.role == "AXMenuItem" || node.role == "AXButton", node.enabled != false else { return false }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return copyImageLabels.contains { norm == $0 || norm.contains($0) }
+        }
+    }
+
+    public static func isPasteMenuItem(_ node: AXNode) -> Bool {
+        guard node.role == "AXMenuItem" || node.role == "AXButton", node.enabled != false else { return false }
+        return node.textCandidates.contains { pasteMenuLabels.contains(normalizeControlLabel($0)) }
+    }
+
+    /// Counts reference-image attachment chips currently mounted in the composer area
+    /// (skips message rows, sidebar outline, and the task-mode attached folder chip).
+    public static func countComposerImageAttachments(in rightPane: AXNode) -> Int {
+        let folderChipName = detectAttachedFolderName(in: rightPane)?.lowercased()
+        let composerButtons = prunedDescendants(in: rightPane, skipRoles: attachmentSkipRoles) {
+            $0.role == "AXButton"
+        }
+        var removeCount = 0
+        for (idx, btn) in composerButtons.enumerated() {
+            let norm = normalizeControlLabel(btn.primaryLabel ?? "")
+            let ident = (btn.identifier ?? "").lowercased()
+            let isRemoveBtn = norm == "remove" || norm == "移除" || norm.hasPrefix("remove ")
+                || norm.hasPrefix("移除") || ident.contains("remove_attachment")
+                || ident.contains("attachment_remove")
+            guard isRemoveBtn else { continue }
+            if let folderChipName, idx + 1 < composerButtons.count {
+                let nextLabel = (composerButtons[idx + 1].primaryLabel ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if nextLabel == folderChipName { continue }
+            }
+            removeCount += 1
+        }
+        if removeCount > 0 { return removeCount }
+        let attachmentImages = prunedDescendants(in: rightPane, skipRoles: attachmentSkipRoles) { node in
+            guard node.role == "AXImage" else { return false }
+            let ident = (node.identifier ?? "").lowercased()
+            let desc = (node.description ?? node.title ?? "").lowercased()
+            return ident.contains("attachment") || ident.contains("thumbnail")
+                || desc.contains("attachment") || desc.contains("image")
+                || desc.contains("图片") || desc.contains("附件")
+        }
+        return attachmentImages.count
+    }
+
+    /// Detects active upload/processing spinners inside the composer area before clicking Send.
+    public static func hasAttachmentUploadingIndicator(in rightPane: AXNode) -> Bool {
+        firstPrunedDescendant(in: rightPane, skipRoles: attachmentSkipRoles) { node in
+            if node.role == "AXProgressIndicator" || node.role == "AXBusyIndicator" { return true }
+            guard textContentRoles.contains(node.role) else { return false }
+            let low = (node.primaryLabel ?? "").lowercased()
+            return uploadingKeywords.contains { low.contains($0) }
+        } != nil
     }
 }

@@ -132,7 +132,7 @@ struct GeminiAXTests {
     func responseTurnExtraction() throws {
         let turn = try loadFixture("response_turn")
         let state = GeminiSelectors.extractTurnState(from: turn, expectedPromptPrefix: nil, elapsed: 1.5)
-        guard case .done(let markdown, let steps) = state else {
+        guard case .done(let markdown, let steps, _) = state else {
             Issue.record("Expected .done, got \(state)")
             return
         }
@@ -334,7 +334,7 @@ struct GeminiAXTests {
         )
 
         let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Prefix not in elided heading", elapsed: 4.0)
-        guard case .done(let markdown, let steps) = state else {
+        guard case .done(let markdown, let steps, _) = state else {
             Issue.record("Expected .done, got \(state)")
             return
         }
@@ -1384,7 +1384,7 @@ struct GeminiAXTests {
             ]
         )
         let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Show example", elapsed: 1.0)
-        guard case .done(let markdown, _) = state else {
+        guard case .done(let markdown, _, _) = state else {
             Issue.record("Expected .done, got \(state)")
             return
         }

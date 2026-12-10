@@ -12,6 +12,44 @@ public struct ConversationRef: Codable, Sendable, Hashable, Equatable {
     }
 }
 
+public struct ImageGenerationOptions: Codable, Sendable, Equatable {
+    public var aspectRatio: String?
+    public var inputFiles: [String]
+    public var outputFormat: String?
+
+    public init(
+        aspectRatio: String? = nil,
+        inputFiles: [String] = [],
+        outputFormat: String? = nil
+    ) {
+        self.aspectRatio = aspectRatio
+        self.inputFiles = inputFiles
+        self.outputFormat = outputFormat
+    }
+}
+
+public struct ExtractedImageResult: Codable, Sendable, Equatable {
+    public var savedTo: String
+    public var width: Int
+    public var height: Int
+    public var byteCount: Int
+    public var sha256Prefix: String
+
+    public init(
+        savedTo: String,
+        width: Int,
+        height: Int,
+        byteCount: Int,
+        sha256Prefix: String
+    ) {
+        self.savedTo = savedTo
+        self.width = width
+        self.height = height
+        self.byteCount = byteCount
+        self.sha256Prefix = sha256Prefix
+    }
+}
+
 public struct SubmitRequest: Codable, Sendable, Equatable {
     public var prompt: String
     public var mode: GeminiMode
@@ -20,6 +58,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
     public var folder: String?
     public var conversation: ConversationRef?
     public var approvalButton: String?
+    public var imageGen: ImageGenerationOptions?
 
     public init(
         prompt: String,
@@ -28,7 +67,8 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         level: String? = "low",
         folder: String? = nil,
         conversation: ConversationRef? = nil,
-        approvalButton: String? = nil
+        approvalButton: String? = nil,
+        imageGen: ImageGenerationOptions? = nil
     ) {
         self.prompt = prompt
         self.mode = mode
@@ -37,15 +77,27 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         self.folder = folder
         self.conversation = conversation
         self.approvalButton = approvalButton
+        self.imageGen = imageGen
     }
 }
 
 public struct SubmitResult: Codable, Sendable, Equatable {
-    public var conversation: ConversationRef, appliedModel: String, appliedLevel: String?, appliedMode: GeminiMode,
-        appliedFolder: String?, note: String?
+    public var conversation: ConversationRef
+    public var appliedModel: String
+    public var appliedLevel: String?
+    public var appliedMode: GeminiMode
+    public var appliedFolder: String?
+    public var note: String?
+    public var beforeImageCardCount: Int?
+
     public init(
-        conversation: ConversationRef, appliedModel: String, appliedLevel: String? = nil,
-        appliedMode: GeminiMode = .ask, appliedFolder: String? = nil, note: String? = nil
+        conversation: ConversationRef,
+        appliedModel: String,
+        appliedLevel: String? = nil,
+        appliedMode: GeminiMode = .ask,
+        appliedFolder: String? = nil,
+        note: String? = nil,
+        beforeImageCardCount: Int? = nil
     ) {
         self.conversation = conversation
         self.appliedModel = appliedModel
@@ -53,11 +105,14 @@ public struct SubmitResult: Codable, Sendable, Equatable {
         self.appliedMode = appliedMode
         self.appliedFolder = appliedFolder
         self.note = note
+        self.beforeImageCardCount = beforeImageCardCount
     }
 }
 
 public struct AuthorizedFolderEntry: Codable, Sendable, Hashable, Equatable {
-    public var path, name: String
+    public var path: String
+    public var name: String
+
     public init(path: String, name: String? = nil) {
         self.path = path
         self.name = name ?? URL(fileURLWithPath: path).lastPathComponent
@@ -67,7 +122,7 @@ public struct AuthorizedFolderEntry: Codable, Sendable, Hashable, Equatable {
 public enum TurnState: Codable, Sendable, Equatable {
     case running(elapsed: TimeInterval)
     case needsApproval(prompt: String, buttons: [String])
-    case done(markdown: String, steps: [String])
+    case done(markdown: String, steps: [String], imageCardCount: Int = 0)
     case failed(reason: String)
 }
 
@@ -163,6 +218,13 @@ public protocol GeminiDriving: Sendable {
     func listUnreadSidebarConversationIds() async -> [String]
     func markSidebarConversationAsRead(_ convId: String) async -> Bool
     func deleteManagedConversation(_ convId: String) async -> Bool
+    func extractLatestImage(
+        _ conv: ConversationRef,
+        beforeCardCount: Int,
+        outputPath: String,
+        minShortEdge: Int
+    ) async throws -> ExtractedImageResult
+    func listReadySidebarConversationIds() async throws -> Set<String>
 }
 
 extension GeminiDriving {
@@ -208,6 +270,19 @@ extension GeminiDriving {
     public func markSidebarConversationAsRead(_ convId: String) async -> Bool { false }
 
     public func deleteManagedConversation(_ convId: String) async -> Bool { false }
+
+    public func extractLatestImage(
+        _ conv: ConversationRef,
+        beforeCardCount: Int,
+        outputPath: String,
+        minShortEdge: Int
+    ) async throws -> ExtractedImageResult {
+        throw DriverError.notImplemented("Image extraction is not supported by this driver.")
+    }
+
+    public func listReadySidebarConversationIds() async throws -> Set<String> {
+        []
+    }
 }
 
 public enum FailureReasonSanitizer {

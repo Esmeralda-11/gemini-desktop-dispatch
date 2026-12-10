@@ -321,11 +321,16 @@ public enum VerifyGate {
 }
 
 public struct ContextFileSpec: Codable, Sendable, Equatable {
-    public var path: String, startLine: Int?, endLine: Int?
-    public init(path: String, startLine: Int? = nil, endLine: Int? = nil) {
+    public var path: String
+    public var startLine: Int?
+    public var endLine: Int?
+    public var asName: String?
+
+    public init(path: String, startLine: Int? = nil, endLine: Int? = nil, asName: String? = nil) {
         self.path = path
         self.startLine = startLine
         self.endLine = endLine
+        self.asName = asName
     }
 }
 
@@ -718,12 +723,15 @@ public struct WorkspaceEngine: Sendable {
             var usedNames = Set(stagedInputs.map { URL(fileURLWithPath: $0).lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
                 let valid = try Security.validateInputFile(item.path)
-                let baseName = URL(fileURLWithPath: valid).lastPathComponent
-                let dstName = usedNames.contains(baseName) ? "\(idx + 1)-\(baseName)" : baseName
+                let preferredName = Self.sanitizedInputFileName(item.asName)
+                    ?? URL(fileURLWithPath: valid).lastPathComponent
+                let dstName = usedNames.contains(preferredName) ? "\(idx + 1)-\(preferredName)" : preferredName
                 usedNames.insert(dstName)
                 let dst = inputsDir.appendingPathComponent(dstName)
                 try? FileManager.default.removeItem(at: dst)
-                if let rawData = try? Data(contentsOf: URL(fileURLWithPath: valid)), !rawData.prefix(4096).contains(0),
+                if Self.isBinaryFile(atPath: valid) {
+                    try Self.copyCoWSync(from: valid, to: dst.path)
+                } else if let rawData = try? Data(contentsOf: URL(fileURLWithPath: valid)),
                     let text = String(data: rawData, encoding: .utf8)
                 {
                     try GDDPaths.atomicWritePrivate(
@@ -732,7 +740,7 @@ public struct WorkspaceEngine: Sendable {
                                 Self.sliceLines(text, startLine: item.startLine, endLine: item.endLine)
                             ).utf8), to: dst)
                 } else {
-                    try FileManager.default.copyItem(atPath: valid, toPath: dst.path)
+                    try Self.copyCoWSync(from: valid, to: dst.path)
                 }
                 stagedInputs.append("inputs/\(dstName)")
             }
@@ -830,7 +838,33 @@ public struct WorkspaceEngine: Sendable {
         try? GDDPaths.atomicWritePrivate(Data(text.utf8), to: briefURL)
     }
 
-    private static func copyCoWSync(from src: String, to dst: String) throws {
+    private static let binaryExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "ico", "avif",
+        "pdf", "zip", "tar", "gz", "7z", "rar", "bin", "dylib", "so", "wasm", "mp4", "mov",
+        "mp3", "wav", "m4a", "sqlite", "sqlite3", "db", "psd", "ai", "fig",
+    ]
+
+    /// Inspects only the first 4096 bytes (plus known binary extensions) so large
+    /// images or archives are never loaded into heap memory.
+    public static func isBinaryFile(atPath path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        if binaryExtensions.contains(ext) { return true }
+        guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 4096) else { return false }
+        return head.contains(0)
+    }
+
+    public static func sanitizedInputFileName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.contains("\0"),
+            trimmed != ".", trimmed != ".."
+        else { return nil }
+        return trimmed
+    }
+
+    public static func copyCoWSync(from src: String, to dst: String) throws {
         if src.withCString({ sPtr in dst.withCString { dPtr in posixClonefile(sPtr, dPtr, 0) } }) != 0 {
             try FileManager.default.copyItem(atPath: src, toPath: dst)
         }
@@ -1156,10 +1190,11 @@ public struct WorkspaceEngine: Sendable {
     public static func estimateContext(files: [ContextFileSpec], repoDir: String?) -> (bytes: Int, isGitRepo: Bool) {
         let fm = FileManager.default
         var total = files.reduce(0) { acc, f in
-            acc
-                + (((try? Security.validateInputFile(f.path)).flatMap {
-                    (try? fm.attributesOfItem(atPath: $0))?[.size] as? NSNumber
-                })?.intValue ?? 0)
+            guard let valid = try? Security.validateInputFile(f.path), !isBinaryFile(atPath: valid) else {
+                return acc
+            }
+            let sz = ((try? fm.attributesOfItem(atPath: valid))?[.size] as? NSNumber)?.intValue ?? 0
+            return acc + sz
         }
         var isGit = false
         if let repoDir, let valid = try? Security.validateMountFolderPath(repoDir) {

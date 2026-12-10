@@ -1,0 +1,563 @@
+import Foundation
+import os
+import Testing
+@testable import GDDCore
+
+private actor PlanEMockDriver: GeminiDriving {
+    var submittedRequests: [SubmitRequest] = []
+    var extractedCalls: [(convId: String, beforeCount: Int, outputPath: String)] = []
+    var turnStatesByConvId: [String: [TurnState]] = [:]
+    var readySidebarIds: Set<String> = []
+    var listReadyCalls: Int = 0
+    var submitErrorAtIndex: [Int: Error] = [:]
+    var beforeCardCountForFollowup: Int = 1
+    var onSubmit: (@Sendable (SubmitRequest) -> Void)?
+    private var nextId = 0
+
+    func setResponses(for convId: String, states: [TurnState]) {
+        turnStatesByConvId[convId] = states
+    }
+
+    func setReadySidebarIds(_ ids: Set<String>) {
+        readySidebarIds = ids
+    }
+
+    func setSubmitError(atZeroBasedIndex index: Int, error: Error) {
+        submitErrorAtIndex[index] = error
+    }
+
+    func setOnSubmit(_ hook: @escaping @Sendable (SubmitRequest) -> Void) {
+        onSubmit = hook
+    }
+
+    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+        DoctorReport(
+            ok: true,
+            appInstalled: true,
+            appRunning: true,
+            axTrusted: true,
+            focusPreserved: true,
+            availableModels: includeModels ? ["auto", "hydrogen", "neon", "carbon"] : [],
+            availableLevelsByModel: includeModels
+                ? [
+                    "auto": [],
+                    "hydrogen": ["low", "medium", "high"],
+                    "neon": ["low", "medium", "high"],
+                    "carbon": ["low", "medium", "high"],
+                ]
+                : [:],
+            authorizedFolders: includeFolders
+                ? [AuthorizedFolderEntry(path: "/tmp/slot-1", name: "slot-1")]
+                : [],
+            notes: []
+        )
+    }
+
+    func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        let currentIdx = nextId
+        nextId += 1
+        if let err = submitErrorAtIndex[currentIdx] {
+            throw err
+        }
+        submittedRequests.append(request)
+        onSubmit?(request)
+        let convId = request.conversation?.id ?? "conv-img-\(currentIdx + 1)"
+        let beforeCards = request.conversation != nil ? beforeCardCountForFollowup : 0
+        return SubmitResult(
+            conversation: ConversationRef(id: convId, title: "Mock \(currentIdx + 1)"),
+            appliedModel: request.model,
+            appliedLevel: request.mode == .task ? nil : request.level,
+            appliedMode: request.mode,
+            appliedFolder: request.folder,
+            beforeImageCardCount: beforeCards
+        )
+    }
+
+    func read(_ conversation: ConversationRef) async throws -> TurnState {
+        if var seq = turnStatesByConvId[conversation.id], !seq.isEmpty {
+            let next = seq.removeFirst()
+            if !seq.isEmpty {
+                turnStatesByConvId[conversation.id] = seq
+            }
+            return next
+        }
+        return .done(markdown: "", steps: [], imageCardCount: 1)
+    }
+
+    func waitForTurnSignal(_ conversation: ConversationRef, maxWait: TimeInterval) async {
+        try? await Task.sleep(nanoseconds: UInt64(min(maxWait, 0.01) * 1_000_000_000))
+    }
+
+    func listReadySidebarConversationIds() async throws -> Set<String> {
+        listReadyCalls += 1
+        return readySidebarIds
+    }
+
+    func extractLatestImage(
+        _ conv: ConversationRef,
+        beforeCardCount: Int,
+        outputPath: String,
+        minShortEdge: Int
+    ) async throws -> ExtractedImageResult {
+        extractedCalls.append((conv.id, beforeCardCount, outputPath))
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let url = URL(fileURLWithPath: outputPath)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try pngHeader.write(to: url, options: .atomic)
+        return ExtractedImageResult(
+            savedTo: url.standardizedFileURL.path,
+            width: 1408,
+            height: 1024,
+            byteCount: pngHeader.count,
+            sha256Prefix: "deadbeef01234567"
+        )
+    }
+
+    func getListReadyCalls() -> Int { listReadyCalls }
+    func getExtractedCalls() -> [(convId: String, beforeCount: Int, outputPath: String)] {
+        extractedCalls
+    }
+    func getSubmittedRequests() -> [SubmitRequest] { submittedRequests }
+}
+
+@Suite("Plan E Desktop Image Pipeline, Binary File Bus & Session Scope")
+struct PlanEImagePipelineTests {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeFakePNG(at url: URL, marker: UInt8 = 0x42) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, marker, 0xFF])
+        try bytes.write(to: url, options: .atomic)
+    }
+
+    // MARK: - RouteCompiler Plan E Tests
+
+    @Test("RouteCompiler routes image to desktop ask_image, enforces 6-track cap, and guards binary full-slot")
+    func routeCompilerImageAndBinaryRules() throws {
+        // 1. Default engine="auto" with apiCommand="image" routes to .askImage (zero paid API fallback).
+        let desktopImg = try RouteCompiler.compile(
+            prompt: "Draw a cozy watercolor cat",
+            profile: .power,
+            engine: "auto",
+            apiCommand: "image",
+            aspectRatio: "16:9",
+            imageInputFiles: ["/tmp/ref.png"]
+        )
+        #expect(desktopImg.tracks.count == 1)
+        #expect(desktopImg.tracks[0].strategy == .askImage)
+        #expect(desktopImg.tracks[0].strategy.usesSlot == false)
+        #expect(desktopImg.tracks[0].mode == .ask)
+        #expect(desktopImg.tracks[0].aspectRatio == "16:9")
+        #expect(desktopImg.tracks[0].inputFiles == ["/tmp/ref.png"])
+
+        // 2. Explicit engine="api" routes to .apiMedia.
+        let apiImg = try RouteCompiler.compile(
+            prompt: "Draw a cozy watercolor cat",
+            profile: .power,
+            engine: "api",
+            apiCommand: "image"
+        )
+        #expect(apiImg.tracks[0].strategy == .apiMedia)
+
+        // 3. Hard cap of 6 concurrent desktop image tracks.
+        let sevenTasks = (1...7).map { ExplicitTrackInput(prompt: "Cat \($0)") }
+        var capError: String?
+        do {
+            _ = try RouteCompiler.compile(
+                prompt: "",
+                profile: .power,
+                engine: "desktop",
+                apiCommand: "image",
+                explicitTrackInputs: sevenTasks
+            )
+        } catch {
+            capError = error.localizedDescription
+        }
+        #expect(capError?.contains("at most 6 concurrent tracks") == true)
+
+        // 4. Brainstorm / review lens fan-out is disabled on .askImage.
+        let brainstormImg = try RouteCompiler.compile(
+            prompt: "Brainstorm three poster styles",
+            requestedIntent: .brainstorm,
+            profile: .power,
+            engine: "auto",
+            apiCommand: "image"
+        )
+        #expect(brainstormImg.tracks.count == 1)
+        #expect(brainstormImg.tracks[0].strategy == .askImage)
+
+        // 5. Binary files with 0 idle slots still force .slotPack (never degrade to .ask!).
+        let binaryFullSlot = try RouteCompiler.compile(
+            prompt: "Inspect these screenshots",
+            requestedIntent: .deep,
+            profile: .power,
+            engine: "auto",
+            hasBinaryFiles: true,
+            hasIdleSlot: false,
+            idleSlotCount: 0
+        )
+        #expect(binaryFullSlot.tracks[0].strategy == .slotPack)
+        #expect(binaryFullSlot.tracks[0].mode == .task)
+    }
+
+    // MARK: - WorkspaceEngine Binary & asName Tests
+
+    @Test("WorkspaceEngine detects binary files, stages CoW with asName, and excludes binary from estimateContext")
+    func workspaceBinaryDetectionCoWAndEstimateContext() async throws {
+        let root = try makeTempDir("gdd-plane-ws")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dirA = root.appendingPathComponent("dirA", isDirectory: true)
+        let dirB = root.appendingPathComponent("dirB", isDirectory: true)
+        let pngA = dirA.appendingPathComponent("out.png")
+        let pngB = dirB.appendingPathComponent("out.png")
+        let nulBlob = root.appendingPathComponent("opaque.dat")
+        let textFile = root.appendingPathComponent("notes.md")
+        try writeFakePNG(at: pngA, marker: 0x11)
+        try writeFakePNG(at: pngB, marker: 0x22)
+        try Data([0x41, 0x42, 0x00, 0x43]).write(to: nulBlob)
+        try "Plain UTF-8 text without NUL\n".write(to: textFile, atomically: true, encoding: .utf8)
+
+        #expect(WorkspaceEngine.isBinaryFile(atPath: pngA.path) == true)
+        #expect(WorkspaceEngine.isBinaryFile(atPath: nulBlob.path) == true)
+        #expect(WorkspaceEngine.isBinaryFile(atPath: textFile.path) == false)
+
+        // estimateContext excludes binary image bytes.
+        let est = WorkspaceEngine.estimateContext(
+            files: [
+                ContextFileSpec(path: pngA.path, asName: "cand-a.png"),
+                ContextFileSpec(path: textFile.path),
+            ],
+            repoDir: nil
+        )
+        #expect(est.bytes < 100)
+
+        let ledger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("state", isDirectory: true))
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true)
+        )
+        _ = try ws.initSlots(count: 1)
+
+        let acq = try await ws.acquireSlot(
+            mode: "pack",
+            runId: "job-bin-1",
+            runNonce: "nonce-bin-1",
+            brief: "Compare two images",
+            inputFiles: [
+                ContextFileSpec(path: pngA.path, asName: "cand-a.png"),
+                ContextFileSpec(path: pngB.path, asName: "cand-b.png"),
+            ]
+        )
+        let stagedA = URL(fileURLWithPath: acq.slotPath).appendingPathComponent("inputs/cand-a.png")
+        let stagedB = URL(fileURLWithPath: acq.slotPath).appendingPathComponent("inputs/cand-b.png")
+        #expect(try Data(contentsOf: stagedA) == Data(contentsOf: pngA))
+        #expect(try Data(contentsOf: stagedB) == Data(contentsOf: pngB))
+    }
+
+    // MARK: - LedgerStore Plan E Tests
+
+    @Test("LedgerStore exempts ask_image from auto-delete and decodes legacy RunRecord without Plan E fields")
+    func ledgerAskImageExemptionAndBackwardCompat() throws {
+        let root = try makeTempDir("gdd-plane-ledger")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try LedgerStore.persistent(stateDir: root)
+
+        let imgRun = RunRecord(
+            runId: "job-img-keep",
+            conversationId: "c_img_keep",
+            mode: .ask,
+            strategy: .askImage,
+            status: .done,
+            imageGenerated: true,
+            imageWidth: 1408,
+            imageHeight: 1024,
+            aspectRatio: "4:3",
+            beforeImageCardCount: 0,
+            imageInputFiles: ["/tmp/ref1.png"]
+        )
+        try ledger.upsertRun(imgRun)
+        #expect(ledger.isManagedAutoDeletableAskConversation("c_img_keep") == false)
+
+        let loaded = try #require(ledger.getRun("job-img-keep"))
+        #expect(loaded.strategy == .askImage)
+        #expect(loaded.imageGenerated == true)
+        #expect(loaded.imageWidth == 1408)
+        #expect(loaded.imageHeight == 1024)
+        #expect(loaded.aspectRatio == "4:3")
+        #expect(loaded.imageInputFiles == ["/tmp/ref1.png"])
+
+        // Backward-compatible JSON decode of an older RunRecord without Plan E keys.
+        let legacyJSON = """
+        {
+          "runId": "job-legacy-1",
+          "conversationId": "c_legacy",
+          "title": "Old",
+          "mode": "ask",
+          "strategy": "ask",
+          "model": "neon",
+          "status": "done",
+          "stage": "primary",
+          "createdAt": 1700000000,
+          "updatedAt": 1700000001
+        }
+        """
+        let decoded = try JSONDecoder().decode(RunRecord.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.runId == "job-legacy-1")
+        #expect(decoded.imageGenerated == nil)
+        #expect(decoded.imageWidth == nil)
+        #expect(decoded.aspectRatio == nil)
+    }
+
+    // MARK: - ExecutionPipeline & ToolSurface End-to-End Plan E Tests
+
+    @Test("Multi-track ask_image uses zero-switch ready gating, isolates failures/refusals, and writes manifest.json")
+    func multiTrackAskImageBatchManifestAndIsolation() async throws {
+        let root = try makeTempDir("gdd-plane-batch")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outDir = root.appendingPathComponent("batch-out", isDirectory: true)
+        let refImg = root.appendingPathComponent("ref-cat.png")
+        try writeFakePNG(at: refImg)
+
+        let driver = PlanEMockDriver()
+        // Track 1 (conv-img-1): image generated.
+        // Track 2 (index 1): submit throws error -> MUST NOT roll back Track 1 or stop Track 3!
+        // Track 3 (conv-img-3): text-only refusal (imageCardCount == 0).
+        await driver.setSubmitError(atZeroBasedIndex: 1, error: DriverError.unavailable("Transient UI hiccup"))
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setResponses(
+            for: "conv-img-3",
+            states: [.done(markdown: "Sorry, cannot draw that.", steps: [], imageCardCount: 0)]
+        )
+        await driver.setReadySidebarIds(["conv-img-1", "conv-img-3"])
+
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        let agWin1 = DaemonClientIdentity(clientKind: .antigravity, sessionId: "antigravity-win-1")
+        let agWin2 = DaemonClientIdentity(clientKind: .antigravity, sessionId: "antigravity-win-2")
+        let codexSess = DaemonClientIdentity(clientKind: .codex, sessionId: "codex-session-99")
+
+        let outcome = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "aspect_ratio": .string("1:1"),
+                "output_dir": .string(outDir.path),
+                "session_id": .string("antigravity-win-1"),
+                "tasks": .array([
+                    .object([
+                        "prompt": .string("Draw cat 1"),
+                        "role": .string("warm-watercolor"),
+                        "input_files": .array([.string(refImg.path)]),
+                    ]),
+                    .object([
+                        "prompt": .string("Draw cat 2"),
+                        "role": .string("failing-track"),
+                    ]),
+                    .object([
+                        "prompt": .string("Draw cat 3"),
+                        "role": .string("refusal-track"),
+                    ]),
+                ]),
+            ]),
+            boundIdentity: agWin1
+        )
+
+        // Track 2 intentionally failed, so batch isError is true while Track 1 & 3 complete cleanly.
+        #expect(outcome.isError == true)
+        #expect(outcome.payload["session_id"]?.stringValue == "antigravity-win-1")
+        #expect(await driver.getListReadyCalls() >= 1)
+
+        let artifacts = try #require(outcome.payload["artifacts"]?.arrayValue)
+        #expect(artifacts.count == 3)
+
+        // Track 1 succeeded with extracted image.
+        #expect(artifacts[0]["status"]?.stringValue == "done")
+        #expect(artifacts[0]["image_generated"]?.boolValue == true)
+        #expect(artifacts[0]["width"]?.intValue == 1408)
+        #expect(artifacts[0]["height"]?.intValue == 1024)
+        let saved1 = try #require(artifacts[0]["saved_to"]?.stringValue)
+        #expect(FileManager.default.fileExists(atPath: saved1))
+
+        // Track 2 failed cleanly without aborting siblings.
+        #expect(artifacts[1]["status"]?.stringValue == "failed")
+        #expect(artifacts[1]["error"]?.stringValue?.contains("Transient UI hiccup") == true)
+
+        // Track 3 returned text-only refusal without writing an empty image file.
+        #expect(artifacts[2]["status"]?.stringValue == "done")
+        #expect(artifacts[2]["image_generated"]?.boolValue == false)
+        #expect(artifacts[2]["note"]?.stringValue == "text_only_no_image_card")
+        #expect(!FileManager.default.fileExists(atPath: outDir.appendingPathComponent("cand-03.png").path))
+
+        // Verify atomic output_dir/manifest.json.
+        let manifestPath = try #require(outcome.payload["manifest_path"]?.stringValue)
+        let manifestData = try Data(contentsOf: URL(fileURLWithPath: manifestPath))
+        let manifestObj = try JSONDecoder().decode(JSONValue.self, from: manifestData)
+        #expect(manifestObj["schema"]?.stringValue == "gdd-image-batch/v1")
+        #expect(manifestObj["artifacts"]?.arrayValue?.count == 3)
+
+        // Follow-up in-place refinement on Track 1 from another Antigravity window succeeds via explicit job_id.
+        let job1Id = try #require(artifacts[0]["job_id"]?.stringValue)
+        let refinedPath = outDir.appendingPathComponent("cand-01-v2.png").path
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        let replyOut = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(job1Id),
+                "prompt": .string("Make the lighting warmer"),
+                "aspect_ratio": .string("16:9"),
+                "input_files": .array([.string(refImg.path)]),
+                "output_file": .string(refinedPath),
+            ]),
+            boundIdentity: agWin2
+        )
+        #expect(replyOut.isError == false)
+        #expect(replyOut.payload["image_generated"]?.boolValue == true)
+        #expect(FileManager.default.fileExists(atPath: refinedPath))
+
+        let extracted = await driver.getExtractedCalls()
+        #expect(extracted.last?.beforeCount == 1)
+        let extractedPath = try #require(extracted.last?.outputPath)
+        #expect(
+            URL(fileURLWithPath: extractedPath).resolvingSymlinksInPath().path
+                == URL(fileURLWithPath: refinedPath).resolvingSymlinksInPath().path
+        )
+
+        // Codex session is strictly blocked from accessing Antigravity run even by explicit job_id!
+        let codexBlocked = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("wait"),
+                "job_id": .string(job1Id),
+            ]),
+            boundIdentity: codexSess
+        )
+        #expect(codexBlocked.isError == true)
+    }
+
+    @Test("ToolSurface validates reference input_files and handles slot binary followup & binary output_file copy")
+    func inputFilesValidationAndSlotBinaryFollowupAndOutput() async throws {
+        let root = try makeTempDir("gdd-plane-slotbin")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. Non-image extension in input_files is rejected.
+        let txtFile = root.appendingPathComponent("not-an-image.txt")
+        try "hello".write(to: txtFile, atomically: true, encoding: .utf8)
+        let badExt = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw"),
+                "input_files": .array([.string(txtFile.path)]),
+            ])
+        )
+        #expect(badExt.isError == true)
+
+        // 2. More than 6 reference images are rejected.
+        var sevenImgs: [JSONValue] = []
+        for i in 1...7 {
+            let p = root.appendingPathComponent("r\(i).png")
+            try writeFakePNG(at: p, marker: UInt8(i))
+            sevenImgs.append(.string(p.path))
+        }
+        let tooManyRefs = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw"),
+                "input_files": .array(sevenImgs),
+            ])
+        )
+        #expect(tooManyRefs.isError == true)
+
+        // 3. Active slot run followup with binary file stages CoW into slot/inputs/ without crashing,
+        //    and explicit binary output_file copies raw PNG bytes atomically on completion!
+        let refPng = root.appendingPathComponent("extra-ref.png")
+        try writeFakePNG(at: refPng, marker: 0x77)
+        let explicitPngOut = root.appendingPathComponent("final-export.png")
+
+        let launchSlot = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Process image in slot"),
+                "intent": .string("build"),
+                "slot_mode": .string("pack"),
+                "output_file": .string(explicitPngOut.path),
+                "detach": .bool(true),
+            ])
+        )
+        let slotJobId = try #require(launchSlot.payload["job_id"]?.stringValue)
+        let slotRec = try #require(exec.pipeline.ledger.getRun(slotJobId))
+        let slotFolder = try #require(slotRec.folder)
+
+        let followBin = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(slotJobId),
+                "prompt": .string("Use this new reference"),
+                "files": .array([
+                    .object(["path": .string(refPng.path), "as_name": .string("extra-ref.png")])
+                ]),
+                "no_wait": .bool(true),
+            ])
+        )
+        #expect(followBin.isError == false)
+        let stagedInSlot = URL(fileURLWithPath: slotFolder).appendingPathComponent("inputs/extra-ref.png")
+        #expect(try Data(contentsOf: stagedInSlot) == Data(contentsOf: refPng))
+
+        // Write a binary PNG deliverable in slot/outputs/ and mark done via STATUS.json.
+        let updatedRec = try #require(exec.pipeline.ledger.getRun(slotJobId))
+        let slotOutPng = URL(fileURLWithPath: slotFolder).appendingPathComponent("outputs/result.png")
+        try writeFakePNG(at: slotOutPng, marker: 0x99)
+        let expectedOutBytes = try Data(contentsOf: slotOutPng)
+        let doneBeacon = """
+        {
+          "schema":"gdd-slot-pack/v1",
+          "run_nonce":"\(updatedRec.runNonce)",
+          "status":"done",
+          "summary":"Rendered PNG",
+          "outputs":["outputs/result.png"]
+        }
+        """
+        try doneBeacon.write(
+            to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let waitSlot = await exec.execute(
+            name: "continue",
+            arguments: .object(["action": .string("wait"), "job_id": .string(slotJobId)])
+        )
+        #expect(waitSlot.isError == false)
+        #expect(waitSlot.payload["status"]?.stringValue == "done")
+        #expect(try Data(contentsOf: explicitPngOut) == expectedOutBytes)
+    }
+}
