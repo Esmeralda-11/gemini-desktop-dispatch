@@ -641,4 +641,72 @@ struct PlanEClipboardAndSelectorTests {
             }
         }
     }
+
+    @Test("Live-smoke: selectBestWindowIndex skips overlays & menu polling waits past 0ms AXPress")
+    func liveSmokeWindowSelectionAndNonBlockingMenuPolling() async throws {
+        // 1. Search modal (660x481, no main chrome) + empty AXUnknown overlay (1521x802, 0 children)
+        //    must be skipped in favor of the real Gemini main window.
+        let candidates: [AXClient.WindowCandidate] = [
+            .init(
+                index: 0, size: CGSize(width: 660, height: 481), isMinimized: false,
+                subrole: "AXStandardWindow", childCount: 1, hasMainChrome: false),
+            .init(
+                index: 1, size: CGSize(width: 1521, height: 802), isMinimized: false,
+                subrole: "AXUnknown", childCount: 0, hasMainChrome: false),
+            .init(
+                index: 2, size: CGSize(width: 1521, height: 802), isMinimized: false,
+                subrole: "AXStandardWindow", childCount: 5, hasMainChrome: true),
+        ]
+        #expect(AXClient.selectBestWindowIndex(from: candidates) == 2)
+
+        // 2. Non-blocking SwiftUI Menu button (like Attach '+' / Aspect Ratio) returns .success in 0ms
+        //    before AXMenu mounts on poll #3: driveFolderPopupSelection must NOT break at poll #1.
+        let driver = GeminiDriver(folderProvider: { [] })
+        let polls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let res = try await driver.driveFolderPopupSelection(
+            initialButton: "attach-btn",
+            pollIntervalsNanoseconds: [0, 0, 0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            refreshButton: { "attach-btn" },
+            openMenu: { _ in
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in
+                let n = polls.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if n >= 3 { return (menuCount: 1, matchedItem: "生成图片") }
+                return (menuCount: 0, matchedItem: nil as String?)
+            },
+            cleanupFailedAttempt: { _, _ in }
+        )
+        #expect(res.matchedItem == "生成图片")
+        #expect(polls.withLock { $0 } == 3)
+
+        // 3. Genuine AXPress failure (.invalidUIElement) STILL breaks immediately without spinning all polls.
+        let failPolls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let failRes = try await driver.driveFolderPopupSelection(
+            initialButton: "broken-btn",
+            pollIntervalsNanoseconds: [0, 0, 0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            refreshButton: { "broken-btn" },
+            openMenu: { _ in
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .invalidUIElement)
+                return tok
+            },
+            pollMenu: { _ in
+                failPolls.withLock { $0 += 1 }
+                return (menuCount: 0, matchedItem: nil as String?)
+            },
+            cleanupFailedAttempt: { _, _ in }
+        )
+        #expect(failRes.matchedItem == nil)
+        #expect(failPolls.withLock { $0 } == 2)
+    }
 }

@@ -104,6 +104,25 @@ public struct AXClient: Sendable {
         let index: Int
         let size: CGSize?
         let isMinimized: Bool
+        let subrole: String?
+        let childCount: Int
+        let hasMainChrome: Bool
+
+        init(
+            index: Int,
+            size: CGSize?,
+            isMinimized: Bool,
+            subrole: String? = "AXStandardWindow",
+            childCount: Int = 2,
+            hasMainChrome: Bool = false
+        ) {
+            self.index = index
+            self.size = size
+            self.isMinimized = isMinimized
+            self.subrole = subrole
+            self.childCount = childCount
+            self.hasMainChrome = hasMainChrome
+        }
     }
 
     public init() {}
@@ -207,10 +226,22 @@ public struct AXClient: Sendable {
     }
 
     private func makeCandidates(for windows: [AXUIElement]) -> [WindowCandidate] {
-        windows.enumerated().map {
-            WindowCandidate(
-                index: $0, size: copyAXValue($1, kAXSizeAttribute, type: .cgSize, initial: .zero),
-                isMinimized: boolValue(copyAttributeWithError($1, kAXMinimizedAttribute).0) == true)
+        windows.enumerated().map { idx, win in
+            let attrs = copyMultipleWithError(
+                win,
+                attributes: [kAXMinimizedAttribute, kAXSubroleAttribute, kAXTitleAttribute]
+            ).0
+            let size = copyAXValue(win, kAXSizeAttribute, type: .cgSize, initial: CGSize.zero)
+            let isMinimized = boolValue(attrs[kAXMinimizedAttribute]) == true
+            let subrole = nonEmptyString(attrs[kAXSubroleAttribute])
+            let title = nonEmptyString(attrs[kAXTitleAttribute]) ?? ""
+            let kids = copyChildren(win)
+            let hasChrome = !kids.isEmpty
+                && (title.localizedCaseInsensitiveContains("gemini")
+                    || findSplitGroupElement(in: win) != nil)
+            return WindowCandidate(
+                index: idx, size: size, isMinimized: isMinimized,
+                subrole: subrole, childCount: kids.count, hasMainChrome: hasChrome)
         }
     }
 
@@ -220,8 +251,18 @@ public struct AXClient: Sendable {
     }
 
     internal static func selectBestWindowIndex(from candidates: [WindowCandidate]) -> Int? {
-        candidates.first { !$0.isMinimized && ($0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false) }?.index
-            ?? candidates.first { !$0.isMinimized }?.index
+        let nonMin = candidates.filter { !$0.isMinimized }
+        let isLarge: (WindowCandidate) -> Bool = { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false }
+        let isRealStandard: (WindowCandidate) -> Bool = {
+            isLarge($0) && $0.subrole != "AXUnknown" && $0.childCount > 0
+        }
+        if let main = nonMin.first(where: { isRealStandard($0) && $0.hasMainChrome }) {
+            return main.index
+        }
+        if let standard = nonMin.first(where: isRealStandard) {
+            return standard.index
+        }
+        return nonMin.first(where: isLarge)?.index ?? nonMin.first?.index
     }
 
     private func hasUsableWindow(_ appEl: AXUIElement) -> Bool {
@@ -498,7 +539,7 @@ public struct AXClient: Sendable {
         }
         collectUnique(
             findAllElements(
-                in: window, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
+                in: window, maxDepth: 12, outlineRowLimit: 1, skipMessageListRows: true,
                 skipRoles: skipInAnchor.union([kAXOutlineRole])
             ) { $0.role == "AXMenu" }, into: &found)
         for child in copyChildren(appEl) {

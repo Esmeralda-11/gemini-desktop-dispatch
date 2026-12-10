@@ -1807,7 +1807,8 @@ public struct GeminiDriver: GeminiDriving {
                 let (menuCount, matched) = pollMenu(activeButton)
                 if menuCount > 0 { sawAnyPopupMenu = true }
                 if let matched { return (matched, activeButton, token) }
-                if token.isFinished && menuCount == 0 { break }
+                let tokenFailed = token.resultError.map { !Self.isPressAccepted($0) } ?? false
+                if token.isFinished && menuCount == 0 && (sawAnyPopupMenu || tokenFailed) { break }
             }
             if attempt == 0 && !sawAnyPopupMenu {
                 cleanupFailedAttempt(activeButton, token)
