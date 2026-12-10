@@ -1,6 +1,6 @@
-# 桌面派单插件 Gemini Desktop Dispatch（主程序 `gdd` v5.2.0）
+# 桌面派单插件 Gemini Desktop Dispatch（主程序 `gdd` v5.3.0）
 
-桌面派单主程序 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单引擎常驻守护进程与模型上下文协议（MCP）插件（可执行文件 `./bin/gdd`，版本 `v5.2.0`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端应用 `Gemini.app` 并发与自动排队执行。
+桌面派单主程序 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单引擎常驻守护进程与模型上下文协议（MCP）插件（可执行文件 `./bin/gdd`，版本 `v5.3.0`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端应用 `Gemini.app` 并发与自动排队执行。
 
 零 Python、零 Node、零外部运行时依赖。通过单实例常驻引擎命令 `gdd daemon`（运行于后台辅助进程激活策略 `.accessory`，绑定私有 `0600` 权限本地套接字 `gdd.sock`）、3 个紧凑派单工具（派发工具 `dispatch` / 续等与审批工具 `continue` / 状态检查工具 `inspect`）、顶层虚拟舞台快捷命令 `gdd stage`、全链路统一的普通持久化侧边栏会话（问答与任务模式均绑定原生会话唯一编号 `c_...` 严格防串台，完工后按 5 护栏自动消未读小蓝点）、跨客户端共享的本地关系型账本（SQLite WAL 账本）与先进先出（FIFO）自动排队队列、原生生命周期钩子配置文件 `hooks.json`、全机型自适应避角虚拟舞台与会话层光标空气墙（虚拟舞台管理器 `VirtualStageManager` + 光标空气墙控制器 `CursorWallController` + 批量焦点守卫 `FocusGuard`）、6 个隔离工作槽位（槽位根目录 `~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + 苹果文件系统（APFS）半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
 
@@ -10,7 +10,8 @@ Antigravity / Codex / Claude Desktop / Cursor
    ▼
 ./bin/gdd  (macOS Swift 6 单引擎常驻守护进程 gdd daemon · SQLite3 WAL 跨端共享账本 + FIFO 自动排队)
    ├─ 轻量问答 / 追问 ──▶ Gemini.app Ask 持久化会话（侧边栏 c_... 防串台，模型 + 思考深度，完工 5 护栏自动消未读蓝点）
-   ├─ 隔离编码 / 工作包 ─▶ ~/gemini-slots/slot-1..6（动态过滤已授权槽位，git clone / pack File Bus + DispatchSource 唤醒）
+   ├─ 并发桌面生图 / 追改 ──▶ Gemini.app Ask 原生生图池（1..6 路并发 + ClipboardGuard 剪贴板守护 + 无损原图/manifest.json）
+   ├─ 隔离编码 / 视觉评审 ─▶ ~/gemini-slots/slot-1..6（git / 二进制 pack 零拷贝文件总线 + as_name 别名 + DispatchSource 唤醒）
    │                      ├─ 满槽自动入队（单批最多 12 路任务，释槽按 FIFO 自动补位点火）
    │                      ├─ 2 次分层自动续跑（原对话续跑 / 新窗接力）+ APFS partial 快照保底 + continue(resume)
    │                      └─ 可选宿主机闭集校验（VerifyGate）与异步独立 Neon 盲审
@@ -21,6 +22,7 @@ Antigravity / Codex / Claude Desktop / Cursor
 
 ## 设计要点
 
+- **并发桌面对话生图池 + 二进制文件总线（v5.3.0）**：`dispatch({ command: "image", ... })` 在默认 `desktop_first` 策略下直接驱动桌面端 Ask 模式原生「生成图片」并发出图（单批最多 6 路，不静默回退付费 API），通过原子剪贴板守护 `ClipboardGuard` 无损保存 `≥1024px` 原图（`.png`/`.jpg`/`.tiff`）并写出批量清单 `manifest.json`，原对话支持 `continue(action: "reply")` 上下文追改或纯文本追问；`slot_mode: "pack"` 原生支持通过 APFS 写时复制将图片等二进制素材按稳定别名 `as_name` 零拷贝送入 `inputs/`，实现“多路生图 → 任务模式对比评分/下一步规划 → 原对话精修”完整闭环。
 - **6 物理槽位 + 动态授权过滤 + SQLite WAL 满槽自动排队**：物理槽位默认升级至 `slot-1..6`（`power` 档默认并发 `6`，单次 `tasks` / `@g compare` 上限 `12`）。引擎自动按 `Gemini.app` 书签过滤已授权槽位——若尚未补授权 `slot-5`/`slot-6`，平稳调度 `slot-1..4` 绝不报错，补授权后立即解锁 6 槽并发。所需槽位超过空闲槽位时，前 K 个立即入槽执行，超出任务以 `status: "queued"` 原子写入 SQLite WAL，任一槽位释放时按 FIFO 自动弹出顶上。
 - **统一持久化侧边栏会话 + 完工 5 护栏消未读蓝点**：v5.1 起彻底移除不稳定的临时对话路径，Ask 与 Task 全部经「发起新对话」创建普通持久化会话并绑定侧边栏唯一编号 `c_...`，读写前严格确认侧边栏选中状态，彻底杜绝并发串台；完工后按 5 项安全护栏自动消除托管会话的未读小蓝点（不影响个人对话、前台操作或待审批会话），并支持按需开启环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管 Ask 会话（默认关闭）或 `GDD_KEEP_UNREAD_DOT=1` 保留蓝点。
 - **全机型自适应避角虚拟舞台与会话层零黏滞光标空气墙（v5.2.0）**：所有客户端共用单实例常驻守护进程 `gdd daemon`（采用无程序坞图标且稳定接收系统事件的辅助进程策略 `.accessory`）。虚拟舞台管理器 `VirtualStageManager` 按宿主屏高度（`1280x800` 至 `2560x1440+`，以及低分缩放屏 `1024x640` 三级平滑降级）以 `1x` 非高分屏低显存模式生成 `16px` 对齐虚拟副屏，自动避开程序坞方向与多物理屏内部拼接边，在挂载边上下各留纯物理硬角墙保住系统触发角；专用高优交互线程 `.userInteractive` 上的光标空气墙控制器 `CursorWallController`（基于会话层事件拦截器 `CGEventTap`）仅拦截 4 类鼠标移动与拖拽事件，按单轴贴缝顺滑钳制防误入虚拟屏，支持穿透热键（默认组合键 `ctrl+opt`）、自动化事件魔数 `gddAutomationEventMagic` 放行、超时自愈与 10 秒超 5 次熔断保护（无权限时自动优雅降级至全局事件监听 `nsevent_fallback`）；所有偏好持久化于 `0600` 权限虚拟舞台配置文件 `stage_prefs.json`（执行关闭命令 `gdd stage off` 后重启亦不自动复活），无虚拟舞台环境平滑退化为底层常驻策略 `keep_behind`（或开启后台隐藏环境变量 `GDD_BACKGROUND_HIDE=1`）。

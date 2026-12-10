@@ -141,7 +141,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.2.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.3.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {

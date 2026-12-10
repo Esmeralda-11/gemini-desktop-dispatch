@@ -1,9 +1,9 @@
 ---
 name: gemini-desktop-dispatch
-description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执行文件 ./bin/gdd，版本 v5.2.0，零外部依赖）调度手册。通过派发工具 dispatch、续等工具 continue、检查工具 inspect 三项紧凑 MCP 工具、零令牌后台等待命令 gdd wait、顶层虚拟舞台管理命令 gdd stage、统一持久化侧边栏会话防串台、共享本地账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机桌面端应用 Gemini.app 6 槽位并发与自动排队执行重活。
+description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执行文件 ./bin/gdd，版本 v5.3.0，零外部依赖）调度手册。通过派发工具 dispatch、续等工具 continue、检查工具 inspect 三项紧凑 MCP 工具、并发桌面对话生图池与二进制文件总线交接、零令牌后台等待命令 gdd wait、顶层虚拟舞台管理命令 gdd stage、统一持久化侧边栏会话防串台、共享本地账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机桌面端应用 Gemini.app 6 槽位并发与自动排队执行重活。
 ---
 
-# 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.2.0）调度手册
+# 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.3.0）调度手册
 
 所有功能由纯原生 macOS Swift 6 单引擎常驻守护进程可执行文件 **`./bin/gdd`**（采用辅助进程策略 `.accessory`，绑定统一本地套接字 `gdd.sock`）执行：问答与任务全链路统一走普通持久化侧边栏会话（原生会话唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点，可选自动清理环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管问答会话，默认关闭）；本地关系型账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 个物理隔离槽位 `slot-1..6` + 动态过滤已授权目录 + 满槽先进先出自动排队 + 全机型自适应避角虚拟舞台与会话层事件拦截器 `CGEventTap` 零黏滞光标空气墙防抢焦 + 2 次分层自动续跑与写时复制文件系统半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），文件总线通过内核事件源 `DispatchSource` 唤醒，后台等待期消耗 `0` 主控令牌。
 
@@ -46,7 +46,8 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
   - `prompt` | `tasks`（`1..12` 路并行，超出当前空闲授权槽位的任务自动进入 SQLite FIFO 队列）
   - `intent`（`auto` | `quick` | `deep` | `brainstorm` | `review` | `build`）
   - `parallel`（`bool`）、`mode`（`ask` | `task`）、`model`、`level`（Task 模式自动跳过）
-  - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`、`diff`
+  - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`（支持文本切片及 `slot_pack` 二进制图片/文档零拷贝入槽与稳定别名 `{ path, as_name }`）、`diff`
+  - **桌面原生生图并发池（`command: "image"`）**：默认走桌面端 Ask 模式「生成图片」（支持 `1..6` 路并发、绝不静默回退付费 API）；配合 `aspect_ratio`（`1:1` | `16:9` | `9:16` | `4:3` | `3:4`）、`input_files`（最多 6 张参考图，自动 1536px PNG 无损预处理与剪贴板守护）、`output_file`（单图）或 `output_dir`（批量自动输出 `cand-01.png..` + `manifest.json`）；支持原对话 `continue({ action: "reply", job_id, input_files?, aspect_ratio?, output_file? })` 保留上下文局部追改。
   - `folder`（**日常留空**！仅在显式直挂已在 `Gemini.app` 手动授权的特定目录时使用；普通仓库/文件请用 `slot_mode` + `source_repo`/`repo`/`files`）
   - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审）
   - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（Schema 上限 `15..1800`，默认 `100`；Codex 单次等齐多路推荐传 `1500`）
