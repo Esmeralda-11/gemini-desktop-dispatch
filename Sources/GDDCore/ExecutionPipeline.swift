@@ -624,7 +624,7 @@ public struct ExecutionPipeline: Sendable {
             }
         }
         if !Task.isCancelled {
-            let activeImgRuns = ledger.listRuns(limit: 24, activeOnly: true).filter {
+            let activeImgRuns = ledger.listRuns(limit: 100, activeOnly: true).filter {
                 $0.strategy == .askImage && $0.status == .running
             }
             if !activeImgRuns.isEmpty {
@@ -643,6 +643,9 @@ public struct ExecutionPipeline: Sendable {
                     if let u = try? await pollSingleRunOnce(
                         run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
                     {
+                        if u.status.isTerminal {
+                            _ = writeImageBatchManifestIfReady(runs: [u], outputDir: u.batchOutputDir)
+                        }
                         if u.status == .done && u.deliveryState == .pendingDelivery {
                             report.harvestedIds.append(run.runId)
                         } else if u.status == .needsApproval {
@@ -686,11 +689,66 @@ public struct ExecutionPipeline: Sendable {
         return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : try Security.validateOutputPath(raw)
     }
 
+    public static func buildImageArtifactJSON(_ r: RunRecord, index: Int) -> JSONValue {
+        let trackIdx = r.trackIndex ?? (index + 1)
+        let candId = String(format: "cand-%02d", trackIdx)
+        var item: [String: JSONValue] = [
+            "index": .int(trackIdx),
+            "candidate_id": .string(candId),
+            "job_id": .string(r.runId),
+            "conversation_id": .string(r.conversationId),
+            "status": .string(r.status.rawValue),
+            "image_generated": .bool(r.imageGenerated ?? false),
+        ]
+        if let role = r.roleLabel { item["role"] = .string(role) }
+        if let saved = r.savedTo { item["saved_to"] = .string(saved) }
+        if let w = r.imageWidth { item["width"] = .int(w) }
+        if let h = r.imageHeight { item["height"] = .int(h) }
+        if let bc = r.imageByteCount { item["byte_count"] = .int(bc) }
+        if let sha = r.imageSha256Prefix { item["sha256_prefix"] = .string(sha) }
+        if let ar = r.aspectRatio { item["aspect_ratio"] = .string(ar) }
+        if let note = r.note { item["note"] = .string(note) }
+        if let err = r.errorReason { item["error"] = .string(err) }
+        return .object(item)
+    }
+
+    public func writeImageBatchManifestIfReady(runs: [RunRecord], outputDir: String?) -> String? {
+        guard let rawDir = outputDir?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDir.isEmpty,
+            let validDir = try? Security.validateOutputDirectoryPath(rawDir)
+        else { return nil }
+        let manifestRuns: [RunRecord]
+        if let batchId = runs.compactMap(\.batchId).first {
+            let fullBatch = ledger.findRuns(byBatchId: batchId)
+            manifestRuns = (fullBatch.isEmpty ? runs : fullBatch).sorted {
+                ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max)
+            }
+        } else {
+            manifestRuns = runs.sorted { ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max) }
+        }
+        guard !manifestRuns.isEmpty, manifestRuns.allSatisfy(\.status.isTerminal) else { return nil }
+        let dirURL = URL(fileURLWithPath: validDir, isDirectory: true)
+        guard (try? GDDPaths.ensurePrivateDirectory(dirURL)) != nil else { return nil }
+        let manifestPath = dirURL.appendingPathComponent("manifest.json").path
+        let artifacts = manifestRuns.enumerated().map { Self.buildImageArtifactJSON($1, index: $0) }
+        let iso = ISO8601DateFormatter().string(from: Date())
+        let manifest: JSONValue = .object([
+            "schema": .string("gdd-image-batch/v1"),
+            "generated_at": .string(iso),
+            "output_dir": .string(validDir),
+            "all_terminal": .bool(true),
+            "artifacts": .array(artifacts),
+        ])
+        return try? Security.writeExplicitOutput(to: manifestPath, content: manifest.prettyPrintedJSONString() + "\n")
+    }
+
     private static func writeExplicitOutputSafely(to rawPath: String?, existingSavedTo: String?, content: String) -> (
         savedTo: String?, writeError: String?
     ) {
         guard existingSavedTo == nil, let out = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines), !out.isEmpty
         else { return (existingSavedTo, nil) }
+        if WorkspaceEngine.isKnownBinaryExtension(out) {
+            return (nil, "output_write_failed: refusing to write plain text to binary path '\(out)'")
+        }
         do { return (try Security.writeExplicitOutput(to: out, content: content), nil) } catch {
             return (nil, "output_write_failed: \(Security.scrubSecrets(error.localizedDescription))")
         }
@@ -752,6 +810,9 @@ public struct ExecutionPipeline: Sendable {
                 .appendingPathComponent(".gdd-bin-\(UUID().uuidString.lowercased()).tmp")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             try WorkspaceEngine.copyCoWSync(from: sourcePath, to: tmpURL.path)
+            if Security.isSymlink(targetURL.path) || Security.isSymlink(targetURL.deletingLastPathComponent().path) {
+                throw SecurityError.symlinkRejected(targetURL.path)
+            }
             if FileManager.default.fileExists(atPath: targetURL.path) {
                 _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
             } else {
@@ -899,8 +960,11 @@ public struct ExecutionPipeline: Sendable {
                                 var finalConvId = sub.conversation.id
                                 if tracks.count > 1 && finalConvId.hasPrefix("pending-") {
                                     let bindDeadline = Date().addingTimeInterval(6.0)
-                                    while Date() < bindDeadline && finalConvId.hasPrefix("pending-") {
+                                    while !Task.isCancelled && Date() < bindDeadline
+                                        && finalConvId.hasPrefix("pending-")
+                                    {
                                         try? await Task.sleep(nanoseconds: 300_000_000)
+                                        if Task.isCancelled { break }
                                         if let resolved = try? await driver.resolvePendingConversation(
                                             ConversationRef(id: finalConvId),
                                             knownExistingConversationIds: knownConvs),
@@ -1618,8 +1682,10 @@ public struct ExecutionPipeline: Sendable {
                                         .appendingPathComponent(active.runId, isDirectory: true)
                                         .appendingPathComponent("outputs", isDirectory: true)
                                     try GDDPaths.ensurePrivateDirectory(defaultDir)
-                                    targetPath = defaultDir
-                                        .appendingPathComponent("\(active.runId).png").path
+                                    let baseFile = (active.beforeImageCardCount ?? 0) > 0
+                                        ? "\(active.runId)_turn_\(Int(now)).png"
+                                        : "\(active.runId).png"
+                                    targetPath = defaultDir.appendingPathComponent(baseFile).path
                                 }
                                 do {
                                     let imgConvRef = active.conversationRef
@@ -1677,6 +1743,15 @@ public struct ExecutionPipeline: Sendable {
                                     reason: emptyMsg,
                                     wallElapsed: wallElapsed)
                             }
+                            let (textSavedTo, textWriteErr): (String?, String?)
+                            if let explicitOut = active.outputFile,
+                                !WorkspaceEngine.isKnownBinaryExtension(explicitOut)
+                            {
+                                (textSavedTo, textWriteErr) = Self.writeExplicitOutputSafely(
+                                    to: explicitOut, existingSavedTo: active.savedTo, content: cleaned)
+                            } else {
+                                (textSavedTo, textWriteErr) = (nil, nil)
+                            }
                             let textOnlyImg = try ledger.mutateRun(active.runId) {
                                 guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
                                     $0.runNonce == active.runNonce
@@ -1685,9 +1760,9 @@ public struct ExecutionPipeline: Sendable {
                                 $0.deliveryState = .pendingDelivery
                                 $0.markdown = cleaned
                                 $0.steps = steps
-                                $0.savedTo = nil
+                                $0.savedTo = textSavedTo
                                 $0.imageGenerated = false
-                                $0.note = Self.joinNotes($0.note, "text_only_no_image_card")
+                                $0.note = Self.joinNotes($0.note, "text_only_no_image_card", textWriteErr)
                                 $0.elapsedSeconds = wallElapsed
                                 $0.lastProgressAt = now
                                 $0.ignoredDomDoneCount = 0
@@ -2381,8 +2456,15 @@ public struct ExecutionPipeline: Sendable {
         var slotTextFiles: [ContextFileSpec] = files
         var injectedBinaryNames: [String] = []
         if let ex = existing, ex.strategy.usesSlot, let slotPath = ex.folder, !files.isEmpty {
+            if Security.isSymlink(slotPath) {
+                throw SecurityError.symlinkRejected(slotPath)
+            }
             let inputsDir = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("inputs")
-            try FileManager.default.createDirectory(at: inputsDir, withIntermediateDirectories: true)
+            if Security.isSymlink(inputsDir.path) {
+                throw SecurityError.symlinkRejected(inputsDir.path)
+            }
+            try GDDPaths.ensurePrivateDirectory(inputsDir)
+            let canonInputsDir = Security.canonicalizePath(inputsDir.path)
             var remainingText: [ContextFileSpec] = []
             var usedNames = Set<String>()
             for spec in files {
@@ -2401,9 +2483,14 @@ public struct ExecutionPipeline: Sendable {
                         suffix += 1
                     }
                     usedNames.insert(targetName)
-                    let dstPath = inputsDir.appendingPathComponent(targetName).path
-                    if Security.isSymlink(dstPath) {
+                    let dstURL = inputsDir.appendingPathComponent(targetName)
+                    let dstPath = dstURL.path
+                    if Security.isSymlink(inputsDir.path) || Security.isSymlink(dstPath) {
                         throw SecurityError.invalidPath("Refusing to overwrite symlink in slot inputs: \(targetName)")
+                    }
+                    let canonParent = Security.canonicalizePath(dstURL.deletingLastPathComponent().path)
+                    guard Security.isSubpath(canonParent, of: canonInputsDir) else {
+                        throw SecurityError.invalidPath("Escaped slot inputs boundary: \(targetName)")
                     }
                     try? FileManager.default.removeItem(atPath: dstPath)
                     try WorkspaceEngine.copyCoWSync(from: validSrc, to: dstPath)
@@ -2446,9 +2533,14 @@ public struct ExecutionPipeline: Sendable {
         if !inputFiles.isEmpty {
             _ = try Security.validateReferenceImageFiles(inputFiles)
         }
+        let isExplicitImageOut = validatedOut.map {
+            let ext = URL(fileURLWithPath: $0).pathExtension.lowercased()
+            return ext.isEmpty || Security.isSupportedDesktopImageOutputExtension($0)
+        } ?? false
         let shouldConfigureImageGen = !inputFiles.isEmpty || aspectRatio != nil
-            || (existing?.strategy == .askImage && validatedOut != nil)
+            || (existing?.strategy == .askImage && isExplicitImageOut)
         let isImageFollowup = (existing?.strategy == .askImage) || shouldConfigureImageGen
+        let clearImageGenTool = (existing?.strategy == .askImage && !shouldConfigureImageGen)
         let imgOpts: ImageGenerationOptions? = shouldConfigureImageGen
             ? ImageGenerationOptions(
                 aspectRatio: aspectRatio ?? existing?.aspectRatio,
@@ -2456,7 +2548,8 @@ public struct ExecutionPipeline: Sendable {
             : nil
         let req = SubmitRequest(
             prompt: finalPrompt, mode: mode, model: model, level: level, folder: nil, conversation: convRef,
-            approvalButton: isFileBusApproval ? nil : cleanApproveBtn, imageGen: imgOpts)
+            approvalButton: isFileBusApproval ? nil : cleanApproveBtn, imageGen: imgOpts,
+            clearImageGenTool: clearImageGenTool)
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
         let wasTerminalBeforeSubmit = existing?.status.isTerminal ?? false
         let wasCancelledBeforeSubmit = (existing?.status == .cancelled)
@@ -2528,6 +2621,10 @@ public struct ExecutionPipeline: Sendable {
                         if let validatedOut {
                             $0.outputFile = validatedOut
                             $0.savedTo = nil
+                        } else if cleanApproveBtn == nil && ex.strategy == .askImage {
+                            $0.outputFile = nil
+                            $0.batchOutputDir = nil
+                            $0.savedTo = nil
                         }
                         if isImageFollowup {
                             $0.strategy = .askImage
@@ -2542,15 +2639,23 @@ public struct ExecutionPipeline: Sendable {
                         }
                     } ?? ex
                 } else {
+                    if sub.appliedMode == .task && (!inputFiles.isEmpty || aspectRatio != nil) {
+                        throw SecurityError.invalidPath(
+                            "Image generation parameters ('input_files'/'aspect_ratio') are not supported on task runs."
+                        )
+                    }
+                    let unrecordedImageStrategy: RunStrategyKind =
+                        (sub.appliedMode == .ask && isImageFollowup) ? .askImage : .ask
                     return try upsertAndReturn(
                         RunRecord(
                             conversationId: sub.conversation.id, mode: sub.appliedMode,
-                            strategy: isImageFollowup ? .askImage : .ask,
+                            strategy: unrecordedImageStrategy,
                             model: sub.appliedModel, level: sub.appliedLevel, status: .running,
                             deliveryState: .running, keepHistory: true, isTemporary: false,
                             outputFile: validatedOut, lastProgressAt: now,
-                            aspectRatio: isImageFollowup ? aspectRatio : nil,
-                            beforeImageCardCount: isImageFollowup ? (sub.beforeImageCardCount ?? 0) : nil))
+                            aspectRatio: unrecordedImageStrategy == .askImage ? aspectRatio : nil,
+                            beforeImageCardCount: unrecordedImageStrategy == .askImage
+                                ? (sub.beforeImageCardCount ?? 0) : nil))
                 }
             }
         } catch {

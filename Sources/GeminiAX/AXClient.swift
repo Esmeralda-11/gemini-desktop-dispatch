@@ -564,27 +564,54 @@ public struct AXClient: Sendable {
         let event: CGEvent
     }
 
-    private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) {
+    private static let keyPostQueue = DispatchQueue(label: "com.gdd.ax.keypost", qos: .userInteractive)
+
+    private func makeKeyEvents(_ keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t) -> (
+        down: SendableCGEvent, up: SendableCGEvent
+    )? {
         guard pid > 0,
             let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
             let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
-        else { return }
+        else { return nil }
         keyDown.flags = flags
         keyUp.flags = flags
         keyDown.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
         keyUp.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
-        keyDown.postToPid(pid)
-        let keyUpBox = SendableCGEvent(event: keyUp)
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(15)) {
-            keyUpBox.event.postToPid(pid)
+        return (SendableCGEvent(event: keyDown), SendableCGEvent(event: keyUp))
+    }
+
+    private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) {
+        guard let pair = makeKeyEvents(keyCode, flags: flags, pid: pid) else { return }
+        Self.keyPostQueue.async {
+            pair.down.event.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.015)
+            pair.up.event.postToPid(pid)
+        }
+    }
+
+    private func postKeyAsync(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) async {
+        guard let pair = makeKeyEvents(keyCode, flags: flags, pid: pid) else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            Self.keyPostQueue.async {
+                pair.down.event.postToPid(pid)
+                Thread.sleep(forTimeInterval: 0.015)
+                pair.up.event.postToPid(pid)
+                cont.resume()
+            }
         }
     }
 
     public func postEscapeToPid(_ pid: pid_t) { postKey(53, to: pid) }
 
+    public func postEscapeToPidAsync(_ pid: pid_t) async { await postKeyAsync(53, to: pid) }
+
     public func postNewChatShortcutToPid(_ pid: pid_t) { postKey(31, flags: [.maskCommand, .maskShift], to: pid) }
 
     public func postPasteShortcutToPid(_ pid: pid_t) { postKey(9, flags: [.maskCommand], to: pid) }
+
+    public func postPasteShortcutToPidAsync(_ pid: pid_t) async {
+        await postKeyAsync(9, flags: [.maskCommand], to: pid)
+    }
 
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
@@ -595,6 +622,18 @@ public struct AXClient: Sendable {
             || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
         {
             postEscapeToPid(pid)
+        }
+    }
+
+    public func dismissMenuSafelyAsync(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
+        alwaysSendEscapeFallback: Bool = true
+    ) async {
+        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        if (!cancelled && alwaysSendEscapeFallback)
+            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+        {
+            await postEscapeToPidAsync(pid)
         }
     }
 

@@ -299,14 +299,20 @@ public struct ApiMediaClient: Sendable {
                             400)), errorCode: res.exitCode == 3 ? "auth_required" : "exit_\(res.exitCode)")
             }
             let text = Security.scrubSecrets(extractText(from: res.stdoutString))
+            var savedPath: String? = (cmd == "image") ? validatedOut : nil
             if cmd != "image", let validatedOut {
-                _ = try Security.writeExplicitOutput(to: validatedOut, content: text)
+                if WorkspaceEngine.isKnownBinaryExtension(validatedOut) {
+                    return .error(
+                        "Refusing to write plain-text API response to binary path '\(validatedOut)'.",
+                        errorCode: "validation_error")
+                }
+                savedPath = try Security.writeExplicitOutput(to: validatedOut, content: text)
             }
             return ToolCallOutcome(
                 payload: .object([
                     "ok": .bool(true), "engine": .string("api"), "command": .string(cmd), "model": .string(model),
                     "text": .string(text), "markdown": .string(text),
-                    "saved_to": validatedOut.map(JSONValue.string) ?? .null,
+                    "saved_to": savedPath.map(JSONValue.string) ?? .null,
                 ]))
         } catch { return .error(Security.scrubSecrets(error.localizedDescription), errorCode: "exec_error") }
     }
@@ -454,7 +460,7 @@ public struct ToolExecutor: Sendable {
                     "Parameter 'output_dir' is only supported for desktop image generation (command: 'image').",
                     errorCode: "validation_error")
             }
-            let outputDir = try rawOutputDir.map(Security.validateOutputPath)
+            let outputDir = try rawOutputDir.map(Security.validateOutputDirectoryPath)
             let aspectRatio = trim(args["aspect_ratio"])
             let topInputFiles: [String]
             if isDesktopImageCmd {
@@ -604,7 +610,14 @@ public struct ToolExecutor: Sendable {
             }
             var tracksToLaunch = plan.tracks
             if let outputDir {
-                for i in tracksToLaunch.indices { tracksToLaunch[i].batchOutputDir = outputDir }
+                for i in tracksToLaunch.indices {
+                    tracksToLaunch[i].batchOutputDir = outputDir
+                    if tracksToLaunch[i].strategy == .askImage, tracksToLaunch[i].outputFile == nil {
+                        let ordinal = tracksToLaunch[i].trackIndex ?? (i + 1)
+                        tracksToLaunch[i].outputFile = URL(fileURLWithPath: outputDir, isDirectory: true)
+                            .appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
+                    }
+                }
             }
             var (launched, warnings) = try await pipeline.launchPlan(
                 tracks: tracksToLaunch, files: files, repoDir: repoDir, diff: effDiff, verifyProfile: verifyProfile,
@@ -742,14 +755,17 @@ public struct ToolExecutor: Sendable {
                 } else {
                     replyInputFiles = []
                 }
-                if let out = outputFile,
-                    URL(fileURLWithPath: out).pathExtension.lowercased() == "webp",
-                    (!replyInputFiles.isEmpty || trim(args["aspect_ratio"]) != nil
-                        || singleId.flatMap(pipeline.ledger.getRun)?.strategy == .askImage)
-                {
-                    return .error(
-                        "Unsupported image output format '.webp'; use '.png' or '.jpg' instead.",
-                        errorCode: "validation_error")
+                if let out = outputFile {
+                    let ext = URL(fileURLWithPath: out).pathExtension.lowercased()
+                    let isExistingImgRun = singleId.flatMap(pipeline.ledger.getRun)?.strategy == .askImage
+                    let wantsImageOut = !replyInputFiles.isEmpty || trim(args["aspect_ratio"]) != nil
+                        || (isExistingImgRun && WorkspaceEngine.isKnownBinaryExtension(out))
+                        || (singleId == nil && convId != nil && WorkspaceEngine.isKnownBinaryExtension(out))
+                    if wantsImageOut, !ext.isEmpty, !Security.isSupportedDesktopImageOutputExtension(out) {
+                        return .error(
+                            "Unsupported image output format '.\(ext)'; use '.png', '.jpg', '.jpeg', or '.tiff'.",
+                            errorCode: "validation_error")
+                    }
                 }
                 var rec = try await pipeline.followup(
                     runId: singleId, conversationId: convId, prompt: prompt, approveButton: nil,
@@ -951,55 +967,13 @@ public struct ToolExecutor: Sendable {
     }
 
     private func buildImageArtifactJSON(_ r: RunRecord, index: Int) -> JSONValue {
-        let trackIdx = r.trackIndex ?? (index + 1)
-        let candId = String(format: "cand-%02d", trackIdx)
-        var item: [String: JSONValue] = [
-            "index": .int(trackIdx),
-            "candidate_id": .string(candId),
-            "job_id": .string(r.runId),
-            "conversation_id": .string(r.conversationId),
-            "status": .string(r.status.rawValue),
-            "image_generated": .bool(r.imageGenerated ?? false),
-        ]
-        if let role = r.roleLabel { item["role"] = .string(role) }
-        if let saved = r.savedTo { item["saved_to"] = .string(saved) }
-        if let w = r.imageWidth { item["width"] = .int(w) }
-        if let h = r.imageHeight { item["height"] = .int(h) }
-        if let bc = r.imageByteCount { item["byte_count"] = .int(bc) }
-        if let sha = r.imageSha256Prefix { item["sha256_prefix"] = .string(sha) }
-        if let ar = r.aspectRatio { item["aspect_ratio"] = .string(ar) }
-        if let note = r.note { item["note"] = .string(note) }
-        if let err = r.errorReason { item["error"] = .string(err) }
-        return .object(item)
+        ExecutionPipeline.buildImageArtifactJSON(r, index: index)
     }
 
     private func writeImageBatchManifestIfReady(
         runs: [RunRecord], outputDir: String?
     ) -> String? {
-        guard let outputDir, !outputDir.isEmpty else { return nil }
-        let manifestRuns: [RunRecord]
-        if let batchId = runs.compactMap(\.batchId).first {
-            let fullBatch = pipeline.ledger.findRuns(byBatchId: batchId)
-            manifestRuns = (fullBatch.isEmpty ? runs : fullBatch).sorted {
-                ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max)
-            }
-        } else {
-            manifestRuns = runs.sorted { ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max) }
-        }
-        guard !manifestRuns.isEmpty, manifestRuns.allSatisfy(\.status.isTerminal) else { return nil }
-        let artifacts = manifestRuns.enumerated().map { buildImageArtifactJSON($1, index: $0) }
-        let manifestPath = URL(fileURLWithPath: outputDir, isDirectory: true)
-            .appendingPathComponent("manifest.json").path
-        let iso = ISO8601DateFormatter().string(from: Date())
-        let manifest: JSONValue = .object([
-            "schema": .string("gdd-image-batch/v1"),
-            "generated_at": .string(iso),
-            "output_dir": .string(outputDir),
-            "all_terminal": .bool(true),
-            "artifacts": .array(artifacts),
-        ])
-        let text = manifest.prettyPrintedJSONString()
-        return try? Security.writeExplicitOutput(to: manifestPath, content: text + "\n")
+        pipeline.writeImageBatchManifestIfReady(runs: runs, outputDir: outputDir)
     }
 
     private func formatRunsOutcome(
@@ -1009,7 +983,8 @@ public struct ToolExecutor: Sendable {
         let isImageBatch = !runs.isEmpty && runs.allSatisfy { $0.strategy == .askImage }
         let effectiveOutputDir = outputDir ?? runs.compactMap(\.batchOutputDir).first
         if runs.count == 1, var r = runs.first {
-            if !isImageBatch, let outPath = outputFile ?? r.outputFile, !outPath.isEmpty,
+            if (!isImageBatch || r.imageGenerated == false),
+                let outPath = outputFile ?? r.outputFile, !outPath.isEmpty,
                 !WorkspaceEngine.isKnownBinaryExtension(outPath),
                 r.status == .done, r.savedTo == nil, let md = r.markdown, !md.isEmpty,
                 let saved = try? Security.writeExplicitOutput(to: outPath, content: md)
@@ -1181,9 +1156,10 @@ public struct ToolExecutor: Sendable {
 
     private func validateDesktopImageOutputPath(_ raw: String?) throws -> String? {
         guard let valid = try raw.map(Security.validateOutputPath) else { return nil }
-        if URL(fileURLWithPath: valid).pathExtension.lowercased() == "webp" {
+        let ext = URL(fileURLWithPath: valid).pathExtension.lowercased()
+        if !ext.isEmpty && !Security.isSupportedDesktopImageOutputExtension(valid) {
             throw CommandParseError.invalidInput(
-                "Unsupported image output format '.webp'; use '.png' or '.jpg' instead.")
+                "Unsupported image output format '.\(ext)'; use '.png', '.jpg', '.jpeg', or '.tiff'.")
         }
         return valid
     }

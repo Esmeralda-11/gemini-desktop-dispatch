@@ -294,6 +294,15 @@ public enum Security {
         return (!resolvedRel.isEmpty && isSensitivePath(resolvedRel)) ? (rel, .sensitive) : (rel, .ok)
     }
 
+    public static let supportedDesktopImageOutputExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tiff", "tif",
+    ]
+
+    public static func isSupportedDesktopImageOutputExtension(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return supportedDesktopImageOutputExtensions.contains(ext)
+    }
+
     public static func validateOutputPath(_ rawPath: String) throws -> String {
         let (raw, _) = try precheckPath(
             rawPath, emptyMsg: "output_file path cannot be empty.", label: "output_file", checkForbiddenOut: true)
@@ -304,6 +313,25 @@ public enum Security {
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue {
             throw SecurityError.invalidPath("output_file points to a directory instead of a file: \(resolved)")
+        }
+        return resolved
+    }
+
+    public static func validateOutputDirectoryPath(_ rawPath: String) throws -> String {
+        let (raw, _) = try precheckPath(
+            rawPath, emptyMsg: "output_dir path cannot be empty.", label: "output_dir", checkForbiddenOut: true)
+        if isSymlink(raw) { throw SecurityError.symlinkRejected(raw) }
+        let resolved = canonicalizePath(raw)
+        if isSymlink(resolved) { throw SecurityError.symlinkRejected(resolved) }
+        if isSensitivePath(resolved) || isForbiddenOutputPath(resolved) || isForbiddenSystemTarget(resolved) {
+            throw SecurityError.forbiddenOutputPath(resolved)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir) {
+            guard isDir.boolValue else {
+                throw SecurityError.invalidPath(
+                    "output_dir points to an existing file instead of a directory: \(resolved)")
+            }
         }
         return resolved
     }

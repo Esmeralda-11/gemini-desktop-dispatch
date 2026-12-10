@@ -518,4 +518,83 @@ struct PlanEClipboardAndSelectorTests {
         #expect(mock.state.withLock { $0.restoreCalls } == beforeRestores + 1)
         #expect(mock.state.withLock { $0.items } == [userItem])
     }
+
+    @Test("Round-2 Carbon P1-6 & P2-4/P2-5: welcome anti-spoof, send button label, lock waiter cancel")
+    func round2SelectorAntiSpoofAndWaiterCancel() async throws {
+        // 1. Welcome prompt cards containing "16:9" or "比例" MUST NOT trigger hasActiveGenerateImageChip or
+        //    isAspectRatioButton, while true composer toolbar controls do.
+        let welcomeWithRatioCard = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", title: "生成 16:9 电影感壁纸"),
+                AXNode(role: "AXButton", title: "黄金比例构图指南"),
+                AXNode(role: "AXButton", title: "Check ratio of 2:1 revenue"),
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXTextArea", description: "问问 Gemini"),
+                        AXNode(role: "AXButton", description: "附加"),
+                        AXNode(role: "AXButton", description: "提交，键盘快捷键为 ⌘↩"),
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.hasActiveGenerateImageChip(in: welcomeWithRatioCard) == false)
+        #expect(welcomeWithRatioCard.firstDescendant(where: GeminiSelectors.isAspectRatioButton) == nil)
+        #expect(GeminiSelectors.findSendButton(in: welcomeWithRatioCard) != nil)
+
+        let activeComposer = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", title: "生成 16:9 电影感壁纸"),
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXTextArea", description: "问问 Gemini"),
+                        AXNode(role: "AXButton", description: "图片宽高比"),
+                        AXNode(role: "AXButton", description: "移除工具"),
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.hasActiveGenerateImageChip(in: activeComposer) == true)
+        #expect(GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "方形 (1:1)")) == true)
+        #expect(GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "生成 16:9 电影感壁纸")) == false)
+
+        // 2. Cancelled waiter in ClipboardGuard.acquireLock() throws promptly without leaking lock.
+        let mock = MockPasteboardAccess()
+        let guardActor = ClipboardGuard(
+            pasteboard: mock,
+            idleTimeProvider: { 10.0 },
+            sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(sec * 1_000_000_000)) }
+        )
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gdd-r2-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let samplePNG = try makeSolidPNGData(width: 64, height: 64)
+        let imgFile = root.appendingPathComponent("sample.png")
+        try samplePNG.write(to: imgFile)
+
+        let holder = Task {
+            try await guardActor.withUploadClipboard(imagePath: imgFile.path) {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let waiter = Task {
+            try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        waiter.cancel()
+        do {
+            _ = try await waiter.value
+            Issue.record("Expected cancelled waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected prompt cancellation
+        }
+        _ = try await holder.value
+        // Lock must remain usable after cancelled waiter
+        _ = try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
+    }
 }

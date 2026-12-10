@@ -66,6 +66,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
     public var conversation: ConversationRef?
     public var approvalButton: String?
     public var imageGen: ImageGenerationOptions?
+    public var clearImageGenTool: Bool
 
     public init(
         prompt: String,
@@ -75,7 +76,8 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         folder: String? = nil,
         conversation: ConversationRef? = nil,
         approvalButton: String? = nil,
-        imageGen: ImageGenerationOptions? = nil
+        imageGen: ImageGenerationOptions? = nil,
+        clearImageGenTool: Bool = false
     ) {
         self.prompt = prompt
         self.mode = mode
@@ -85,6 +87,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         self.conversation = conversation
         self.approvalButton = approvalButton
         self.imageGen = imageGen
+        self.clearImageGenTool = clearImageGenTool
     }
 }
 

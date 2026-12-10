@@ -499,7 +499,7 @@ public enum GeminiSelectors {
         rightPane.firstDescendant {
             $0.identifier == "send_button"
                 || ($0.role == "AXButton"
-                    && ["send", "submit", "提交", "发送"].contains(($0.primaryLabel ?? "").lowercased()))
+                    && ["send", "submit", "提交", "发送"].contains(normalizeControlLabel($0.primaryLabel ?? "")))
         }
     }
 
@@ -988,7 +988,7 @@ public enum GeminiSelectors {
         "生成图片", "生成图像", "创建图片", "创建图像", "生成圖片", "生成圖像",
     ]
     private static let aspectRatioLabels: Set<String> = [
-        "aspect ratio", "ratio", "image ratio", "宽高比", "纵横比", "图片比例", "比例", "長寬比",
+        "aspect ratio", "image ratio", "宽高比", "图片宽高比", "纵横比", "图片比例", "画面比例", "長寬比",
     ]
     private static let copyImageLabels: Set<String> = [
         "copy image", "复制图片", "复制图像", "复制照片", "複製圖片", "複製圖像", "拷貝圖片",
@@ -1089,9 +1089,47 @@ public enum GeminiSelectors {
         }
     }
 
+    public static func findComposerToolbarScope(in root: AXNode) -> AXNode {
+        func findTightest(_ node: AXNode) -> AXNode? {
+            guard node.firstDescendant(where: { $0.role == "AXTextArea" || $0.role == "AXTextField" }) != nil else {
+                return nil
+            }
+            for child in node.children ?? [] {
+                if let deeper = findTightest(child) {
+                    if deeper.firstDescendant(where: isToolsMenuButton) != nil
+                        || deeper.firstDescendant(where: isGenerateImageActiveChip) != nil
+                        || deeper.firstDescendant(where: isAspectRatioButton) != nil
+                    {
+                        return deeper
+                    }
+                    if node.firstDescendant(where: isToolsMenuButton) != nil
+                        || node.firstDescendant(where: isGenerateImageActiveChip) != nil
+                        || node.firstDescendant(where: isAspectRatioButton) != nil
+                    {
+                        return node
+                    }
+                    return deeper
+                }
+            }
+            return node
+        }
+        return findTightest(root) ?? root
+    }
+
+    public static func isRemoveImageToolButton(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton" || node.role == "AXCheckBox", node.enabled != false else { return false }
+        if isGenerateImageActiveChip(node) { return true }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return norm == "移除工具" || norm == "remove tool" || norm.hasPrefix("移除工具")
+                || norm.hasPrefix("remove tool") || norm.contains("移除生成图片") || norm.contains("remove create image")
+        }
+    }
+
     public static func hasActiveGenerateImageChip(in root: AXNode) -> Bool {
-        root.firstDescendant(where: isGenerateImageActiveChip) != nil
-            || root.firstDescendant(where: isAspectRatioButton) != nil
+        let scope = findComposerToolbarScope(in: root)
+        if scope.firstDescendant(where: isGenerateImageActiveChip) != nil { return true }
+        return scope.firstDescendant(where: isAspectRatioButton) != nil
     }
 
     private static let knownAspectRatioRegex = try? NSRegularExpression(
@@ -1111,6 +1149,19 @@ public enum GeminiSelectors {
         return nil
     }
 
+    private static func isCompactAspectRatioLabel(_ raw: String) -> Bool {
+        let norm = normalizeControlLabel(raw)
+        guard norm.count <= 16, let ratio = normalizeAspectRatio(norm) else { return false }
+        let cleaned = norm.replacingOccurrences(of: ratio, with: "")
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .replacingOccurrences(of: "（", with: "")
+            .replacingOccurrences(of: "）", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty
+            || ["方形", "square", "横向", "纵向", "landscape", "portrait", "宽屏", "竖屏"].contains(cleaned)
+    }
+
     public static func isAspectRatioButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" || node.role == "AXMenuButton" || node.role == "AXPopUpButton",
             node.enabled != false
@@ -1121,7 +1172,7 @@ public enum GeminiSelectors {
         return node.textCandidates.contains { cand in
             let norm = normalizeControlLabel(cand)
             if aspectRatioLabels.contains(where: { norm == $0 || norm.contains($0) }) { return true }
-            return normalizeAspectRatio(norm) != nil
+            return isCompactAspectRatioLabel(cand)
         }
     }
 

@@ -1138,6 +1138,10 @@ public struct GeminiDriver: GeminiDriving {
         let detectedMode =
             (try? await ax.snapshotTree(rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true)).flatMap
         { GeminiSelectors.detectMode(in: $0) } ?? req.mode
+        if detectedMode == .task && req.imageGen != nil {
+            throw DriverError.submissionFailed(
+                "Image generation parameters ('input_files'/'aspect_ratio') are not supported on Task conversations.")
+        }
         let (appliedModel, appliedLevel, modelNote) = try await ensureModelAndLevel(
             mode: detectedMode, requestedModel: req.model, requestedLevel: req.level, in: window, pid: pid)
         let appliedFolder: String? =
@@ -1153,10 +1157,11 @@ public struct GeminiDriver: GeminiDriving {
             preSnapshot = try? await ax.snapshotTree(
                 window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false, maxAttempts: 1)
         }
-        let beforeImageCardCount: Int? =
-            req.imageGen != nil ? preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) } : nil
+        let beforeImageCardCount: Int? = preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) }
         if let imageGen = req.imageGen {
             try await configureImageGenerationIfNeeded(imageGen, in: window, appEl: appEl, pid: pid)
+        } else if req.clearImageGenTool {
+            await clearActiveImageGenToolIfPresent(in: window)
         }
         var mountGate = preSnapshot.flatMap { GeminiSelectors.makeFollowupMountGate(from: $0) }
         try await enterPromptAndSend(
@@ -1845,12 +1850,16 @@ public struct GeminiDriver: GeminiDriving {
         let menuFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         var activeToken: AXAsyncPressToken?
         var menuClosedCleanly = false
+        var didPressMatchedItem = false
         defer {
             if activeToken != nil {
-                if !menuClosedCleanly || !(activeToken?.isFinished ?? true) {
+                let openMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn)
+                let needsFallbackDismiss = !openMenus.isEmpty
+                    || (!didPressMatchedItem && (!menuClosedCleanly || !(activeToken?.isFinished ?? true)))
+                if needsFallbackDismiss {
                     ax.dismissMenuSafely(
                         appEl: appEl, window: window, anchor: activeBtn, pid: pid,
-                        alwaysSendEscapeFallback: true)
+                        alwaysSendEscapeFallback: !didPressMatchedItem || !openMenus.isEmpty)
                 } else {
                     _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: activeBtn)
                 }
@@ -1887,11 +1896,25 @@ public struct GeminiDriver: GeminiDriving {
         guard Self.isPressAccepted(pressErr) else {
             throw DriverError.submissionFailed(pressFailedMessage(pressErr))
         }
+        didPressMatchedItem = true
         if settleNanoseconds > 0 { try await Task.sleep(nanoseconds: settleNanoseconds) }
-        if (activeToken?.isFinished ?? true)
-            && ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn).isEmpty
-        {
+        if ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn).isEmpty {
             menuClosedCleanly = true
+        }
+    }
+
+    private func clearActiveImageGenToolIfPresent(in window: AXUIElement) async {
+        let pane = ax.findRightPaneElement(in: window) ?? window
+        guard let snap = try? await ax.snapshotTree(
+            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
+            GeminiSelectors.hasActiveGenerateImageChip(in: snap)
+        else { return }
+        if let removeBtn = ax.findFirstElement(
+            in: pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
+            matching: GeminiSelectors.isRemoveImageToolButton)
+        {
+            _ = ax.press(removeBtn)
+            try? await Task.sleep(nanoseconds: 180_000_000)
         }
     }
 
@@ -1921,12 +1944,15 @@ public struct GeminiDriver: GeminiDriving {
             pressFailedMessage: { "Failed to enable Generate image tool (AXError \($0.rawValue))." },
             settleNanoseconds: 25_000_000,
             in: window, appEl: appEl, pid: pid)
-        _ = try? await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) { () -> Bool? in
+        let activated = try? await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) { () -> Bool? in
             let p = ax.findRightPaneElement(in: window) ?? window
             guard let snap = try? await ax.snapshotTree(
                 p, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
             else { return nil }
             return GeminiSelectors.hasActiveGenerateImageChip(in: snap) ? true : nil
+        }
+        guard activated == true else {
+            throw DriverError.submissionFailed("Generate image tool did not activate after clicking menu item.")
         }
     }
 
@@ -2026,11 +2052,12 @@ public struct GeminiDriver: GeminiDriving {
                 axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
                 _ = axClient.press(pasteHandle.element)
             } else {
-                axClient.dismissMenuSafely(
+                await axClient.dismissMenuSafelyAsync(
                     appEl: appHandle.element, window: winHandle.element, anchor: compHandle.element,
                     pid: pid, alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
+                try? await Task.sleep(nanoseconds: 60_000_000)
                 _ = axClient.setFocused(compHandle.element)
-                axClient.postPasteShortcutToPid(pid)
+                await axClient.postPasteShortcutToPidAsync(pid)
             }
             _ = try? await Self.awaitCondition(timeout: 1.5, pollNanoseconds: 60_000_000) { () -> Bool? in
                 await self.hasComposerUploadingOrNewAttachment(in: winHandle.element, beforeCount: beforeCount)

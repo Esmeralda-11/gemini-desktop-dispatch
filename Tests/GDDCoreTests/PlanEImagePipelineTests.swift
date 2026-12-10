@@ -903,4 +903,143 @@ struct PlanEImagePipelineTests {
         #expect(orphanImgReply.strategy == .askImage)
         #expect(orphanImgReply.aspectRatio == "16:9")
     }
+
+    @Test("Round-2 Carbon P1 regressions: existing output_dir, text followup, inputs symlink, binary ask guard")
+    func round2CarbonP1Regressions() async throws {
+        let root = try makeTempDir("gdd-plane-r2")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // P1-1: Existing directory accepted as output_dir; existing regular file rejected; compare tracks get cand-XX.
+        let existingDir = root.appendingPathComponent("existing-out-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        let batchOk = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "tasks": .array([.string("Cat 1"), .string("Cat 2")]),
+                "output_dir": .string(existingDir.path),
+                "detach": .bool(true),
+            ])
+        )
+        #expect(batchOk.isError == false)
+        let existingFile = root.appendingPathComponent("not-a-dir.txt")
+        try Data("file".utf8).write(to: existingFile)
+        let fileAsDir = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Cat"),
+                "output_dir": .string(existingFile.path),
+            ])
+        )
+        #expect(fileAsDir.isError == true)
+
+        // P1-2: Plain-text followup on ask_image with .md output_file writes Markdown, sets clearImageGenTool=true,
+        // and reply without output_file clears old outputFile so round-1 image is never overwritten.
+        let r1Png = root.appendingPathComponent("round1.png")
+        let imgRes = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw cat"),
+                "output_file": .string(r1Png.path),
+            ])
+        )
+        #expect(imgRes.isError == false)
+        let r1Bytes = try Data(contentsOf: r1Png)
+        let jobId = try #require(imgRes.payload["job_id"]?.stringValue)
+        let convId = try #require(exec.pipeline.ledger.getRun(jobId)?.conversationId)
+
+        let paletteMd = root.appendingPathComponent("palette.md")
+        await driver.setResponses(
+            for: convId,
+            states: [.done(markdown: "| Color | Hex |\n|---|---|", steps: [], imageCardCount: 0)]
+        )
+        let mdReply = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("List color hexes"),
+                "output_file": .string(paletteMd.path),
+            ])
+        )
+        #expect(mdReply.isError == false)
+        #expect(FileManager.default.fileExists(atPath: paletteMd.path))
+        #expect(try String(contentsOf: paletteMd, encoding: .utf8).contains("| Color |"))
+        let reqsAfterMd = await driver.getSubmittedRequests()
+        #expect(reqsAfterMd.last?.imageGen == nil)
+        #expect(reqsAfterMd.last?.clearImageGenTool == true)
+
+        // Reply without output_file must clear previous outputFile so round1.png is untouched.
+        await driver.setResponses(
+            for: convId,
+            states: [.done(markdown: "", steps: [], imageCardCount: 1)]
+        )
+        let noOutReply = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("Another angle"),
+            ])
+        )
+        #expect(noOutReply.isError == false)
+        #expect(try Data(contentsOf: r1Png) == r1Bytes)
+        #expect(noOutReply.payload["saved_to"]?.stringValue != r1Png.path)
+
+        // P1-4: Active slot followup binary staging rejects symlinked slotPath/inputs directory.
+        let slotRes = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Work in slot"),
+                "slot_mode": .string("pack"),
+                "detach": .bool(true),
+            ])
+        )
+        let slotJobId = try #require(slotRes.payload["job_id"]?.stringValue)
+        let slotPath = try #require(exec.pipeline.ledger.getRun(slotJobId)?.folder)
+        let escapeDir = root.appendingPathComponent("outside-target", isDirectory: true)
+        try FileManager.default.createDirectory(at: escapeDir, withIntermediateDirectories: true)
+        let slotInputs = URL(fileURLWithPath: slotPath).appendingPathComponent("inputs")
+        try? FileManager.default.removeItem(at: slotInputs)
+        try FileManager.default.createSymbolicLink(atPath: slotInputs.path, withDestinationPath: escapeDir.path)
+        let refPng = root.appendingPathComponent("inject.png")
+        try writeFakePNG(at: refPng, marker: 0x44)
+        let symArgs: JSONValue = .object([
+            "action": .string("reply"),
+            "job_id": .string(slotJobId),
+            "prompt": .string("Check file"),
+            "files": .array([.string(refPng.path)]),
+            "detach": .bool(true),
+        ])
+        let symFollowup = await exec.execute(name: "continue", arguments: symArgs)
+        #expect(symFollowup.isError == true)
+        #expect(!FileManager.default.fileExists(atPath: escapeDir.appendingPathComponent("inject.png").path))
+
+        // P1-5: Plain Ask run with binary .png output_file MUST NOT overwrite with plain text; .gif rejected on image.
+        let badAskPng = root.appendingPathComponent("plain-ask.png")
+        let askArgs: JSONValue = .object([
+            "prompt": .string("Just text answer"),
+            "output_file": .string(badAskPng.path),
+        ])
+        let askRes = await exec.execute(name: "dispatch", arguments: askArgs)
+        #expect(!FileManager.default.fileExists(atPath: badAskPng.path))
+        #expect(askRes.payload["saved_to"] == .null || askRes.payload["saved_to"] == nil)
+
+        let gifArgs: JSONValue = .object([
+            "command": .string("image"),
+            "prompt": .string("Cat"),
+            "output_file": .string(root.appendingPathComponent("out.gif").path),
+        ])
+        let badGif = await exec.execute(name: "dispatch", arguments: gifArgs)
+        #expect(badGif.isError == true)
+    }
 }

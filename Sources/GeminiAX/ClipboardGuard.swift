@@ -209,7 +209,7 @@ public actor ClipboardGuard {
     private let sleepFn: SleepFunction
     private var lastHarvestCompletedAt: Date?
     private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
 
     public init(
         pasteboard: any PasteboardAccessing = SystemPasteboardAccess(),
@@ -248,8 +248,18 @@ public actor ClipboardGuard {
             isLocked = true
             return
         }
-        await withCheckedContinuation { cont in
-            waiters.append(cont)
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if !isLocked {
+                    isLocked = true
+                    cont.resume(returning: ())
+                } else {
+                    waiters.append((id: waiterId, cont: cont))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterId) }
         }
         if Task.isCancelled {
             releaseLock()
@@ -257,10 +267,17 @@ public actor ClipboardGuard {
         }
     }
 
+    private func cancelWaiter(_ id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let removed = waiters.remove(at: idx)
+            removed.cont.resume(throwing: CancellationError())
+        }
+    }
+
     private func releaseLock() {
         if !waiters.isEmpty {
             let next = waiters.removeFirst()
-            next.resume()
+            next.cont.resume(returning: ())
         } else {
             isLocked = false
         }
