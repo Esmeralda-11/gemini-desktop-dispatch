@@ -584,9 +584,9 @@ public struct GeminiDriver: GeminiDriving {
             let appEl = ax.appElement(for: pid)
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
             guard let btn = findSidebarConversationButton(clean, in: window) else { return false }
-            let menuToken = ax.showMenuAsync(btn, timeout: 0.8)
+            let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
             let menuItem = try? await Self.awaitCondition(
-                timeout: 0.35, pollNanoseconds: 35_000_000, evaluateFirst: false
+                timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
             ) { () -> AXUIElement? in
                 ax.findPopupMenuItems(
                     in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
@@ -647,9 +647,9 @@ public struct GeminiDriver: GeminiDriving {
                 let totalRows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute).count
                 return totalRows <= Self.sidebarOutlineRowLimit ? .absentFromFullSidebar : .notVisibleInSidebar
             }
-            let menuToken = ax.showMenuAsync(btn, timeout: 0.8)
+            let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
             let menuItem = try? await Self.awaitCondition(
-                timeout: 0.35, pollNanoseconds: 35_000_000, evaluateFirst: false
+                timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
             ) { () -> AXUIElement? in
                 ax.findPopupMenuItems(
                     in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
@@ -672,7 +672,7 @@ public struct GeminiDriver: GeminiDriving {
                 "delete", "delete chat", "confirm", "删除", "删除对话", "确认删除",
             ]
             let outcome = try? await Self.awaitCondition(
-                timeout: 0.65, pollNanoseconds: 50_000_000, evaluateFirst: false
+                timeout: 1.2, pollNanoseconds: 50_000_000, evaluateFirst: false
             ) { () -> Bool? in
                 let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
                 for modal in modals {

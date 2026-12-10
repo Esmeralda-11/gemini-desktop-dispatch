@@ -537,14 +537,16 @@ public struct AXClient: Sendable {
                     in: anchor, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipInAnchor
                 ) { $0.role == "AXMenu" }, into: &found)
             // Sidebar conversation buttons (`AXOutline/.../AXCell/AXButton`) mount context menus
-            // on an ancestor container inside `AXOutline`, which the window scan skips (`kAXOutlineRole`).
+            // on an ancestor container (`AXCell` / `AXRow`) inside `AXOutline`, which the window scan skips.
             var ancestor = copyParentElement(anchor)
             for _ in 0..<4 {
                 guard let current = ancestor else { break }
-                collectUnique(copyChildren(current).filter { readRole($0) == "AXMenu" }, into: &found)
                 if readRole(current) == kAXOutlineRole { break }
+                collectUnique(copyChildren(current).filter { readRole($0) == "AXMenu" }, into: &found)
+                if !found.isEmpty { return found }
                 ancestor = copyParentElement(current)
             }
+            if !found.isEmpty { return found }
         } else if let outline = findFirstElement(
             in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
             matching: { $0.role == kAXOutlineRole })
