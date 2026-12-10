@@ -442,15 +442,43 @@ public struct ToolExecutor: Sendable {
             let verifyProfile = try VerifyProfile.parse(args["verify"])
             let reviewGate = args["review_gate"]?.boolValue ?? false
             let detach = (args["detach"]?.boolValue ?? false) || (args["no_wait"]?.boolValue ?? false)
-            let outputFile = try trim(args["output_file"]).map(Security.validateOutputPath)
-            let outputDir = try trim(args["output_dir"]).map(Security.validateOutputPath)
-            let aspectRatio = trim(args["aspect_ratio"])
             let apiCommand = trim(args["command"])
             let isDesktopImageCmd = (apiCommand?.lowercased() == "image" && engine != "api")
-            let topInputFiles = isDesktopImageCmd
-                ? try parseReferenceImageFiles(args["input_files"])
-                : (args["input_files"]?.arrayValue ?? []).compactMap(\.stringValue)
+            let isApiMediaCmd = (engine == "api") || (apiCommand != nil && !isDesktopImageCmd)
+            let outputFile = isDesktopImageCmd
+                ? try validateDesktopImageOutputPath(trim(args["output_file"]))
+                : try trim(args["output_file"]).map(Security.validateOutputPath)
+            let rawOutputDir = trim(args["output_dir"])
+            if rawOutputDir != nil && !isDesktopImageCmd {
+                return .error(
+                    "Parameter 'output_dir' is only supported for desktop image generation (command: 'image').",
+                    errorCode: "validation_error")
+            }
+            let outputDir = try rawOutputDir.map(Security.validateOutputPath)
+            let aspectRatio = trim(args["aspect_ratio"])
+            let topInputFiles: [String]
+            if isDesktopImageCmd {
+                topInputFiles = try parseReferenceImageFiles(args["input_files"])
+            } else if isApiMediaCmd {
+                topInputFiles = (args["input_files"]?.arrayValue ?? []).compactMap(\.stringValue)
+            } else {
+                if let rawIn = args["input_files"], rawIn != .null,
+                    !(rawIn.arrayValue?.isEmpty ?? false)
+                {
+                    return .error(
+                        "Parameter 'input_files' is only supported for image or API media commands; "
+                            + "use 'files' for context attachments.",
+                        errorCode: "validation_error")
+                }
+                topInputFiles = []
+            }
             let files = try parseFiles(args["files"])
+            if isDesktopImageCmd && files.contains(where: { WorkspaceEngine.isBinaryFile(atPath: $0.path) }) {
+                return .error(
+                    "Binary attachments for desktop image generation must be passed via 'input_files' "
+                        + "(reference images), not 'files'.",
+                    errorCode: "validation_error")
+            }
             let diff = try parseDiff(args["diff"])
 
             let isSynth = boundIdentity?.isSyntheticSession == true
@@ -491,14 +519,24 @@ public struct ToolExecutor: Sendable {
                         throw CommandParseError.invalidInput(
                             "Each task must be a non-empty string or object with 'prompt'.")
                     }
-                    let taskOut = try trim(o["output_file"]).map(Security.validateOutputPath)
+                    let rawTaskOut = trim(o["output_file"])
+                    let taskOut = (isDesktopImageCmd
+                        ? try validateDesktopImageOutputPath(rawTaskOut)
+                        : try rawTaskOut.map(Security.validateOutputPath))
                         ?? outputDir.map {
                             URL(fileURLWithPath: $0, isDirectory: true)
                                 .appendingPathComponent(String(format: "cand-%02d.png", idx + 1)).path
                         }
-                    let taskImgs = o["input_files"] != nil
-                        ? try parseReferenceImageFiles(o["input_files"])
-                        : nil
+                    let taskImgs: [String]?
+                    if let rawVal = o["input_files"], rawVal != .null {
+                        guard isDesktopImageCmd else {
+                            throw CommandParseError.invalidInput(
+                                "Per-task 'input_files' is only supported for desktop image generation.")
+                        }
+                        taskImgs = try parseReferenceImageFiles(rawVal)
+                    } else {
+                        taskImgs = nil
+                    }
                     return ExplicitTrackInput(
                         prompt: p,
                         roleLabel: trim(o["role"]),
@@ -564,8 +602,12 @@ public struct ToolExecutor: Sendable {
                     inputFiles: topInputFiles,
                     outputFile: outputFile, dryRun: args["dry_run"]?.boolValue ?? false)
             }
+            var tracksToLaunch = plan.tracks
+            if let outputDir {
+                for i in tracksToLaunch.indices { tracksToLaunch[i].batchOutputDir = outputDir }
+            }
             var (launched, warnings) = try await pipeline.launchPlan(
-                tracks: plan.tracks, files: files, repoDir: repoDir, diff: effDiff, verifyProfile: verifyProfile,
+                tracks: tracksToLaunch, files: files, repoDir: repoDir, diff: effDiff, verifyProfile: verifyProfile,
                 reviewGate: reviewGate, outputFile: effectiveSingleOut, sessionId: sessionId, detach: detach,
                 authorizedFolders: authFolders)
             if let boundIdentity {
@@ -694,9 +736,21 @@ public struct ToolExecutor: Sendable {
                     outputFile: outputFile)
             case "reply":
                 guard let prompt else { return .error("Action 'reply' requires non-empty 'prompt'.") }
-                let replyInputFiles = args["input_files"] != nil
-                    ? try parseReferenceImageFiles(args["input_files"])
-                    : []
+                let replyInputFiles: [String]
+                if let rawIn = args["input_files"], rawIn != .null {
+                    replyInputFiles = try parseReferenceImageFiles(rawIn)
+                } else {
+                    replyInputFiles = []
+                }
+                if let out = outputFile,
+                    URL(fileURLWithPath: out).pathExtension.lowercased() == "webp",
+                    (!replyInputFiles.isEmpty || trim(args["aspect_ratio"]) != nil
+                        || singleId.flatMap(pipeline.ledger.getRun)?.strategy == .askImage)
+                {
+                    return .error(
+                        "Unsupported image output format '.webp'; use '.png' or '.jpg' instead.",
+                        errorCode: "validation_error")
+                }
                 var rec = try await pipeline.followup(
                     runId: singleId, conversationId: convId, prompt: prompt, approveButton: nil,
                     files: try parseFiles(args["files"]),
@@ -897,9 +951,10 @@ public struct ToolExecutor: Sendable {
     }
 
     private func buildImageArtifactJSON(_ r: RunRecord, index: Int) -> JSONValue {
-        let candId = String(format: "cand-%02d", index + 1)
+        let trackIdx = r.trackIndex ?? (index + 1)
+        let candId = String(format: "cand-%02d", trackIdx)
         var item: [String: JSONValue] = [
-            "index": .int(index + 1),
+            "index": .int(trackIdx),
             "candidate_id": .string(candId),
             "job_id": .string(r.runId),
             "conversation_id": .string(r.conversationId),
@@ -910,6 +965,8 @@ public struct ToolExecutor: Sendable {
         if let saved = r.savedTo { item["saved_to"] = .string(saved) }
         if let w = r.imageWidth { item["width"] = .int(w) }
         if let h = r.imageHeight { item["height"] = .int(h) }
+        if let bc = r.imageByteCount { item["byte_count"] = .int(bc) }
+        if let sha = r.imageSha256Prefix { item["sha256_prefix"] = .string(sha) }
         if let ar = r.aspectRatio { item["aspect_ratio"] = .string(ar) }
         if let note = r.note { item["note"] = .string(note) }
         if let err = r.errorReason { item["error"] = .string(err) }
@@ -917,9 +974,20 @@ public struct ToolExecutor: Sendable {
     }
 
     private func writeImageBatchManifestIfReady(
-        runs: [RunRecord], artifacts: [JSONValue], outputDir: String?
+        runs: [RunRecord], outputDir: String?
     ) -> String? {
-        guard let outputDir, !outputDir.isEmpty, runs.allSatisfy(\.status.isTerminal) else { return nil }
+        guard let outputDir, !outputDir.isEmpty else { return nil }
+        let manifestRuns: [RunRecord]
+        if let batchId = runs.compactMap(\.batchId).first {
+            let fullBatch = pipeline.ledger.findRuns(byBatchId: batchId)
+            manifestRuns = (fullBatch.isEmpty ? runs : fullBatch).sorted {
+                ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max)
+            }
+        } else {
+            manifestRuns = runs.sorted { ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max) }
+        }
+        guard !manifestRuns.isEmpty, manifestRuns.allSatisfy(\.status.isTerminal) else { return nil }
+        let artifacts = manifestRuns.enumerated().map { buildImageArtifactJSON($1, index: $0) }
         let manifestPath = URL(fileURLWithPath: outputDir, isDirectory: true)
             .appendingPathComponent("manifest.json").path
         let iso = ISO8601DateFormatter().string(from: Date())
@@ -939,8 +1007,10 @@ public struct ToolExecutor: Sendable {
         outputDir: String? = nil, sessionId: String? = nil
     ) -> ToolCallOutcome {
         let isImageBatch = !runs.isEmpty && runs.allSatisfy { $0.strategy == .askImage }
+        let effectiveOutputDir = outputDir ?? runs.compactMap(\.batchOutputDir).first
         if runs.count == 1, var r = runs.first {
             if !isImageBatch, let outPath = outputFile ?? r.outputFile, !outPath.isEmpty,
+                !WorkspaceEngine.isKnownBinaryExtension(outPath),
                 r.status == .done, r.savedTo == nil, let md = r.markdown, !md.isEmpty,
                 let saved = try? Security.writeExplicitOutput(to: outPath, content: md)
             {
@@ -953,7 +1023,7 @@ public struct ToolExecutor: Sendable {
                 let artifacts = [buildImageArtifactJSON(r, index: 0)]
                 obj["artifacts"] = .array(artifacts)
                 if let manifestPath = writeImageBatchManifestIfReady(
-                    runs: [r], artifacts: artifacts, outputDir: outputDir)
+                    runs: [r], outputDir: effectiveOutputDir)
                 {
                     obj["manifest_path"] = .string(manifestPath)
                 }
@@ -963,6 +1033,7 @@ public struct ToolExecutor: Sendable {
         }
         var combinedPath: String?
         if !isImageBatch, let batchOut = outputFile ?? runs.compactMap(\.batchOutputFile).first, !batchOut.isEmpty,
+            !WorkspaceEngine.isKnownBinaryExtension(batchOut),
             runs.allSatisfy({ $0.status == .done })
         {
             let body =
@@ -980,8 +1051,21 @@ public struct ToolExecutor: Sendable {
         let approvals = runs.filter { $0.status == .needsApproval }.map { runToJSON($0, summaryOnly: false) }
         let anyFailed = runs.contains { $0.status == .failed }
         let allTerminal = runs.allSatisfy(\.status.isTerminal)
+        let succeededCount = runs.filter { $0.status == .done }.count
+        let generatedCount = runs.filter { $0.status == .done && $0.imageGenerated == true }.count
+        let refusedCount = runs.filter { $0.status == .done && $0.imageGenerated == false }.count
+        let batchOK: Bool
+        let batchIsError: Bool
+        if isImageBatch {
+            let allFailed = allTerminal && (succeededCount == 0 || generatedCount == 0)
+            batchOK = !allFailed
+            batchIsError = allFailed
+        } else {
+            batchOK = !anyFailed
+            batchIsError = anyFailed && allTerminal
+        }
         var obj: [String: JSONValue] = [
-            "ok": .bool(!anyFailed), "version": .string(Tools.version), "parallel": .bool(true),
+            "ok": .bool(batchOK), "version": .string(Tools.version), "parallel": .bool(true),
             "all_terminal": .bool(allTerminal), "job_ids": .array(runs.map { .string($0.runId) }),
             "results": .array(runs.map { runToJSON($0, summaryOnly: false) }),
         ]
@@ -989,8 +1073,12 @@ public struct ToolExecutor: Sendable {
         if isImageBatch {
             let artifacts = runs.enumerated().map { buildImageArtifactJSON($1, index: $0) }
             obj["artifacts"] = .array(artifacts)
+            obj["succeeded_count"] = .int(succeededCount)
+            obj["generated_count"] = .int(generatedCount)
+            obj["refused_count"] = .int(refusedCount)
+            if anyFailed && succeededCount > 0 { obj["partial_failure"] = .bool(true) }
             if let manifestPath = writeImageBatchManifestIfReady(
-                runs: runs, artifacts: artifacts, outputDir: outputDir)
+                runs: runs, outputDir: effectiveOutputDir)
             {
                 obj["manifest_path"] = .string(manifestPath)
             }
@@ -999,7 +1087,7 @@ public struct ToolExecutor: Sendable {
         if let routing { obj["routing"] = routing }
         if !approvals.isEmpty { obj["approval_required"] = .array(approvals) }
         if let combinedPath { (obj["output_file"], obj["saved_to"]) = (.string(combinedPath), .string(combinedPath)) }
-        return ToolCallOutcome(payload: .object(obj), isError: anyFailed && allTerminal)
+        return ToolCallOutcome(payload: .object(obj), isError: batchIsError)
     }
 
     private func routingJSON(plan: CompiledPlan, warnings: [String]) -> JSONValue {
@@ -1091,39 +1179,28 @@ public struct ToolExecutor: Sendable {
         return m
     }
 
-    private static let allowedReferenceImageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp",
-    ]
-    private static let maxReferenceImagesPerTrack = 6
-    private static let maxReferenceImageBytes = 20 * 1024 * 1024
+    private func validateDesktopImageOutputPath(_ raw: String?) throws -> String? {
+        guard let valid = try raw.map(Security.validateOutputPath) else { return nil }
+        if URL(fileURLWithPath: valid).pathExtension.lowercased() == "webp" {
+            throw CommandParseError.invalidInput(
+                "Unsupported image output format '.webp'; use '.png' or '.jpg' instead.")
+        }
+        return valid
+    }
 
     private func parseReferenceImageFiles(_ val: JSONValue?) throws -> [String] {
         guard let val, val != .null else { return [] }
         guard let arr = val.arrayValue else {
             throw CommandParseError.invalidInput("'input_files' must be an array of image file paths.")
         }
-        guard arr.count <= Self.maxReferenceImagesPerTrack else {
-            throw CommandParseError.invalidInput(
-                "Maximum \(Self.maxReferenceImagesPerTrack) reference images allowed per track (got \(arr.count)).")
-        }
-        return try arr.map { item in
+        let rawPaths = try arr.map { item -> String in
             guard let raw = trim(item) else {
-                throw CommandParseError.invalidInput("Each 'input_files' entry must be a non-empty file path string.")
-            }
-            let validPath = try Security.validateInputFile(raw)
-            let ext = URL(fileURLWithPath: validPath).pathExtension.lowercased()
-            guard Self.allowedReferenceImageExtensions.contains(ext) else {
                 throw CommandParseError.invalidInput(
-                    "Reference input '\(raw)' must be an image file (png, jpg, jpeg, webp, heic, gif, tiff, bmp).")
+                    "Each 'input_files' entry must be a non-empty file path string.")
             }
-            let attrs = try FileManager.default.attributesOfItem(atPath: validPath)
-            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
-            guard size > 0 && size <= Self.maxReferenceImageBytes else {
-                throw CommandParseError.invalidInput(
-                    "Reference image '\(raw)' size (\(size) bytes) must be between 1 byte and 20MB.")
-            }
-            return validPath
+            return raw
         }
+        return try Security.validateReferenceImageFiles(rawPaths)
     }
 
     private func parseFiles(_ val: JSONValue?) throws -> [ContextFileSpec] {
@@ -1132,9 +1209,10 @@ public struct ToolExecutor: Sendable {
         return try arr.map { item in
             if let s = trim(item) { return ContextFileSpec(path: s) }
             if let o = item.objectValue, let p = trim(o["path"]) {
+                let safeAlias = try trim(o["as_name"]).map(WorkspaceEngine.validateSafeInputAlias)
                 return ContextFileSpec(
                     path: p, startLine: o["start_line"]?.intValue, endLine: o["end_line"]?.intValue,
-                    asName: trim(o["as_name"]))
+                    asName: safeAlias)
             }
             throw CommandParseError.invalidInput(
                 "Each 'files' entry must be a path string or {path, start_line?, end_line?, as_name?}.")

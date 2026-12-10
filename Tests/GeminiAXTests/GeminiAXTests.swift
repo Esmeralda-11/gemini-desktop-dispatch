@@ -2430,12 +2430,17 @@ struct GeminiAXTests {
         let virtualizedSameHeading = makeList([makeAssistantRow("旧回答1", completed: true), makeUserRow("问题1")])
         #expect(GeminiSelectors.hasFollowupTurnMounted(in: virtualizedSameHeading, gate: gate) == true)
 
-        // 5. Gate automatically expires after `followupMountGateWindowSeconds` so reads never stall forever.
+        // 5. Gate fails closed after `followupMountGateWindowSeconds` (30s) rather than reading stale Turn-1 DOM.
+        #expect(GeminiDriver.followupMountGateWindowSeconds == 30.0)
         let expired = GeminiDriver.evaluateTurnStateWithMountGate(
             snapshot: turn1DoneSnap, expectedPromptPrefix: "问题2",
             elapsed: GeminiDriver.followupMountGateWindowSeconds, gate: gate)
         #expect(expired.shouldClearGate == true)
-        #expect(expired.turn == .done(markdown: "旧回答1", steps: []))
+        if case .failed(let reason) = expired.turn {
+            #expect(reason.contains("30s"))
+        } else {
+            Issue.record("Expected .failed on FollowupMountGate expiry, got \(expired.turn)")
+        }
 
         // 6. `stripShortcutSuffix` delegates to `UnreadSidebarInspector` covering all 4 full/half-width comma markers.
         #expect(GeminiSelectors.stripShortcutSuffix("退出临时对话，键盘快捷键为 ⌘J") == "退出临时对话")

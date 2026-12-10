@@ -214,7 +214,8 @@ struct PlanEClipboardAndSelectorTests {
     @Test("ClipboardGuard extractImageToFile rejects <1024px thumbnail, saves atomically, and backs off on HID")
     func extractImageValidationAndIdleBackoff() async throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("gdd-cg-out-\(UUID().uuidString)")
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-cg-out-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
@@ -369,14 +370,28 @@ struct PlanEClipboardAndSelectorTests {
     func localizedImageControlsAndAttachments() {
         #expect(GeminiSelectors.isToolsMenuButton(AXNode(role: "AXButton", description: "附加", enabled: true)))
         #expect(GeminiSelectors.isToolsMenuButton(AXNode(role: "AXButton", description: "Tools", enabled: true)))
+        #expect(GeminiSelectors.isToolsMenuButton(
+            AXNode(role: "AXButton", description: "添加文件和工具，快捷键", enabled: true)))
+        #expect(GeminiSelectors.isToolsMenuButton(
+            AXNode(role: "AXButton", description: "Add files and tools", enabled: true)))
         #expect(GeminiSelectors.isGenerateImageMenuItem(AXNode(role: "AXMenuItem", title: "生成图片", enabled: true)))
         let createItem = AXNode(role: "AXMenuItem", title: "Create image", enabled: true)
         #expect(GeminiSelectors.isGenerateImageMenuItem(createItem))
-        #expect(GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "生成图片")))
+        // Welcome-screen recommendation card MUST NOT be mistaken for an active chip.
+        #expect(!GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "生成图片")))
+        #expect(!GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXStaticText", value: "生成图片")))
+        #expect(!GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXGroup", description: "Create image")))
+        #expect(GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "取消选择生成图片")))
+        #expect(GeminiSelectors.isGenerateImageActiveChip(
+            AXNode(role: "AXButton", identifier: "image_gen_chip", description: "生成图片")))
+        #expect(GeminiSelectors.isGenerateImageActiveChip(
+            AXNode(role: "AXCheckBox", title: "生成图片", value: "1")))
 
         #expect(GeminiSelectors.normalizeAspectRatio("方形 (1:1)") == "1:1")
         #expect(GeminiSelectors.normalizeAspectRatio("16：9") == "16:9")
         #expect(GeminiSelectors.normalizeAspectRatio("Landscape 4:3") == "4:3")
+        #expect(GeminiSelectors.normalizeAspectRatio("14:30") == nil)
+        #expect(GeminiSelectors.normalizeAspectRatio("21:1") == nil)
         #expect(GeminiSelectors.normalizeAspectRatio("invalid") == nil)
 
         let ratioBtn = AXNode(role: "AXButton", description: "图片宽高比", enabled: true)
@@ -413,5 +428,94 @@ struct PlanEClipboardAndSelectorTests {
             ]
         )
         #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: rowOnlySpinner) == false)
+    }
+
+    @Test("ClipboardGuard enforces non-reentrant FIFO mutex, rejects webp/symlink, and restores on poll failure")
+    func clipboardGuardRedTeamMutexWebpSymlinkAndRestore() async throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-cg-rt-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let userItem = PasteboardItemSnapshot(
+            typesAndData: [("public.utf8-plain-text", Data("orig-clip".utf8))])
+        let mock = MockPasteboardAccess(initialItems: [userItem])
+        let guardActor = ClipboardGuard(
+            pasteboard: mock,
+            idleThresholdSeconds: 0,
+            maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0,
+            copyPollTimeoutSeconds: 0.08,
+            copyPollIntervalSeconds: 0.01,
+            idleTimeProvider: { 2.0 },
+            sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(max(0, sec) * 1_000_000_000)) }
+        )
+
+        // 1. Concurrent upload calls MUST serialize strictly (no actor reentrancy).
+        let concurrencyState = OSAllocatedUnfairLock<(active: Int, maxActive: Int)>(initialState: (0, 0))
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {
+                        concurrencyState.withLock { s in
+                            s.active += 1
+                            s.maxActive = max(s.maxActive, s.active)
+                        }
+                        try await Task.sleep(nanoseconds: 25_000_000)
+                        concurrencyState.withLock { $0.active -= 1 }
+                    }
+                }
+            }
+            for try await _ in group {}
+        }
+        #expect(concurrencyState.withLock { $0.maxActive } == 1)
+        #expect(mock.state.withLock { $0.items } == [userItem])
+
+        // 2. .webp output is explicitly rejected.
+        let fullPNG = try makeSolidPNGData(width: 1024, height: 1024)
+        let webpPath = root.appendingPathComponent("out.webp").path
+        do {
+            _ = try await guardActor.extractImageToFile(outputPath: webpPath, minShortEdge: 1024) {
+                mock.simulateGeminiCopyImage(fullPNG)
+            }
+            Issue.record("Expected encodingFailed for .webp")
+        } catch let err as ClipboardGuardError {
+            if case .encodingFailed(let msg) = err {
+                #expect(msg.lowercased().contains("webp"))
+            } else {
+                Issue.record("Unexpected ClipboardGuardError: \(err)")
+            }
+        }
+
+        // 3. Symlink output path is rejected (TOCTOU protection).
+        let targetFile = root.appendingPathComponent("real.png")
+        try Data("untouched".utf8).write(to: targetFile)
+        let symPath = root.appendingPathComponent("link.png").path
+        try fm.createSymbolicLink(atPath: symPath, withDestinationPath: targetFile.path)
+        do {
+            _ = try await guardActor.extractImageToFile(outputPath: symPath, minShortEdge: 1024) {
+                mock.simulateGeminiCopyImage(fullPNG)
+            }
+            Issue.record("Expected symlink rejection")
+        } catch is SecurityError {
+            #expect(try Data(contentsOf: targetFile) == Data("untouched".utf8))
+        }
+
+        // 4. Poll failure when clipboard changes to non-image while user is idle MUST restore snapshot.
+        let beforeRestores = mock.state.withLock { $0.restoreCalls }
+        do {
+            _ = try await guardActor.extractImageToFile(
+                outputPath: root.appendingPathComponent("fail.png").path,
+                minShortEdge: 1024
+            ) {
+                mock.simulateExternalCopy(text: "non-image-noise")
+            }
+            Issue.record("Expected emptyClipboardAfterCopy")
+        } catch let err as ClipboardGuardError {
+            #expect(err == .emptyClipboardAfterCopy)
+        }
+        #expect(mock.state.withLock { $0.restoreCalls } == beforeRestores + 1)
+        #expect(mock.state.withLock { $0.items } == [userItem])
     }
 }

@@ -4,6 +4,7 @@ import os
 
 @_silgen_name("clonefile")
 private func posixClonefile(_ src: UnsafePointer<CChar>, _ dst: UnsafePointer<CChar>, _ flags: UInt32) -> Int32
+private let posixCloneNoFollow: UInt32 = 0x0001
 
 private func isDirectoryPath(_ path: String) -> Bool {
     var flag: ObjCBool = false
@@ -723,8 +724,12 @@ public struct WorkspaceEngine: Sendable {
             var usedNames = Set(stagedInputs.map { URL(fileURLWithPath: $0).lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
                 let valid = try Security.validateInputFile(item.path)
-                let preferredName = Self.sanitizedInputFileName(item.asName)
-                    ?? URL(fileURLWithPath: valid).lastPathComponent
+                let preferredName: String
+                if let rawAlias = item.asName {
+                    preferredName = try Self.validateSafeInputAlias(rawAlias)
+                } else {
+                    preferredName = URL(fileURLWithPath: valid).lastPathComponent
+                }
                 let dstName = usedNames.contains(preferredName) ? "\(idx + 1)-\(preferredName)" : preferredName
                 usedNames.insert(dstName)
                 let dst = inputsDir.appendingPathComponent(dstName)
@@ -844,29 +849,58 @@ public struct WorkspaceEngine: Sendable {
         "mp3", "wav", "m4a", "sqlite", "sqlite3", "db", "psd", "ai", "fig",
     ]
 
+    public static func isKnownBinaryExtension(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return binaryExtensions.contains(ext)
+    }
+
     /// Inspects only the first 4096 bytes (plus known binary extensions) so large
     /// images or archives are never loaded into heap memory.
     public static func isBinaryFile(atPath path: String) -> Bool {
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-        if binaryExtensions.contains(ext) { return true }
+        if isKnownBinaryExtension(path) { return true }
         guard let fh = FileHandle(forReadingAtPath: path) else { return false }
         defer { try? fh.close() }
         guard let head = try? fh.read(upToCount: 4096) else { return false }
         return head.contains(0)
     }
 
-    public static func sanitizedInputFileName(_ raw: String?) -> String? {
-        guard let raw else { return nil }
+    public static func validateSafeInputAlias(_ raw: String) throws -> String {
+        if raw.contains("\0") {
+            throw SecurityError.nulByteDetected("as_name")
+        }
+        if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            throw SecurityError.invalidControlCharacter("as_name")
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.contains("\0"),
-            trimmed != ".", trimmed != ".."
-        else { return nil }
+        guard !trimmed.isEmpty,
+            !trimmed.contains("/"),
+            !trimmed.contains("\\"),
+            trimmed != ".",
+            trimmed != "..",
+            !trimmed.hasPrefix(".")
+        else {
+            throw SecurityError.invalidPath(
+                "Unsafe file alias '\(raw)': must be a plain non-hidden filename without path separators."
+            )
+        }
         return trimmed
     }
 
+    public static func sanitizedInputFileName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        return try? validateSafeInputAlias(raw)
+    }
+
     public static func copyCoWSync(from src: String, to dst: String) throws {
-        if src.withCString({ sPtr in dst.withCString { dPtr in posixClonefile(sPtr, dPtr, 0) } }) != 0 {
+        let cloned = src.withCString { sPtr in
+            dst.withCString { dPtr in posixClonefile(sPtr, dPtr, posixCloneNoFollow) }
+        }
+        if cloned != 0 {
             try FileManager.default.copyItem(atPath: src, toPath: dst)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: dst, isDirectory: &isDir), !isDir.boolValue {
+            _ = Darwin.chmod(dst, 0o600)
         }
     }
 
@@ -1234,7 +1268,12 @@ public struct WorkspaceEngine: Sendable {
         var used = 0
         for item in files {
             let valid = try Security.validateInputFile(item.path)
-            let name = URL(fileURLWithPath: valid).lastPathComponent
+            let name: String
+            if let rawAlias = item.asName {
+                name = try Self.validateSafeInputAlias(rawAlias)
+            } else {
+                name = URL(fileURLWithPath: valid).lastPathComponent
+            }
             let data = try Data(contentsOf: URL(fileURLWithPath: valid))
             if data.prefix(4096).contains(0) { throw SecurityError.binaryFileRejected(name) }
             let text = Security.scrubSecrets(

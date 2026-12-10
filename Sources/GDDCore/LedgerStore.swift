@@ -72,19 +72,23 @@ public struct RunRecord: Codable, Sendable, Equatable {
         keepHistory, isTemporary: Bool
     public var approvalButtons, steps: [String], createdAt, updatedAt, elapsedSeconds: Double, lastProgressAt: Double?,
         ownerClientPID: Int32?
+    public var batchOutputDir: String?
+    public var trackIndex: Int?
     public var imageGenerated: Bool?
     public var imageWidth: Int?
     public var imageHeight: Int?
+    public var imageByteCount: Int?
+    public var imageSha256Prefix: String?
     public var aspectRatio: String?
     public var beforeImageCardCount: Int?
-    public var imageInputFiles: [String]?
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title)
     }
 
     public init(
         runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())", conversationId: String = "",
-        sessionId: String? = nil, batchId: String? = nil, batchOutputFile: String? = nil, title: String? = nil,
+        sessionId: String? = nil, batchId: String? = nil, batchOutputFile: String? = nil,
+        batchOutputDir: String? = nil, trackIndex: Int? = nil, title: String? = nil,
         roleLabel: String? = nil, mode: GeminiMode = .ask, strategy: RunStrategyKind = .ask,
         model: String = "carbon", level: String? = nil, status: RunStatus = .running,
         deliveryState: DeliveryState? = nil, stage: String = "primary", reworkCount: Int = 0, maxRework: Int = 1,
@@ -99,14 +103,16 @@ public struct RunRecord: Codable, Sendable, Equatable {
         autoResumeCount: Int = 0, maxAutoResume: Int = 2, partialSnapshotPath: String? = nil,
         lastProgressAt: Double? = nil, ownerClientKind: String? = nil, ownerClientPID: Int32? = nil,
         ignoredDomDoneCount: Int = 0, imageGenerated: Bool? = nil, imageWidth: Int? = nil,
-        imageHeight: Int? = nil, aspectRatio: String? = nil, beforeImageCardCount: Int? = nil,
-        imageInputFiles: [String]? = nil
+        imageHeight: Int? = nil, imageByteCount: Int? = nil, imageSha256Prefix: String? = nil,
+        aspectRatio: String? = nil, beforeImageCardCount: Int? = nil
     ) {
         self.runId = runId
         self.conversationId = conversationId
         self.sessionId = sessionId
         self.batchId = batchId
         self.batchOutputFile = batchOutputFile
+        self.batchOutputDir = batchOutputDir
+        self.trackIndex = trackIndex
         self.title = title
         self.roleLabel = roleLabel
         self.mode = mode
@@ -156,20 +162,23 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.imageGenerated = imageGenerated
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
+        self.imageByteCount = imageByteCount
+        self.imageSha256Prefix = imageSha256Prefix
         self.aspectRatio = aspectRatio
         self.beforeImageCardCount = beforeImageCardCount
-        self.imageInputFiles = imageInputFiles
     }
 
     enum CodingKeys: String, CodingKey {
-        case runId, conversationId, sessionId, batchId, batchOutputFile, title, roleLabel, mode, strategy, model, level,
-            status, deliveryState, stage, reworkCount, maxRework, reviewGate, detach, keepHistory, isTemporary, slotId,
-            leaseId, branch, baseCommit, folder, sourceRepo, workDir
+        case runId, conversationId, sessionId, batchId, batchOutputFile, batchOutputDir, trackIndex, title,
+            roleLabel, mode, strategy, model, level, status, deliveryState, stage, reworkCount, maxRework,
+            reviewGate, detach, keepHistory, isTemporary, slotId, leaseId, branch, baseCommit, folder, sourceRepo,
+            workDir
         case outputFile, savedTo, runNonce, approvalPrompt, approvalButtons, markdown, steps, errorReason, note,
             requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, createdAt, updatedAt, elapsedSeconds,
             queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, ownerClientKind,
             ownerClientPID, ignoredDomDoneCount
-        case imageGenerated, imageWidth, imageHeight, aspectRatio, beforeImageCardCount, imageInputFiles
+        case imageGenerated, imageWidth, imageHeight, imageByteCount, imageSha256Prefix, aspectRatio,
+            beforeImageCardCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -230,12 +239,15 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.ownerClientKind = try opt(.ownerClientKind)
         self.ownerClientPID = try opt(.ownerClientPID)
         self.ignoredDomDoneCount = try val(.ignoredDomDoneCount, 0)
+        self.batchOutputDir = try opt(.batchOutputDir)
+        self.trackIndex = try opt(.trackIndex)
         self.imageGenerated = try opt(.imageGenerated)
         self.imageWidth = try opt(.imageWidth)
         self.imageHeight = try opt(.imageHeight)
+        self.imageByteCount = try opt(.imageByteCount)
+        self.imageSha256Prefix = try opt(.imageSha256Prefix)
         self.aspectRatio = try opt(.aspectRatio)
         self.beforeImageCardCount = try opt(.beforeImageCardCount)
-        self.imageInputFiles = try opt(.imageInputFiles)
 
         enum LegacyKeys: String, CodingKey { case backgroundCompleted, notifiedStop, harvested }
         if let explicit: DeliveryState = try opt(.deliveryState) {
@@ -996,7 +1008,8 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func listStaleRunningAskRuns(olderThanCutoff cutoffEpoch: Double, limit: Int = 100) -> [RunRecord] {
         queryRuns(
-            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask' AND updated_at <= ? ORDER BY updated_at ASC LIMIT ?",
+            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy IN ('ask', 'ask_image') "
+                + "AND updated_at <= ? ORDER BY updated_at ASC LIMIT ?",
             [cutoffEpoch, max(1, limit)])
     }
 

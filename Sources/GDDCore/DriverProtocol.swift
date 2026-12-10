@@ -15,16 +15,23 @@ public struct ConversationRef: Codable, Sendable, Hashable, Equatable {
 public struct ImageGenerationOptions: Codable, Sendable, Equatable {
     public var aspectRatio: String?
     public var inputFiles: [String]
-    public var outputFormat: String?
 
     public init(
         aspectRatio: String? = nil,
-        inputFiles: [String] = [],
-        outputFormat: String? = nil
+        inputFiles: [String] = []
     ) {
         self.aspectRatio = aspectRatio
         self.inputFiles = inputFiles
-        self.outputFormat = outputFormat
+    }
+}
+
+public struct SidebarReadySnapshot: Codable, Sendable, Equatable {
+    public var readyIds: Set<String>
+    public var selectedId: String?
+
+    public init(readyIds: Set<String> = [], selectedId: String? = nil) {
+        self.readyIds = readyIds
+        self.selectedId = selectedId
     }
 }
 
@@ -225,6 +232,7 @@ public protocol GeminiDriving: Sendable {
         minShortEdge: Int
     ) async throws -> ExtractedImageResult
     func listReadySidebarConversationIds() async throws -> Set<String>
+    func readSidebarReadySnapshot() async -> SidebarReadySnapshot
 }
 
 extension GeminiDriving {
@@ -282,6 +290,11 @@ extension GeminiDriving {
 
     public func listReadySidebarConversationIds() async throws -> Set<String> {
         []
+    }
+
+    public func readSidebarReadySnapshot() async -> SidebarReadySnapshot {
+        let ready = (try? await listReadySidebarConversationIds()) ?? []
+        return SidebarReadySnapshot(readyIds: ready, selectedId: nil)
     }
 }
 

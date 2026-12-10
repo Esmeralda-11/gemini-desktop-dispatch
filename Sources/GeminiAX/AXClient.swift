@@ -560,6 +560,10 @@ public struct AXClient: Sendable {
         }
     }
 
+    private struct SendableCGEvent: @unchecked Sendable {
+        let event: CGEvent
+    }
+
     private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) {
         guard pid > 0,
             let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
@@ -570,8 +574,10 @@ public struct AXClient: Sendable {
         keyDown.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
         keyUp.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
         keyDown.postToPid(pid)
-        usleep(15_000)
-        keyUp.postToPid(pid)
+        let keyUpBox = SendableCGEvent(event: keyUp)
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(15)) {
+            keyUpBox.event.postToPid(pid)
+        }
     }
 
     public func postEscapeToPid(_ pid: pid_t) { postKey(53, to: pid) }
@@ -590,6 +596,11 @@ public struct AXClient: Sendable {
         {
             postEscapeToPid(pid)
         }
+    }
+
+    @discardableResult
+    public func setFocused(_ element: AXUIElement) -> AXError {
+        setAttribute(element, kAXFocusedAttribute, kCFBooleanTrue)
     }
 
     public func setValue(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {

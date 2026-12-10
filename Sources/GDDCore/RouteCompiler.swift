@@ -314,6 +314,8 @@ public struct CompiledTrack: Sendable, Equatable {
     public var downgradeBlocked: Bool
     public var note: String?
     public var outputFile: String?
+    public var batchOutputDir: String?
+    public var trackIndex: Int?
     public var aspectRatio: String?
     public var inputFiles: [String]?
 
@@ -330,6 +332,8 @@ public struct CompiledTrack: Sendable, Equatable {
         downgradeBlocked: Bool,
         note: String? = nil,
         outputFile: String? = nil,
+        batchOutputDir: String? = nil,
+        trackIndex: Int? = nil,
         aspectRatio: String? = nil,
         inputFiles: [String]? = nil
     ) {
@@ -345,6 +349,8 @@ public struct CompiledTrack: Sendable, Equatable {
         self.downgradeBlocked = downgradeBlocked
         self.note = note
         self.outputFile = outputFile
+        self.batchOutputDir = batchOutputDir
+        self.trackIndex = trackIndex
         self.aspectRatio = aspectRatio
         self.inputFiles = inputFiles
     }
@@ -659,7 +665,8 @@ public enum RouteCompiler {
                 level: finalLevel, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo,
                 folder: explicitFolder, downgradeBlocked: downgradeBlocked,
                 note: notes.isEmpty ? nil : notes.joined(separator: ", "),
-                outputFile: trackSpec?.outputFile, aspectRatio: resolvedRatio, inputFiles: resolvedInputs)
+                outputFile: trackSpec?.outputFile, trackIndex: idx + 1,
+                aspectRatio: resolvedRatio, inputFiles: resolvedInputs)
         }
         return CompiledPlan(
             resolvedIntent: resolvedIntent, profile: profile, quotaPolicy: quotaPolicy, tracks: tracks,

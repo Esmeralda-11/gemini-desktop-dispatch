@@ -1,10 +1,12 @@
 import AppKit
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import GDDCore
 import ImageIO
 import UniformTypeIdentifiers
+import os
 
 public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
     case unreadableSourceImage(String)
@@ -49,11 +51,18 @@ public struct PasteboardSnapshot: Sendable, Equatable {
     public var items: [PasteboardItemSnapshot]
     public var totalBytes: Int
     public var truncated: Bool
+    public var hadSkippedLargeOrPromised: Bool
 
-    public init(items: [PasteboardItemSnapshot] = [], totalBytes: Int = 0, truncated: Bool = false) {
+    public init(
+        items: [PasteboardItemSnapshot] = [],
+        totalBytes: Int = 0,
+        truncated: Bool = false,
+        hadSkippedLargeOrPromised: Bool = false
+    ) {
         self.items = items
         self.totalBytes = totalBytes
         self.truncated = truncated
+        self.hadSkippedLargeOrPromised = hadSkippedLargeOrPromised
     }
 }
 
@@ -70,6 +79,8 @@ public protocol PasteboardAccessing: Sendable {
 }
 
 public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Sendable {
+    private static let logger = Logger(subsystem: "com.gdd.ax", category: "SystemPasteboardAccess")
+
     public init() {}
 
     public static func shouldSkipType(_ rawType: String) -> Bool {
@@ -85,31 +96,47 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     }
 
     public func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot {
-        let pb = NSPasteboard.general
-        guard let pbItems = pb.pasteboardItems, !pbItems.isEmpty else {
-            return PasteboardSnapshot()
-        }
-        var snapshots: [PasteboardItemSnapshot] = []
-        var totalBytes = 0
-        var truncated = false
-        for item in pbItems {
-            var pairs: [(String, Data)] = []
-            for pbType in item.types {
-                let raw = pbType.rawValue
-                if Self.shouldSkipType(raw) { continue }
-                guard let data = item.data(forType: pbType) else { continue }
-                if totalBytes + data.count > maxTotalBytes {
-                    truncated = true
-                    continue
+        autoreleasepool {
+            let pb = NSPasteboard.general
+            guard let pbItems = pb.pasteboardItems, !pbItems.isEmpty else {
+                return PasteboardSnapshot()
+            }
+            var snapshots: [PasteboardItemSnapshot] = []
+            var totalBytes = 0
+            var truncated = false
+            var hadSkipped = false
+            for item in pbItems {
+                let hasPNG = item.types.contains(.png)
+                var pairs: [(String, Data)] = []
+                for pbType in item.types {
+                    let raw = pbType.rawValue
+                    if Self.shouldSkipType(raw) {
+                        hadSkipped = true
+                        continue
+                    }
+                    if hasPNG && pbType == .tiff {
+                        continue
+                    }
+                    guard let data = item.data(forType: pbType) else { continue }
+                    if totalBytes + data.count > maxTotalBytes {
+                        truncated = true
+                        hadSkipped = true
+                        continue
+                    }
+                    totalBytes += data.count
+                    pairs.append((raw, data))
                 }
-                totalBytes += data.count
-                pairs.append((raw, data))
+                if !pairs.isEmpty {
+                    snapshots.append(PasteboardItemSnapshot(typesAndData: pairs))
+                }
             }
-            if !pairs.isEmpty {
-                snapshots.append(PasteboardItemSnapshot(typesAndData: pairs))
-            }
+            return PasteboardSnapshot(
+                items: snapshots,
+                totalBytes: totalBytes,
+                truncated: truncated,
+                hadSkippedLargeOrPromised: hadSkipped
+            )
         }
-        return PasteboardSnapshot(items: snapshots, totalBytes: totalBytes, truncated: truncated)
     }
 
     @discardableResult
@@ -135,6 +162,12 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     @discardableResult
     public func restore(_ snapshot: PasteboardSnapshot) -> Bool {
+        if snapshot.items.isEmpty && snapshot.hadSkippedLargeOrPromised {
+            Self.logger.warning(
+                "Clipboard snapshot skipped oversized or promised items; skipping destructive clear during restore."
+            )
+            return false
+        }
         let pb = NSPasteboard.general
         pb.clearContents()
         guard !snapshot.items.isEmpty else { return true }
@@ -153,8 +186,8 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     }
 }
 
-/// Serializes short clipboard critical sections for reference image upload and
-/// result image extraction without blocking user clipboard usage during generation.
+/// Serializes short clipboard critical sections with a strict FIFO non-reentrant mutex
+/// while executing image decode/scale/encode/disk-write completely outside the lock.
 public actor ClipboardGuard {
     public static let defaultMaxSnapshotBytes = 25 * 1024 * 1024
     public static let defaultMaxReferenceLongEdge = 1536
@@ -163,7 +196,7 @@ public actor ClipboardGuard {
     public static let defaultHarvestBreathingGapSeconds: TimeInterval = 0.4
 
     public typealias IdleTimeProvider = @Sendable () -> TimeInterval
-    public typealias SleepFunction = @Sendable (TimeInterval) async -> Void
+    public typealias SleepFunction = @Sendable (TimeInterval) async throws -> Void
 
     private let pasteboard: any PasteboardAccessing
     private let maxSnapshotBytes: Int
@@ -175,6 +208,8 @@ public actor ClipboardGuard {
     private let idleTimeProvider: IdleTimeProvider
     private let sleepFn: SleepFunction
     private var lastHarvestCompletedAt: Date?
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         pasteboard: any PasteboardAccessing = SystemPasteboardAccess(),
@@ -202,19 +237,52 @@ public actor ClipboardGuard {
         GeminiDriver.liveHIDIdleSeconds()
     }
 
-    public static func defaultSleep(_ seconds: TimeInterval) async {
+    public static func defaultSleep(_ seconds: TimeInterval) async throws {
         guard seconds > 0 else { return }
-        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+    }
+
+    private func acquireLock() async throws {
+        try Task.checkCancellation()
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+        if Task.isCancelled {
+            releaseLock()
+            throw CancellationError()
+        }
+    }
+
+    private func releaseLock() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            isLocked = false
+        }
+    }
+
+    private func withClipboardLock<T: Sendable>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        try await acquireLock()
+        defer { releaseLock() }
+        return try await body()
     }
 
     /// Stage 1: Compress reference image outside the lock, then briefly take the
-    /// clipboard to paste and restore only if the user did not copy something new.
+    /// clipboard mutex to paste and restore only if the user did not copy something new.
     @discardableResult
-    public func withUploadClipboard(
+    public nonisolated func withUploadClipboard(
         imagePath: String,
         maxLongEdge: Int = ClipboardGuard.defaultMaxReferenceLongEdge,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
+        try Task.checkCancellation()
         let pngData = try Self.prepareReferencePNG(atPath: imagePath, maxLongEdge: maxLongEdge)
         return try await withUploadPNGData(pngData, performPaste: performPaste)
     }
@@ -224,31 +292,34 @@ public actor ClipboardGuard {
         _ pngData: Data,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
-        await waitForUserIdleIfNeeded()
-        let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
-        let expectedCount = pasteboard.writePNGData(pngData)
-        var restored = false
-        do {
-            try await performPaste()
-        } catch {
-            if pasteboard.changeCount == expectedCount {
-                _ = pasteboard.restore(snapshot)
+        try await withClipboardLock {
+            try await waitForUserIdleIfNeeded()
+            let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+            let expectedCount = pasteboard.writePNGData(pngData)
+            var restored = false
+            do {
+                try await performPaste()
+            } catch {
+                if pasteboard.changeCount == expectedCount {
+                    _ = pasteboard.restore(snapshot)
+                }
+                throw error
             }
-            throw error
+            if pasteboard.changeCount == expectedCount {
+                restored = pasteboard.restore(snapshot)
+            }
+            return restored
         }
-        if pasteboard.changeCount == expectedCount {
-            restored = pasteboard.restore(snapshot)
-        }
-        return restored
     }
 
-    /// Stage 2: Briefly take the clipboard to copy a generated image, immediately
+    /// Stage 2: Briefly take the clipboard mutex to copy a generated image, immediately
     /// restore the user's clipboard if untouched, then decode/validate/save outside lock.
-    public func extractImageToFile(
+    public nonisolated func extractImageToFile(
         outputPath: String,
         minShortEdge: Int = 1024,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (result: ExtractedImageResult, clipboardRestored: Bool) {
+        try Task.checkCancellation()
         let (rawImageData, restored) = try await captureClipboardImage(performCopy: performCopy)
         let saved = try Self.transcodeAndSaveImage(
             rawData: rawImageData,
@@ -261,60 +332,73 @@ public actor ClipboardGuard {
     private func captureClipboardImage(
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (data: Data, restored: Bool) {
-        await waitForHarvestBreathingGapIfNeeded()
-        await waitForUserIdleIfNeeded()
-        let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
-        let preCopyCount = pasteboard.clearContents()
-        var copiedData: Data?
-        var expectedCount = preCopyCount
-        do {
-            try await performCopy()
-            let deadline = Date().addingTimeInterval(copyPollTimeoutSeconds)
-            while true {
-                let currentCount = pasteboard.changeCount
-                if currentCount != preCopyCount, let data = pasteboard.readImageData(), !data.isEmpty {
-                    copiedData = data
-                    expectedCount = currentCount
-                    break
+        try await withClipboardLock {
+            try await waitForHarvestBreathingGapIfNeeded()
+            try await waitForUserIdleIfNeeded()
+            let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+            let preCopyCount = pasteboard.clearContents()
+            var copiedData: Data?
+            var expectedCount = preCopyCount
+            do {
+                try await performCopy()
+                let deadline = Date().addingTimeInterval(copyPollTimeoutSeconds)
+                while true {
+                    try Task.checkCancellation()
+                    let currentCount = pasteboard.changeCount
+                    if currentCount != preCopyCount, let data = pasteboard.readImageData(), !data.isEmpty {
+                        copiedData = data
+                        expectedCount = currentCount
+                        break
+                    }
+                    if Date() >= deadline { break }
+                    try await sleepFn(copyPollIntervalSeconds)
                 }
-                if Date() >= deadline { break }
-                await sleepFn(copyPollIntervalSeconds)
+            } catch {
+                if pasteboard.changeCount == preCopyCount
+                    || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5)
+                {
+                    _ = pasteboard.restore(snapshot)
+                }
+                lastHarvestCompletedAt = Date()
+                throw error
             }
-        } catch {
-            if pasteboard.changeCount == preCopyCount {
+            var restored = false
+            if let data = copiedData {
+                if pasteboard.changeCount == expectedCount {
+                    restored = pasteboard.restore(snapshot)
+                }
+                lastHarvestCompletedAt = Date()
+                return (data, restored)
+            }
+            if pasteboard.changeCount == preCopyCount
+                || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5)
+            {
                 _ = pasteboard.restore(snapshot)
             }
             lastHarvestCompletedAt = Date()
-            throw error
-        }
-        var restored = false
-        if pasteboard.changeCount == expectedCount {
-            restored = pasteboard.restore(snapshot)
-        }
-        lastHarvestCompletedAt = Date()
-        guard let data = copiedData else {
             throw ClipboardGuardError.emptyClipboardAfterCopy
         }
-        return (data, restored)
     }
 
-    private func waitForUserIdleIfNeeded() async {
+    private func waitForUserIdleIfNeeded() async throws {
         guard idleThresholdSeconds > 0, maxIdleBackoffSeconds > 0 else { return }
         var waited: TimeInterval = 0
         while waited < maxIdleBackoffSeconds {
+            try Task.checkCancellation()
             let idle = idleTimeProvider()
             if idle >= idleThresholdSeconds { return }
             let step = min(0.25, maxIdleBackoffSeconds - waited)
-            await sleepFn(step)
+            try await sleepFn(step)
             waited += step
         }
     }
 
-    private func waitForHarvestBreathingGapIfNeeded() async {
+    private func waitForHarvestBreathingGapIfNeeded() async throws {
         guard harvestBreathingGapSeconds > 0, let last = lastHarvestCompletedAt else { return }
         let elapsed = Date().timeIntervalSince(last)
         if elapsed < harvestBreathingGapSeconds {
-            await sleepFn(harvestBreathingGapSeconds - elapsed)
+            try Task.checkCancellation()
+            try await sleepFn(harvestBreathingGapSeconds - elapsed)
         }
     }
 
@@ -323,64 +407,80 @@ public actor ClipboardGuard {
         atPath imagePath: String,
         maxLongEdge: Int = defaultMaxReferenceLongEdge
     ) throws -> Data {
-        let url = URL(fileURLWithPath: imagePath)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            throw ClipboardGuardError.unreadableSourceImage(imagePath)
+        try autoreleasepool {
+            let url = URL(fileURLWithPath: imagePath)
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                throw ClipboardGuardError.unreadableSourceImage(imagePath)
+            }
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let rawW = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+            let rawH = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+            let sourceLongEdge = max(rawW, rawH)
+            let targetMax = sourceLongEdge > 0 ? min(maxLongEdge, sourceLongEdge) : maxLongEdge
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(1, targetMax),
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                throw ClipboardGuardError.unreadableSourceImage(imagePath)
+            }
+            return try encodeImage(cgImage, utType: UTType.png, quality: nil)
         }
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let rawW = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
-        let rawH = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        let sourceLongEdge = max(rawW, rawH)
-        let targetMax = sourceLongEdge > 0 ? min(maxLongEdge, sourceLongEdge) : maxLongEdge
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(1, targetMax),
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            throw ClipboardGuardError.unreadableSourceImage(imagePath)
-        }
-        return try encodeImage(cgImage, utType: UTType.png, quality: nil)
     }
 
-    /// Validates dimensions, transcodes to the format implied by `outputPath`,
-    /// and atomically writes the file to disk.
+    /// Validates target output path security & dimensions, transcodes to `.png`/`.jpg`,
+    /// and atomically writes the file to disk with zero temp residue.
     public static func transcodeAndSaveImage(
         rawData: Data,
         outputPath: String,
         minShortEdge: Int = 1024
     ) throws -> ExtractedImageResult {
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
-            throw ClipboardGuardError.encodingFailed("Unable to decode clipboard image bytes.")
-        }
-        let width = cgImage.width
-        let height = cgImage.height
-        if min(width, height) < minShortEdge {
-            throw ClipboardGuardError.thumbnailTooSmall(
-                width: width, height: height, minShortEdge: minShortEdge)
-        }
-        let targetURL = URL(fileURLWithPath: outputPath).standardizedFileURL
-        let ext = targetURL.pathExtension.lowercased()
-        let (utType, quality): (UTType, Double?) =
-            switch ext {
-            case "jpg", "jpeg": (UTType.jpeg, 0.92)
-            case "webp": (UTType.webP, 0.92)
-            default: (UTType.png, nil)
+        try autoreleasepool {
+            let validatedPath = try Security.validateOutputPath(outputPath)
+            let targetURL = URL(fileURLWithPath: validatedPath).standardizedFileURL
+            if Security.isSymlink(targetURL.path) {
+                throw SecurityError.symlinkRejected(targetURL.path)
             }
-        let encoded = try encodeImage(cgImage, utType: utType, quality: quality)
-        try atomicWriteImage(encoded, to: targetURL)
-        let digest = SHA256.hash(data: encoded)
-        let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return ExtractedImageResult(
-            savedTo: targetURL.path,
-            width: width,
-            height: height,
-            byteCount: encoded.count,
-            sha256Prefix: prefix
-        )
+            let parentURL = targetURL.deletingLastPathComponent()
+            if Security.isSymlink(parentURL.path) {
+                throw SecurityError.symlinkRejected(parentURL.path)
+            }
+            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+                let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else {
+                throw ClipboardGuardError.encodingFailed("Unable to decode clipboard image bytes.")
+            }
+            let width = cgImage.width
+            let height = cgImage.height
+            if min(width, height) < minShortEdge {
+                throw ClipboardGuardError.thumbnailTooSmall(
+                    width: width, height: height, minShortEdge: minShortEdge)
+            }
+            let ext = targetURL.pathExtension.lowercased()
+            if ext == "webp" {
+                throw ClipboardGuardError.encodingFailed(
+                    "Output format '.webp' is not supported by macOS ImageIO; use '.png' or '.jpg'."
+                )
+            }
+            let (utType, quality): (UTType, Double?) =
+                switch ext {
+                case "jpg", "jpeg": (UTType.jpeg, 0.92)
+                default: (UTType.png, nil)
+                }
+            let encoded = try encodeImage(cgImage, utType: utType, quality: quality)
+            try atomicWriteImage(encoded, to: targetURL)
+            let digest = SHA256.hash(data: encoded)
+            let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            return ExtractedImageResult(
+                savedTo: targetURL.path,
+                width: width,
+                height: height,
+                byteCount: encoded.count,
+                sha256Prefix: prefix
+            )
+        }
     }
 
     private static func encodeImage(_ image: CGImage, utType: UTType, quality: Double?) throws -> Data {
@@ -402,15 +502,29 @@ public actor ClipboardGuard {
     private static func atomicWriteImage(_ data: Data, to targetURL: URL) throws {
         let fm = FileManager.default
         let dir = targetURL.deletingLastPathComponent()
+        if Security.isSymlink(dir.path) {
+            throw SecurityError.symlinkRejected(dir.path)
+        }
+        let tmpURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmpURL) }
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let tmpURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
-            try data.write(to: tmpURL, options: .atomic)
+            try fm.createDirectory(
+                at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            if Security.isSymlink(dir.path) {
+                throw SecurityError.symlinkRejected(dir.path)
+            }
+            try data.write(to: tmpURL)
+            _ = Darwin.chmod(tmpURL.path, 0o600)
+            if Security.isSymlink(targetURL.path) {
+                throw SecurityError.symlinkRejected(targetURL.path)
+            }
             if fm.fileExists(atPath: targetURL.path) {
                 _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
             } else {
                 try fm.moveItem(at: tmpURL, to: targetURL)
             }
+        } catch let secErr as SecurityError {
+            throw secErr
         } catch {
             throw ClipboardGuardError.outputWriteFailed(error.localizedDescription)
         }

@@ -1,6 +1,9 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import os
 import Testing
+import UniformTypeIdentifiers
 @testable import GDDCore
 
 private actor PlanEMockDriver: GeminiDriving {
@@ -137,8 +140,23 @@ struct PlanEImagePipelineTests {
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, marker, 0xFF])
-        try bytes.write(to: url, options: .atomic)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(
+            CGContext(
+                data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        )
+        ctx.setFillColor(red: CGFloat(marker) / 255.0, green: 0.4, blue: 0.7, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        let img = try #require(ctx.makeImage())
+        let buf = NSMutableData()
+        let dest = try #require(
+            CGImageDestinationCreateWithData(buf, UTType.png.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(dest, img, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        try (buf as Data).write(to: url, options: .atomic)
     }
 
     // MARK: - RouteCompiler Plan E Tests
@@ -279,26 +297,32 @@ struct PlanEImagePipelineTests {
         let imgRun = RunRecord(
             runId: "job-img-keep",
             conversationId: "c_img_keep",
+            batchOutputDir: "/tmp/img-batch",
+            trackIndex: 2,
             mode: .ask,
             strategy: .askImage,
             status: .done,
             imageGenerated: true,
             imageWidth: 1408,
             imageHeight: 1024,
+            imageByteCount: 12345,
+            imageSha256Prefix: "0123456789abcdef",
             aspectRatio: "4:3",
-            beforeImageCardCount: 0,
-            imageInputFiles: ["/tmp/ref1.png"]
+            beforeImageCardCount: 0
         )
         try ledger.upsertRun(imgRun)
         #expect(ledger.isManagedAutoDeletableAskConversation("c_img_keep") == false)
 
         let loaded = try #require(ledger.getRun("job-img-keep"))
         #expect(loaded.strategy == .askImage)
+        #expect(loaded.batchOutputDir == "/tmp/img-batch")
+        #expect(loaded.trackIndex == 2)
         #expect(loaded.imageGenerated == true)
         #expect(loaded.imageWidth == 1408)
         #expect(loaded.imageHeight == 1024)
+        #expect(loaded.imageByteCount == 12345)
+        #expect(loaded.imageSha256Prefix == "0123456789abcdef")
         #expect(loaded.aspectRatio == "4:3")
-        #expect(loaded.imageInputFiles == ["/tmp/ref1.png"])
 
         // Backward-compatible JSON decode of an older RunRecord without Plan E keys.
         let legacyJSON = """
@@ -381,8 +405,12 @@ struct PlanEImagePipelineTests {
             boundIdentity: agWin1
         )
 
-        // Track 2 intentionally failed, so batch isError is true while Track 1 & 3 complete cleanly.
-        #expect(outcome.isError == true)
+        // Track 2 failed while Track 1 generated an image -> partial-success semantics.
+        #expect(outcome.isError == false)
+        #expect(outcome.payload["partial_failure"]?.boolValue == true)
+        #expect(outcome.payload["succeeded_count"]?.intValue == 2)
+        #expect(outcome.payload["generated_count"]?.intValue == 1)
+        #expect(outcome.payload["refused_count"]?.intValue == 1)
         #expect(outcome.payload["session_id"]?.stringValue == "antigravity-win-1")
         #expect(await driver.getListReadyCalls() >= 1)
 
@@ -559,5 +587,320 @@ struct PlanEImagePipelineTests {
         #expect(waitSlot.isError == false)
         #expect(waitSlot.payload["status"]?.stringValue == "done")
         #expect(try Data(contentsOf: explicitPngOut) == expectedOutBytes)
+    }
+
+    // MARK: - Red-Team Regression Tests (P0/P1 Closure)
+
+    @Test("Detached ask_image writes manifest.json, keeps trackIndex alignment, and harvests via keeper")
+    func detachedAskImageManifestKeeperAndStaleQuery() async throws {
+        let root = try makeTempDir("gdd-plane-detach")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outDir = root.appendingPathComponent("detached-batch", isDirectory: true)
+
+        let driver = PlanEMockDriver()
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setResponses(for: "conv-img-2", states: [.running(elapsed: 1.0)])
+        await driver.setReadySidebarIds(["conv-img-1"])
+
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        let launch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "output_dir": .string(outDir.path),
+                "detach": .bool(true),
+                "tasks": .array([
+                    .object(["prompt": .string("Cat A"), "role": .string("style-a")]),
+                    .object(["prompt": .string("Cat B"), "role": .string("style-b")]),
+                ]),
+            ])
+        )
+        #expect(launch.isError == false)
+        let rawJobIds = try #require(launch.payload["job_ids"]?.arrayValue)
+        let jobIds = rawJobIds.compactMap(\.stringValue)
+        #expect(jobIds.count == 2)
+        let rec1 = try #require(exec.pipeline.ledger.getRun(jobIds[0]))
+        let rec2 = try #require(exec.pipeline.ledger.getRun(jobIds[1]))
+        #expect(rec1.batchOutputDir != nil)
+        #expect(rec1.trackIndex == 1)
+        #expect(rec2.trackIndex == 2)
+
+        // Background keeper harvests ready ask_image run (conv-img-1) without switching away.
+        let tick = await exec.pipeline.tickBackgroundKeeper()
+        #expect(tick.harvestedIds.contains(jobIds[0]))
+        let afterTick1 = try #require(exec.pipeline.ledger.getRun(jobIds[0]))
+        #expect(afterTick1.status == .done)
+        #expect(afterTick1.deliveryState == .pendingDelivery)
+        #expect(afterTick1.imageByteCount ?? 0 > 0)
+        #expect(afterTick1.imageSha256Prefix?.count == 16)
+
+        // Stale ask query includes ask_image runs.
+        let stale = exec.pipeline.ledger.listStaleRunningAskRuns(
+            olderThanCutoff: Date().timeIntervalSince1970 + 60)
+        #expect(stale.contains { $0.runId == jobIds[1] })
+
+        // Now finish track 2 and query in reverse order [job2, job1] -> candidate_id must stay aligned!
+        await driver.setResponses(for: "conv-img-2", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setReadySidebarIds(["conv-img-1", "conv-img-2"])
+        let waited = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("wait"),
+                "job_ids": .array([.string(jobIds[1]), .string(jobIds[0])]),
+            ])
+        )
+        #expect(waited.isError == false)
+        let arts = try #require(waited.payload["artifacts"]?.arrayValue)
+        #expect(arts.count == 2)
+        #expect(arts[0]["candidate_id"]?.stringValue == "cand-02")
+        #expect(arts[1]["candidate_id"]?.stringValue == "cand-01")
+        #expect(arts[0]["byte_count"]?.intValue ?? 0 > 0)
+        #expect(arts[0]["sha256_prefix"]?.stringValue?.count == 16)
+
+        let manifestPath = try #require(waited.payload["manifest_path"]?.stringValue)
+        #expect(FileManager.default.fileExists(atPath: manifestPath))
+        let mData = try Data(contentsOf: URL(fileURLWithPath: manifestPath))
+        let mObj = try JSONDecoder().decode(JSONValue.self, from: mData)
+        let mArts = try #require(mObj["artifacts"]?.arrayValue)
+        #expect(mArts.count == 2)
+        #expect(mArts[0]["candidate_id"]?.stringValue == "cand-01")
+        #expect(mArts[1]["candidate_id"]?.stringValue == "cand-02")
+    }
+
+    @Test("Slot followup rejects image args, handles duplicate binary alias, and blocks path traversal")
+    func slotFollowupGuardsDuplicateBinaryAndAliasTraversal() async throws {
+        let root = try makeTempDir("gdd-plane-slotguard")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // Direct alias validation redlines.
+        for bad in ["", ".", "..", ".env", ".git", "../x.png", "a/b.png", "a\\b.png", "bad\u{0000}.png"] {
+            #expect(throws: SecurityError.self) {
+                _ = try WorkspaceEngine.validateSafeInputAlias(bad)
+            }
+        }
+        #expect(try WorkspaceEngine.validateSafeInputAlias("ref-01.png") == "ref-01.png")
+
+        let ref1 = root.appendingPathComponent("v1.png")
+        let ref2 = root.appendingPathComponent("v2.png")
+        try writeFakePNG(at: ref1, marker: 0x22)
+        try writeFakePNG(at: ref2, marker: 0x88)
+
+        let launch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Slot work"),
+                "intent": .string("build"),
+                "slot_mode": .string("pack"),
+                "detach": .bool(true),
+            ])
+        )
+        let slotJobId = try #require(launch.payload["job_id"]?.stringValue)
+        let slotFolder = try #require(exec.pipeline.ledger.getRun(slotJobId)?.folder)
+
+        // P0-2: Passing input_files or aspect_ratio to a slot run MUST fail and NEVER mutate strategy.
+        let badImgArg = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(slotJobId),
+                "prompt": .string("Add image"),
+                "input_files": .array([.string(ref1.path)]),
+                "no_wait": .bool(true),
+            ])
+        )
+        #expect(badImgArg.isError == true)
+        #expect(exec.pipeline.ledger.getRun(slotJobId)?.strategy == .slotPack)
+
+        // P0-5: Path traversal / hidden alias rejected.
+        let badAlias = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(slotJobId),
+                "prompt": .string("Inject bad alias"),
+                "files": .array([
+                    .object(["path": .string(ref1.path), "as_name": .string("../escape.png")])
+                ]),
+                "no_wait": .bool(true),
+            ])
+        )
+        #expect(badAlias.isError == true)
+
+        // P0-5: Second upload with the exact same as_name overwrites cleanly without crashing.
+        let up1 = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(slotJobId),
+                "prompt": .string("Upload v1"),
+                "files": .array([
+                    .object(["path": .string(ref1.path), "as_name": .string("hero.png")])
+                ]),
+                "no_wait": .bool(true),
+            ])
+        )
+        #expect(up1.isError == false)
+        let up2 = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(slotJobId),
+                "prompt": .string("Upload v2"),
+                "files": .array([
+                    .object(["path": .string(ref2.path), "as_name": .string("hero.png")])
+                ]),
+                "no_wait": .bool(true),
+            ])
+        )
+        #expect(up2.isError == false)
+        let stagedHero = URL(fileURLWithPath: slotFolder).appendingPathComponent("inputs/hero.png")
+        #expect(try Data(contentsOf: stagedHero) == Data(contentsOf: ref2))
+    }
+
+    @Test("Input validation blocks webp, corrupt image header, non-image output_dir, and binary markdown overwrite")
+    func inputValidationAndBinaryMarkdownGuard() async throws {
+        let root = try makeTempDir("gdd-plane-guards")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. .webp output_file rejected upfront.
+        let webpOut = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw"),
+                "output_file": .string(root.appendingPathComponent("x.webp").path),
+            ])
+        )
+        #expect(webpOut.isError == true)
+
+        // 2. Non-image command rejects output_dir and input_files.
+        let badOutDir = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Hello"),
+                "output_dir": .string(root.appendingPathComponent("out").path),
+            ])
+        )
+        #expect(badOutDir.isError == true)
+
+        let goodPng = root.appendingPathComponent("valid.png")
+        try writeFakePNG(at: goodPng, marker: 0x33)
+        let badNonImgInput = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Hello"),
+                "input_files": .array([.string(goodPng.path)]),
+            ])
+        )
+        #expect(badNonImgInput.isError == true)
+
+        // 3. Corrupt PNG bytes fail header validation.
+        let corruptPng = root.appendingPathComponent("corrupt.png")
+        try Data("not a real png".utf8).write(to: corruptPng)
+        let corruptRes = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw"),
+                "input_files": .array([.string(corruptPng.path)]),
+            ])
+        )
+        #expect(corruptRes.isError == true)
+
+        // 4. Desktop image rejects binary files in 'files' param.
+        let binInFiles = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw"),
+                "files": .array([.string(goodPng.path)]),
+            ])
+        )
+        #expect(binInFiles.isError == true)
+
+        // 5. Slot run with binary output_file MUST NOT overwrite it with markdown when binary is missing.
+        let missingPng = root.appendingPathComponent("never-text.png")
+        let slotRun = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Build report"),
+                "intent": .string("build"),
+                "slot_mode": .string("pack"),
+                "output_file": .string(missingPng.path),
+                "detach": .bool(true),
+            ])
+        )
+        let slotId = try #require(slotRun.payload["job_id"]?.stringValue)
+        let slotRec = try #require(exec.pipeline.ledger.getRun(slotId))
+        let slotFolder = try #require(slotRec.folder)
+        let doneBeacon = """
+        {
+          "schema":"gdd-slot-pack/v1",
+          "run_nonce":"\(slotRec.runNonce)",
+          "status":"done",
+          "summary":"Only text",
+          "outputs":[]
+        }
+        """
+        try doneBeacon.write(
+            to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
+            atomically: true, encoding: .utf8
+        )
+        let waited = await exec.execute(
+            name: "continue",
+            arguments: .object(["action": .string("wait"), "job_id": .string(slotId)])
+        )
+        #expect(!FileManager.default.fileExists(atPath: missingPng.path))
+        #expect(waited.payload["error"]?.stringValue?.contains("output_file_binary_missing") == true)
+
+        // 6. Plain-text followup on ask_image does not force imageGen reconfiguration;
+        //    and unknown-ledger image followup persists strategy == .askImage.
+        let imgLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object(["command": .string("image"), "prompt": .string("Cat")])
+        )
+        let imgJobId = try #require(imgLaunch.payload["job_id"]?.stringValue)
+        await driver.setResponses(
+            for: exec.pipeline.ledger.getRun(imgJobId)!.conversationId,
+            states: [.done(markdown: "Just text explanation.", steps: [], imageCardCount: 0)]
+        )
+        let plainReply = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(imgJobId),
+                "prompt": .string("Explain the color palette"),
+            ])
+        )
+        #expect(plainReply.isError == false)
+        let lastReqs = await driver.getSubmittedRequests()
+        #expect(lastReqs.last?.imageGen == nil)
+
+        let orphanImgReply = try await exec.pipeline.followup(
+            runId: nil, conversationId: "conv-orphan-99", prompt: "Draw sunset",
+            approveButton: nil, noWait: true, aspectRatio: "16:9"
+        )
+        #expect(orphanImgReply.strategy == .askImage)
+        #expect(orphanImgReply.aspectRatio == "16:9")
     }
 }

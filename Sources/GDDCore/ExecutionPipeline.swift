@@ -624,6 +624,37 @@ public struct ExecutionPipeline: Sendable {
             }
         }
         if !Task.isCancelled {
+            let activeImgRuns = ledger.listRuns(limit: 24, activeOnly: true).filter {
+                $0.strategy == .askImage && $0.status == .running
+            }
+            if !activeImgRuns.isEmpty {
+                let snap = (try? await uiActor.withSerialUI {
+                    await driver.readSidebarReadySnapshot()
+                }) ?? SidebarReadySnapshot()
+                for run in activeImgRuns {
+                    if Task.isCancelled { break }
+                    guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
+                    let convId = run.conversationId
+                    let isPending = convId.isEmpty || convId.hasPrefix("pending-")
+                    let shouldPoll = isPending
+                        || snap.readyIds.contains(convId)
+                        || snap.selectedId == convId
+                    guard shouldPoll else { continue }
+                    if let u = try? await pollSingleRunOnce(
+                        run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
+                    {
+                        if u.status == .done && u.deliveryState == .pendingDelivery {
+                            report.harvestedIds.append(run.runId)
+                        } else if u.status == .needsApproval {
+                            report.approvalIds.append(run.runId)
+                        } else if u.status == .failed {
+                            report.failedIds.append(run.runId)
+                        }
+                    }
+                }
+            }
+        }
+        if !Task.isCancelled {
             report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
             if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
                 report.dequeuedIds = (await drainQueueIfPossible()).map(\.runId)
@@ -711,6 +742,7 @@ public struct ExecutionPipeline: Sendable {
     private static func copyExplicitBinaryOutputSafely(
         from sourcePath: String, to targetPath: String, existingSavedTo: String?
     ) -> (savedTo: String?, error: String?) {
+        guard existingSavedTo == nil else { return (existingSavedTo, nil) }
         do {
             let validTarget = try Security.validateOutputPath(targetPath)
             let targetURL = URL(fileURLWithPath: validTarget)
@@ -720,7 +752,11 @@ public struct ExecutionPipeline: Sendable {
                 .appendingPathComponent(".gdd-bin-\(UUID().uuidString.lowercased()).tmp")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             try WorkspaceEngine.copyCoWSync(from: sourcePath, to: tmpURL.path)
-            _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
+            } else {
+                try FileManager.default.moveItem(at: tmpURL, to: targetURL)
+            }
             return (validTarget, nil)
         } catch {
             return (existingSavedTo, "output_file_write_failed: \(Security.scrubSecrets(error.localizedDescription))")
@@ -754,7 +790,9 @@ public struct ExecutionPipeline: Sendable {
             }
             if let ef = track.folder, !ef.isEmpty { _ = try Security.validateMountFolderPath(ef) }
             if let out = track.outputFile, !out.isEmpty { _ = try Security.validateOutputPath(out) }
-            for imgPath in track.inputFiles ?? [] { _ = try Security.validateInputFile(imgPath) }
+            if let imgs = track.inputFiles, !imgs.isEmpty {
+                _ = try Security.validateReferenceImageFiles(imgs)
+            }
         }
         let authFolders: [AuthorizedFolderEntry] =
             if let provided = authorizedFolders { provided } else { await currentAuthorizedFolders() }
@@ -843,15 +881,15 @@ public struct ExecutionPipeline: Sendable {
                             queuedCountInBatch += 1
                         }
                     } else if track.strategy == .askImage {
-                        let outExt = singleOut.map { URL(fileURLWithPath: $0).pathExtension.lowercased() }
                         let trackImgs = track.inputFiles ?? []
                         let imgOpts = ImageGenerationOptions(
                             aspectRatio: track.aspectRatio,
-                            inputFiles: trackImgs,
-                            outputFormat: (outExt?.isEmpty == false) ? outExt : nil)
-                        let knownConvs = Set(launched.map(\.conversationId).filter {
+                            inputFiles: trackImgs)
+                        let existingConvs = ledger.listRuns(limit: 100, activeOnly: false).map(\.conversationId)
+                        let knownConvs = Set((launched.map(\.conversationId) + existingConvs).filter {
                             !$0.isEmpty && !$0.hasPrefix("pending-")
                         })
+                        let resolvedTrackIdx = track.trackIndex ?? (idx + 1)
                         do {
                             let rec: RunRecord = try await uiActor.withSerialUI {
                                 let sub = try await driver.submit(
@@ -877,6 +915,7 @@ public struct ExecutionPipeline: Sendable {
                                     RunRecord(
                                         runId: runId, conversationId: finalConvId, sessionId: sessionId,
                                         batchId: batchId, batchOutputFile: batchOut,
+                                        batchOutputDir: track.batchOutputDir, trackIndex: resolvedTrackIdx,
                                         title: track.roleLabel ?? (tracks.count > 1 ? "Image \(idx + 1)" : nil),
                                         roleLabel: track.roleLabel, mode: .ask, strategy: .askImage,
                                         model: sub.appliedModel, level: sub.appliedLevel,
@@ -886,8 +925,7 @@ public struct ExecutionPipeline: Sendable {
                                         note: Self.joinNotes(track.note, sub.note),
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt,
                                         aspectRatio: track.aspectRatio,
-                                        beforeImageCardCount: sub.beforeImageCardCount ?? 0,
-                                        imageInputFiles: track.inputFiles))
+                                        beforeImageCardCount: sub.beforeImageCardCount ?? 0))
                             }
                             launched.append(rec)
                         } catch {
@@ -899,16 +937,17 @@ public struct ExecutionPipeline: Sendable {
                                     RunRecord(
                                         runId: runId, conversationId: "", sessionId: sessionId,
                                         batchId: batchId, batchOutputFile: batchOut,
+                                        batchOutputDir: track.batchOutputDir, trackIndex: resolvedTrackIdx,
                                         title: track.roleLabel ?? "Image \(idx + 1)",
                                         roleLabel: track.roleLabel, mode: .ask, strategy: .askImage,
                                         model: track.model, level: track.level,
-                                        status: .failed, deliveryState: .pendingDelivery, stage: "primary",
+                                        status: .failed, deliveryState: .running, stage: "primary",
                                         reviewGate: false, detach: detach, keepHistory: true, isTemporary: false,
                                         outputFile: singleOut, runNonce: nonce,
                                         errorReason: errMsg, note: track.note,
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt,
                                         imageGenerated: false, aspectRatio: track.aspectRatio,
-                                        beforeImageCardCount: 0, imageInputFiles: track.inputFiles)))
+                                        beforeImageCardCount: 0)))
                         }
                     } else {
                         let packed = try await WorkspaceEngine.packSmallContext(
@@ -1158,8 +1197,11 @@ public struct ExecutionPipeline: Sendable {
                 guard let r = states[$0] else { return false }
                 return r.strategy == .askImage && !r.status.isTerminal && r.status != .queued
             }
-            let readySidebarIds: Set<String> =
-                hasMultiImageRunning ? ((try? await driver.listReadySidebarConversationIds()) ?? []) : []
+            let sidebarSnap: SidebarReadySnapshot = hasMultiImageRunning
+                ? ((try? await uiActor.withSerialUI {
+                    await driver.readSidebarReadySnapshot()
+                }) ?? SidebarReadySnapshot())
+                : SidebarReadySnapshot()
             var anyTerminalOrApproval = false
             var allSettled = true
             var didProgress = false
@@ -1179,7 +1221,8 @@ public struct ExecutionPipeline: Sendable {
                     } else if hasMultiImageRunning && current.strategy == .askImage
                         && !current.conversationId.isEmpty && !current.conversationId.hasPrefix("pending-")
                     {
-                        let isReady = readySidebarIds.contains(current.conversationId)
+                        let isReady = sidebarSnap.readyIds.contains(current.conversationId)
+                            || sidebarSnap.selectedId == current.conversationId
                         let sinceLast = Date().timeIntervalSince(lastImagePollAt[id] ?? waitStartedAt)
                         shouldCheckAX = isReady || sinceLast >= imageFallbackInterval
                         if shouldCheckAX { lastImagePollAt[id] = Date() }
@@ -1253,6 +1296,7 @@ public struct ExecutionPipeline: Sendable {
                     nanoseconds: UInt64(min(remaining, min(1.0, baseSec * Double(min(3, polls)))) * 1_000_000_000))
             }
         }
+        try Task.checkCancellation()
         let ordered: [RunRecord] = runIds.compactMap { id in
             guard var rec = ledger.getRun(id) ?? states[id] else { return nil }
             if rec.status == .done && rec.deliveryState != .delivered {
@@ -1313,13 +1357,17 @@ public struct ExecutionPipeline: Sendable {
         return updated
     }
 
-    private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) throws -> RunRecord {
-        try ledger.mutateRun(run.runId) {
+    private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) async throws -> RunRecord {
+        let failed = try ledger.mutateRun(run.runId) {
             guard !$0.status.isTerminal, $0.createdAt == run.createdAt, $0.runNonce == run.runNonce else { return }
             $0.status = .failed
             $0.errorReason = reason
             $0.elapsedSeconds = wallElapsed
         } ?? run
+        if failed.status == .failed && failed.createdAt == run.createdAt {
+            await schedulePostCompletionSidebarCleanup(for: failed)
+        }
+        return failed
     }
 
     private func ignorePrematureSlotDone(
@@ -1414,7 +1462,7 @@ public struct ExecutionPipeline: Sendable {
                                 ? try await handleSlotInterruptionFailure(
                                     active, reason: timeoutReason, forceNewConversation: true, wallElapsed: wallElapsed,
                                     autoDrain: autoDrain)
-                                : try failNonSlotRun(active, reason: timeoutReason, wallElapsed: wallElapsed)
+                                : try await failNonSlotRun(active, reason: timeoutReason, wallElapsed: wallElapsed)
                         }
                         return Self.withElapsed(active, wallElapsed)
                     }
@@ -1447,7 +1495,7 @@ public struct ExecutionPipeline: Sendable {
                         error.localizedDescription, stage: "driver_read", runId: active.runId, slotId: active.slotId,
                         conversationId: active.conversationId, extraContext: drvErr.map { "code=\($0.errorCode)" })
                     guard active.strategy.usesSlot else {
-                        return try failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
+                        return try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
                     }
                     if Self.isQuotaOrRateLimitError(reason) {
                         return try await failSlotOnQuotaCooldown(
@@ -1491,12 +1539,13 @@ public struct ExecutionPipeline: Sendable {
                                 active, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                         }
                         ledger.setTierCooldown(tier: active.model, durationSeconds: 900, reason: reason)
-                        return try failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
+                        return try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
                     }
                     return active.strategy.usesSlot
                         ? try await handleSlotInterruptionFailure(
                             active, reason: reason, forceNewConversation: false, wallElapsed: wallElapsed,
-                            autoDrain: autoDrain) : try failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
+                            autoDrain: autoDrain)
+                        : try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
                 case .done(let markdown, let steps, let imageCardCount):
                     let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
                     if active.strategy.usesSlot {
@@ -1553,91 +1602,106 @@ public struct ExecutionPipeline: Sendable {
                             wallElapsed: wallElapsed, autoDrain: autoDrain)
                     }
                     if active.strategy == .askImage {
-                        if imageCardCount > 0 {
-                            let targetPath = active.outputFile
-                                ?? FileManager.default.temporaryDirectory
-                                    .appendingPathComponent("gdd-images", isDirectory: true)
-                                    .appendingPathComponent("\(active.runId).png").path
-                            do {
-                                let extracted = try await driver.extractLatestImage(
-                                    active.conversationRef,
-                                    beforeCardCount: active.beforeImageCardCount ?? 0,
-                                    outputPath: targetPath,
-                                    minShortEdge: 1024)
-                                if let live = ledger.getRun(active.runId),
-                                    live.status.isTerminal || live.createdAt != active.createdAt
-                                        || live.runNonce != active.runNonce
-                                {
-                                    return live
+                        return try await withClaimedHarvest(active) {
+                            if let live = ledger.getRun(active.runId),
+                                live.status.isTerminal || live.createdAt != active.createdAt
+                                    || live.runNonce != active.runNonce
+                            {
+                                return live
+                            }
+                            if imageCardCount > 0 {
+                                let targetPath: String
+                                if let explicitOut = active.outputFile {
+                                    targetPath = explicitOut
+                                } else {
+                                    let defaultDir = workspace.runsRoot
+                                        .appendingPathComponent(active.runId, isDirectory: true)
+                                        .appendingPathComponent("outputs", isDirectory: true)
+                                    try GDDPaths.ensurePrivateDirectory(defaultDir)
+                                    targetPath = defaultDir
+                                        .appendingPathComponent("\(active.runId).png").path
                                 }
-                                let completedImg = try ledger.mutateRun(active.runId) {
-                                    guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
-                                        $0.runNonce == active.runNonce
-                                    else { return }
-                                    $0.status = .done
-                                    $0.deliveryState = .pendingDelivery
-                                    $0.markdown = cleaned
-                                    $0.steps = steps
-                                    $0.savedTo = extracted.savedTo
-                                    $0.imageGenerated = true
-                                    $0.imageWidth = extracted.width
-                                    $0.imageHeight = extracted.height
-                                    $0.elapsedSeconds = wallElapsed
-                                    $0.lastProgressAt = now
-                                    $0.ignoredDomDoneCount = 0
-                                    $0.approvalPrompt = nil
-                                    $0.approvalButtons = []
-                                } ?? active
-                                if completedImg.status == .done && completedImg.createdAt == active.createdAt {
-                                    await schedulePostCompletionSidebarCleanup(for: completedImg)
+                                do {
+                                    let imgConvRef = active.conversationRef
+                                    let beforeCardCount = active.beforeImageCardCount ?? 0
+                                    let extracted = try await uiActor.withSerialUI {
+                                        try await driver.extractLatestImage(
+                                            imgConvRef,
+                                            beforeCardCount: beforeCardCount,
+                                            outputPath: targetPath,
+                                            minShortEdge: 1024)
+                                    }
+                                    if let live = ledger.getRun(active.runId),
+                                        live.status.isTerminal || live.createdAt != active.createdAt
+                                            || live.runNonce != active.runNonce
+                                    {
+                                        return live
+                                    }
+                                    let completedImg = try ledger.mutateRun(active.runId) {
+                                        guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
+                                            $0.runNonce == active.runNonce
+                                        else { return }
+                                        $0.status = .done
+                                        $0.deliveryState = .pendingDelivery
+                                        $0.markdown = cleaned
+                                        $0.steps = steps
+                                        $0.savedTo = extracted.savedTo
+                                        $0.imageGenerated = true
+                                        $0.imageWidth = extracted.width
+                                        $0.imageHeight = extracted.height
+                                        $0.imageByteCount = extracted.byteCount
+                                        $0.imageSha256Prefix = extracted.sha256Prefix
+                                        $0.elapsedSeconds = wallElapsed
+                                        $0.lastProgressAt = now
+                                        $0.ignoredDomDoneCount = 0
+                                        $0.approvalPrompt = nil
+                                        $0.approvalButtons = []
+                                    } ?? active
+                                    if completedImg.status == .done && completedImg.createdAt == active.createdAt {
+                                        await schedulePostCompletionSidebarCleanup(for: completedImg)
+                                    }
+                                    return completedImg
+                                } catch {
+                                    let errDetail = Security.scrubSecrets(error.localizedDescription)
+                                    return try await failNonSlotRun(
+                                        active,
+                                        reason: "image_extract_failed: \(errDetail)",
+                                        wallElapsed: wallElapsed)
                                 }
-                                return completedImg
-                            } catch {
-                                let errDetail = Security.scrubSecrets(error.localizedDescription)
-                                return try failNonSlotRun(
+                            }
+                            if cleaned.isEmpty && steps.isEmpty {
+                                let emptyMsg =
+                                    "empty_response_after_completion: Gemini.app finished with no image or text output."
+                                return try await failNonSlotRun(
                                     active,
-                                    reason: "image_extract_failed: \(errDetail)",
+                                    reason: emptyMsg,
                                     wallElapsed: wallElapsed)
                             }
+                            let textOnlyImg = try ledger.mutateRun(active.runId) {
+                                guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
+                                    $0.runNonce == active.runNonce
+                                else { return }
+                                $0.status = .done
+                                $0.deliveryState = .pendingDelivery
+                                $0.markdown = cleaned
+                                $0.steps = steps
+                                $0.savedTo = nil
+                                $0.imageGenerated = false
+                                $0.note = Self.joinNotes($0.note, "text_only_no_image_card")
+                                $0.elapsedSeconds = wallElapsed
+                                $0.lastProgressAt = now
+                                $0.ignoredDomDoneCount = 0
+                                $0.approvalPrompt = nil
+                                $0.approvalButtons = []
+                            } ?? active
+                            if textOnlyImg.status == .done && textOnlyImg.createdAt == active.createdAt {
+                                await schedulePostCompletionSidebarCleanup(for: textOnlyImg)
+                            }
+                            return textOnlyImg
                         }
-                        if cleaned.isEmpty && steps.isEmpty {
-                            let emptyMsg =
-                                "empty_response_after_completion: Gemini.app finished with no image or text output."
-                            return try failNonSlotRun(
-                                active,
-                                reason: emptyMsg,
-                                wallElapsed: wallElapsed)
-                        }
-                        if let live = ledger.getRun(active.runId),
-                            live.status.isTerminal || live.createdAt != active.createdAt
-                                || live.runNonce != active.runNonce
-                        {
-                            return live
-                        }
-                        let textOnlyImg = try ledger.mutateRun(active.runId) {
-                            guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
-                                $0.runNonce == active.runNonce
-                            else { return }
-                            $0.status = .done
-                            $0.deliveryState = .pendingDelivery
-                            $0.markdown = cleaned
-                            $0.steps = steps
-                            $0.savedTo = nil
-                            $0.imageGenerated = false
-                            $0.note = Self.joinNotes($0.note, "text_only_no_image_card")
-                            $0.elapsedSeconds = wallElapsed
-                            $0.lastProgressAt = now
-                            $0.ignoredDomDoneCount = 0
-                            $0.approvalPrompt = nil
-                            $0.approvalButtons = []
-                        } ?? active
-                        if textOnlyImg.status == .done && textOnlyImg.createdAt == active.createdAt {
-                            await schedulePostCompletionSidebarCleanup(for: textOnlyImg)
-                        }
-                        return textOnlyImg
                     }
                     if cleaned.isEmpty && steps.isEmpty {
-                        return try failNonSlotRun(
+                        return try await failNonSlotRun(
                             active,
                             reason:
                                 "empty_response_after_completion: Gemini.app finished with no readable output (retry safe).",
@@ -1742,7 +1806,7 @@ public struct ExecutionPipeline: Sendable {
             reason, stage: current.stage, runId: current.runId, slotId: current.slotId,
             conversationId: current.conversationId)
         guard let slotPath = current.folder, let slotId = current.slotId else {
-            return try failNonSlotRun(current, reason: normalizedReason, wallElapsed: wallElapsed)
+            return try await failNonSlotRun(current, reason: normalizedReason, wallElapsed: wallElapsed)
         }
         return try await withClaimedHarvest(current) {
             let maxAllowed = max(0, current.maxAutoResume)
@@ -2062,6 +2126,12 @@ public struct ExecutionPipeline: Sendable {
                 if let outPath = current.outputFile, let binSrc = matchedBinaryPath {
                     (savedTo, writeErr) = Self.copyExplicitBinaryOutputSafely(
                         from: binSrc, to: outPath, existingSavedTo: current.savedTo)
+                } else if let outPath = current.outputFile, WorkspaceEngine.isKnownBinaryExtension(outPath) {
+                    (savedTo, writeErr) = (
+                        current.savedTo,
+                        "output_file_binary_missing: expected binary artifact for '\(outPath)' "
+                            + "was not produced in slot outputs."
+                    )
                 } else {
                     let explicitBody =
                         current.outputFile.map {
@@ -2281,6 +2351,14 @@ public struct ExecutionPipeline: Sendable {
                 "Legacy temporary conversation '\(convRef.id)' is unsupported in V5.1; start a new conversation."
             )
         }
+        if (!inputFiles.isEmpty || aspectRatio != nil),
+            (existing?.strategy.usesSlot == true || existing?.mode == .task)
+        {
+            throw SecurityError.invalidPath(
+                "Image generation parameters ('input_files'/'aspect_ratio') are not supported on task/slot runs; "
+                    + "pass attachments via 'files' instead."
+            )
+        }
         let mode = existing?.mode ?? .ask
         let model = existing?.model ?? "carbon"
         let level = (mode == .task) ? nil : existing?.level
@@ -2306,15 +2384,28 @@ public struct ExecutionPipeline: Sendable {
             let inputsDir = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("inputs")
             try FileManager.default.createDirectory(at: inputsDir, withIntermediateDirectories: true)
             var remainingText: [ContextFileSpec] = []
+            var usedNames = Set<String>()
             for spec in files {
                 let validSrc = try Security.validateInputFile(spec.path)
                 if WorkspaceEngine.isBinaryFile(atPath: validSrc) {
                     let fallbackName = URL(fileURLWithPath: validSrc).lastPathComponent
-                    let rawName = spec.asName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let targetName = (rawName?.isEmpty == false ? rawName! : fallbackName)
-                        .replacingOccurrences(of: "/", with: "_")
-                        .replacingOccurrences(of: "\\", with: "_")
+                    let rawAlias = spec.asName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let safeName = try WorkspaceEngine.validateSafeInputAlias(
+                        (rawAlias?.isEmpty == false) ? rawAlias! : fallbackName)
+                    var targetName = safeName
+                    var suffix = 2
+                    while usedNames.contains(targetName) {
+                        let stem = URL(fileURLWithPath: safeName).deletingPathExtension().lastPathComponent
+                        let ext = URL(fileURLWithPath: safeName).pathExtension
+                        targetName = ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)"
+                        suffix += 1
+                    }
+                    usedNames.insert(targetName)
                     let dstPath = inputsDir.appendingPathComponent(targetName).path
+                    if Security.isSymlink(dstPath) {
+                        throw SecurityError.invalidPath("Refusing to overwrite symlink in slot inputs: \(targetName)")
+                    }
+                    try? FileManager.default.removeItem(atPath: dstPath)
                     try WorkspaceEngine.copyCoWSync(from: validSrc, to: dstPath)
                     injectedBinaryNames.append("inputs/\(targetName)")
                 } else {
@@ -2352,16 +2443,16 @@ public struct ExecutionPipeline: Sendable {
         if let ex = existing, ex.strategy.usesSlot, let sid = ex.slotId {
             workspace.renewSlotLease(slotId: sid, expectedLeaseId: ex.leaseId)
         }
-        for imgPath in inputFiles { _ = try Security.validateInputFile(imgPath) }
-        let isImageFollowup = (existing?.strategy == .askImage) || !inputFiles.isEmpty || aspectRatio != nil
-        let effectiveOutExt = (validatedOut ?? existing?.outputFile).map {
-            URL(fileURLWithPath: $0).pathExtension.lowercased()
+        if !inputFiles.isEmpty {
+            _ = try Security.validateReferenceImageFiles(inputFiles)
         }
-        let imgOpts: ImageGenerationOptions? = isImageFollowup
+        let shouldConfigureImageGen = !inputFiles.isEmpty || aspectRatio != nil
+            || (existing?.strategy == .askImage && validatedOut != nil)
+        let isImageFollowup = (existing?.strategy == .askImage) || shouldConfigureImageGen
+        let imgOpts: ImageGenerationOptions? = shouldConfigureImageGen
             ? ImageGenerationOptions(
                 aspectRatio: aspectRatio ?? existing?.aspectRatio,
-                inputFiles: inputFiles,
-                outputFormat: (effectiveOutExt?.isEmpty == false) ? effectiveOutExt : nil)
+                inputFiles: inputFiles)
             : nil
         let req = SubmitRequest(
             prompt: finalPrompt, mode: mode, model: model, level: level, folder: nil, conversation: convRef,
@@ -2443,19 +2534,23 @@ public struct ExecutionPipeline: Sendable {
                             $0.beforeImageCardCount = sub.beforeImageCardCount
                                 ?? (($0.beforeImageCardCount ?? 0) + ($0.imageGenerated == true ? 1 : 0))
                             if let aspectRatio { $0.aspectRatio = aspectRatio }
-                            if !inputFiles.isEmpty { $0.imageInputFiles = inputFiles }
                             $0.imageGenerated = nil
                             $0.imageWidth = nil
                             $0.imageHeight = nil
+                            $0.imageByteCount = nil
+                            $0.imageSha256Prefix = nil
                         }
                     } ?? ex
                 } else {
                     return try upsertAndReturn(
                         RunRecord(
-                            conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ask,
+                            conversationId: sub.conversation.id, mode: sub.appliedMode,
+                            strategy: isImageFollowup ? .askImage : .ask,
                             model: sub.appliedModel, level: sub.appliedLevel, status: .running,
                             deliveryState: .running, keepHistory: true, isTemporary: false,
-                            outputFile: validatedOut, lastProgressAt: now))
+                            outputFile: validatedOut, lastProgressAt: now,
+                            aspectRatio: isImageFollowup ? aspectRatio : nil,
+                            beforeImageCardCount: isImageFollowup ? (sub.beforeImageCardCount ?? 0) : nil))
                 }
             }
         } catch {

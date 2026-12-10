@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ImageIO
 
 public enum SecurityError: Error, LocalizedError, Sendable, Equatable {
     case nulByteDetected(String)
@@ -212,6 +213,51 @@ public enum Security {
             throw SecurityError.fileNotFound(resolved)
         }
         return resolved
+    }
+
+    private static let allowedReferenceImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "tif", "tiff",
+    ]
+
+    public static func validateReferenceImageFiles(
+        _ paths: [String],
+        maxCount: Int = 6,
+        maxBytes: Int = 20 * 1024 * 1024
+    ) throws -> [String] {
+        if paths.count > maxCount {
+            throw SecurityError.invalidPath(
+                "At most \(maxCount) reference image files are supported (got \(paths.count))."
+            )
+        }
+        var validated: [String] = []
+        validated.reserveCapacity(paths.count)
+        for raw in paths {
+            let resolved = try validateInputFile(raw)
+            let url = URL(fileURLWithPath: resolved)
+            let ext = url.pathExtension.lowercased()
+            guard allowedReferenceImageExtensions.contains(ext) else {
+                throw SecurityError.invalidPath(
+                    "Unsupported reference image format '.\(ext)' for \(url.lastPathComponent)."
+                )
+            }
+            let attrs = try FileManager.default.attributesOfItem(atPath: resolved)
+            let byteCount = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            guard byteCount > 0, byteCount <= maxBytes else {
+                throw SecurityError.invalidPath(
+                    "Reference image \(url.lastPathComponent) size (\(byteCount) bytes) must be 1B..\(maxBytes)B."
+                )
+            }
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                CGImageSourceGetType(src) != nil,
+                CGImageSourceGetCount(src) > 0
+            else {
+                throw SecurityError.invalidPath(
+                    "Reference image \(url.lastPathComponent) is corrupted or not a readable image."
+                )
+            }
+            validated.append(resolved)
+        }
+        return validated
     }
 
     public static func classifyRepoRelativePath(repoRootResolved: String, rawRelative: String) -> (

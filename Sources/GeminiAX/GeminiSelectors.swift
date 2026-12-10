@@ -178,7 +178,7 @@ public enum GeminiSelectors {
         return node.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private static func normalizeControlLabel(_ raw: String) -> String {
+    public static func normalizeControlLabel(_ raw: String) -> String {
         var out = stripShortcutSuffix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         for (openCh, closeCh) in [("(", ")"), ("（", "）")] {
             if out.hasSuffix(closeCh), let openRange = out.range(of: openCh, options: .backwards) {
@@ -1039,7 +1039,11 @@ public enum GeminiSelectors {
         {
             return true
         }
-        return node.textCandidates.contains { toolsMenuLabels.contains(normalizeControlLabel($0)) }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return toolsMenuLabels.contains(norm) || norm.hasPrefix("添加文件和工具")
+                || norm.hasPrefix("add files and tools")
+        }
     }
 
     public static func isGenerateImageMenuItem(_ node: AXNode) -> Bool {
@@ -1057,8 +1061,12 @@ public enum GeminiSelectors {
         }
     }
 
+    private static let chipRemoveOrSelectedMarkers: [String] = [
+        "取消", "移除", "关闭", "已选", "remove", "cancel", "deselect", "clear", "close", "selected",
+    ]
+
     public static func isGenerateImageActiveChip(_ node: AXNode) -> Bool {
-        guard node.role == "AXButton" || node.role == "AXGroup" || node.role == "AXStaticText" else {
+        guard node.role == "AXButton" || node.role == "AXCheckBox" else {
             return false
         }
         if let ident = node.identifier?.lowercased(),
@@ -1066,25 +1074,39 @@ public enum GeminiSelectors {
         {
             return true
         }
-        return node.textCandidates.contains { cand in
+        let matchesLabel = node.textCandidates.contains { cand in
             let norm = normalizeControlLabel(cand)
             return generateImageLabels.contains { norm == $0 || norm.contains($0) }
         }
+        guard matchesLabel else { return false }
+        if node.role == "AXCheckBox" {
+            let v = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return v == "1" || v == "true" || v == "on"
+        }
+        return node.textCandidates.contains { cand in
+            let lower = cand.lowercased()
+            return chipRemoveOrSelectedMarkers.contains { lower.contains($0) }
+        }
     }
+
+    public static func hasActiveGenerateImageChip(in root: AXNode) -> Bool {
+        root.firstDescendant(where: isGenerateImageActiveChip) != nil
+            || root.firstDescendant(where: isAspectRatioButton) != nil
+    }
+
+    private static let knownAspectRatioRegex = try? NSRegularExpression(
+        pattern: "(?<!\\d)(16:9|9:16|21:9|1:1|4:3|3:4|3:2|2:3|4:5|5:4)(?!\\d)"
+    )
 
     public static func normalizeAspectRatio(_ raw: String) -> String? {
         let normalized = raw.replacingOccurrences(of: "：", with: ":")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        for ratio in knownAspectRatios where normalized.contains(ratio) {
-            return ratio
-        }
-        let parts = normalized.split(separator: ":")
-        if parts.count == 2,
-            let w = Int(parts[0].trimmingCharacters(in: .whitespaces)),
-            let h = Int(parts[1].trimmingCharacters(in: .whitespaces)),
-            w > 0, h > 0
+        guard !normalized.isEmpty else { return nil }
+        let nsRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        if let match = knownAspectRatioRegex?.firstMatch(in: normalized, range: nsRange),
+            let r = Range(match.range(at: 1), in: normalized)
         {
-            return "\(w):\(h)"
+            return String(normalized[r])
         }
         return nil
     }
