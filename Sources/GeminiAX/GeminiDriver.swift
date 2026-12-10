@@ -1837,7 +1837,7 @@ public struct GeminiDriver: GeminiDriving {
                 !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 let composer = findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window)
             {
-                try? ax.setValue(promptText, on: composer)
+                _ = try? ax.setValue(promptText, on: composer)
                 try? await Task.sleep(nanoseconds: 120_000_000)
             }
             try await ensureAspectRatioSelected(rawRatio, in: window, appEl: appEl, pid: pid)
@@ -1945,18 +1945,37 @@ public struct GeminiDriver: GeminiDriving {
                 in: activePane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
                 matching: GeminiSelectors.isToolsMenuButton)
         }
-        guard let activeToolsBtn = findToolsBtn() else {
-            throw DriverError.unavailable("Gemini Tools menu button not found for Generate image.")
+        var menuError: Error?
+        if let activeToolsBtn = findToolsBtn() {
+            do {
+                try await openMenuAndPressMatchedItem(
+                    initialButton: activeToolsBtn,
+                    refreshButton: findToolsBtn,
+                    requirePathValue: false,
+                    itemMatches: GeminiSelectors.isGenerateImageMenuItem,
+                    notFoundError: DriverError.unavailable("Generate image item not found in Gemini Tools menu."),
+                    pressFailedMessage: { "Failed to enable Generate image tool (AXError \($0.rawValue))." },
+                    settleNanoseconds: 25_000_000,
+                    in: window, appEl: appEl, pid: pid)
+            } catch {
+                menuError = error
+            }
+        } else {
+            menuError = DriverError.unavailable("Gemini Tools menu button not found for Generate image.")
         }
-        try await openMenuAndPressMatchedItem(
-            initialButton: activeToolsBtn,
-            refreshButton: findToolsBtn,
-            requirePathValue: false,
-            itemMatches: GeminiSelectors.isGenerateImageMenuItem,
-            notFoundError: DriverError.unavailable("Generate image item not found in Gemini Tools menu."),
-            pressFailedMessage: { "Failed to enable Generate image tool (AXError \($0.rawValue))." },
-            settleNanoseconds: 25_000_000,
-            in: window, appEl: appEl, pid: pid)
+        if menuError != nil {
+            // Zero-menu fallback on blank chats: click native sidebar "图片 / Images" entry directly.
+            let activePane = ax.findRightPaneElement(in: window) ?? window
+            if !hasActiveMessageRows(in: activePane, window: window),
+                let sidebarImgBtn = ax.findFirstElement(
+                    in: window, maxDepth: 10, outlineRowLimit: 12, skipMessageListRows: true,
+                    matching: GeminiSelectors.isSidebarImagesButton),
+                Self.isPressAccepted(ax.press(sidebarImgBtn))
+            {
+                menuError = nil
+            }
+        }
+        if let menuError { throw menuError }
         let activated = try? await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) { () -> Bool? in
             let p = ax.findRightPaneElement(in: window) ?? window
             guard let snap = try? await ax.snapshotTree(

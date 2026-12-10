@@ -266,15 +266,33 @@ struct StageContractTests {
             )
         )
 
-        // 4. Headless Mac builds primary (1920x1080 @ 0,0) + diagonal stage pair when CGVirtualDisplay is available.
-        let headlessPlan = StageTopologyPlanner.planTopology(
+        // 4. Headless Mac builds primary (1920x1080 @ 0,0) + corner-walled right-edge stage (positive AppKit Y)
+        //    when CGVirtualDisplay is available, avoiding negative-Y diagonal menu poisoning on macOS.
+        let headlessResolved = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
         )
+        #expect(headlessResolved.attachedEdge == .right)
+        #expect(headlessResolved.cornerMargins == StageCornerMargins(top: 108, bottom: 108))
         #expect(
-            headlessPlan == .createHeadlessPair(
+            headlessResolved.action == .createHeadlessPair(
+                primarySize: StageSize(width: 1920, height: 1080),
+                stageSize: StageSize(width: 1376, height: 864),
+                stageOrigin: StagePoint(x: 1920, y: 108)
+            )
+        )
+        let headlessCorner = StageTopologyPlanner.resolvePlacement(
+            displays: [],
+            windowSize: winSize,
+            preferReuseExternal: true,
+            virtualDisplayAvailable: true,
+            context: StagePlacementContext(edgePreference: .corner)
+        )
+        #expect(headlessCorner.attachedEdge == .diagonalCorner)
+        #expect(
+            headlessCorner.action == .createHeadlessPair(
                 primarySize: StageSize(width: 1920, height: 1080),
                 stageSize: StageSize(width: 1456, height: 944),
                 stageOrigin: StagePoint(x: 1920, y: 1080)

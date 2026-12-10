@@ -710,7 +710,7 @@ struct PlanEClipboardAndSelectorTests {
         #expect(failPolls.withLock { $0 } == 2)
 
         // 4. Real Gemini.app blank image-creation gallery composer (before typing text):
-        //    AXTextArea("描述要创作的图片") + AXButton("移除工具") + AXStaticText(value="移除工具", help="图片")
+        //    AXTextArea("描述要创作的图片") + AXButton("移除工具") + AXStaticText(help="图片")
         //    must be recognized as an active Generate Image chip even before Aspect Ratio appears.
         let realGalleryComposer = AXNode(
             role: "AXGroup",

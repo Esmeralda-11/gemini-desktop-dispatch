@@ -1236,7 +1236,6 @@ public actor VirtualStageManager: StageControlling {
         let targetSize =
             requestedWindowSize ?? windowPositioner.readGeminiWindowFrame()?.size
             ?? StageDisplayConstants.defaultWindowSize
-        let legacyRequiredSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize)
         let displays = displayController.onlineDisplays()
         if let existing = activeStage(in: displays) {
             if isolatedStage(in: displays) == nil {
@@ -1254,38 +1253,14 @@ public actor VirtualStageManager: StageControlling {
                         id: existing.id, mainID: expectedMainDisplayID, reused: true,
                         msg: "Virtual stage already active.")
                 }
-            } else if ownedPrimaryAllocation != nil {
-                if existing.frame.width >= legacyRequiredSize.width, existing.frame.height >= legacyRequiredSize.height
-                {
-                    return setStage(
-                        id: existing.id, mainID: expectedMainDisplayID, reused: false,
-                        msg: "Virtual stage already active.")
-                }
-                if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
-                    if (try? displayController.reconfigureVirtualDisplay(
-                        token: ownedStage.token, width: Int(legacyRequiredSize.width),
-                        height: Int(legacyRequiredSize.height), refreshRate: 60.0, hiDPI: false)) != nil
-                    {
-                        await sleepIfNeeded(topologySettleDelayNanoseconds)
-                        return setStage(
-                            id: existing.id, mainID: expectedMainDisplayID,
-                            msg:
-                                "Reconfigured virtual stage to \(Int(legacyRequiredSize.width))x\(Int(legacyRequiredSize.height))."
-                        )
-                    }
-                    let win = windowPositioner.readGeminiWindowFrame()
-                    let preservePrimary = !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
-                    await teardownOwned(
-                        mainID: expectedMainDisplayID,
-                        rescue: (win.map { Self.isWindowOnDisplay($0, existing) } ?? false, win, displays),
-                        settle: true, preserveOwnedPrimary: preservePrimary)
-                }
             } else if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
-                let nonStage = displays.filter { $0.id != existing.id }
+                let nonOwned = displays.filter {
+                    $0.id != existing.id && $0.id != ownedPrimaryAllocation?.displayID
+                }
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
-                    displays: nonStage, windowSize: targetSize, preferReuseExternal: false,
+                    displays: nonOwned, windowSize: targetSize, preferReuseExternal: false,
                     virtualDisplayAvailable: true,
-                    context: currentPlacementContext(for: nonStage))
+                    context: currentPlacementContext(for: nonOwned))
                 let desiredSize: StageSize =
                     switch desiredPlacement.action {
                     case .createSingleStage(_, let sz, _), .createHeadlessPair(_, let sz, _): sz
@@ -1324,18 +1299,26 @@ public actor VirtualStageManager: StageControlling {
                     resizedOK = true
                 }
                 if resizedOK {
-                    if case .createSingleStage(let mainDisp, _, let desiredOrigin) = desiredPlacement.action,
+                    let mainPair: (id: UInt32, origin: StagePoint)? =
+                        switch desiredPlacement.action {
+                        case .createSingleStage(let mainDisp, _, _): (mainDisp.id, mainDisp.frame.origin)
+                        case .createHeadlessPair:
+                            ownedPrimaryAllocation.map { ($0.displayID, StagePoint(x: 0, y: 0)) }
+                                ?? expectedMainDisplayID.map { ($0, StagePoint(x: 0, y: 0)) }
+                        default: nil
+                        }
+                    if let desiredOrigin = desiredOriginOpt, let mainPair,
                         abs(existing.frame.x - desiredOrigin.x) > 1.0 || abs(existing.frame.y - desiredOrigin.y) > 1.0
                     {
                         _ = await configureAndProtectMain(
-                            [(mainDisp.id, mainDisp.frame.origin), (existing.id, desiredOrigin)],
-                            mainID: mainDisp.id, mainOrigin: mainDisp.frame.origin,
+                            [(mainPair.id, mainPair.origin), (existing.id, desiredOrigin)],
+                            mainID: mainPair.id, mainOrigin: mainPair.origin,
                             stageID: existing.id, stageOrigin: desiredOrigin)
                     } else if !needsResize {
                         await sleepIfNeeded(topologySettleDelayNanoseconds)
                     }
                     lastAttachedEdge = desiredPlacement.attachedEdge ?? lastAttachedEdge
-                    lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? lastHostDisplayID
+                    lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainPair?.id ?? lastHostDisplayID
                     lastCornerMargins = desiredPlacement.cornerMargins ?? lastCornerMargins
                     return setStage(
                         id: existing.id, mainID: expectedMainDisplayID,

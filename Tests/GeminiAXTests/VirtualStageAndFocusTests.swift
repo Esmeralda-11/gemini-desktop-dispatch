@@ -460,14 +460,16 @@ struct VirtualStageAndFocusTests {
         let pairResp = await headlessManager.ensureStage()
         #expect(pairResp.ok == true)
         #expect(pairResp.status?.onlineDisplayCount == 2)
-        #expect(pairResp.status?.stageDisplay?.frame == StageRect(x: 1920, y: 1080, width: 1440, height: 900))
+        #expect(pairResp.status?.stageDisplay?.frame == StageRect(x: 1920, y: 108, width: 1120, height: 864))
+        #expect(pairResp.status?.attachedEdge == .right)
+        #expect(pairResp.status?.cornerMargins == StageCornerMargins(top: 108, bottom: 108))
 
         headlessHarness.state.withLock { $0.windowFrame = StageRect(x: 40, y: 40, width: 1600, height: 900) }
         let resizedPark = await headlessManager.parkGeminiWindow()
         #expect(resizedPark.ok == true)
         #expect(resizedPark.status?.isGeminiParked == true)
-        #expect(resizedPark.status?.stageDisplay?.frame.width == 1760)
-        #expect(resizedPark.status?.stageDisplay?.frame.height == 1024)
+        #expect(resizedPark.status?.stageDisplay?.frame.width == 1600)
+        #expect(resizedPark.status?.stageDisplay?.frame.height == 864)
     }
 
     @Test("Post-move strong verification catches silent AXError.success rejection, retries to success, and fails explicitly when permanently clamped")

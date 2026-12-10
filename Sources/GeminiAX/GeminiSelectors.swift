@@ -1030,6 +1030,14 @@ public enum GeminiSelectors {
         return countImageCards(in: activeRows)
     }
 
+    public static func isSidebarImagesButton(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton", node.enabled != false else { return false }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return ["图片", "圖片", "images", "image", "create image", "生成图片"].contains(norm)
+        }
+    }
+
     public static func isToolsMenuButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" || node.role == "AXMenuButton" || node.role == "AXPopUpButton",
             node.enabled != false

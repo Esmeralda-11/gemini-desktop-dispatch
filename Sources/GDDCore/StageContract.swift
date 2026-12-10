@@ -1122,14 +1122,50 @@ public enum StageTopologyPlanner {
             if !virtualDisplayAvailable {
                 return StageResolvedPlacement(action: .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
             }
-            let origin = StagePoint(
-                x: StageDisplayConstants.defaultPrimarySize.width,
-                y: StageDisplayConstants.defaultPrimarySize.height)
+            let primarySize = StageDisplayConstants.defaultPrimarySize
+            let primaryFrame = StageRect(origin: StagePoint(x: 0, y: 0), size: primarySize)
+            if context.edgePreference == .corner {
+                let origin = StagePoint(x: primarySize.width, y: primarySize.height)
+                let rect = StageRect(origin: origin, size: legacyStageSize)
+                return StageResolvedPlacement(
+                    action: .createHeadlessPair(
+                        primarySize: primarySize, stageSize: legacyStageSize, stageOrigin: origin),
+                    attachedEdge: .diagonalCorner,
+                    stageFrame: rect,
+                    cornerMargins: StageCornerMargins())
+            }
+            let sideWidth = computeAdaptiveSideStageWidth(windowWidth: windowSize.width)
+            if context.edgePreference == .top,
+                let topSpan = computeTopPlacement(hostFrame: primaryFrame, desiredSideWidth: sideWidth)
+            {
+                return StageResolvedPlacement(
+                    action: .createHeadlessPair(
+                        primarySize: primarySize, stageSize: topSpan.rect.size, stageOrigin: topSpan.rect.origin),
+                    attachedEdge: .top,
+                    stageFrame: topSpan.rect,
+                    cornerMargins: topSpan.margins)
+            }
+            let preferredSide: StageAttachedEdge =
+                (context.edgePreference == .left
+                    || (context.edgePreference == .auto && context.dockOrientation == .right))
+                ? .left : .right
+            if let vSpan = computeSideVerticalPlacement(
+                hostFrame: primaryFrame, edge: preferredSide, hotCorners: context.hotCorners)
+            {
+                let x = (preferredSide == .right) ? primaryFrame.maxX : (primaryFrame.minX - sideWidth)
+                let rect = StageRect(x: x, y: vSpan.y, width: sideWidth, height: vSpan.height)
+                return StageResolvedPlacement(
+                    action: .createHeadlessPair(
+                        primarySize: primarySize, stageSize: rect.size, stageOrigin: rect.origin),
+                    attachedEdge: preferredSide,
+                    stageFrame: rect,
+                    cornerMargins: vSpan.margins)
+            }
+            let origin = StagePoint(x: primarySize.width, y: primarySize.height)
             let rect = StageRect(origin: origin, size: legacyStageSize)
             return StageResolvedPlacement(
                 action: .createHeadlessPair(
-                    primarySize: StageDisplayConstants.defaultPrimarySize, stageSize: legacyStageSize,
-                    stageOrigin: origin),
+                    primarySize: primarySize, stageSize: legacyStageSize, stageOrigin: origin),
                 attachedEdge: .diagonalCorner,
                 stageFrame: rect,
                 cornerMargins: StageCornerMargins())
