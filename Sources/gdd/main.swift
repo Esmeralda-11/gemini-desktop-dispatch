@@ -24,7 +24,8 @@ func printUsage() {
           gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|api|profile] [--models] [--list-folders] [--json]
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
           gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release] | gdd api [status]
-          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
+          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>]
+                 [--state-dir <path>] [--socket <path>] [--json]
         """)
 }
 
@@ -444,10 +445,7 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
         }
         let gcClient: DaemonClient
         if parsed.stateDirPath != nil || parsed.socketPath != nil {
-            let sd = parsed.stateDirPath.map {
-                URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
-            }
-            gcClient = DaemonClient(stateDir: sd, socketPath: parsed.socketPath)
+            gcClient = DaemonClient(stateDir: parsed.resolvedStateDirURL, socketPath: parsed.socketPath)
         } else {
             gcClient = client
         }

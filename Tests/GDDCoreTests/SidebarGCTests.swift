@@ -183,8 +183,12 @@ struct SidebarGCTests {
         #expect(parsed.request.limit == 12)
         #expect(parsed.stateDirPath == "/tmp/gdd-custom")
         #expect(parsed.socketPath == "/tmp/gdd-custom.sock")
+        #expect(parsed.resolvedStateDirURL?.path == "/tmp/gdd-custom")
         #expect(parsed.json == true)
         #expect(parsed.help == false)
+
+        let sockOnly = try SidebarGCCLIParser.parse(args: ["--dry-run", "--socket", "/var/gdd-alt/gdd.sock"])
+        #expect(sockOnly.resolvedStateDirURL?.path == "/var/gdd-alt")
 
         #expect(throws: Error.self) { _ = try SidebarGCCLIParser.parse(args: ["--older-than", "bad"]) }
         #expect(throws: Error.self) { _ = try SidebarGCCLIParser.parse(args: ["--limit", "0"]) }

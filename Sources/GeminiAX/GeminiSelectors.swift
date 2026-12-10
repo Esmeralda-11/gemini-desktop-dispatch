@@ -1141,14 +1141,18 @@ public enum GeminiSelectors {
         return findTightest(root) ?? root
     }
 
-    public static func isRemoveImageToolButton(_ node: AXNode) -> Bool {
-        guard node.role == "AXButton" || node.role == "AXCheckBox", node.enabled != false else { return false }
-        if isGenerateImageActiveChip(node) { return true }
+    private static func isRemoveImageToolLabel(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton" || node.role == "AXCheckBox" else { return false }
         return node.textCandidates.contains { cand in
             let norm = normalizeControlLabel(cand)
             return norm == "移除工具" || norm == "remove tool" || norm.hasPrefix("移除工具")
                 || norm.hasPrefix("remove tool") || norm.contains("移除生成图片") || norm.contains("remove create image")
         }
+    }
+
+    public static func isRemoveImageToolButton(_ node: AXNode) -> Bool {
+        guard node.role == "AXButton" || node.role == "AXCheckBox", node.enabled != false else { return false }
+        return isGenerateImageActiveChip(node) || isRemoveImageToolLabel(node)
     }
 
     public static func isImageGenComposerInput(_ node: AXNode) -> Bool {
@@ -1264,7 +1268,7 @@ public enum GeminiSelectors {
         }
         var removeCount = 0
         for (idx, btn) in composerButtons.enumerated() {
-            if isRemoveImageToolButton(btn) || isGenerateImageActiveChip(btn) { continue }
+            if isRemoveImageToolLabel(btn) || isGenerateImageActiveChip(btn) { continue }
             let norm = normalizeControlLabel(btn.primaryLabel ?? "")
             let ident = (btn.identifier ?? "").lowercased()
             let isRemoveBtn = norm == "remove" || norm == "移除" || norm.hasPrefix("remove ")

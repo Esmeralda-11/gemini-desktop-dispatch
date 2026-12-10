@@ -756,5 +756,35 @@ struct PlanEClipboardAndSelectorTests {
             ]
         )
         #expect(GeminiSelectors.countComposerImageAttachments(in: galleryWithThumb) == 1)
+
+        // 7. R6 P2-1: Disabled "移除工具" button is STILL ignored by countComposerImageAttachments.
+        let galleryDisabledRemove = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "移除工具", enabled: false, help: "移除工具"),
+                AXNode(role: "AXImage", identifier: "attachment_thumb_0", description: "图片附件"),
+            ]
+        )
+        #expect(GeminiSelectors.countComposerImageAttachments(in: galleryDisabledRemove) == 1)
+
+        // 8. R6 P1-1: Post-activation conversation guard distinguishes blank new chats from follow-ups.
+        try GeminiDriver.validatePostImageToolActivation(
+            expectedConversationId: nil, hasActiveMessageRows: false, selectedConversationId: nil)
+        #expect(throws: Error.self) {
+            try GeminiDriver.validatePostImageToolActivation(
+                expectedConversationId: nil, hasActiveMessageRows: true, selectedConversationId: nil)
+        }
+        #expect(throws: Error.self) {
+            try GeminiDriver.validatePostImageToolActivation(
+                expectedConversationId: nil, hasActiveMessageRows: false, selectedConversationId: "c_personal")
+        }
+        try GeminiDriver.validatePostImageToolActivation(
+            expectedConversationId: "c_followup_ok", hasActiveMessageRows: true,
+            selectedConversationId: "c_followup_ok")
+        #expect(throws: Error.self) {
+            try GeminiDriver.validatePostImageToolActivation(
+                expectedConversationId: "c_followup_ok", hasActiveMessageRows: true,
+                selectedConversationId: "c_other_personal")
+        }
     }
 }

@@ -1097,7 +1097,8 @@ public struct GeminiDriver: GeminiDriving {
             (req.mode == .task) ? try await ensureTaskFolder(req.folder, in: window, appEl: appEl, pid: pid) : nil
         if let imageGen = req.imageGen {
             try await configureImageGenerationIfNeeded(
-                imageGen, promptText: req.prompt, in: window, appEl: appEl, pid: pid)
+                imageGen, promptText: req.prompt, expectedConversationId: nil,
+                in: window, appEl: appEl, pid: pid)
         }
         let refImages = req.effectiveReferenceImages
         for imagePath in refImages {
@@ -1220,7 +1221,8 @@ public struct GeminiDriver: GeminiDriving {
         let beforeImageCardCount: Int? = preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) }
         if let imageGen = req.imageGen {
             try await configureImageGenerationIfNeeded(
-                imageGen, promptText: req.prompt, in: window, appEl: appEl, pid: pid)
+                imageGen, promptText: req.prompt, expectedConversationId: resolvedConv.id,
+                in: window, appEl: appEl, pid: pid)
         } else if req.clearImageGenTool {
             await clearActiveImageGenToolIfPresent(in: window)
         }
@@ -1889,9 +1891,15 @@ public struct GeminiDriver: GeminiDriving {
     // MARK: - Native Desktop Image Generation & Extraction (Plan E)
 
     private func configureImageGenerationIfNeeded(
-        _ options: ImageGenerationOptions, promptText: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
+        _ options: ImageGenerationOptions,
+        promptText: String,
+        expectedConversationId: String? = nil,
+        in window: AXUIElement,
+        appEl: AXUIElement,
+        pid: pid_t
     ) async throws {
-        try await ensureGenerateImageToolEnabled(in: window, appEl: appEl, pid: pid)
+        try await ensureGenerateImageToolEnabled(
+            expectedConversationId: expectedConversationId, in: window, appEl: appEl, pid: pid)
         if let rawRatio = options.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRatio.isEmpty {
             // In blank image-creation gallery mode, Gemini.app hides the Aspect Ratio button until
             // the composer textarea contains non-empty prompt text.
@@ -1991,7 +1999,26 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    private func ensureGenerateImageToolEnabled(in window: AXUIElement, appEl: AXUIElement, pid: pid_t) async throws {
+    internal static func validatePostImageToolActivation(
+        expectedConversationId: String?,
+        hasActiveMessageRows: Bool,
+        selectedConversationId: String?
+    ) throws {
+        if let expectedId = expectedConversationId {
+            if let selected = selectedConversationId, selected != expectedId {
+                throw DriverError.submissionFailed(
+                    "Aborted image-tool activation because sidebar switched from '\(expectedId)' to '\(selected)'.")
+            }
+        } else if hasActiveMessageRows || selectedConversationId != nil {
+            let activeId = selectedConversationId ?? "unknown"
+            throw DriverError.submissionFailed(
+                "Aborted image-tool activation because existing conversation '\(activeId)' became active.")
+        }
+    }
+
+    private func ensureGenerateImageToolEnabled(
+        expectedConversationId: String? = nil, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
+    ) async throws {
         let pane = ax.findRightPaneElement(in: window) ?? window
         if let snap = try? await ax.snapshotTree(
             pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
@@ -2023,8 +2050,8 @@ public struct GeminiDriver: GeminiDriving {
         } else {
             menuError = DriverError.unavailable("Gemini Tools menu button not found for Generate image.")
         }
-        if menuError != nil {
-            // Zero-menu fallback on blank chats: click native sidebar "图片 / Images" nav row ONLY
+        if menuError != nil && expectedConversationId == nil {
+            // Zero-menu fallback on blank chats ONLY: click native sidebar "图片 / Images" nav row
             // (strictly scanning rows before any `sidebar.conversation.*` entry so personal chats are untouchable).
             let activePane = ax.findRightPaneElement(in: window) ?? window
             if !hasActiveMessageRows(in: activePane, window: window),
@@ -2046,12 +2073,11 @@ public struct GeminiDriver: GeminiDriving {
             throw DriverError.submissionFailed("Generate image tool did not activate after clicking menu item.")
         }
         let postPane = ax.findRightPaneElement(in: window) ?? window
-        if hasActiveMessageRows(in: postPane, window: window),
-            let selectedConv = readSidebarConversations(in: window, rowLimit: 16).first(where: \.selected)
-        {
-            throw DriverError.submissionFailed(
-                "Aborted image-tool activation because existing conversation '\(selectedConv.id)' became active.")
-        }
+        let selectedConvId = readSidebarConversations(in: window, rowLimit: 16).first(where: \.selected)?.id
+        try Self.validatePostImageToolActivation(
+            expectedConversationId: expectedConversationId,
+            hasActiveMessageRows: hasActiveMessageRows(in: postPane, window: window),
+            selectedConversationId: selectedConvId)
     }
 
     private func findSafeSidebarImagesNavButton(in window: AXUIElement) -> AXUIElement? {

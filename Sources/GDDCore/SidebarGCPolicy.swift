@@ -409,6 +409,19 @@ public enum SidebarGCCLIParser {
         public var stateDirPath: String?
         public var socketPath: String?
 
+        public var resolvedStateDirURL: URL? {
+            if let sd = stateDirPath {
+                return URL(fileURLWithPath: NSString(string: sd).expandingTildeInPath, isDirectory: true)
+            }
+            if let sock = socketPath {
+                let expanded = NSString(string: sock).expandingTildeInPath
+                if !expanded.hasPrefix("/tmp/") && !expanded.hasPrefix("/private/tmp/") {
+                    return URL(fileURLWithPath: expanded).deletingLastPathComponent()
+                }
+            }
+            return nil
+        }
+
         public init(
             request: SidebarGCRequest,
             json: Bool = false,

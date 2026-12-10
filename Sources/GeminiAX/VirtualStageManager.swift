@@ -1246,10 +1246,20 @@ public actor VirtualStageManager: StageControlling {
                 let nonOwned = displays.filter {
                     $0.id != existing.id && $0.id != ownedPrimaryAllocation?.displayID
                 }
+                let placementHosts: [DisplayInfo] =
+                    if hasUsableNonOwnedDisplay(in: nonOwned) {
+                        nonOwned
+                    } else if let primaryAlloc = ownedPrimaryAllocation,
+                        let primaryDisp = displays.first(where: { $0.id == primaryAlloc.displayID })
+                    {
+                        [primaryDisp]
+                    } else {
+                        nonOwned
+                    }
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
-                    displays: nonOwned, windowSize: targetSize, preferReuseExternal: false,
+                    displays: placementHosts, windowSize: targetSize, preferReuseExternal: false,
                     virtualDisplayAvailable: true,
-                    context: currentPlacementContext(for: nonOwned))
+                    context: currentPlacementContext(for: placementHosts))
                 let desiredSize: StageSize =
                     switch desiredPlacement.action {
                     case .createSingleStage(_, let sz, _), .createHeadlessPair(_, let sz, _): sz
@@ -1274,6 +1284,10 @@ public actor VirtualStageManager: StageControlling {
                         id: existing.id, mainID: expectedMainDisplayID, reused: false,
                         msg: "Virtual stage already active.")
                 }
+                let winBeforeEnsure = windowPositioner.readGeminiWindowFrame()
+                let wasParkedBeforeEnsure =
+                    shouldTreatWindowAsParked(winFrame: winBeforeEnsure, on: existing)
+                    && (winBeforeEnsure.map { Self.isWindowOnDisplay($0, existing) } ?? false)
                 let needsResize =
                     existing.frame.width < desiredSize.width || existing.frame.height < desiredSize.height
                     || heightNeedsShrinkForCornerMargin
@@ -1287,10 +1301,6 @@ public actor VirtualStageManager: StageControlling {
                 } else {
                     resizedOK = true
                 }
-                let winBeforeEnsure = windowPositioner.readGeminiWindowFrame()
-                let wasParkedBeforeEnsure =
-                    shouldTreatWindowAsParked(winFrame: winBeforeEnsure, on: existing)
-                    && (winBeforeEnsure.map { Self.isWindowOnDisplay($0, existing) } ?? false)
                 if resizedOK {
                     let mainPair: (id: UInt32, origin: StagePoint)? =
                         switch desiredPlacement.action {
@@ -1640,10 +1650,20 @@ public actor VirtualStageManager: StageControlling {
                 let nonOwned = displays.filter {
                     $0.id != stageID && $0.id != ownedPrimaryAllocation?.displayID
                 }
+                let placementHosts: [DisplayInfo] =
+                    if hasUsableNonOwnedDisplay(in: nonOwned) {
+                        nonOwned
+                    } else if let primaryAlloc = ownedPrimaryAllocation,
+                        let primaryDisp = displays.first(where: { $0.id == primaryAlloc.displayID })
+                    {
+                        [primaryDisp]
+                    } else {
+                        nonOwned
+                    }
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
-                    displays: nonOwned, windowSize: targetWinSize, preferReuseExternal: false,
+                    displays: placementHosts, windowSize: targetWinSize, preferReuseExternal: false,
                     virtualDisplayAvailable: true,
-                    context: currentPlacementContext(for: nonOwned))
+                    context: currentPlacementContext(for: placementHosts))
                 let migrationTarget: (mainID: UInt32, mainOrigin: StagePoint, size: StageSize, origin: StagePoint)? =
                     switch desiredPlacement.action {
                     case .createSingleStage(let mainDisp, let sz, let orig):
