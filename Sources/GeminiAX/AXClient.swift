@@ -602,12 +602,14 @@ public struct AXClient: Sendable {
         let isModal: (AXNode) -> Bool = {
             $0.role == "AXSheet" || $0.role == "AXDialog" || $0.subrole == "AXDialog" || $0.subrole == "AXSystemDialog"
         }
-        let skipRoles = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar"])
+        collectUnique(copyChildren(window).filter { isModal(readShallowNode($0)) }, into: &found)
+        collectUnique(copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) }, into: &found)
+        if !found.isEmpty { return found }
+        let skipRoles = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar", "AXScrollArea"])
         collectUnique(
             findAllElements(
-                in: window, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipRoles,
+                in: window, maxDepth: 3, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipRoles,
                 matching: isModal), into: &found)
-        collectUnique(copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) }, into: &found)
         return found
     }
 

@@ -497,6 +497,11 @@ public struct GeminiDriver: GeminiDriving {
 
     private func findSidebarConversationButton(_ convId: String, in window: AXUIElement) -> AXUIElement? {
         let ident = "sidebar.conversation.\(convId)"
+        if let outline = findSidebarOutlineElement(in: window) {
+            return ax.findFirstElement(
+                in: outline, maxDepth: 5, outlineRowLimit: Self.sidebarOutlineRowLimit, skipMessageListRows: true,
+                matching: { $0.role == "AXButton" && $0.identifier == ident })
+        }
         return ax.findFirstElement(
             in: window, maxDepth: 8, outlineRowLimit: Self.sidebarOutlineRowLimit, skipMessageListRows: true,
             matching: { $0.role == "AXButton" && $0.identifier == ident })
@@ -672,7 +677,7 @@ public struct GeminiDriver: GeminiDriving {
                 "delete", "delete chat", "confirm", "删除", "删除对话", "确认删除",
             ]
             let outcome = try? await Self.awaitCondition(
-                timeout: 1.2, pollNanoseconds: 50_000_000, evaluateFirst: false
+                timeout: 2.8, pollNanoseconds: 60_000_000, evaluateFirst: false
             ) { () -> Bool? in
                 let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
                 for modal in modals {
@@ -697,7 +702,7 @@ public struct GeminiDriver: GeminiDriving {
             }
             if outcome == true {
                 _ = try? await Self.awaitCondition(
-                    timeout: 0.65, pollNanoseconds: 50_000_000, evaluateFirst: true
+                    timeout: 2.5, pollNanoseconds: 80_000_000, evaluateFirst: true
                 ) { () -> Bool? in
                     findSidebarConversationButton(clean, in: window) == nil ? true : nil
                 }
