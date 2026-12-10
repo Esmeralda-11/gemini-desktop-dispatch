@@ -1,6 +1,8 @@
 @preconcurrency import AppKit
 @preconcurrency import ApplicationServices
+@preconcurrency import CoreFoundation
 import CVirtualDisplayBridge
+import Foundation
 import GDDCore
 import os
 
@@ -84,10 +86,80 @@ public enum VirtualStageError: Error, LocalizedError, Sendable, Equatable {
 
 public struct CursorFenceGeometry: Sendable, Equatable {
     public let stageFrame, mainFrame: StageRect, otherPhysicalFrames: [StageRect]
-    public init(stageFrame: StageRect, mainFrame: StageRect, otherPhysicalFrames: [StageRect] = []) {
+    public let attachedEdge: StageAttachedEdge?, hostFrame: StageRect?
+
+    public init(
+        stageFrame: StageRect,
+        mainFrame: StageRect,
+        otherPhysicalFrames: [StageRect] = [],
+        attachedEdge: StageAttachedEdge? = nil,
+        hostFrame: StageRect? = nil
+    ) {
         self.stageFrame = stageFrame
         self.mainFrame = mainFrame
         self.otherPhysicalFrames = otherPhysicalFrames
+        self.attachedEdge = attachedEdge
+        self.hostFrame = hostFrame
+    }
+}
+
+public typealias StageSystemEnvironmentReader =
+    @Sendable (
+        _ mainFrame: StageRect?, _ visibleMainFrame: StageRect?
+    ) -> StageSystemEnvironment
+
+public enum StageSystemEnvironmentResolver {
+    public static func isHotCornerActionEnabled(_ rawCode: Int?) -> Bool {
+        (rawCode ?? 0) >= 2
+    }
+
+    public static func resolveDockOrientation(
+        defaultsOrientation: StageDockOrientation,
+        mainFrame: StageRect?,
+        visibleMainFrame: StageRect?
+    ) -> StageDockOrientation {
+        if let mf = mainFrame, let vf = visibleMainFrame,
+            mf.width > 0, mf.height > 0, vf.width > 0, vf.height > 0, mf.intersects(vf)
+        {
+            let leftInset = max(0.0, vf.minX - mf.minX)
+            let rightInset = max(0.0, mf.maxX - vf.maxX)
+            let bottomInset = max(0.0, mf.maxY - vf.maxY)
+            if leftInset >= 16.0 && leftInset > rightInset && leftInset > bottomInset { return .left }
+            if rightInset >= 16.0 && rightInset > leftInset && rightInset > bottomInset { return .right }
+            if bottomInset >= 16.0 && bottomInset > leftInset && bottomInset > rightInset { return .bottom }
+        }
+        return defaultsOrientation == .unknown ? .bottom : defaultsOrientation
+    }
+
+    public static func liveRead(mainFrame: StageRect?, visibleMainFrame: StageRect?) -> StageSystemEnvironment {
+        let appID = "com.apple.dock" as CFString
+        let rawOrient = CFPreferencesCopyAppValue("orientation" as CFString, appID) as? String
+        let dock = resolveDockOrientation(
+            defaultsOrientation: StageDockOrientation.parse(rawOrient),
+            mainFrame: mainFrame,
+            visibleMainFrame: visibleMainFrame)
+        func cornerInt(_ key: String) -> Int? {
+            (CFPreferencesCopyAppValue(key as CFString, appID) as? NSNumber)?.intValue
+        }
+        let corners = HotCornerConfig(
+            topLeft: isHotCornerActionEnabled(cornerInt("wvous-tl-corner")),
+            topRight: isHotCornerActionEnabled(cornerInt("wvous-tr-corner")),
+            bottomLeft: isHotCornerActionEnabled(cornerInt("wvous-bl-corner")),
+            bottomRight: isHotCornerActionEnabled(cornerInt("wvous-br-corner"))
+        )
+        let trusted = AXIsProcessTrustedWithOptions(
+            [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false] as CFDictionary)
+        return StageSystemEnvironment(dockOrientation: dock, hotCorners: corners, axTrusted: trusted)
+    }
+
+    public static func deterministicDefault(mainFrame: StageRect?, visibleMainFrame: StageRect?)
+        -> StageSystemEnvironment
+    {
+        StageSystemEnvironment(
+            dockOrientation: resolveDockOrientation(
+                defaultsOrientation: .bottom, mainFrame: mainFrame, visibleMainFrame: visibleMainFrame),
+            hotCorners: .allEnabled,
+            axTrusted: true)
     }
 }
 
@@ -353,18 +425,559 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
     }
 }
 
-/// Manages the diagonal off-corner virtual stage display (`GDD Virtual Stage`), headless primary display pair,
-/// anti-usurpation main-display protection, 30ms verified window parking, and cursor electronic fence.
+// MARK: - Dedicated-Thread Session CGEventTap Zero-Stickiness Cursor Air-Wall
+
+/// Stack-only, zero-ARC snapshot consumed by `CursorWallController` on its `.userInteractive` `CGEventTap` thread.
+public struct CursorWallFastSnapshot: Sendable, Equatable {
+    private static let zeroRect = StageRect(x: 0, y: 0, width: 0, height: 0)
+
+    public var isEnabled: Bool = false
+    public var stageMinX: Double = 0, stageMinY: Double = 0, stageMaxX: Double = 0, stageMaxY: Double = 0
+    public var attachedEdge: StageAttachedEdge = .right
+    public var hostMinX: Double = 0, hostMinY: Double = 0, hostMaxX: Double = 0, hostMaxY: Double = 0
+    public var mainFrame: StageRect = CursorWallFastSnapshot.zeroRect
+    public var otherPhysical0: StageRect = CursorWallFastSnapshot.zeroRect
+    public var otherPhysical1: StageRect = CursorWallFastSnapshot.zeroRect
+    public var otherPhysical2: StageRect = CursorWallFastSnapshot.zeroRect
+    public var otherPhysical3: StageRect = CursorWallFastSnapshot.zeroRect
+    public var otherPhysicalCount: Int = 0
+    public var passthroughHotkey: StagePassthroughHotkey = .ctrlOpt
+    public var automationMagic: Int64 = StageDisplayConstants.gddAutomationEventMagic
+
+    public init() {}
+
+    public init(
+        geometry: CursorFenceGeometry?,
+        cursorWallEnabled: Bool,
+        passthroughHotkey: StagePassthroughHotkey,
+        automationMagic: Int64 = StageDisplayConstants.gddAutomationEventMagic
+    ) {
+        self.passthroughHotkey = passthroughHotkey
+        self.automationMagic = automationMagic
+        guard cursorWallEnabled, let g = geometry,
+            g.stageFrame.width > 0, g.stageFrame.height > 0,
+            g.mainFrame.width > 0, g.mainFrame.height > 0
+        else {
+            self.isEnabled = false
+            return
+        }
+        self.isEnabled = true
+        self.stageMinX = g.stageFrame.minX
+        self.stageMinY = g.stageFrame.minY
+        self.stageMaxX = g.stageFrame.maxX
+        self.stageMaxY = g.stageFrame.maxY
+        self.mainFrame = g.mainFrame
+        let others = g.otherPhysicalFrames.filter { $0.width > 0 && $0.height > 0 }
+        self.otherPhysicalCount = min(4, others.count)
+        if others.count > 0 { self.otherPhysical0 = others[0] }
+        if others.count > 1 { self.otherPhysical1 = others[1] }
+        if others.count > 2 { self.otherPhysical2 = others[2] }
+        if others.count > 3 { self.otherPhysical3 = others[3] }
+
+        let allPhys = [g.mainFrame] + others
+        let edgeAndHost: (edge: StageAttachedEdge, host: StageRect) = {
+            if let e = g.attachedEdge, let hf = g.hostFrame, hf.width > 0, hf.height > 0 {
+                return (e, hf)
+            }
+            if let inferred = StageTopologyPlanner.inferAttachedEdge(stageFrame: g.stageFrame, hostFrames: allPhys) {
+                return (g.attachedEdge ?? inferred.edge, g.hostFrame ?? inferred.hostFrame)
+            }
+            return (g.attachedEdge ?? .diagonalCorner, g.hostFrame ?? g.mainFrame)
+        }()
+        self.attachedEdge = edgeAndHost.edge
+        self.hostMinX = edgeAndHost.host.minX
+        self.hostMinY = edgeAndHost.host.minY
+        self.hostMaxX = edgeAndHost.host.maxX
+        self.hostMaxY = edgeAndHost.host.maxY
+    }
+
+    @inline(__always)
+    public func evaluatePoint(x: Double, y: Double, flagsRaw: UInt64, userData: Int64) -> StagePoint? {
+        guard isEnabled else { return nil }
+        // 99.9% hot path: 4 float comparisons -> immediate pass-through!
+        if x < stageMinX || x >= stageMaxX || y < stageMinY || y >= stageMaxY {
+            return nil
+        }
+        if userData == automationMagic { return nil }
+        let flags = CGEventFlags(rawValue: flagsRaw)
+        switch passthroughHotkey {
+        case .ctrlOpt:
+            if flags.contains([.maskControl, .maskAlternate]) { return nil }
+        case .opt:
+            if flags.contains(.maskAlternate) { return nil }
+        case .none:
+            break
+        }
+        let pt = StagePoint(x: x, y: y)
+        if mainFrame.contains(pt) { return nil }
+        if otherPhysicalCount > 0 && otherPhysical0.contains(pt) { return nil }
+        if otherPhysicalCount > 1 && otherPhysical1.contains(pt) { return nil }
+        if otherPhysicalCount > 2 && otherPhysical2.contains(pt) { return nil }
+        if otherPhysicalCount > 3 && otherPhysical3.contains(pt) { return nil }
+
+        switch attachedEdge {
+        case .right:
+            return StagePoint(
+                x: max(hostMinX, hostMaxX - 1.0),
+                y: min(max(y, hostMinY), max(hostMinY, hostMaxY - 1.0)))
+        case .left:
+            return StagePoint(
+                x: hostMinX,
+                y: min(max(y, hostMinY), max(hostMinY, hostMaxY - 1.0)))
+        case .top:
+            return StagePoint(
+                x: min(max(x, hostMinX), max(hostMinX, hostMaxX - 1.0)),
+                y: hostMinY)
+        case .diagonalCorner:
+            var bestPt = StagePoint(
+                x: min(max(x, mainFrame.minX), max(mainFrame.minX, mainFrame.maxX - 1.0)),
+                y: min(max(y, mainFrame.minY), max(mainFrame.minY, mainFrame.maxY - 1.0)))
+            var bestDist = (x - bestPt.x) * (x - bestPt.x) + (y - bestPt.y) * (y - bestPt.y)
+            @inline(__always) func consider(_ f: StageRect) {
+                let c = StagePoint(
+                    x: min(max(x, f.minX), max(f.minX, f.maxX - 1.0)),
+                    y: min(max(y, f.minY), max(f.minY, f.maxY - 1.0)))
+                let d = (x - c.x) * (x - c.x) + (y - c.y) * (y - c.y)
+                if d < bestDist {
+                    bestDist = d
+                    bestPt = c
+                }
+            }
+            if otherPhysicalCount > 0 { consider(otherPhysical0) }
+            if otherPhysicalCount > 1 { consider(otherPhysical1) }
+            if otherPhysicalCount > 2 { consider(otherPhysical2) }
+            if otherPhysicalCount > 3 { consider(otherPhysical3) }
+            return bestPt
+        }
+    }
+}
+
+public struct CursorWallDiagnosticState: Sendable, Equatable {
+    public var backend: CursorWallBackend
+    public var isActive: Bool
+    public var isTripped: Bool
+
+    public init(backend: CursorWallBackend = .disabled, isActive: Bool = false, isTripped: Bool = false) {
+        self.backend = backend
+        self.isActive = isActive
+        self.isTripped = isTripped
+    }
+}
+
+public final class CursorWallController: Sendable {
+    public static let subscribedEventMask: CGEventMask =
+        (1 << CGEventType.mouseMoved.rawValue)
+        | (1 << CGEventType.leftMouseDragged.rawValue)
+        | (1 << CGEventType.rightMouseDragged.rawValue)
+        | (1 << CGEventType.otherMouseDragged.rawValue)
+    public static let circuitWindowNanoseconds: UInt64 = 10_000_000_000
+    public static let maxTimeoutsInWindow: Int = 5
+    public static let fallbackDebounceNanoseconds: UInt64 = 12_000_000
+
+    public typealias TapCreator = @Sendable (CGEventTapCallBack, UnsafeMutableRawPointer?) -> CFMachPort?
+    public typealias TapEnabler = @Sendable (CFMachPort?, Bool) -> Void
+    public typealias DiagnosticsSink = @Sendable (CursorWallDiagnosticState) -> Void
+
+    private struct TimeoutRing: Sendable {
+        var t0: UInt64 = 0, t1: UInt64 = 0, t2: UInt64 = 0, t3: UInt64 = 0, t4: UInt64 = 0, t5: UInt64 = 0
+        var count: Int = 0
+        var writeIdx: Int = 0
+        var tripped: Bool = false
+
+        mutating func recordAndCheckTrip(nowNs: UInt64) -> Bool {
+            if tripped { return true }
+            switch writeIdx {
+            case 0: t0 = nowNs
+            case 1: t1 = nowNs
+            case 2: t2 = nowNs
+            case 3: t3 = nowNs
+            case 4: t4 = nowNs
+            default: t5 = nowNs
+            }
+            writeIdx = (writeIdx + 1) % 6
+            if count < 6 { count += 1 }
+            var recent = 0
+            let win = CursorWallController.circuitWindowNanoseconds
+            if count > 0 && nowNs >= t0 && (nowNs &- t0) <= win { recent += 1 }
+            if count > 1 && nowNs >= t1 && (nowNs &- t1) <= win { recent += 1 }
+            if count > 2 && nowNs >= t2 && (nowNs &- t2) <= win { recent += 1 }
+            if count > 3 && nowNs >= t3 && (nowNs &- t3) <= win { recent += 1 }
+            if count > 4 && nowNs >= t4 && (nowNs &- t4) <= win { recent += 1 }
+            if count > 5 && nowNs >= t5 && (nowNs &- t5) <= win { recent += 1 }
+            if recent > CursorWallController.maxTimeoutsInWindow {
+                tripped = true
+                return true
+            }
+            return false
+        }
+    }
+
+    private final class WeakControllerBox: Sendable {
+        private struct WeakRef: @unchecked Sendable { weak var value: CursorWallController? }
+        private let lock: OSAllocatedUnfairLock<WeakRef>
+        init(_ c: CursorWallController) { lock = OSAllocatedUnfairLock(initialState: WeakRef(value: c)) }
+        var controller: CursorWallController? {
+            get { lock.withLock { $0.value } }
+            set { lock.withLock { $0.value = newValue } }
+        }
+    }
+
+    private struct RuntimeState: @unchecked Sendable {
+        var started = false
+        var stopRequested = false
+        var tapInstallTimedOut = false
+        var sessionGeneration: UInt64 = 0
+        var backend: CursorWallBackend = .disabled
+        var tapPort: CFMachPort?
+        var tapSource: CFRunLoopSource?
+        var tapRunLoop: CFRunLoop?
+        var callbackBox: WeakControllerBox?
+        var globalMouseMonitorToken: Any?
+        var lastFallbackWarpNs: UInt64 = 0
+    }
+
+    private let fastSnapshotLock = OSAllocatedUnfairLock<CursorWallFastSnapshot>(initialState: CursorWallFastSnapshot())
+    private let timeoutRingLock = OSAllocatedUnfairLock<TimeoutRing>(initialState: TimeoutRing())
+    private let runtimeLock = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
+
+    private let allowSessionEventTap: Bool
+    private let tapCreator: TapCreator
+    private let tapEnabler: TapEnabler
+    private let cursorLocationProvider: @Sendable () -> StagePoint?
+    private let modifierFlagsProvider: @Sendable () -> UInt64
+    private let warpHandler: @Sendable (StagePoint) -> Void
+    private let uptimeNanosecondsProvider: @Sendable () -> UInt64
+    private let fallbackDebounceNs: UInt64
+    private let diagnosticsSink: DiagnosticsSink?
+
+    public static func liveCreateSessionEventTap(
+        callback: @escaping CGEventTapCallBack, userInfo: UnsafeMutableRawPointer?
+    ) -> CFMachPort? {
+        CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: subscribedEventMask,
+            callback: callback,
+            userInfo: userInfo)
+    }
+
+    public init(
+        allowSessionEventTap: Bool = true,
+        tapCreator: TapCreator? = nil,
+        tapEnabler: @escaping TapEnabler = { port, en in if let port { CGEvent.tapEnable(tap: port, enable: en) } },
+        cursorLocationProvider: @escaping @Sendable () -> StagePoint? = {
+            CGEvent(source: nil).map { StagePoint($0.location) }
+        },
+        modifierFlagsProvider: @escaping @Sendable () -> UInt64 = {
+            CGEventSource.flagsState(.combinedSessionState).rawValue
+        },
+        warpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
+        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        fallbackDebounceNanoseconds: UInt64 = CursorWallController.fallbackDebounceNanoseconds,
+        diagnosticsSink: DiagnosticsSink? = nil
+    ) {
+        self.allowSessionEventTap = allowSessionEventTap
+        self.tapCreator = tapCreator ?? CursorWallController.liveCreateSessionEventTap
+        self.tapEnabler = tapEnabler
+        self.cursorLocationProvider = cursorLocationProvider
+        self.modifierFlagsProvider = modifierFlagsProvider
+        self.warpHandler = warpHandler
+        self.uptimeNanosecondsProvider = uptimeNanosecondsProvider
+        self.fallbackDebounceNs = fallbackDebounceNanoseconds
+        self.diagnosticsSink = diagnosticsSink
+    }
+
+    deinit { stop() }
+
+    public var diagnosticState: CursorWallDiagnosticState {
+        let tripped = timeoutRingLock.withLock { $0.tripped }
+        let snapEnabled = fastSnapshotLock.withLock { $0.isEnabled }
+        let backend = runtimeLock.withLock { $0.backend }
+        if tripped {
+            return CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: true)
+        }
+        return CursorWallDiagnosticState(
+            backend: backend,
+            isActive: backend != .disabled && snapEnabled,
+            isTripped: false)
+    }
+
+    public func updateSnapshot(_ snapshot: CursorWallFastSnapshot, resetCircuitBreaker: Bool = false) {
+        if resetCircuitBreaker {
+            let wasTripped = timeoutRingLock.withLock { r -> Bool in
+                let prev = r.tripped
+                r = TimeoutRing()
+                return prev
+            }
+            if wasTripped {
+                let port = runtimeLock.withLock { s -> CFMachPort? in
+                    if s.tapPort != nil { s.backend = .cgeventtap }
+                    return s.tapPort
+                }
+                if port != nil { tapEnabler(port, true) }
+            }
+        }
+        let isTripped = timeoutRingLock.withLock { $0.tripped }
+        let effective: CursorWallFastSnapshot = {
+            var copy = snapshot
+            if isTripped { copy.isEnabled = false }
+            return copy
+        }()
+        fastSnapshotLock.withLock { $0 = effective }
+        publishDiagnostics()
+    }
+
+    public func start(installFallbackMonitorOnMainThread: Bool = true) {
+        let gen: UInt64? = runtimeLock.withLock { s -> UInt64? in
+            if s.started { return nil }
+            s.started = true
+            s.stopRequested = false
+            s.tapInstallTimedOut = false
+            s.sessionGeneration &+= 1
+            return s.sessionGeneration
+        }
+        guard let gen else { return }
+
+        if allowSessionEventTap {
+            CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0.0
+            let box = WeakControllerBox(self)
+            runtimeLock.withLockUnchecked { $0.callbackBox = box }
+            let retainedPtr = Unmanaged.passRetained(box).toOpaque()
+            let pointerValue = UInt(bitPattern: retainedPtr)
+            let readyGate = DispatchSemaphore(value: 0)
+
+            let thread = Thread { [tapCreator, tapEnabler, runtimeLock] in
+                let rawPtr = UnsafeMutableRawPointer(bitPattern: pointerValue)!
+                defer { Unmanaged<WeakControllerBox>.fromOpaque(rawPtr).release() }
+                let port = tapCreator(
+                    { _, type, event, userInfo in
+                        guard let userInfo,
+                            let ctrl = Unmanaged<WeakControllerBox>.fromOpaque(userInfo).takeUnretainedValue()
+                                .controller
+                        else {
+                            return Unmanaged.passUnretained(event)
+                        }
+                        return ctrl.processTapCallback(type: type, event: event)
+                    },
+                    rawPtr
+                )
+                guard let port, let loop = CFRunLoopGetCurrent(),
+                    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+                else {
+                    if let port { CFMachPortInvalidate(port) }
+                    readyGate.signal()
+                    return
+                }
+                CFRunLoopAddSource(loop, source, .commonModes)
+                let shouldRun = runtimeLock.withLockUnchecked { s -> Bool in
+                    if s.stopRequested || s.tapInstallTimedOut || s.sessionGeneration != gen { return false }
+                    s.tapPort = port
+                    s.tapSource = source
+                    s.tapRunLoop = loop
+                    s.backend = .cgeventtap
+                    return true
+                }
+                readyGate.signal()
+                if shouldRun {
+                    tapEnabler(port, true)
+                    CFRunLoopRun()
+                    tapEnabler(port, false)
+                }
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+                CFMachPortInvalidate(port)
+            }
+            thread.name = "com.gdd.cursor-wall"
+            thread.qualityOfService = .userInteractive
+            thread.start()
+            _ = readyGate.wait(timeout: .now() + .milliseconds(500))
+
+            let installedTap = runtimeLock.withLock { s -> Bool in
+                guard s.sessionGeneration == gen else { return true }
+                if s.tapPort != nil { return true }
+                s.tapInstallTimedOut = true
+                return false
+            }
+            if installedTap {
+                publishDiagnostics()
+                return
+            }
+        }
+
+        // Graceful fallback to `NSEvent.addGlobalMonitorForEvents` with 12ms debounce if `CGEventTapCreate` failed
+        // or session event tap was disabled for mock testing.
+        if installFallbackMonitorOnMainThread {
+            let installBlock: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                let tok = NSEvent.addGlobalMonitorForEvents(matching: [
+                    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                ]) { [weak self] _ in
+                    _ = self?.evaluateFallbackMonitorTick()
+                }
+                self.runtimeLock.withLockUnchecked {
+                    if $0.started && !$0.stopRequested && $0.sessionGeneration == gen {
+                        $0.globalMouseMonitorToken = tok
+                        $0.backend = .nseventFallback
+                    } else if let tok {
+                        NSEvent.removeMonitor(tok)
+                    }
+                }
+                self.publishDiagnostics()
+            }
+            if Thread.isMainThread {
+                installBlock()
+            } else {
+                DispatchQueue.main.async(execute: installBlock)
+            }
+        } else {
+            runtimeLock.withLockUnchecked {
+                if $0.sessionGeneration == gen { $0.backend = .disabled }
+            }
+            publishDiagnostics()
+        }
+    }
+
+    public func stop() {
+        var old = RuntimeState()
+        var hadStarted = false
+        runtimeLock.withLockUnchecked { s in
+            guard s.started else { return }
+            hadStarted = true
+            old = s
+            let nextGen = s.sessionGeneration &+ 1
+            s = RuntimeState()
+            s.sessionGeneration = nextGen
+            s.stopRequested = true
+        }
+        guard hadStarted else { return }
+        old.callbackBox?.controller = nil
+        if let port = old.tapPort {
+            tapEnabler(port, false)
+            CFMachPortInvalidate(port)
+        }
+        if let loop = old.tapRunLoop {
+            if let src = old.tapSource { CFRunLoopRemoveSource(loop, src, .commonModes) }
+            CFRunLoopStop(loop)
+            CFRunLoopWakeUp(loop)
+        }
+        if let token = old.globalMouseMonitorToken {
+            let box = MonitorTokenBox(token)
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(box.token)
+            } else {
+                DispatchQueue.main.async { NSEvent.removeMonitor(box.token) }
+            }
+        }
+        publishDiagnostics()
+    }
+
+    private struct MonitorTokenBox: @unchecked Sendable {
+        let token: Any
+        init(_ token: Any) { self.token = token }
+    }
+
+    /// Hot-path `CGEventTap` callback handler: first-line timeout self-healing + 10s >5 circuit breaker,
+    /// followed by zero-allocation 4-float fast pass-through and single-axis seam clamping.
+    @inline(__always)
+    private func processTapCallback(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        _ = handleEventCore(type: type, event: event)
+        return Unmanaged.passUnretained(event)
+    }
+
+    @discardableResult
+    internal func handleSimulatedEvent(type: CGEventType, event: CGEvent) -> StagePoint? {
+        handleEventCore(type: type, event: event)
+    }
+
+    @inline(__always)
+    private func handleEventCore(type: CGEventType, event: CGEvent) -> StagePoint? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let port = runtimeLock.withLockUnchecked { $0.tapPort }
+            if type == .tapDisabledByTimeout {
+                let nowNs = uptimeNanosecondsProvider()
+                let trippedNow = timeoutRingLock.withLock { $0.recordAndCheckTrip(nowNs: nowNs) }
+                if trippedNow {
+                    fastSnapshotLock.withLock { $0.isEnabled = false }
+                    runtimeLock.withLockUnchecked { $0.backend = .disabled }
+                    tapEnabler(port, false)
+                    publishDiagnosticsAsync()
+                    return nil
+                }
+            } else if timeoutRingLock.withLock({ $0.tripped }) {
+                return nil
+            }
+            tapEnabler(port, true)
+            return nil
+        }
+
+        let snap = fastSnapshotLock.withLock { $0 }
+        guard snap.isEnabled else { return nil }
+        let loc = event.location
+        guard
+            let clamped = snap.evaluatePoint(
+                x: Double(loc.x),
+                y: Double(loc.y),
+                flagsRaw: event.flags.rawValue,
+                userData: event.getIntegerValueField(.eventSourceUserData))
+        else {
+            return nil
+        }
+        event.location = clamped.cgPoint
+        warpHandler(clamped)
+        return clamped
+    }
+
+    @discardableResult
+    internal func evaluateFallbackMonitorTick(flagsRaw: UInt64? = nil) -> StagePoint? {
+        let snap = fastSnapshotLock.withLock { $0 }
+        guard snap.isEnabled, let cursor = cursorLocationProvider() else { return nil }
+        let nowNs = uptimeNanosecondsProvider()
+        let allowed = runtimeLock.withLockUnchecked { s -> Bool in
+            if fallbackDebounceNs > 0 && s.lastFallbackWarpNs != 0
+                && nowNs >= s.lastFallbackWarpNs && (nowNs &- s.lastFallbackWarpNs) < fallbackDebounceNs
+            {
+                return false
+            }
+            s.lastFallbackWarpNs = nowNs
+            return true
+        }
+        let resolvedFlags = flagsRaw ?? modifierFlagsProvider()
+        guard allowed,
+            let clamped = snap.evaluatePoint(x: cursor.x, y: cursor.y, flagsRaw: resolvedFlags, userData: 0)
+        else { return nil }
+        warpHandler(clamped)
+        return clamped
+    }
+
+    private func publishDiagnostics() {
+        diagnosticsSink?(diagnosticState)
+    }
+
+    private func publishDiagnosticsAsync() {
+        guard let sink = diagnosticsSink else { return }
+        let snap = diagnosticState
+        DispatchQueue.global(qos: .utility).async { sink(snap) }
+    }
+}
+
+/// Manages the adaptive corner-avoiding virtual stage display (`GDD Virtual Stage`), headless primary display pair,
+/// anti-usurpation main-display protection, 30ms verified window parking, and `CGEventTap` cursor air-wall.
 public actor VirtualStageManager: StageControlling {
     public static let sideBySideVisibleRatioThreshold: Double = 0.40
 
     private struct CursorFenceSyncState: Sendable {
         var activeMode: StageMode = .keepBehind, reusedExternalDisplay = false, stageDisplayID: UInt32?,
-            expectedMainDisplayID: UInt32?, generation: UInt64 = 0, geometry: CursorFenceGeometry?,
-            subscribers: Set<UUID> = []
+            ownedPrimaryDisplayID: UInt32?, expectedMainDisplayID: UInt32?, generation: UInt64 = 0,
+            geometry: CursorFenceGeometry?, subscribers: Set<UUID> = []
+        var attachedEdge: StageAttachedEdge?, hostDisplayID: UInt32?, cornerMargins: StageCornerMargins?
+        var stagePrefs = StageUserPrefs(updatedAtMs: 0), sleepPaused = false
+        var wallDiagnostics = CursorWallDiagnosticState()
+        var fastSnapshotSink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?
     }
+
     private let displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning,
-        prefsStore: StageWindowPrefsStore?, daemonPID: Int32?
+        prefsStore: StageWindowPrefsStore?, stagePrefsStore: StageUserPrefsStore?,
+        systemEnvironmentReader: StageSystemEnvironmentReader, daemonPID: Int32?
     private let moveVerifyDelayNanoseconds, topologySettleDelayNanoseconds: UInt64, maxMainDisplayCorrections,
         maxWindowMoveAttempts: Int
     private nonisolated let cursorFenceSync = OSAllocatedUnfairLock<CursorFenceSyncState>(
@@ -375,39 +988,162 @@ public actor VirtualStageManager: StageControlling {
         windowState: StageWindowState = .backgroundMain
     private var lastMainScreenFrame, transientClampedMainFrame: StageRect?,
         lastWindowTransactionEndedAtUptimeNs: UInt64?, recallHoldReason, degradedReason: String?
+    private var stagePrefs: StageUserPrefs
+    private var lastAttachedEdge: StageAttachedEdge?, lastHostDisplayID: UInt32?,
+        lastCornerMargins: StageCornerMargins?
+
     public init(
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
         windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
-        prefsStore: StageWindowPrefsStore? = nil, moveVerifyDelayNanoseconds: UInt64 = 30_000_000,
-        topologySettleDelayNanoseconds: UInt64 = 30_000_000, maxMainDisplayCorrections: Int = 2,
-        maxWindowMoveAttempts: Int = 3, daemonPID: Int32? = nil
+        prefsStore: StageWindowPrefsStore? = nil,
+        stagePrefsStore: StageUserPrefsStore? = nil,
+        systemEnvironmentReader: StageSystemEnvironmentReader? = nil,
+        moveVerifyDelayNanoseconds: UInt64 = 30_000_000,
+        topologySettleDelayNanoseconds: UInt64 = 30_000_000,
+        maxMainDisplayCorrections: Int = 2,
+        maxWindowMoveAttempts: Int = 3,
+        daemonPID: Int32? = nil
     ) {
         self.displayController = displayController
         self.windowPositioner = windowPositioner
         self.prefsStore = prefsStore
+        self.stagePrefsStore = stagePrefsStore
+        let loadedPrefs = stagePrefsStore?.loadPrefs() ?? StageUserPrefs(updatedAtMs: 0)
+        self.stagePrefs = loadedPrefs
+        self.systemEnvironmentReader =
+            systemEnvironmentReader
+            ?? ((displayController is LiveSystemDisplayController)
+                ? StageSystemEnvironmentResolver.liveRead
+                : StageSystemEnvironmentResolver.deterministicDefault)
         self.lastMainScreenFrame = prefsStore?.loadLastMainScreenFrame()
         self.moveVerifyDelayNanoseconds = moveVerifyDelayNanoseconds
         self.topologySettleDelayNanoseconds = topologySettleDelayNanoseconds
         self.maxMainDisplayCorrections = max(0, maxMainDisplayCorrections)
         self.maxWindowMoveAttempts = max(1, maxWindowMoveAttempts)
         self.daemonPID = daemonPID
+        if loadedPrefs.backend == .none {
+            self.degradedReason = "manual_stage_off"
+        }
+        self.cursorFenceSync.withLock { $0.stagePrefs = loadedPrefs }
+    }
+
+    public func isBackendDisabledByPrefs() -> Bool {
+        reloadStagePrefsIfStored().backend == .none
+    }
+
+    @discardableResult
+    private func reloadStagePrefsIfStored() -> StageUserPrefs {
+        if let saved = stagePrefsStore?.loadSavedPrefs() {
+            stagePrefs = saved
+            cursorFenceSync.withLock { $0.stagePrefs = saved }
+        }
+        return stagePrefs
+    }
+
+    private func persistStagePrefs() {
+        let cur = stagePrefs
+        cursorFenceSync.withLock { $0.stagePrefs = cur }
+        _ = stagePrefsStore?.savePrefs(cur)
+    }
+
+    private func readEnvironment(for displays: [DisplayInfo]) -> StageSystemEnvironment {
+        let mFrame = mainDisplay(in: displays)?.frame
+        return systemEnvironmentReader(mFrame, windowPositioner.visibleMainDisplayFrame())
+    }
+
+    private func currentPlacementContext(for displays: [DisplayInfo]) -> StagePlacementContext {
+        let env = readEnvironment(for: displays)
+        let prefs = reloadStagePrefsIfStored()
+        return StagePlacementContext(
+            dockOrientation: env.dockOrientation,
+            hotCorners: env.hotCorners,
+            edgePreference: prefs.edge)
     }
 
     public func handle(_ directive: StageDirective) async -> StageOutcome {
         switch directive.action {
-        case .status: outcome()
-        case .ensure: await ensureStage(requestedWindowSize: directive.windowSize)
+        case .status: return outcome()
+        case .ensure: return await ensureStage(requestedWindowSize: directive.windowSize)
         case .park:
-            await parkGeminiWindow(
+            return await parkGeminiWindow(
                 respectRecallHold: directive.respectRecallHold ?? false, visibleAreaRatio: directive.visibleAreaRatio)
-        case .recall: await recallGeminiWindow(reason: directive.reason)
-        case .releaseHold: releaseRecallHold(reason: directive.reason)
-        case .summon: await summonToMainDisplay(source: directive.source ?? directive.reason ?? "ipc_summon")
-        case .stop: await shutdown(reason: directive.reason ?? "ipc_stop", manualStageOff: true)
+        case .recall: return await recallGeminiWindow(reason: directive.reason)
+        case .releaseHold: return releaseRecallHold(reason: directive.reason)
+        case .summon: return await summonToMainDisplay(source: directive.source ?? directive.reason ?? "ipc_summon")
+        case .configure: return await configureStage(directive)
+        case .stop:
+            let reason = directive.reason ?? "ipc_stop"
+            let isDaemonShutdown =
+                reason == "daemon_shutdown" || reason == "daemon_exit" || reason == "draining_for_upgrade"
+                || reason.hasPrefix("signal_")
+            if !isDaemonShutdown {
+                stagePrefs.backend = .none
+                stagePrefs.updatedAtMs = StageAutomationState.currentEpochMs()
+                persistStagePrefs()
+            }
+            return await shutdown(reason: reason, manualStageOff: !isDaemonShutdown)
         }
     }
 
+    private func configureStage(_ directive: StageDirective) async -> StageOutcome {
+        _ = reloadStagePrefsIfStored()
+        var resetCircuit = false
+        if let backend = directive.backendPreference {
+            stagePrefs.backend = backend
+            if backend == .auto { resetCircuit = true }
+        }
+        if let edge = directive.edgePreference {
+            stagePrefs.edge = edge
+        }
+        if let wall = directive.cursorWallEnabled {
+            stagePrefs.cursorWall = wall
+            if wall { resetCircuit = true }
+        }
+        if let hk = directive.passthroughHotkey {
+            stagePrefs.passthroughHotkey = hk
+        }
+        stagePrefs.updatedAtMs = StageAutomationState.currentEpochMs()
+        persistStagePrefs()
+
+        if directive.backendPreference == StageBackendPreference.none {
+            return await shutdown(reason: directive.reason ?? "configure_backend_none", manualStageOff: true)
+        }
+
+        if directive.backendPreference == .auto {
+            if degradedReason == "manual_stage_off" { degradedReason = nil }
+            let ensured = await ensureStage(requestedWindowSize: directive.windowSize)
+            if directive.edgePreference != nil, ensured.ok,
+                isolatedStage(in: displayController.onlineDisplays()) != nil
+            {
+                _ = await reconcileTopologyAfterSystemEvent(reason: directive.reason ?? "configure_edge")
+            }
+            refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
+            return outcome(ensured.message ?? "Enabled virtual stage (backend=auto).")
+        }
+
+        if directive.edgePreference != nil {
+            if stagePrefs.backend == .none {
+                refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
+                return outcome("Saved virtual stage edge preference '\(stagePrefs.edge.rawValue)' (stage is off).")
+            }
+            if activeStage(in: displayController.onlineDisplays()) != nil {
+                let migrated = await reconcileTopologyAfterSystemEvent(reason: directive.reason ?? "configure_edge")
+                refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
+                return migrated
+            }
+            let ensured = await ensureStage(requestedWindowSize: directive.windowSize)
+            refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
+            return ensured
+        }
+
+        refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
+        return outcome(
+            "Updated virtual stage preferences (backend=\(stagePrefs.backend.rawValue), edge=\(stagePrefs.edge.rawValue), wall=\(stagePrefs.cursorWall ? "on" : "off"), hotkey=\(stagePrefs.passthroughHotkey.rawValue))."
+        )
+    }
+
     public func statusSnapshot(daemonRunning: Bool = true) -> StageStatusSnapshot {
+        let prefs = reloadStagePrefsIfStored()
         let displays = displayController.onlineDisplays()
         let mainDisp = mainDisplay(in: displays)
         let stageDisp = isolatedStage(in: displays)
@@ -415,6 +1151,25 @@ public actor VirtualStageManager: StageControlling {
         let effectiveMode: StageMode = (stageDisp != nil) ? .virtualStage : .keepBehind
         let effectiveWindowState: StageWindowState =
             (stageDisp == nil && windowState == .cloakedOnStage) ? .degradedKeepBehind : windowState
+        let env = readEnvironment(for: displays)
+        let physHosts = StageTopologyPlanner.extractPhysicalDisplays(
+            from: displays,
+            excludingIDs: Set([stageDisp?.id, ownedPrimaryAllocation?.displayID].compactMap { $0 }))
+        let inferred = stageDisp.flatMap { st in
+            StageTopologyPlanner.inferAttachedEdge(
+                stageFrame: st.frame,
+                hostFrames: (physHosts.isEmpty ? [mainDisp].compactMap { $0 } : physHosts).map(\.frame))
+        }
+        let resolvedEdge: StageAttachedEdge? = (stageDisp != nil) ? (inferred?.edge ?? lastAttachedEdge) : nil
+        let resolvedMargins: StageCornerMargins? = (stageDisp != nil) ? (inferred?.margins ?? lastCornerMargins) : nil
+        let resolvedHostID: UInt32? =
+            (stageDisp != nil)
+            ? (physHosts.first(where: { $0.frame == inferred?.hostFrame })?.id ?? lastHostDisplayID ?? mainDisp?.id)
+            : nil
+        let wallDiag = cursorFenceSync.withLock { $0.wallDiagnostics }
+        let effectiveWallBackend: CursorWallBackend =
+            (!prefs.cursorWall || wallDiag.backend == .disabled) ? .disabled : wallDiag.backend
+
         FocusGuard.updateVirtualStageActiveCache(daemonRunning && effectiveMode == .virtualStage)
         return StageStatusSnapshot(
             daemonRunning: daemonRunning, daemonPID: daemonRunning ? (daemonPID ?? Darwin.getpid()) : nil,
@@ -424,7 +1179,13 @@ public actor VirtualStageManager: StageControlling {
             stageDisplay: stageDisp, geminiWindowFrame: winFrame,
             isGeminiParked: Self.isParked(winFrame, on: stageDisp), recallHoldReason: recallHoldReason,
             degradedReason: degradedReason, onlineDisplayCount: displays.count, windowState: effectiveWindowState,
-            lastMainScreenFrame: lastMainScreenFrame)
+            lastMainScreenFrame: lastMainScreenFrame,
+            attachedEdge: resolvedEdge, hostDisplayID: resolvedHostID, cornerMargins: resolvedMargins,
+            cursorWallBackend: effectiveWallBackend,
+            cursorWallActive: effectiveMode == .virtualStage && prefs.cursorWall && wallDiag.isActive,
+            cursorWallTripped: wallDiag.isTripped,
+            dockOrientation: env.dockOrientation, hotCorners: env.hotCorners, stagePrefs: prefs,
+            axTrusted: env.axTrusted)
     }
 
     @discardableResult public func recordMainScreenWindowFrameIfValid(_ frame: StageRect) -> Bool {
@@ -462,10 +1223,20 @@ public actor VirtualStageManager: StageControlling {
     }
 
     public func ensureStage(requestedWindowSize: StageSize? = nil) async -> StageOutcome {
+        _ = reloadStagePrefsIfStored()
+        if stagePrefs.backend == .none {
+            stagePrefs.backend = .auto
+            stagePrefs.updatedAtMs = StageAutomationState.currentEpochMs()
+            persistStagePrefs()
+        }
+        if degradedReason == "manual_stage_off" {
+            degradedReason = nil
+        }
+
         let targetSize =
             requestedWindowSize ?? windowPositioner.readGeminiWindowFrame()?.size
             ?? StageDisplayConstants.defaultWindowSize
-        let requiredSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize)
+        let legacyRequiredSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize)
         let displays = displayController.onlineDisplays()
         if let existing = activeStage(in: displays) {
             if isolatedStage(in: displays) == nil {
@@ -476,23 +1247,99 @@ public actor VirtualStageManager: StageControlling {
                     winBefore: win
                 ).outcome
             }
-            let minSize =
-                reusedExternalDisplay
-                ? StageTopologyPlanner.minimumReusableStageSize(windowSize: targetSize) : requiredSize
-            if existing.frame.width >= minSize.width, existing.frame.height >= minSize.height {
-                return setStage(
-                    id: existing.id, mainID: expectedMainDisplayID, reused: reusedExternalDisplay,
-                    msg: "Virtual stage already active.")
-            }
-            if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
-                if (try? displayController.reconfigureVirtualDisplay(
-                    token: ownedStage.token, width: Int(requiredSize.width), height: Int(requiredSize.height),
-                    refreshRate: 60.0, hiDPI: false)) != nil
+            if reusedExternalDisplay {
+                let minSize = StageTopologyPlanner.minimumReusableStageSize(windowSize: targetSize)
+                if existing.frame.width >= minSize.width, existing.frame.height >= minSize.height {
+                    return setStage(
+                        id: existing.id, mainID: expectedMainDisplayID, reused: true,
+                        msg: "Virtual stage already active.")
+                }
+            } else if ownedPrimaryAllocation != nil {
+                if existing.frame.width >= legacyRequiredSize.width, existing.frame.height >= legacyRequiredSize.height
                 {
-                    await sleepIfNeeded(topologySettleDelayNanoseconds)
+                    return setStage(
+                        id: existing.id, mainID: expectedMainDisplayID, reused: false,
+                        msg: "Virtual stage already active.")
+                }
+                if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
+                    if (try? displayController.reconfigureVirtualDisplay(
+                        token: ownedStage.token, width: Int(legacyRequiredSize.width),
+                        height: Int(legacyRequiredSize.height), refreshRate: 60.0, hiDPI: false)) != nil
+                    {
+                        await sleepIfNeeded(topologySettleDelayNanoseconds)
+                        return setStage(
+                            id: existing.id, mainID: expectedMainDisplayID,
+                            msg:
+                                "Reconfigured virtual stage to \(Int(legacyRequiredSize.width))x\(Int(legacyRequiredSize.height))."
+                        )
+                    }
+                    let win = windowPositioner.readGeminiWindowFrame()
+                    let preservePrimary = !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
+                    await teardownOwned(
+                        mainID: expectedMainDisplayID,
+                        rescue: (win.map { Self.isWindowOnDisplay($0, existing) } ?? false, win, displays),
+                        settle: true, preserveOwnedPrimary: preservePrimary)
+                }
+            } else if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
+                let nonStage = displays.filter { $0.id != existing.id }
+                let desiredPlacement = StageTopologyPlanner.resolvePlacement(
+                    displays: nonStage, windowSize: targetSize, preferReuseExternal: false,
+                    virtualDisplayAvailable: true,
+                    context: currentPlacementContext(for: nonStage))
+                let desiredSize: StageSize =
+                    switch desiredPlacement.action {
+                    case .createSingleStage(_, let sz, _), .createHeadlessPair(_, let sz, _): sz
+                    default: existing.frame.size
+                    }
+                let desiredOriginOpt: StagePoint? =
+                    switch desiredPlacement.action {
+                    case .createSingleStage(_, _, let orig), .createHeadlessPair(_, _, let orig): orig
+                    default: nil
+                    }
+                let originAligned =
+                    desiredOriginOpt.map {
+                        abs(existing.frame.x - $0.x) <= 1.0 && abs(existing.frame.y - $0.y) <= 1.0
+                    } ?? true
+                let heightNeedsShrinkForCornerMargin =
+                    (desiredPlacement.attachedEdge != .diagonalCorner)
+                    && (existing.frame.height > desiredSize.height + 1.0)
+                if originAligned && existing.frame.width >= desiredSize.width
+                    && existing.frame.height >= desiredSize.height && !heightNeedsShrinkForCornerMargin
+                {
+                    return setStage(
+                        id: existing.id, mainID: expectedMainDisplayID, reused: false,
+                        msg: "Virtual stage already active.")
+                }
+                let needsResize =
+                    existing.frame.width < desiredSize.width || existing.frame.height < desiredSize.height
+                    || heightNeedsShrinkForCornerMargin
+                let resizedOK: Bool
+                if needsResize {
+                    resizedOK =
+                        (try? displayController.reconfigureVirtualDisplay(
+                            token: ownedStage.token, width: Int(desiredSize.width), height: Int(desiredSize.height),
+                            refreshRate: 60.0, hiDPI: false)) != nil
+                    if resizedOK { await sleepIfNeeded(topologySettleDelayNanoseconds) }
+                } else {
+                    resizedOK = true
+                }
+                if resizedOK {
+                    if case .createSingleStage(let mainDisp, _, let desiredOrigin) = desiredPlacement.action,
+                        abs(existing.frame.x - desiredOrigin.x) > 1.0 || abs(existing.frame.y - desiredOrigin.y) > 1.0
+                    {
+                        _ = await configureAndProtectMain(
+                            [(mainDisp.id, mainDisp.frame.origin), (existing.id, desiredOrigin)],
+                            mainID: mainDisp.id, mainOrigin: mainDisp.frame.origin,
+                            stageID: existing.id, stageOrigin: desiredOrigin)
+                    } else if !needsResize {
+                        await sleepIfNeeded(topologySettleDelayNanoseconds)
+                    }
+                    lastAttachedEdge = desiredPlacement.attachedEdge ?? lastAttachedEdge
+                    lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? lastHostDisplayID
+                    lastCornerMargins = desiredPlacement.cornerMargins ?? lastCornerMargins
                     return setStage(
                         id: existing.id, mainID: expectedMainDisplayID,
-                        msg: "Reconfigured virtual stage to \(Int(requiredSize.width))x\(Int(requiredSize.height)).")
+                        msg: "Reconfigured virtual stage to \(Int(desiredSize.width))x\(Int(desiredSize.height)).")
                 }
                 let win = windowPositioner.readGeminiWindowFrame()
                 let preservePrimary = !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
@@ -517,15 +1364,19 @@ public actor VirtualStageManager: StageControlling {
                 preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
         }
         let refreshed = displayController.onlineDisplays()
+        let placement = StageTopologyPlanner.resolvePlacement(
+            displays: refreshed, windowSize: targetSize, preferReuseExternal: true,
+            virtualDisplayAvailable: displayController.isVirtualDisplayAvailable,
+            context: currentPlacementContext(for: refreshed))
         let existingMain: DisplayInfo?
         let primarySize: StageSize?
         let stageSize: StageSize
         let stageOrigin: StagePoint
-        switch StageTopologyPlanner.planTopology(
-            displays: refreshed, windowSize: targetSize, preferReuseExternal: true,
-            virtualDisplayAvailable: displayController.isVirtualDisplayAvailable)
-        {
+        switch placement.action {
         case .reuseExistingStage(let reusable, _):
+            lastAttachedEdge = placement.attachedEdge
+            lastHostDisplayID = placement.hostDisplay?.id
+            lastCornerMargins = placement.cornerMargins
             return setStage(
                 id: reusable.id, mainID: refreshed.first(where: \.isMain)?.id, reused: true,
                 msg: "Reused existing external virtual display '\(reusable.name ?? String(reusable.id))'.")
@@ -563,7 +1414,7 @@ public actor VirtualStageManager: StageControlling {
             ownedStageAllocation = try displayController.createVirtualDisplay(
                 VirtualDisplaySpec(
                     name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width),
-                    height: Int(stageSize.height), serialNumber: stageSerial))
+                    height: Int(stageSize.height), hiDPI: false, serialNumber: stageSerial))
             let mainID = existingMain?.id ?? ownedPrimaryAllocation!.displayID
             let mainOrigin = existingMain?.frame.origin ?? StagePoint(x: 0, y: 0)
             let stageID = ownedStageAllocation!.displayID
@@ -577,11 +1428,15 @@ public actor VirtualStageManager: StageControlling {
             fail = await configureAndProtectMain(
                 origins, mainID: mainID, mainOrigin: mainOrigin, stageID: stageID, stageOrigin: stageOrigin)
             if fail == nil {
+                lastAttachedEdge = placement.attachedEdge
+                lastHostDisplayID = placement.hostDisplay?.id ?? mainID
+                lastCornerMargins = placement.cornerMargins
+                let edgeDesc = placement.attachedEdge?.rawValue ?? "diagonal_corner"
                 return setStage(
                     id: stageID, mainID: mainID,
                     msg: ownedPrimaryAllocation != nil
-                        ? "Created headless primary + diagonal stage virtual display pair."
-                        : "Created diagonal virtual stage display (\(Int(stageSize.width))x\(Int(stageSize.height))) at (\(Int(stageOrigin.x)), \(Int(stageOrigin.y)))."
+                        ? "Created headless primary + virtual stage display pair."
+                        : "Created adaptive virtual stage display (\(Int(stageSize.width))x\(Int(stageSize.height)), edge=\(edgeDesc)) at (\(Int(stageOrigin.x)), \(Int(stageOrigin.y)))."
                 )
             }
         } catch {
@@ -595,8 +1450,18 @@ public actor VirtualStageManager: StageControlling {
 
     public func parkGeminiWindow(respectRecallHold: Bool = false, visibleAreaRatio: Double? = nil) async -> StageOutcome
     {
+        let prefs = reloadStagePrefsIfStored()
         let initialFrame = windowPositioner.readGeminiWindowFrame()
         if let initialFrame { _ = recordMainScreenWindowFrameIfValid(initialFrame) }
+        if prefs.backend == .none {
+            return outcome(
+                ok: respectRecallHold,
+                respectRecallHold
+                    ? "Skipped automatic park because virtual stage is persistently disabled (backend=none)."
+                    : "Virtual stage is persistently disabled (backend=none); run `gdd stage on` to re-enable.",
+                code: respectRecallHold ? nil : "STAGE_DISABLED_BY_PREFS",
+                state: .backgroundMain)
+        }
         if respectRecallHold {
             if degradedReason == "manual_stage_off" {
                 return outcome(
@@ -673,6 +1538,7 @@ public actor VirtualStageManager: StageControlling {
     }
 
     @discardableResult public func reconcileTopologyAfterSystemEvent(reason: String) async -> StageOutcome {
+        setSleepPaused(false)
         var actions: [String] = []
         var displays = displayController.onlineDisplays()
         if activeStageDisplayID != nil, activeStage(in: displays) == nil {
@@ -761,6 +1627,7 @@ public actor VirtualStageManager: StageControlling {
                     expectedMainDisplayID = newMainID
                     cursorFenceSync.withLock {
                         $0.generation = $0.generation &+ 1
+                        $0.ownedPrimaryDisplayID = nil
                         $0.expectedMainDisplayID = newMainID
                     }
                     if degradedReason != nil, degradedReason != "manual_stage_off" {
@@ -772,48 +1639,122 @@ public actor VirtualStageManager: StageControlling {
                 }
             }
         }
-        if let stageDisp = isolatedStage(in: displays),
-            displays.contains(where: { $0.id != stageDisp.id && $0.frame.intersects(stageDisp.frame) })
-        {
+        if let stageDisp = isolatedStage(in: displays) {
             let stageID = stageDisp.id
             let others = displays.filter { $0.id != stageID }
+            let isOverlapping = others.contains(where: { $0.frame.intersects(stageDisp.frame) })
             let winBefore = windowPositioner.readGeminiWindowFrame()
             let onStage = winBefore.map { Self.isWindowOnDisplay($0, stageDisp) } ?? false
             let wasParked = shouldTreatWindowAsParked(winFrame: winBefore, on: stageDisp) && onStage
-            if ownedStageAllocation?.displayID == stageID, let mainDisp = others.first(where: \.isMain) ?? others.first
-            {
-                let newOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
-                    avoiding: others, fallbackMain: mainDisp.frame)
-                if let fail = await configureAndProtectMain(
-                    [(mainDisp.id, mainDisp.frame.origin), (stageID, newOrigin)], mainID: mainDisp.id,
-                    mainOrigin: mainDisp.frame.origin, stageID: stageID, stageOrigin: newOrigin)
-                {
-                    await teardownOwned(
-                        mainID: expectedMainDisplayID, degraded: fail.0, rescue: (onStage, winBefore, others),
-                        settle: true,
-                        preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
-                    actions.append(
-                        fail.0 == .usurpedMainDisplayRollback
-                            ? "destroyed_usurping_stage" : "destroyed_unrelocatable_stage")
-                } else {
-                    actions.append("relocated_overlapping_stage")
-                    if wasParked, let rel = activeStage(in: displayController.onlineDisplays()),
-                        let w = windowPositioner.readGeminiWindowFrame()
-                    {
-                        let moved = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
-                        if moved {
-                            windowState = .cloakedOnStage
+
+            if let ownedStage = ownedStageAllocation, ownedStage.displayID == stageID, ownedPrimaryAllocation == nil {
+                let targetWinSize = winBefore?.size ?? StageDisplayConstants.defaultWindowSize
+                let desiredPlacement = StageTopologyPlanner.resolvePlacement(
+                    displays: others, windowSize: targetWinSize, preferReuseExternal: false,
+                    virtualDisplayAvailable: true,
+                    context: currentPlacementContext(for: others))
+                if case .createSingleStage(let mainDisp, let desiredSize, let desiredOrigin) = desiredPlacement.action {
+                    let sizeChanged =
+                        abs(stageDisp.frame.width - desiredSize.width) > 1.0
+                        || abs(stageDisp.frame.height - desiredSize.height) > 1.0
+                    let originChanged =
+                        abs(stageDisp.frame.x - desiredOrigin.x) > 1.0 || abs(stageDisp.frame.y - desiredOrigin.y) > 1.0
+                    if isOverlapping || sizeChanged || originChanged {
+                        if sizeChanged {
+                            try? displayController.reconfigureVirtualDisplay(
+                                token: ownedStage.token, width: Int(desiredSize.width),
+                                height: Int(desiredSize.height), refreshRate: 60.0, hiDPI: false)
+                            await sleepIfNeeded(topologySettleDelayNanoseconds)
+                        }
+                        if let fail = await configureAndProtectMain(
+                            [(mainDisp.id, mainDisp.frame.origin), (stageID, desiredOrigin)],
+                            mainID: mainDisp.id, mainOrigin: mainDisp.frame.origin,
+                            stageID: stageID, stageOrigin: desiredOrigin)
+                        {
+                            if isOverlapping || fail.0 == .usurpedMainDisplayRollback {
+                                await teardownOwned(
+                                    mainID: expectedMainDisplayID, degraded: fail.0,
+                                    rescue: (onStage, winBefore, others), settle: true,
+                                    preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays)
+                                        && ownedPrimaryAllocation != nil)
+                                actions.append(
+                                    fail.0 == .usurpedMainDisplayRollback
+                                        ? "destroyed_usurping_stage" : "destroyed_unrelocatable_stage")
+                            }
                         } else {
-                            degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
-                            windowState = .degradedKeepBehind
+                            lastAttachedEdge = desiredPlacement.attachedEdge
+                            lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainDisp.id
+                            lastCornerMargins = desiredPlacement.cornerMargins
+                            let syncedEdge = lastAttachedEdge
+                            let syncedHost = lastHostDisplayID
+                            cursorFenceSync.withLock {
+                                $0.generation = $0.generation &+ 1
+                                $0.attachedEdge = syncedEdge
+                                $0.hostDisplayID = syncedHost
+                            }
+                            actions.append(isOverlapping ? "relocated_overlapping_stage" : "migrated_stage_in_place")
+                            if wasParked, let rel = activeStage(in: displayController.onlineDisplays()),
+                                let w = windowPositioner.readGeminiWindowFrame() ?? winBefore
+                            {
+                                let moved = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
+                                if moved {
+                                    windowState = .cloakedOnStage
+                                } else {
+                                    degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
+                                    windowState = .degradedKeepBehind
+                                }
+                            }
+                        }
+                    } else {
+                        lastAttachedEdge = desiredPlacement.attachedEdge
+                        lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainDisp.id
+                        lastCornerMargins = desiredPlacement.cornerMargins
+                    }
+                } else if isOverlapping {
+                    await teardownOwned(
+                        mainID: expectedMainDisplayID, degraded: .displayConfigurationFailed,
+                        rescue: (onStage, winBefore, others), settle: true,
+                        preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
+                    actions.append("destroyed_unrelocatable_stage")
+                }
+            } else if isOverlapping {
+                if ownedStageAllocation?.displayID == stageID,
+                    let mainDisp = others.first(where: \.isMain) ?? others.first
+                {
+                    let newOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
+                        avoiding: others, fallbackMain: mainDisp.frame)
+                    if let fail = await configureAndProtectMain(
+                        [(mainDisp.id, mainDisp.frame.origin), (stageID, newOrigin)], mainID: mainDisp.id,
+                        mainOrigin: mainDisp.frame.origin, stageID: stageID, stageOrigin: newOrigin)
+                    {
+                        await teardownOwned(
+                            mainID: expectedMainDisplayID, degraded: fail.0, rescue: (onStage, winBefore, others),
+                            settle: true,
+                            preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays)
+                                && ownedPrimaryAllocation != nil)
+                        actions.append(
+                            fail.0 == .usurpedMainDisplayRollback
+                                ? "destroyed_usurping_stage" : "destroyed_unrelocatable_stage")
+                    } else {
+                        actions.append("relocated_overlapping_stage")
+                        if wasParked, let rel = activeStage(in: displayController.onlineDisplays()),
+                            let w = windowPositioner.readGeminiWindowFrame()
+                        {
+                            let moved = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
+                            if moved {
+                                windowState = .cloakedOnStage
+                            } else {
+                                degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
+                                windowState = .degradedKeepBehind
+                            }
                         }
                     }
-                }
-            } else {
-                setStage(mainID: expectedMainDisplayID)
-                actions.append("detached_overlapping_external_stage")
-                if onStage, await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) != nil {
-                    actions.append("rescued_from_overlapping_external_stage")
+                } else {
+                    setStage(mainID: expectedMainDisplayID)
+                    actions.append("detached_overlapping_external_stage")
+                    if onStage, await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) != nil {
+                        actions.append("rescued_from_overlapping_external_stage")
+                    }
                 }
             }
             displays = displayController.onlineDisplays()
@@ -867,43 +1808,104 @@ public actor VirtualStageManager: StageControlling {
             code: recalled ? nil : "WINDOW_RECALL_VERIFICATION_FAILED", running: manualStageOff ? nil : false)
     }
 
-    nonisolated fileprivate func unregisterFenceSubscriber(_ id: UUID) {
-        _ = cursorFenceSync.withLock { $0.subscribers.remove(id) }
+    nonisolated fileprivate func unregisterFenceSubscriber(
+        _ id: UUID, clearingSink: Bool = false
+    ) {
+        cursorFenceSync.withLock { s in
+            _ = s.subscribers.remove(id)
+            if clearingSink && s.subscribers.isEmpty {
+                s.fastSnapshotSink = nil
+                s.wallDiagnostics = CursorWallDiagnosticState()
+            }
+        }
     }
+
+    nonisolated fileprivate func registerWallBindings(
+        subscriberID: UUID?,
+        sink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?
+    ) {
+        cursorFenceSync.withLock { s in
+            if let subscriberID { s.subscribers.insert(subscriberID) }
+            s.fastSnapshotSink = sink
+        }
+        refreshCursorFenceGeometry()
+    }
+
+    nonisolated fileprivate func updateWallDiagnostics(_ diag: CursorWallDiagnosticState) {
+        cursorFenceSync.withLock { $0.wallDiagnostics = diag }
+    }
+
+    nonisolated internal func setSleepPaused(_ paused: Bool) {
+        cursorFenceSync.withLock { $0.sleepPaused = paused }
+        refreshCursorFenceGeometry()
+    }
+
     nonisolated fileprivate var currentFenceGeometry: CursorFenceGeometry? { cursorFenceSync.withLock { $0.geometry } }
+    nonisolated internal var currentFastSnapshot: CursorWallFastSnapshot {
+        let s = cursorFenceSync.withLock { ($0.geometry, $0.stagePrefs, $0.sleepPaused) }
+        return CursorWallFastSnapshot(
+            geometry: s.2 ? nil : s.0,
+            cursorWallEnabled: s.1.cursorWall && !s.2,
+            passthroughHotkey: s.1.passthroughHotkey)
+    }
     nonisolated internal var cursorFenceObserverCountForTesting: Int {
         cursorFenceSync.withLock { $0.subscribers.count }
     }
 
-    nonisolated internal func refreshCursorFenceGeometry(adding: UUID? = nil) {
+    nonisolated internal func refreshCursorFenceGeometry(adding: UUID? = nil, resetCircuitBreaker: Bool = false) {
         let snap = cursorFenceSync.withLock {
-            ($0.activeMode, $0.reusedExternalDisplay, $0.stageDisplayID, $0.expectedMainDisplayID, $0.generation)
+            (
+                $0.activeMode, $0.reusedExternalDisplay, $0.stageDisplayID, $0.ownedPrimaryDisplayID,
+                $0.expectedMainDisplayID, $0.attachedEdge, $0.hostDisplayID, $0.stagePrefs, $0.sleepPaused,
+                $0.generation
+            )
         }
         let fresh = computeCursorFenceGeometry(
-            activeMode: snap.0, reused: snap.1, stageID: snap.2, expectedMainID: snap.3)
-        cursorFenceSync.withLock { s in
+            activeMode: snap.0, reused: snap.1, stageID: snap.2, ownedPrimaryID: snap.3,
+            expectedMainID: snap.4, attachedEdgeHint: snap.5, hostIDHint: snap.6)
+        let sinkAndFast = cursorFenceSync.withLock { s -> ((@Sendable (CursorWallFastSnapshot, Bool) -> Void)?, CursorWallFastSnapshot) in
             if let adding { s.subscribers.insert(adding) }
-            if s.generation == snap.4 { s.geometry = fresh }
+            if s.generation == snap.9 { s.geometry = fresh }
+            let fast = CursorWallFastSnapshot(
+                geometry: s.sleepPaused ? nil : s.geometry,
+                cursorWallEnabled: s.stagePrefs.cursorWall && !s.sleepPaused,
+                passthroughHotkey: s.stagePrefs.passthroughHotkey)
+            return (s.fastSnapshotSink, fast)
         }
+        sinkAndFast.0?(sinkAndFast.1, resetCircuitBreaker)
     }
 
     private nonisolated func computeCursorFenceGeometry(
-        activeMode: StageMode, reused: Bool, stageID: UInt32?, expectedMainID: UInt32?
+        activeMode: StageMode, reused: Bool, stageID: UInt32?, ownedPrimaryID: UInt32?,
+        expectedMainID: UInt32?, attachedEdgeHint: StageAttachedEdge?, hostIDHint: UInt32?
     ) -> CursorFenceGeometry? {
         guard activeMode == .virtualStage, !reused, let stageID else { return nil }
         let displays = displayController.onlineDisplays()
-        guard let stageDisp = displays.first(where: { $0.id == stageID && !$0.isMain }),
-            let mainDisp = displays.first(where: { $0.isMain && $0.id != stageID }) ?? expectedMainID.flatMap({ id in
-                displays.first(where: { $0.id == id && $0.id != stageID })
-            }) ?? displays.first(where: { $0.id != stageID }), stageDisp.frame.width > 0, stageDisp.frame.height > 0,
+        // Pause cursor air-wall when zero real physical displays are online (e.g. headless pair or clamshell transition).
+        let physicalDisplays = StageTopologyPlanner.extractPhysicalDisplays(
+            from: displays, excludingIDs: Set([stageID, ownedPrimaryID].compactMap { $0 }))
+        guard !physicalDisplays.isEmpty,
+            let stageDisp = displays.first(where: { $0.id == stageID && !$0.isMain }),
+            let mainDisp = physicalDisplays.first(where: \.isMain)
+                ?? expectedMainID.flatMap({ id in physicalDisplays.first(where: { $0.id == id }) })
+                ?? physicalDisplays.first,
+            stageDisp.frame.width > 0, stageDisp.frame.height > 0,
             mainDisp.frame.width > 0, mainDisp.frame.height > 0
         else { return nil }
+
+        let otherPhysFrames = physicalDisplays.compactMap {
+            ($0.id != mainDisp.id && $0.frame.width > 0 && $0.frame.height > 0) ? $0.frame : nil
+        }
+        let allPhysFrames = [mainDisp.frame] + otherPhysFrames
+        let inferred = StageTopologyPlanner.inferAttachedEdge(stageFrame: stageDisp.frame, hostFrames: allPhysFrames)
+        let hostFrame =
+            inferred?.hostFrame
+            ?? hostIDHint.flatMap({ hid in physicalDisplays.first(where: { $0.id == hid })?.frame })
+            ?? mainDisp.frame
+        let edge = inferred?.edge ?? attachedEdgeHint ?? .diagonalCorner
         return CursorFenceGeometry(
             stageFrame: stageDisp.frame, mainFrame: mainDisp.frame,
-            otherPhysicalFrames: displays.compactMap {
-                ($0.id != stageDisp.id && $0.id != mainDisp.id && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0)
-                    && $0.frame.width > 0 && $0.frame.height > 0) ? $0.frame : nil
-            })
+            otherPhysicalFrames: otherPhysFrames, attachedEdge: edge, hostFrame: hostFrame)
     }
 
     private func mainDisplay(in displays: [DisplayInfo]) -> DisplayInfo? {
@@ -945,7 +1947,7 @@ public actor VirtualStageManager: StageControlling {
             let alloc = try displayController.createVirtualDisplay(
                 VirtualDisplaySpec(
                     name: StageDisplayConstants.stageDisplayName, width: Int(stageSize.width),
-                    height: Int(stageSize.height), serialNumber: stageSerial))
+                    height: Int(stageSize.height), hiDPI: false, serialNumber: stageSerial))
             createdAlloc = alloc
             if let fail = await configureAndProtectMain(
                 [(primaryDisp.id, primaryDisp.frame.origin), (alloc.displayID, stageOrigin)], mainID: primaryDisp.id,
@@ -963,6 +1965,9 @@ public actor VirtualStageManager: StageControlling {
                 )
             }
             ownedStageAllocation = alloc
+            lastAttachedEdge = .diagonalCorner
+            lastHostDisplayID = primaryDisp.id
+            lastCornerMargins = StageCornerMargins()
             let res = setStage(
                 id: alloc.displayID, mainID: primaryDisp.id,
                 msg: "Promoted sole display to primary and created isolated 2nd virtual stage display.")
@@ -1031,12 +2036,43 @@ public actor VirtualStageManager: StageControlling {
             expectedMainDisplayID.flatMap { id in
                 others.first(where: { $0.id == id && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) })
             } ?? others.first(where: { !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0) }) ?? others.first!
-        let stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
-            avoiding: others, fallbackMain: StageRect(origin: StagePoint(x: 0, y: 0), size: targetMain.frame.size))
+        var restoredOthers = others
+        if let idx = restoredOthers.firstIndex(where: { $0.id == targetMain.id }) {
+            restoredOthers[idx].frame.x = 0
+            restoredOthers[idx].frame.y = 0
+            restoredOthers[idx].isMain = true
+        }
+        let placement = StageTopologyPlanner.resolvePlacement(
+            displays: restoredOthers, windowSize: targetSize, preferReuseExternal: false,
+            virtualDisplayAvailable: displayController.isVirtualDisplayAvailable,
+            context: currentPlacementContext(for: restoredOthers))
+        let stageOrigin: StagePoint =
+            switch placement.action {
+            case .createSingleStage(_, let desiredSize, let desiredOrigin):
+                {
+                    if let ownedStage = ownedStageAllocation, ownedStage.displayID == stageDisp.id,
+                        ownedPrimaryAllocation == nil,
+                        abs(stageDisp.frame.width - desiredSize.width) > 1.0
+                            || abs(stageDisp.frame.height - desiredSize.height) > 1.0
+                    {
+                        try? displayController.reconfigureVirtualDisplay(
+                            token: ownedStage.token, width: Int(desiredSize.width), height: Int(desiredSize.height),
+                            refreshRate: 60.0, hiDPI: false)
+                    }
+                    return desiredOrigin
+                }()
+            default:
+                StageTopologyPlanner.computeDiagonalStageOrigin(
+                    avoiding: restoredOthers,
+                    fallbackMain: StageRect(origin: StagePoint(x: 0, y: 0), size: targetMain.frame.size))
+            }
         if await configureAndProtectMain(
             [(targetMain.id, StagePoint(x: 0, y: 0)), (stageDisp.id, stageOrigin)], mainID: targetMain.id,
             mainOrigin: StagePoint(x: 0, y: 0), stageID: stageDisp.id, stageOrigin: stageOrigin) == nil
         {
+            lastAttachedEdge = placement.attachedEdge
+            lastHostDisplayID = placement.hostDisplay?.id ?? targetMain.id
+            lastCornerMargins = placement.cornerMargins
             var res = setStage(
                 id: stageDisp.id, mainID: targetMain.id, reused: reusedExternalDisplay,
                 msg: "Restored primary display and kept virtual stage isolated.")
@@ -1117,6 +2153,9 @@ public actor VirtualStageManager: StageControlling {
             degradedReason = nil
             windowState = windowState == .degradedKeepBehind ? .backgroundMain : windowState
         } else {
+            lastAttachedEdge = nil
+            lastHostDisplayID = nil
+            lastCornerMargins = nil
             if let degraded {
                 recallHoldReason = clearHold ? nil : recallHoldReason
                 degradedReason = degraded.rawValue
@@ -1130,12 +2169,22 @@ public actor VirtualStageManager: StageControlling {
             }
         }
         FocusGuard.updateVirtualStageActiveCache(mode == .virtualStage)
+        let ownedPrimaryID = ownedPrimaryAllocation?.displayID
+        let edgeHint = lastAttachedEdge
+        let hostHint = lastHostDisplayID
+        let marginsHint = lastCornerMargins
+        let curPrefs = stagePrefs
         cursorFenceSync.withLock {
             $0.generation = $0.generation &+ 1
             $0.activeMode = mode
             $0.reusedExternalDisplay = isReused
             $0.stageDisplayID = id
+            $0.ownedPrimaryDisplayID = ownedPrimaryID
             $0.expectedMainDisplayID = mainID
+            $0.attachedEdge = edgeHint
+            $0.hostDisplayID = hostHint
+            $0.cornerMargins = marginsHint
+            $0.stagePrefs = curPrefs
         }
         refreshCursorFenceGeometry()
         return (msg != nil)
@@ -1225,9 +2274,7 @@ public actor VirtualStageManager: StageControlling {
         let resizeMain =
             desired.map { abs($0.width - initialFrame.width) > 0.5 || abs($0.height - initialFrame.height) > 0.5 }
             ?? false
-        let maxSafe = StageSize(
-            width: max(StageWindowPrefsStore.minimumValidWidth, bounds.width - inset * 2.0),
-            height: max(StageWindowPrefsStore.minimumValidHeight, bounds.height - inset * 2.0))
+        var topClearance = (desired == nil && bounds.height > 440.0) ? max(inset, 38.0) : inset
         isWindowTransactionInFlight = true
         defer {
             isWindowTransactionInFlight = false
@@ -1243,6 +2290,9 @@ public actor VirtualStageManager: StageControlling {
             verified = true
         }
         for attempt in 0..<maxWindowMoveAttempts where !verified {
+            let maxSafe = StageSize(
+                width: max(StageWindowPrefsStore.minimumValidWidth, bounds.width - inset * 2.0),
+                height: max(StageWindowPrefsStore.minimumValidHeight, bounds.height - topClearance - inset))
             if let d = desired, resizeMain {
                 _ = windowPositioner.setGeminiWindowSize(d.size)
             } else if desired == nil, curSize.width > maxSafe.width || curSize.height > maxSafe.height,
@@ -1252,14 +2302,33 @@ public actor VirtualStageManager: StageControlling {
                 curSize = StageSize(
                     width: min(curSize.width, maxSafe.width), height: min(curSize.height, maxSafe.height))
             }
-            _ = windowPositioner.setGeminiWindowOrigin(
-                desired?.origin ?? StageTopologyPlanner.computeParkWindowOrigin(stageFrame: bounds, windowSize: curSize)
-            )
+            let targetOrigin: StagePoint
+            if let d = desired {
+                targetOrigin = d.origin
+            } else {
+                var parkOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: bounds, windowSize: curSize)
+                let minStageY = bounds.minY + topClearance
+                let maxStageY = max(bounds.minY + inset, bounds.maxY - inset - curSize.height)
+                if parkOrigin.y < minStageY {
+                    parkOrigin.y = min(minStageY, maxStageY)
+                }
+                targetOrigin = parkOrigin
+            }
+            _ = windowPositioner.setGeminiWindowOrigin(targetOrigin)
             if revealFirst && attempt == 0 { _ = windowPositioner.revealAndRaiseGeminiWindow() }
             await sleepIfNeeded(moveVerifyDelayNanoseconds)
             if let actual = windowPositioner.readGeminiWindowFrame() {
                 curSize = actual.size
                 verified = StageTopologyPlanner.isWindowFullyContained(actual, within: bounds, inset: inset)
+                if !verified, desired == nil {
+                    let onStageHorizontally = actual.midX >= bounds.minX && actual.midX <= bounds.maxX
+                    let observedTop = actual.minY - bounds.minY
+                    if onStageHorizontally, observedTop > topClearance, observedTop <= 96.0,
+                        observedTop < bounds.height - StageWindowPrefsStore.minimumValidHeight - inset
+                    {
+                        topClearance = ceil(observedTop)
+                    }
+                }
             }
         }
         if verified, syncUnparked { windowState = resolvedUnparkedState() }
@@ -1392,9 +2461,15 @@ public enum StageActivationClassifier {
     ) -> Bool { gateState == .idle && isGeminiFrontmost && isGeminiParkedOnStage }
 }
 
+fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+    guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
+    StageEventMonitor.handleCGDisplayReconfigurationCallback(userInfo: userInfo)
+}
+
 @MainActor public final class StageEventMonitor {
     public nonisolated static let disableCursorFenceEnvKey = "GDD_DISABLE_CURSOR_FENCE",
-        defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000
+        defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000,
+        defaultTopologyDebounceNanoseconds: UInt64 = 1_000_000_000
     public nonisolated static func isCursorFenceEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
@@ -1421,11 +2496,13 @@ public enum StageActivationClassifier {
 
     private struct CleanupState: @unchecked Sendable {
         var isStarted = false, workspaceTokens: [NSObjectProtocol] = [], appCenterTokens: [NSObjectProtocol] = [],
-            globalMouseMonitorToken: Any?, fenceSubscriberID: UUID?
+            fenceSubscriberID: UUID?, cursorWallController: CursorWallController?
+        var cgDisplayCallbackBoxPtr: UnsafeMutableRawPointer?, cgDisplayCallbackRegistered = false
         var axRegisteredNames: [String] = [], axObserver: AXObserver?, axObservedPID: pid_t?,
             axObservedAppHandle: AXElementHandle?, axCallbackBoxPtr: UnsafeMutableRawPointer?,
             tasks: [TaskKey: Task<Void, Never>] = [:]
     }
+
     private static let watchedAXNotifications = [
         kAXWindowCreatedNotification, kAXMainWindowChangedNotification, kAXWindowDeminiaturizedNotification,
         kAXMovedNotification, kAXResizedNotification,
@@ -1435,7 +2512,11 @@ public enum StageActivationClassifier {
     private nonisolated let deferredRecheckScheduleMilliseconds: [Int],
         environmentProvider: @Sendable () -> [String: String], cursorLocationProvider: @Sendable () -> StagePoint?,
         cursorWarpHandler: @Sendable (StagePoint) -> Void,
+        uptimeNanosecondsProvider: @Sendable () -> UInt64,
+        cursorFenceDebounceNanoseconds: UInt64,
+        allowLiveSessionEventTap: Bool,
         cleanupState = OSAllocatedUnfairLock<CleanupState>(initialState: CleanupState())
+
     public init(
         manager: VirtualStageManager, automationState: StageAutomationState = .shared,
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
@@ -1447,9 +2528,9 @@ public enum StageActivationClassifier {
             CGEvent(source: nil).map { StagePoint($0.location) }
         }, cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
         uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-        cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor.defaultCursorFenceDebounceNanoseconds
+        cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor.defaultCursorFenceDebounceNanoseconds,
+        allowLiveSessionEventTap: Bool? = nil
     ) {
-        _ = (uptimeNanosecondsProvider, cursorFenceDebounceNanoseconds)
         self.manager = manager
         self.automationState = automationState
         self.deferredRecheckScheduleMilliseconds = deferredRecheckScheduleMilliseconds
@@ -1459,10 +2540,28 @@ public enum StageActivationClassifier {
         self.environmentProvider = environmentProvider
         self.cursorLocationProvider = cursorLocationProvider
         self.cursorWarpHandler = cursorWarpHandler
+        self.uptimeNanosecondsProvider = uptimeNanosecondsProvider
+        self.cursorFenceDebounceNanoseconds = cursorFenceDebounceNanoseconds
+        self.allowLiveSessionEventTap = allowLiveSessionEventTap ?? (displayController is LiveSystemDisplayController)
+    }
+
+    fileprivate nonisolated static func handleCGDisplayReconfigurationCallback(userInfo: UnsafeMutableRawPointer) {
+        let mon = Unmanaged<WeakCallbackBox>.fromOpaque(userInfo).takeUnretainedValue().monitor
+        guard let mon else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { mon.syncCachesAndFence(reconcileReason: "cg_display_reconfigured") }
+        } else {
+            Task { @MainActor in mon.syncCachesAndFence(reconcileReason: "cg_display_reconfigured") }
+        }
     }
 
     private nonisolated static func performMainThreadCleanup(_ s: CleanupState) {
-        if let mouseToken = s.globalMouseMonitorToken { NSEvent.removeMonitor(mouseToken) }
+        if s.cgDisplayCallbackRegistered, let ptr = s.cgDisplayCallbackBoxPtr {
+            _ = CGDisplayRemoveReconfigurationCallback(cgDisplayReconfigCallback, ptr)
+        }
+        if let ptr = s.cgDisplayCallbackBoxPtr {
+            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue().monitor = nil
+        }
         s.workspaceTokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         s.appCenterTokens.forEach { NotificationCenter.default.removeObserver($0) }
         if let observer = s.axObserver {
@@ -1480,13 +2579,19 @@ public enum StageActivationClassifier {
         var ex: CleanupState?
         cleanupState.withLockUnchecked { if !requireStarted || $0.isStarted { (ex, $0) = ($0, CleanupState()) } }
         guard let ex else { return }
-        if let fenceID = ex.fenceSubscriberID { manager.unregisterFenceSubscriber(fenceID) }
+        ex.cursorWallController?.stop()
+        if let fenceID = ex.fenceSubscriberID {
+            manager.unregisterFenceSubscriber(fenceID, clearingSink: ex.cursorWallController != nil)
+        }
         ex.tasks.values.forEach { $0.cancel() }
+        if let ptr = ex.cgDisplayCallbackBoxPtr {
+            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil
+        }
         if let ptr = ex.axCallbackBoxPtr {
             Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil
         }
         guard
-            !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty || ex.globalMouseMonitorToken != nil
+            !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty || ex.cgDisplayCallbackBoxPtr != nil
                 || ex.axObserver != nil || ex.axCallbackBoxPtr != nil
         else { return }
         if Thread.isMainThread {
@@ -1498,7 +2603,7 @@ public enum StageActivationClassifier {
 
     deinit { detachAndTeardown(requireStarted: false) }
 
-    private func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
+    fileprivate func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
         LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
         LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
         if fenceID != nil || reconcileReason != nil { manager.refreshCursorFenceGeometry(adding: fenceID) }
@@ -1509,13 +2614,43 @@ public enum StageActivationClassifier {
         var prev = true
         cleanupState.withLockUnchecked { (prev, $0.isStarted) = ($0.isStarted, true) }
         guard !prev else { return }
-        let fenceID: UUID? = Self.isCursorFenceEnabled(environment: environmentProvider()) ? UUID() : nil
-        syncCachesAndFence(adding: fenceID)
-        let mouseToken: Any? =
-            (fenceID != nil)
-            ? NSEvent.addGlobalMonitorForEvents(matching: [
-                .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-            ]) { [weak self] _ in _ = self?.evaluateCursorFence() } : nil
+        let fenceEnabled = Self.isCursorFenceEnabled(environment: environmentProvider())
+        let fenceID: UUID? = fenceEnabled ? UUID() : nil
+        LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+        LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
+
+        var wallCtrl: CursorWallController?
+        if let fenceID {
+            let mgr = manager
+            let ctrl = CursorWallController(
+                allowSessionEventTap: allowLiveSessionEventTap,
+                cursorLocationProvider: cursorLocationProvider,
+                warpHandler: cursorWarpHandler,
+                uptimeNanosecondsProvider: uptimeNanosecondsProvider,
+                fallbackDebounceNanoseconds: cursorFenceDebounceNanoseconds,
+                diagnosticsSink: { diag in mgr.updateWallDiagnostics(diag) }
+            )
+            mgr.registerWallBindings(subscriberID: fenceID) { fastSnap, resetTrip in
+                ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip)
+            }
+            ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
+            wallCtrl = ctrl
+        } else {
+            manager.updateWallDiagnostics(CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: false))
+        }
+
+        var cgBoxPtr: UnsafeMutableRawPointer?
+        var cgRegistered = false
+        if displayController is LiveSystemDisplayController {
+            let rawPtr = Unmanaged.passRetained(WeakCallbackBox(self)).toOpaque()
+            if CGDisplayRegisterReconfigurationCallback(cgDisplayReconfigCallback, rawPtr) == .success {
+                cgBoxPtr = rawPtr
+                cgRegistered = true
+            } else {
+                Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).takeRetainedValue().monitor = nil
+            }
+        }
+
         let ws = NSWorkspace.shared.notificationCenter
         var wsTokens = [
             NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
@@ -1530,12 +2665,19 @@ public enum StageActivationClassifier {
                 MainActor.assumeIsolated { self?.handleWorkspaceAppEvent(name, pid: pid) }
             }
         }
+        wsTokens.append(
+            ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.manager.setSleepPaused(true) }
+            })
         wsTokens += [
             (NSWorkspace.didWakeNotification, "system_wake"), (NSWorkspace.screensDidWakeNotification, "screens_wake"),
             (NSWorkspace.sessionDidBecomeActiveNotification, "session_active"),
         ].map { name, reason in
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.scheduleTopologyReconcile(reason: reason) }
+                MainActor.assumeIsolated {
+                    self?.manager.setSleepPaused(false)
+                    self?.syncCachesAndFence(reconcileReason: reason)
+                }
             }
         }
         let appToken = NotificationCenter.default.addObserver(
@@ -1546,8 +2688,10 @@ public enum StageActivationClassifier {
         cleanupState.withLockUnchecked {
             $0.workspaceTokens = wsTokens
             $0.appCenterTokens = [appToken]
-            $0.globalMouseMonitorToken = mouseToken
             $0.fenceSubscriberID = fenceID
+            $0.cursorWallController = wallCtrl
+            $0.cgDisplayCallbackBoxPtr = cgBoxPtr
+            $0.cgDisplayCallbackRegistered = cgRegistered
         }
         if let running = axClient.runningApp() { attachAXObserverIfNeeded(pid: running.processIdentifier) }
     }
@@ -1555,11 +2699,13 @@ public enum StageActivationClassifier {
     public func stop() { detachAndTeardown(requireStarted: true) }
 
     @discardableResult nonisolated internal func evaluateCursorFence() -> StagePoint? {
-        guard let geom = cachedCursorFenceGeometryForTesting, let cursor = cursorLocationProvider(),
-            let clamped = StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: cursor, stageFrame: geom.stageFrame, mainFrame: geom.mainFrame,
-                otherPhysicalFrames: geom.otherPhysicalFrames)
-        else { return nil }
+        guard cleanupState.withLock({ $0.fenceSubscriberID != nil }), let cursor = cursorLocationProvider() else {
+            return nil
+        }
+        let fast = manager.currentFastSnapshot
+        guard let clamped = fast.evaluatePoint(x: cursor.x, y: cursor.y, flagsRaw: 0, userData: 0) else {
+            return nil
+        }
         cursorWarpHandler(clamped)
         return clamped
     }
@@ -1706,7 +2852,7 @@ public enum StageActivationClassifier {
     }
 
     private func scheduleTopologyReconcile(reason: String) {
-        scheduleDelayed(.topology, ns: 1_200_000_000) { [manager] in
+        scheduleDelayed(.topology, ns: Self.defaultTopologyDebounceNanoseconds) { [manager] in
             _ = await manager.reconcileTopologyAfterSystemEvent(reason: reason)
         }
     }

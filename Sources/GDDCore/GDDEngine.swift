@@ -221,7 +221,8 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
         switch method {
         case .ping, .health: return true
         case .stage:
-            return stageDirective.map { [.status, .ensure, .park, .recall, .releaseHold].contains($0.action) } ?? false
+            return stageDirective.map { [.status, .ensure, .park, .recall, .releaseHold, .configure].contains($0.action) }
+                ?? false
         case .inspect:
             return (obj["set_profile"] == nil || obj["set_profile"] == .null)
                 && !["init", "release"].contains(obj["slot_action"]?.stringValue?.lowercased() ?? "")
@@ -549,22 +550,27 @@ public final class GDDEngine: Sendable {
         case .shutdown:
             beginDraining(forUpgrade: false)
             _ = await waitForInFlightDrain(timeoutNanoseconds: 5_000_000_000)
-            let out = await stageController?.handle(.stop)
+            let out = await stageController?.handle(StageDirective(action: .stop, reason: "daemon_shutdown"))
             markStopped()
             return DaemonRPCResponse(
                 requestId: request.requestId, ok: out?.ok ?? true, lifecycleState: .stopped, stageOutcome: out)
         case .stage:
             let dir = request.stageDirective ?? .status
-            guard beginOperation(allowDuringDrain: [.status, .stop, .recall, .releaseHold].contains(dir.action)) else {
+            let isStopLike =
+                (dir.action == .stop || (dir.action == .configure && dir.backendPreference == StageBackendPreference.none))
+            guard
+                beginOperation(
+                    allowDuringDrain: [.status, .stop, .recall, .releaseHold].contains(dir.action) || isStopLike)
+            else {
                 return drainingRejectionResponse(for: request)
             }
             defer { adjustInFlight(-1) }
             var out =
                 await stageController?.handle(dir)
-                ?? (dir.action == .stop
+                ?? (isStopLike
                     ? StageOutcome(ok: true, message: "Stage stopped.")
                     : StageOutcome(ok: false, message: "Stage controller unavailable.", errorCode: "STAGE_UNAVAILABLE"))
-            if dir.action == .stop, lifecycleState != .stopped, var st = out.status {
+            if (isStopLike || dir.action == .configure), lifecycleState != .stopped, var st = out.status {
                 (st.daemonRunning, st.daemonPID) = (true, st.daemonPID ?? daemonPID)
                 out.status = st
             }

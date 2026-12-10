@@ -1,11 +1,11 @@
 ---
 name: gemini-desktop-dispatch
-description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/gdd，v5.1.0，零外部依赖）调度手册。通过 dispatch / continue / inspect 三项紧凑 MCP 工具、零令牌后台等待命令 gdd wait、统一持久化侧边栏会话防串台、SQLite WAL 共享账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机 Gemini.app 6 槽位并发与自动排队执行重活。
+description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执行文件 ./bin/gdd，版本 v5.2.0，零外部依赖）调度手册。通过派发工具 dispatch、续等工具 continue、检查工具 inspect 三项紧凑 MCP 工具、零令牌后台等待命令 gdd wait、顶层虚拟舞台管理命令 gdd stage、统一持久化侧边栏会话防串台、共享本地账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机桌面端应用 Gemini.app 6 槽位并发与自动排队执行重活。
 ---
 
-# `gemini-desktop-dispatch`（`gdd` v5.1.0）调度手册
+# 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.2.0）调度手册
 
-所有功能由纯原生 macOS Swift 6 单引擎常驻守护进程 **`./bin/gdd`**（统一 Unix 套接字 `gdd.sock`）执行：Ask 与 Task 全链路统一走普通持久化侧边栏会话（原生唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点，可选环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管 Ask 会话，默认关闭）；SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 物理槽位（`slot-1..6`）+ 动态过滤已授权目录 + 满槽 FIFO 自动排队 + 原生虚拟舞台与底层常驻防抢焦 + 2 次分层自动续跑与 APFS 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），File Bus 通过内核 `DispatchSource` 事件唤醒，后台等待期消耗 `0` 主控令牌。
+所有功能由纯原生 macOS Swift 6 单引擎常驻守护进程可执行文件 **`./bin/gdd`**（采用辅助进程策略 `.accessory`，绑定统一本地套接字 `gdd.sock`）执行：问答与任务全链路统一走普通持久化侧边栏会话（原生会话唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点，可选自动清理环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管问答会话，默认关闭）；本地关系型账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 个物理隔离槽位 `slot-1..6` + 动态过滤已授权目录 + 满槽先进先出自动排队 + 全机型自适应避角虚拟舞台与会话层事件拦截器 `CGEventTap` 零黏滞光标空气墙防抢焦 + 2 次分层自动续跑与写时复制文件系统半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），文件总线通过内核事件源 `DispatchSource` 唤醒，后台等待期消耗 `0` 主控令牌。
 
 ---
 
@@ -100,10 +100,13 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/g
   - `action: "resume"`：从失败任务保存的 `partial_snapshot_path` 将半成品恢复至空闲授权槽位（满槽则自动入队）接力跑完。
   - `action: "tick"`：自动巡检回收超过 1 小时失联的非槽位僵尸 `Ask` 记录，并推进 FIFO 待入槽队列。
 
-### 2.3 `inspect` — SQLite WAL 状态总览、队列视图与 6 槽运维
+### 2.3 状态检查工具 `inspect` 与虚拟舞台管理命令 `gdd stage`
 
-- `scope`（`summary` | `doctor` | `slots` | `api` | `profile`）、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6`）。
-- `inspect({ scope: "summary" })` 自动清理超 1 小时失联的僵尸 `Ask` 单，并输出 `counts.queued`、`queued_tasks`、`needs_approval_tasks` 与 6 槽实时状态。
+- 检查范围参数 `scope`（总览 `summary` | 诊断 `doctor` | 槽位 `slots` | 接口 `api` | 配置档 `profile`）、模型列表开关 `include_models`、授权目录列表开关 `list_folders`、切换配置档参数 `set_profile`（均衡档 `balanced` | 高并发档 `power` | 快速档 `fast`）、槽位操作参数 `slot_action`（初始化 `init` | 状态 `status` | 释放 `release`）、目标槽位参数 `slot`（槽位编号 `slot-1..slot-6`）。
+- 调用总览检查 `inspect({ scope: "summary" })` 自动清理超 1 小时失联的僵尸问答单，并输出排队计数字段 `counts.queued`、排队任务列表 `queued_tasks`、待审批任务列表 `needs_approval_tasks` 与 6 槽实时状态。
+- **顶层虚拟舞台管理命令 `gdd stage`（同时 100% 兼容旧版守护进程子命令 `gdd daemon [stage-status|stage-on|stage-off|park|recall]`）**：
+  - 状态与诊断命令 `gdd stage status [--json]` / `gdd stage doctor [--json]`：展示辅助功能授权状态、自适应虚拟屏在线坐标与挂载边、四角纯物理硬墙留白、程序坞方向与四触发角状态、光标空气墙后端（会话拦截后端 `cgeventtap` / 全局监听降级后端 `nsevent_fallback` / 已停用 `disabled`）及熔断状态、私有持久化配置文件 `stage_prefs.json`。
+  - 持久化控制命令：启用舞台 `gdd stage on`、彻底持久化关闭舞台 `gdd stage off`（写入后端偏好 `backend = none`，后续自动停靠与重启守护进程均不再自动拉起）、原地无闪烁换边 `gdd stage edge <auto|right|left|top|corner>`、开关光标空气墙 `gdd stage wall <on|off>`、设置穿透热键 `gdd stage hotkey <ctrl+opt|opt|none>`、手动停靠 `gdd stage park` 与召回主屏 `gdd stage recall`。
 
 ---
 

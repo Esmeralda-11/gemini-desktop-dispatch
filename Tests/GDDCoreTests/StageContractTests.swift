@@ -154,7 +154,8 @@ struct StageContractTests {
         #expect(reusePlan == .reuseExistingStage(display: crispVirtual, parkOrigin: expectedOrigin))
 
         // 2. Physical second monitor alone (without Crisp) is NEVER hijacked as a hidden stage;
-        // creates a new virtual stage beyond the union bottom-right corner `(max(maxX), max(maxY))` so no screen overlaps.
+        // in v5.2.0 adaptive `.auto` mode, attaches to exposed right free edge of `mainScreen` leaving 118pt/119pt hard corners,
+        // while explicit `.corner` preference preserves union diagonal vertex `(1728, 1440)`.
         let dualPhysicalPlan = StageTopologyPlanner.planTopology(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
@@ -164,12 +165,26 @@ struct StageContractTests {
         #expect(
             dualPhysicalPlan == .createSingleStage(
                 mainDisplay: mainScreen,
+                stageSize: StageSize(width: 1376, height: 880),
+                stageOrigin: StagePoint(x: 1728, y: 118)
+            )
+        )
+        let explicitCornerDualPlan = StageTopologyPlanner.planTopology(
+            displays: [mainScreen, physicalDell],
+            windowSize: winSize,
+            preferReuseExternal: true,
+            virtualDisplayAvailable: true,
+            context: StagePlacementContext(edgePreference: .corner)
+        )
+        #expect(
+            explicitCornerDualPlan == .createSingleStage(
+                mainDisplay: mainScreen,
                 stageSize: StageSize(width: 1456, height: 944),
                 stageOrigin: StagePoint(x: 1728, y: 1440)
             )
         )
 
-        // 2b. Left main + right physical monitor standard layout: stage must NOT overlap the right physical monitor!
+        // 2b. Left main + right physical monitor standard layout: stage NEVER inserts between physical displays and attaches to outer right free edge of `rightPhysicalDell`!
         let rightPhysicalDell = DisplayInfo(
             id: 67,
             frame: StageRect(x: 1728, y: 0, width: 2560, height: 1440),
@@ -187,8 +202,8 @@ struct StageContractTests {
         #expect(
             rightDualPlan == .createSingleStage(
                 mainDisplay: mainScreen,
-                stageSize: StageSize(width: 1456, height: 944),
-                stageOrigin: StagePoint(x: 4288, y: 1440)
+                stageSize: StageSize(width: 1376, height: 896),
+                stageOrigin: StagePoint(x: 4288, y: 272)
             )
         )
         if case .createSingleStage(_, let size, let origin) = rightDualPlan {
@@ -197,7 +212,8 @@ struct StageContractTests {
             #expect(!newStageRect.intersects(rightPhysicalDell.frame))
         }
 
-        // 3. Undersized Crisp display (e.g. 1280x800 < 1440x900) is NOT reused for a 1286px window; creates properly sized stage beyond union corner.
+        // 3. Undersized Crisp display (e.g. 1280x800 < 1440x900) at x=1728 is NOT reused for a 1286px window;
+        // solver avoids colliding with tinyCrisp on the right and attaches cleanly to `mainScreen`'s exposed left free edge!
         let tinyCrisp = DisplayInfo(
             id: 56,
             frame: StageRect(x: 1728, y: 0, width: 1280, height: 800),
@@ -215,8 +231,8 @@ struct StageContractTests {
         #expect(
             resizePlan == .createSingleStage(
                 mainDisplay: mainScreen,
-                stageSize: StageSize(width: 1456, height: 944),
-                stageOrigin: StagePoint(x: 3008, y: 1117)
+                stageSize: StageSize(width: 1376, height: 880),
+                stageOrigin: StagePoint(x: -1376, y: 118)
             )
         )
 
@@ -717,5 +733,492 @@ struct StageContractTests {
         #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: StageRect(x: 1920, y: 1080, width: 0, height: 900), mainFrame: mainFrame) == nil)
         #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: stageFrame, mainFrame: StageRect(x: 0, y: 0, width: -1920, height: 1080)) == nil)
         #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: StageRect(x: .nan, y: 1080, width: 1440, height: 900), mainFrame: mainFrame) == nil)
+    }
+
+    // MARK: - v5.2.0 Adaptive Edge Topology, Dock/HotCorner Matrix, Multi-Display Solver, Single-Axis Clamping & CLI Tests
+
+    @Test("v5.2.0 adaptive resolution ladder (1280x800 to 2560x1440), 16px alignment, and 1024x640 three-tier smooth degradation")
+    func v520AdaptiveResolutionLadderAnd1024x640ThreeTierDegradation() {
+        // 1. Adaptive side width: min(1600, max(1120, ceil((windowW + 80)/16)*16))
+        #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 900) == 1120)
+        #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 1120) == 1200)
+        #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 1280) == 1360)
+        #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 1286) == 1376)
+        #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 1800) == 1600)
+
+        let winSize = StageSize(width: 1280, height: 800) // sideWidth = 1360
+        let ladderCases: [(w: Double, h: Double, expectedStageH: Double, expectedY: Double, expectedTopMargin: Double, expectedBottomMargin: Double)] = [
+            (1280, 800, 720, 40, 40, 40),
+            (1440, 900, 768, 66, 66, 66),
+            (1512, 982, 816, 83, 83, 83),
+            (1920, 1080, 864, 108, 108, 108),
+            (2560, 1440, 896, 272, 272, 272),
+        ]
+
+        for item in ladderCases {
+            let host = DisplayInfo(
+                id: 1,
+                frame: StageRect(x: 0, y: 0, width: item.w, height: item.h),
+                isMain: true,
+                isBuiltin: true,
+                vendorNumber: 0x0610,
+                name: "Mac Display \(Int(item.w))x\(Int(item.h))"
+            )
+            let resolved = StageTopologyPlanner.resolvePlacement(
+                displays: [host],
+                windowSize: winSize,
+                preferReuseExternal: false,
+                virtualDisplayAvailable: true,
+                context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+            )
+            #expect(resolved.attachedEdge == .right)
+            #expect(resolved.stageFrame == StageRect(x: item.w, y: item.expectedY, width: 1360, height: item.expectedStageH))
+            #expect(Int(item.expectedStageH) % 16 == 0)
+            #expect(resolved.cornerMargins?.top == item.expectedTopMargin)
+            #expect(resolved.cornerMargins?.bottom == item.expectedBottomMargin)
+        }
+
+        // 2. Low-resolution / scaled `1024x640` (< 760pt) three-tier smooth degradation:
+        let scaled1024 = DisplayInfo(
+            id: 1,
+            frame: StageRect(x: 0, y: 0, width: 1024, height: 640),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            name: "Scaled 1024x640"
+        )
+
+        // Tier 1a: Bottom-right hot corner disabled -> keeps top-right >=40pt hard corner (`y=40`) and extends down to 720pt!
+        let tier1BottomDisabled = StageTopologyPlanner.resolvePlacement(
+            displays: [scaled1024],
+            windowSize: StageSize(width: 1120, height: 680),
+            preferReuseExternal: false,
+            virtualDisplayAvailable: true,
+            context: StagePlacementContext(
+                dockOrientation: .bottom,
+                hotCorners: HotCornerConfig(topLeft: true, topRight: true, bottomLeft: true, bottomRight: false),
+                edgePreference: .auto
+            )
+        )
+        #expect(tier1BottomDisabled.attachedEdge == .right)
+        #expect(tier1BottomDisabled.stageFrame == StageRect(x: 1024, y: 40, width: 1200, height: 720))
+        #expect((tier1BottomDisabled.cornerMargins?.top ?? 0) >= 40)
+
+        // Tier 1b: Top-right hot corner disabled -> keeps bottom-right >=40pt hard corner (`y = 640 - 40 - 720 = -120`) and extends up to 720pt!
+        let tier1TopDisabled = StageTopologyPlanner.resolvePlacement(
+            displays: [scaled1024],
+            windowSize: StageSize(width: 1120, height: 680),
+            preferReuseExternal: false,
+            virtualDisplayAvailable: true,
+            context: StagePlacementContext(
+                dockOrientation: .bottom,
+                hotCorners: HotCornerConfig(topLeft: true, topRight: false, bottomLeft: true, bottomRight: true),
+                edgePreference: .auto
+            )
+        )
+        #expect(tier1TopDisabled.attachedEdge == .right)
+        #expect(tier1TopDisabled.stageFrame == StageRect(x: 1024, y: -120, width: 1200, height: 720))
+        #expect((tier1TopDisabled.cornerMargins?.bottom ?? 0) >= 40)
+
+        // Tier 2: All 4 hot corners enabled on `1024x640` -> centered on `.top` (`margin = 61`, `availW = 902 -> 896`, `896x720 @ (64, -720)`)!
+        let tier2TopCentered = StageTopologyPlanner.resolvePlacement(
+            displays: [scaled1024],
+            windowSize: StageSize(width: 1120, height: 680),
+            preferReuseExternal: false,
+            virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+        )
+        #expect(tier2TopCentered.attachedEdge == .top)
+        #expect(tier2TopCentered.stageFrame == StageRect(x: 64, y: -720, width: 896, height: 720))
+        #expect((tier2TopCentered.cornerMargins?.left ?? 0) >= 40)
+        #expect((tier2TopCentered.cornerMargins?.right ?? 0) >= 40)
+
+        // Tier 3: Ultra-narrow `800x600` with all 4 hot corners enabled (`availW = 800 - 80 = 720 < 800`) -> diagonal corner fallback `(800, 600)`!
+        let narrow800 = DisplayInfo(
+            id: 1,
+            frame: StageRect(x: 0, y: 0, width: 800, height: 600),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            name: "Narrow 800x600"
+        )
+        let tier3Diagonal = StageTopologyPlanner.resolvePlacement(
+            displays: [narrow800],
+            windowSize: StageSize(width: 960, height: 640),
+            preferReuseExternal: false,
+            virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+        )
+        #expect(tier3Diagonal.attachedEdge == .diagonalCorner)
+        #expect(tier3Diagonal.stageFrame == StageRect(x: 800, y: 600, width: 1440, height: 900))
+    }
+
+    @Test("v5.2.0 Dock orientation matrix hard-avoids bottom/left/right Dock in auto mode and honors explicit user edgePreference")
+    func v520DockOrientationMatrixAutoAvoidanceAndExplicitUserEdgeOverride() {
+        let host = DisplayInfo(
+            id: 1,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            name: "Main 1080p"
+        )
+        let winSize = StageSize(width: 1280, height: 800) // sideWidth = 1360
+
+        // 1. Dock bottom -> picks `.right`.
+        let bottomDock = StageTopologyPlanner.resolvePlacement(
+            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .bottom, edgePreference: .auto)
+        )
+        #expect(bottomDock.attachedEdge == .right)
+        #expect(bottomDock.stageFrame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
+
+        // 2. Dock right -> hard-avoids `.right`, picks `.left` (`x = -1360`).
+        let rightDock = StageTopologyPlanner.resolvePlacement(
+            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .right, edgePreference: .auto)
+        )
+        #expect(rightDock.attachedEdge == .left)
+        #expect(rightDock.stageFrame == StageRect(x: -1360, y: 108, width: 1360, height: 864))
+
+        // 3. Dock left + right edge blocked by undersized non-reusable virtual obstacle -> avoids `.left` Dock and picks `.top`!
+        let rightObstacle = DisplayInfo(
+            id: 55,
+            frame: StageRect(x: 1920, y: 0, width: 1024, height: 768),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.crispVendorID,
+            name: "Crisp Small"
+        )
+        let leftDockRightBlocked = StageTopologyPlanner.resolvePlacement(
+            displays: [host, rightObstacle], windowSize: winSize, preferReuseExternal: true, virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .left, edgePreference: .auto)
+        )
+        #expect(leftDockRightBlocked.attachedEdge == .top)
+        #expect(leftDockRightBlocked.stageFrame == StageRect(x: 280, y: -720, width: 1360, height: 720))
+
+        // 4. Explicit user `edgePreference` overrides Dock orientation when geometrically valid.
+        let forcedRightOverDock = StageTopologyPlanner.resolvePlacement(
+            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .right, edgePreference: .right)
+        )
+        #expect(forcedRightOverDock.attachedEdge == .right)
+        #expect(forcedRightOverDock.stageFrame?.origin == StagePoint(x: 1920, y: 108))
+
+        let forcedTop = StageTopologyPlanner.resolvePlacement(
+            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .bottom, edgePreference: .top)
+        )
+        #expect(forcedTop.attachedEdge == .top)
+        #expect(forcedTop.stageFrame == StageRect(x: 280, y: -720, width: 1360, height: 720))
+
+        let forcedCorner = StageTopologyPlanner.resolvePlacement(
+            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            context: StagePlacementContext(dockOrientation: .bottom, edgePreference: .corner)
+        )
+        #expect(forcedCorner.attachedEdge == .diagonalCorner)
+        #expect(forcedCorner.stageFrame == StageRect(x: 1920, y: 1080, width: 1440, height: 928))
+    }
+
+    @Test("v5.2.0 multi-physical-display exposed free-edge solver: dual-screen outer edge, vertical stack, MacBook+4K height ranking, 16pt anti-bridge gap, and mirror dedup")
+    func v520MultiPhysicalDisplayFreeEdgeSolverGapGuardAndCrossScreenZeroBlock() {
+        let winSize = StageSize(width: 1280, height: 800) // sideWidth = 1360
+
+        // 1. MacBook (1512x982) on left + 4K external (3840x2160) on right: internal seam at x=1512 is excluded;
+        //    auto solver selects 4K monitor's outer `.right` edge (`x = 5352`, `height = 896`).
+        let macbook = DisplayInfo(
+            id: 1, frame: StageRect(x: 0, y: 0, width: 1512, height: 982),
+            isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "MacBook Pro"
+        )
+        let external4KRight = DisplayInfo(
+            id: 2, frame: StageRect(x: 1512, y: -400, width: 3840, height: 2160),
+            isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "DELL 4K"
+        )
+        let horizResolved = StageTopologyPlanner.resolvePlacement(
+            displays: [macbook, external4KRight], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true
+        )
+        #expect(horizResolved.attachedEdge == .right)
+        #expect(horizResolved.hostDisplay?.id == 2)
+        #expect(horizResolved.stageFrame == StageRect(x: 5352, y: 232, width: 1360, height: 896))
+
+        // 2. Vertical dual-screen stack: MacBook `(0,0,1512,982)` below 4K `(0,-2160,3840,2160)`:
+        //    `macbook.top` is internally shared; both expose `.right`, and solver prefers taller 4K `.right` (`2160pt > 982pt`)!
+        let external4KAbove = DisplayInfo(
+            id: 3, frame: StageRect(x: 0, y: -2160, width: 3840, height: 2160),
+            isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "DELL 4K Top"
+        )
+        let vertResolved = StageTopologyPlanner.resolvePlacement(
+            displays: [macbook, external4KAbove], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true
+        )
+        #expect(vertResolved.attachedEdge == .right)
+        #expect(vertResolved.hostDisplay?.id == 3)
+        #expect(vertResolved.stageFrame == StageRect(x: 3840, y: -1528, width: 1360, height: 896))
+
+        // 3. Staggered non-host display `< 16pt` vs `>= 16pt` secondary anti-bridge gap guard:
+        //    Scaled `1024x640` host with top corners disabled places right-edge candidate at `x: 1024..<2384, y: -120..<600`.
+        //    An upper-right obstacle at `y: -930..<-130` leaves only a `10pt` vertical gap (`< 16pt`) -> right candidate rejected, picks `.left`!
+        let scaledHost = DisplayInfo(
+            id: 1, frame: StageRect(x: 0, y: 0, width: 1024, height: 640),
+            isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Scaled 1024x640"
+        )
+        let topCornersDisabled = StagePlacementContext(
+            dockOrientation: .bottom,
+            hotCorners: HotCornerConfig(topLeft: false, topRight: false, bottomLeft: true, bottomRight: true),
+            edgePreference: .auto
+        )
+        let staggered10ptGap = DisplayInfo(
+            id: 56, frame: StageRect(x: 1200, y: -930, width: 1280, height: 800),
+            isMain: false, isBuiltin: false, vendorNumber: StageDisplayConstants.crispVendorID, name: "Crisp 10pt Gap"
+        )
+        let avoidedBridge = StageTopologyPlanner.resolvePlacement(
+            displays: [scaledHost, staggered10ptGap], windowSize: winSize, preferReuseExternal: true,
+            virtualDisplayAvailable: true, context: topCornersDisabled
+        )
+        #expect(avoidedBridge.attachedEdge == .left)
+        #expect(avoidedBridge.stageFrame == StageRect(x: -1360, y: -120, width: 1360, height: 720))
+
+        //    Shift obstacle up to `y: -940..<-140` (`20pt` vertical gap >= `16pt`) -> right candidate safely accepted!
+        let staggered20ptGap = DisplayInfo(
+            id: 57, frame: StageRect(x: 1200, y: -940, width: 1280, height: 800),
+            isMain: false, isBuiltin: false, vendorNumber: StageDisplayConstants.crispVendorID, name: "Crisp 20pt Gap"
+        )
+        let acceptedGap = StageTopologyPlanner.resolvePlacement(
+            displays: [scaledHost, staggered20ptGap], windowSize: winSize, preferReuseExternal: true,
+            virtualDisplayAvailable: true, context: topCornersDisabled
+        )
+        #expect(acceptedGap.attachedEdge == .right)
+        #expect(acceptedGap.hostDisplay?.id == 1)
+        #expect(acceptedGap.stageFrame == StageRect(x: 1024, y: -120, width: 1360, height: 720))
+
+        // 4. Mirrored physical display sharing `(0,0,1920,1080)` with `host1080` is deduplicated and does not block `.right`.
+        let host1080 = DisplayInfo(
+            id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Main 1080p"
+        )
+        let mirroredProjector = DisplayInfo(
+            id: 9, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "Projector Mirror"
+        )
+        let mirrorResolved = StageTopologyPlanner.resolvePlacement(
+            displays: [host1080, mirroredProjector], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true
+        )
+        #expect(StageTopologyPlanner.extractPhysicalDisplays(from: [host1080, mirroredProjector]).count == 1)
+        #expect(mirrorResolved.attachedEdge == .right)
+        #expect(mirrorResolved.stageFrame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
+    }
+
+    @Test("v5.2.0 single-axis seam-hugging cursor clamping across right, left, top, diagonalCorner, and multi-display pass-through")
+    func v520SingleAxisSeamClampingAndCrossPhysicalDisplayPassthrough() {
+        let host = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        // 1. Right seam (`x: 1920..<3280, y: 108..<972`): clamps ONLY `x` to `1919`, preserving `y` for zero-stickiness vertical glide.
+        let rightStage = StageRect(x: 1920, y: 108, width: 1360, height: 864)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 1942, y: 315),
+                stageFrame: rightStage,
+                mainFrame: host,
+                attachedEdge: .right,
+                hostFrame: host
+            ) == StagePoint(x: 1919, y: 315)
+        )
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 1988, y: 845),
+                stageFrame: rightStage,
+                mainFrame: host
+            ) == StagePoint(x: 1919, y: 845)
+        )
+
+        // 2. Left seam (`x: -1360..<0, y: 108..<972`): clamps ONLY `x` to `0`, preserving `y`.
+        let leftStage = StageRect(x: -1360, y: 108, width: 1360, height: 864)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: -30, y: 612),
+                stageFrame: leftStage,
+                mainFrame: host
+            ) == StagePoint(x: 0, y: 612)
+        )
+
+        // 3. Top seam (`x: 280..<1640, y: -720..<0`): clamps ONLY `y` to `0`, preserving `x`.
+        let topStage = StageRect(x: 280, y: -720, width: 1360, height: 720)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 745, y: -24),
+                stageFrame: topStage,
+                mainFrame: host
+            ) == StagePoint(x: 745, y: 0)
+        )
+
+        // 4. Multi-display cross-screen movement between two real physical displays is NEVER intercepted.
+        let rightMonitor = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let outerRightStage = StageRect(x: 4480, y: 272, width: 1360, height: 896)
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 1920, y: 540),
+                stageFrame: outerRightStage,
+                mainFrame: host,
+                otherPhysicalFrames: [rightMonitor]
+            ) == nil
+        )
+        #expect(
+            StageTopologyPlanner.clampCursorOutOfVirtualStage(
+                cursor: StagePoint(x: 4510, y: 700),
+                stageFrame: outerRightStage,
+                mainFrame: host,
+                otherPhysicalFrames: [rightMonitor]
+            ) == StagePoint(x: 4479, y: 700)
+        )
+    }
+
+    @Test("v5.2.0 StageUserPrefsStore 0600 atomic IO, missing-file defaults, coexistence with stage_window_prefs.json, and StageStatusSnapshot backward compatibility")
+    func v520StageUserPrefsStoreAtomicPermissionsCoexistenceAndSnapshotCompat() throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-stage-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        #expect(GDDPaths.stagePrefsPath(stateDir: tempDir).hasSuffix("/stage_prefs.json"))
+
+        let userStore = StageUserPrefsStore(stateDir: tempDir)
+        let winStore = StageWindowPrefsStore(stateDir: tempDir)
+
+        // 1. Missing file returns nil from loadSavedPrefs() and default .auto/.ctrlOpt from loadPrefs().
+        #expect(userStore.loadSavedPrefs() == nil)
+        let defaults = userStore.loadPrefs()
+        #expect(defaults.backend == .auto)
+        #expect(defaults.edge == .auto)
+        #expect(defaults.cursorWall == true)
+        #expect(defaults.passthroughHotkey == .ctrlOpt)
+
+        // 2. Coexists cleanly with `stage_window_prefs.json` and enforces `0600` POSIX permissions.
+        #expect(winStore.saveLastMainScreenFrame(StageRect(x: 120, y: 80, width: 1280, height: 800), updatedAtMs: 1_111) == true)
+        let updated = userStore.update(nowMs: 2_222) { prefs in
+            prefs.backend = StageBackendPreference.none
+            prefs.edge = .left
+            prefs.cursorWall = false
+            prefs.passthroughHotkey = .opt
+        }
+        #expect(updated == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 2_222))
+        #expect(userStore.loadSavedPrefs() == updated)
+        #expect(winStore.loadLastMainScreenFrame() == StageRect(x: 120, y: 80, width: 1280, height: 800))
+
+        var st = Darwin.stat()
+        #expect(Darwin.lstat(userStore.fileURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        // 3. Partial JSON on disk fills omitted keys with safe defaults.
+        try GDDPaths.atomicWritePrivate(Data(#"{"backend":"none"}"#.utf8), to: userStore.fileURL)
+        let partial = userStore.loadPrefs()
+        #expect(partial.backend == StageBackendPreference.none)
+        #expect(partial.edge == .auto)
+        #expect(partial.cursorWall == true)
+        #expect(partial.passthroughHotkey == .ctrlOpt)
+
+        // 4. Symlinked `stage_prefs.json` is rejected on read.
+        try FileManager.default.removeItem(at: userStore.fileURL)
+        let targetFile = tempDir.appendingPathComponent("other.json")
+        try Data(#"{"backend":"none"}"#.utf8).write(to: targetFile)
+        try FileManager.default.createSymbolicLink(at: userStore.fileURL, withDestinationURL: targetFile)
+        #expect(userStore.loadSavedPrefs() == nil)
+
+        // 5. Legacy v5.1 `StageStatusSnapshot` payload without v5.2 optional keys decodes cleanly.
+        let legacySnapshotJSON = Data(#"""
+        {
+          "daemonRunning": true,
+          "daemonPID": 1234,
+          "virtualDisplayAvailable": true,
+          "activeMode": "virtual_stage",
+          "isHeadless": false,
+          "reusedExternalDisplay": false,
+          "isGeminiParked": true,
+          "onlineDisplayCount": 2
+        }
+        """#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(StageStatusSnapshot.self, from: legacySnapshotJSON)
+        #expect(decodedLegacy.daemonRunning == true)
+        #expect(decodedLegacy.activeMode == .virtualStage)
+        #expect(decodedLegacy.attachedEdge == nil)
+        #expect(decodedLegacy.cursorWallBackend == nil)
+        #expect(decodedLegacy.stagePrefs == nil)
+    }
+
+    @Test("v5.2.0 StageCLIParser parses all gdd stage subcommands and preserves legacy gdd daemon stage-* compatibility")
+    func v520StageCLIParserAndLegacyDaemonStageBackwardCompatibility() {
+        #expect(StageCLIParser.parse(args: []) == .options(StageCLIOptions(subcommand: .status)))
+        #expect(StageCLIParser.parse(args: ["status", "--json"]) == .options(StageCLIOptions(subcommand: .status, outputJSON: true)))
+        #expect(StageCLIParser.parse(args: ["doctor", "--json"]) == .options(StageCLIOptions(subcommand: .doctor, outputJSON: true)))
+        #expect(StageCLIParser.parse(args: ["on"]) == .options(StageCLIOptions(subcommand: .on)))
+        #expect(StageCLIParser.parse(args: ["off", "--json"]) == .options(StageCLIOptions(subcommand: .off, outputJSON: true)))
+        #expect(StageCLIParser.parse(args: ["edge", "auto"]) == .options(StageCLIOptions(subcommand: .edge(.auto))))
+        #expect(StageCLIParser.parse(args: ["edge", "right"]) == .options(StageCLIOptions(subcommand: .edge(.right))))
+        #expect(StageCLIParser.parse(args: ["edge", "left"]) == .options(StageCLIOptions(subcommand: .edge(.left))))
+        #expect(StageCLIParser.parse(args: ["edge", "top"]) == .options(StageCLIOptions(subcommand: .edge(.top))))
+        #expect(StageCLIParser.parse(args: ["edge", "corner"]) == .options(StageCLIOptions(subcommand: .edge(.corner))))
+        #expect(StageCLIParser.parse(args: ["wall", "on"]) == .options(StageCLIOptions(subcommand: .wall(true))))
+        #expect(StageCLIParser.parse(args: ["wall", "off", "--json"]) == .options(StageCLIOptions(subcommand: .wall(false), outputJSON: true)))
+        #expect(StageCLIParser.parse(args: ["hotkey", "ctrl+opt"]) == .options(StageCLIOptions(subcommand: .hotkey(.ctrlOpt))))
+        #expect(StageCLIParser.parse(args: ["hotkey", "opt"]) == .options(StageCLIOptions(subcommand: .hotkey(.opt))))
+        #expect(StageCLIParser.parse(args: ["hotkey", "none"]) == .options(StageCLIOptions(subcommand: .hotkey(StagePassthroughHotkey.none))))
+        #expect(StageCLIParser.parse(args: ["park"]) == .options(StageCLIOptions(subcommand: .park)))
+        #expect(StageCLIParser.parse(args: ["recall"]) == .options(StageCLIOptions(subcommand: .recall)))
+        #expect(StageCLIParser.parse(args: ["--help"]) == .helpRequested)
+
+        // Directives & auto-bootstrap flags:
+        #expect(StageCLISubcommand.status.shouldAutoBootstrapDaemon == false)
+        #expect(StageCLISubcommand.doctor.shouldAutoBootstrapDaemon == false)
+        #expect(StageCLISubcommand.off.shouldAutoBootstrapDaemon == false)
+        #expect(StageCLISubcommand.on.shouldAutoBootstrapDaemon == true)
+        #expect(StageCLISubcommand.on.directive.action == .configure)
+        #expect(StageCLISubcommand.on.directive.backendPreference == .auto)
+        #expect(StageCLISubcommand.off.directive.backendPreference == StageBackendPreference.none)
+        #expect(StageCLISubcommand.edge(.left).directive.edgePreference == .left)
+        #expect(StageCLISubcommand.wall(false).directive.cursorWallEnabled == false)
+        #expect(StageCLISubcommand.hotkey(.opt).directive.passthroughHotkey == .opt)
+
+        // Invalid args produce clean errors:
+        for badArgs in [["edge", "bottom"], ["wall", "maybe"], ["hotkey", "cmd"], ["unknown"], ["--bad-flag"]] {
+            if case .error = StageCLIParser.parse(args: badArgs) {} else {
+                Issue.record("Expected .error for args \(badArgs)")
+            }
+        }
+
+        // Legacy `gdd daemon [stage-status|stage-on|stage-off|park|recall]` remains 100% intact:
+        for legacy in ["stage-status", "stage-on", "stage-off", "park", "recall"] {
+            if case .options(let parsed) = DaemonCLIParser.parse(args: [legacy, "--json"]) {
+                #expect(parsed.subcommand == legacy)
+                #expect(parsed.outputJSON == true)
+            } else {
+                Issue.record("Legacy daemon command '\(legacy)' failed to parse")
+            }
+        }
+    }
+
+    @Test("v5.2.0 blind-review F3 regression: 1366x768 ([760, 800)) screen uses Tier 1 single-corner extension instead of nil gap")
+    func v520Height768Tier1SingleCornerExtensionRegression() {
+        let host768 = DisplayInfo(
+            id: 1, frame: StageRect(x: 0, y: 0, width: 1366, height: 768),
+            isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Compact 1366x768"
+        )
+        let winSize = StageSize(width: 1120, height: 660)
+
+        // When top-right hot corner is disabled on 1366x768, Tier 1 extends past top-right while preserving bottom-right >= 40pt:
+        let brOnly = StagePlacementContext(
+            dockOrientation: .bottom,
+            hotCorners: HotCornerConfig(topLeft: true, topRight: false, bottomLeft: true, bottomRight: true),
+            edgePreference: .auto
+        )
+        let resolvedTier1 = StageTopologyPlanner.resolvePlacement(
+            displays: [host768], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true, context: brOnly
+        )
+        #expect(resolvedTier1.attachedEdge == .right)
+        #expect(resolvedTier1.stageFrame?.height == 720)
+        #expect((resolvedTier1.cornerMargins?.bottom ?? 0) >= 40)
+
+        // When all 4 corners are enabled on 1366x768, cleanly falls through to Tier 2 top-centered attachment:
+        let allOn = StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+        let resolvedTier2 = StageTopologyPlanner.resolvePlacement(
+            displays: [host768], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true, context: allOn
+        )
+        #expect(resolvedTier2.attachedEdge == .top)
+        #expect(resolvedTier2.stageFrame?.height == 720)
     }
 }

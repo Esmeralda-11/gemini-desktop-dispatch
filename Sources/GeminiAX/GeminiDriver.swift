@@ -6,7 +6,7 @@ import GDDCore
 
 /// Single-engine macOS `AXUIElement` driver for `/Applications/Gemini.app`.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "5.1.0", sidebarOutlineRowLimit = 50
+    public static let driverVersion = "5.2.0", sidebarOutlineRowLimit = 50
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
     internal static let followupMountGateWindowSeconds: TimeInterval = 15.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0, attachedFolderCacheTTL: TimeInterval = 45.0
@@ -154,17 +154,21 @@ public struct GeminiDriver: GeminiDriving {
     private let folderProvider: @Sendable () -> [AuthorizedFolderEntry]
     private let displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning
     private let stageController: (any StageControlling)?
+    private let stagePrefsStore: StageUserPrefsStore?
     private let environmentProvider: @Sendable () -> [String: String]
     private let automationState: StageAutomationState
 
     public init(
         ax: AXClient = AXClient(),
         folderProvider: @escaping @Sendable () -> [AuthorizedFolderEntry] = { BookmarkReader.readAuthorizedFolders() },
-        stageController: (any StageControlling)? = nil, automationState: StageAutomationState = .shared
+        stageController: (any StageControlling)? = nil,
+        stagePrefsStore: StageUserPrefsStore? = nil,
+        automationState: StageAutomationState = .shared
     ) {
         self.init(
             ax: ax, folderProvider: folderProvider, displayController: nil, windowPositioner: nil,
-            stageController: stageController, environmentProvider: { ProcessInfo.processInfo.environment },
+            stageController: stageController, stagePrefsStore: stagePrefsStore,
+            environmentProvider: { ProcessInfo.processInfo.environment },
             stageMoveVerifyDelayNanoseconds: 30_000_000, automationState: automationState)
     }
 
@@ -173,6 +177,7 @@ public struct GeminiDriver: GeminiDriving {
         folderProvider: @escaping @Sendable () -> [AuthorizedFolderEntry] = { BookmarkReader.readAuthorizedFolders() },
         displayController: (any SystemDisplayControlling)? = nil,
         windowPositioner: (any GeminiWindowPositioning)? = nil, stageController: (any StageControlling)? = nil,
+        stagePrefsStore: StageUserPrefsStore? = nil,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         stageMoveVerifyDelayNanoseconds: UInt64 = 30_000_000, automationState: StageAutomationState = .shared
     ) {
@@ -180,6 +185,7 @@ public struct GeminiDriver: GeminiDriving {
         self.ax = ax
         self.folderProvider = folderProvider
         self.stageController = stageController
+        self.stagePrefsStore = stagePrefsStore
         self.displayController = displayController ?? LiveSystemDisplayController()
         self.windowPositioner = windowPositioner ?? LiveGeminiWindowPositioner(ax: ax)
         self.environmentProvider = environmentProvider
@@ -615,8 +621,10 @@ public struct GeminiDriver: GeminiDriving {
 
     public func parkWindowOnStageIfEnabled() async {
         if await isUserActivelyUsingGeminiForeground() { return }
+        if stagePrefsStore?.loadSavedPrefs()?.backend == StageBackendPreference.none { return }
         guard let snap = (await stageController?.handle(.status))?.status, snap.daemonRunning,
-            snap.recallHoldReason == nil, !snap.isGeminiParked
+            snap.recallHoldReason == nil, !snap.isGeminiParked,
+            snap.stagePrefs?.backend != StageBackendPreference.none
         else { return }
         let env = environmentProvider()
         let stageEligible =
@@ -1688,22 +1696,28 @@ public struct GeminiDriver: GeminiDriving {
             })
             ?? displays.first(where: \.isMain) ?? displays[0]
         let (clampBounds, inset) = effectiveBoundsAndInset(for: targetDisplay)
+        let stageTopClearance = (!targetDisplay.isMain && clampBounds.height > 440.0) ? max(inset, 38.0) : inset
         let maxSafeW = max(StageWindowPrefsStore.minimumValidWidth, clampBounds.width - inset * 2.0)
-        let maxSafeH = max(StageWindowPrefsStore.minimumValidHeight, clampBounds.height - inset * 2.0)
-        let fittedSize = StageSize(
-            width: min(winFrame.size.width, maxSafeW), height: min(winFrame.size.height, maxSafeH))
-        func runClampPass(currentSize: StageSize, preferredOrigin: StagePoint, useEffectiveSize: Bool) async -> (
-            contained: Bool, originUsed: StagePoint, liveFrame: StageRect?
-        ) {
-            var sizeForOrigin = fittedSize
-            if currentSize.width > maxSafeW + 0.5 || currentSize.height > maxSafeH + 0.5 {
-                let resized = windowPositioner.setGeminiWindowSize(fittedSize)
+        func runClampPass(
+            currentSize: StageSize, preferredOrigin: StagePoint, topReserve: Double, useEffectiveSize: Bool
+        ) async -> (contained: Bool, originUsed: StagePoint, liveFrame: StageRect?) {
+            let passMaxH = max(StageWindowPrefsStore.minimumValidHeight, clampBounds.height - topReserve - inset)
+            let passFit = StageSize(
+                width: min(currentSize.width, maxSafeW), height: min(currentSize.height, passMaxH))
+            var sizeForOrigin = passFit
+            if currentSize.width > maxSafeW + 0.5 || currentSize.height > passMaxH + 0.5 {
+                let resized = windowPositioner.setGeminiWindowSize(passFit)
                 if useEffectiveSize && !resized { sizeForOrigin = currentSize }
             } else if useEffectiveSize {
                 sizeForOrigin = currentSize
             }
-            let targetOrigin = StageTopologyPlanner.clampWindowOrigin(
+            var targetOrigin = StageTopologyPlanner.clampWindowOrigin(
                 sizeForOrigin, within: clampBounds, preferredOrigin: preferredOrigin, inset: inset)
+            if useEffectiveSize && !targetDisplay.isMain && clampBounds.height > 440.0 {
+                let minY = clampBounds.minY + topReserve
+                let maxY = max(clampBounds.minY + inset, clampBounds.maxY - inset - sizeForOrigin.height)
+                if targetOrigin.y < minY { targetOrigin.y = min(minY, maxY) }
+            }
             _ = windowPositioner.setGeminiWindowOrigin(targetOrigin)
             if settleNanoseconds > 0 { try? await Task.sleep(nanoseconds: settleNanoseconds) }
             let after = windowPositioner.readGeminiWindowFrame()
@@ -1713,11 +1727,19 @@ public struct GeminiDriver: GeminiDriving {
             )
         }
         let first = await runClampPass(
-            currentSize: winFrame.size, preferredOrigin: winFrame.origin, useEffectiveSize: false)
+            currentSize: winFrame.size, preferredOrigin: winFrame.origin, topReserve: stageTopClearance,
+            useEffectiveSize: false)
         if first.contained { return true }
         guard let afterFirst = first.liveFrame else { return false }
+        let onTargetHorizontally = afterFirst.midX >= clampBounds.minX && afterFirst.midX <= clampBounds.maxX
+        let rawObservedTop = ceil(afterFirst.minY - clampBounds.minY)
+        let observedTop =
+            (onTargetHorizontally && rawObservedTop > stageTopClearance && rawObservedTop <= 96.0)
+            ? rawObservedTop : stageTopClearance
         let second = await runClampPass(
-            currentSize: afterFirst.size, preferredOrigin: first.originUsed, useEffectiveSize: true)
+            currentSize: afterFirst.size, preferredOrigin: first.originUsed,
+            topReserve: min(observedTop, max(stageTopClearance, clampBounds.height - StageWindowPrefsStore.minimumValidHeight - inset)),
+            useEffectiveSize: true)
         return second.contained
     }
 

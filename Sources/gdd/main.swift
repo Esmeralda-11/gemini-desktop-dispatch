@@ -19,6 +19,7 @@ func printUsage() {
         """
         gdd — Pure macOS Swift 6 Single-Engine Gemini Desktop Dispatch (v\(Tools.version))
           gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop|stage-status|stage-on|stage-off|park|recall] [--json]
+          gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--json]
           gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
           gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|api|profile] [--models] [--list-folders] [--json]
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
@@ -430,6 +431,7 @@ let client = DaemonClient()
 switch command {
 case "mcp": await MCPServer(client: client).run()
 case "daemon": exit(await DaemonCommand.run(args: subArgs))
+case "stage": exit(await StageCommand.run(args: subArgs))
 case "setup": exit(await SetupWizard.run(args: subArgs, driver: DaemonBackedDoctorDriver(client: client)))
 case "profile":
     if subArgs.contains("-h") || subArgs.contains("--help") {

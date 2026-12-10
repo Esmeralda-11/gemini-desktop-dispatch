@@ -257,13 +257,13 @@ struct WorkspaceAndPipelineTests {
         #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("workspace/feature.txt").path))
     }
 
-    @Test("MCP 3-tool schema is <7.5KB, reports v5.1.0, and hard-blocks forbidden shell/binary keys")
+    @Test("MCP 3-tool schema is <7.5KB, reports v5.2.0, and hard-blocks forbidden shell/binary keys")
     func compactSurfaceAndSecurityBlocks() async throws {
         let root = try makeTempDir("gdd-mcp")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        #expect(Tools.version == "5.1.0")
-        #expect(MCPServer.serverVersion == "5.1.0")
+        #expect(Tools.version == "5.2.0")
+        #expect(MCPServer.serverVersion == "5.2.0")
         #expect(Tools.definitions.map(\.name) == ["dispatch", "continue", "inspect"])
         let schemaData = try JSONEncoder().encode(Tools.definitions)
         #expect(schemaData.count < 7_500)
@@ -289,7 +289,7 @@ struct WorkspaceAndPipelineTests {
         // MCPServer JSON-RPC 2.0 round-trip
         let server = MCPServer(executor: executor)
         let initResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
-        #expect(initResp.contains(#""version":"5.1.0""#))
+        #expect(initResp.contains(#""version":"5.2.0""#))
         let listResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         #expect(listResp.contains(#""dispatch""#))
         #expect(listResp.contains(#""continue""#))

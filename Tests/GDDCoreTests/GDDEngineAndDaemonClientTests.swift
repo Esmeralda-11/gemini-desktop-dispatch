@@ -183,6 +183,14 @@ private actor MockStageController: StageControlling {
             activeMode = .keepBehind
             isParked = false
             return StageOutcome(ok: true, status: snapshot(running: false), message: "stopped")
+        case .configure:
+            if directive.backendPreference == StageBackendPreference.none {
+                activeMode = .keepBehind
+                isParked = false
+            } else if directive.backendPreference == StageBackendPreference.auto {
+                activeMode = .virtualStage
+            }
+            return StageOutcome(ok: true, status: snapshot(running: true), message: "configured")
         }
     }
 

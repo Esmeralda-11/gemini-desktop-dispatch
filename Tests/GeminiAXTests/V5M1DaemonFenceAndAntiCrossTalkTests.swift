@@ -280,17 +280,21 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         cursorPos.withLock { $0 = StagePoint(x: -600, y: 400) }
         #expect(monitor.evaluateCursorFence() == nil)
 
-        // Diagonal bottom-right fling into virtual stage `(1926, 1086)` -> instantly clamped back to `(1919, 1079)`!
+        // Bottom-right physical corner band `(1926, 1086)` sits inside the 108pt physical hard-corner wall (`y >= 972`) -> outside stage, nil!
         cursorPos.withLock { $0 = StagePoint(x: 1926, y: 1086) }
+        #expect(monitor.evaluateCursorFence() == nil)
+
+        // Right-edge seam crossing into adaptive virtual stage `(1926, 540)` -> single-axis clamped back to `(1919, 540)`!
+        cursorPos.withLock { $0 = StagePoint(x: 1926, y: 540) }
         let clamped = monitor.evaluateCursorFence()
-        #expect(clamped == StagePoint(x: 1919, y: 1079))
-        #expect(warpedPoints.withLock { $0 } == [StagePoint(x: 1919, y: 1079)])
+        #expect(clamped == StagePoint(x: 1919, y: 540))
+        #expect(warpedPoints.withLock { $0 } == [StagePoint(x: 1919, y: 540)])
 
         // Hotplug / sleep-wake topology reconcile keeps fence synchronized without observer leak!
         _ = await daemon.manager.reconcileTopologyAfterSystemEvent(reason: "hotplug_test")
         #expect(daemon.manager.cursorFenceObserverCountForTesting == 1)
-        cursorPos.withLock { $0 = StagePoint(x: 1940, y: 1120) }
-        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
+        cursorPos.withLock { $0 = StagePoint(x: 1940, y: 600) }
+        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 600))
 
         // `GDD_DISABLE_CURSOR_FENCE=1` completely bypasses fence registration.
         let disabledMonitor = await MainActor.run {

@@ -48,9 +48,13 @@ public final class GDDDaemon: Sendable {
         self.stateDir = stateDir
         self.socketPath = socketPath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.daemonLockPath(stateDir: stateDir)
+        let stagePrefsStore = StageUserPrefsStore(stateDir: stateDir)
         let mgr =
             manager
-            ?? VirtualStageManager(prefsStore: StageWindowPrefsStore(stateDir: stateDir), daemonPID: Darwin.getpid())
+            ?? VirtualStageManager(
+                prefsStore: StageWindowPrefsStore(stateDir: stateDir),
+                stagePrefsStore: stagePrefsStore,
+                daemonPID: Darwin.getpid())
         self.manager = mgr
         if let engine {
             self.engine = engine
@@ -61,8 +65,10 @@ public final class GDDDaemon: Sendable {
                 runsRoot: stateDir?.appendingPathComponent("runs", isDirectory: true)
                     ?? GDDPaths.defaultRunsDirectoryURL)
             self.engine = try GDDEngine(
-                driver: driver ?? GeminiDriver(stageController: mgr, automationState: automationState), ledger: ledger,
-                workspace: ws, stageController: mgr, uiActor: UIActor(), upgradeWatcher: upgradeWatcher,
+                driver: driver
+                    ?? GeminiDriver(
+                        stageController: mgr, stagePrefsStore: stagePrefsStore, automationState: automationState),
+                ledger: ledger, workspace: ws, stageController: mgr, uiActor: UIActor(), upgradeWatcher: upgradeWatcher,
                 profileStateDir: stateDir, slotsRoot: slotsRoot, daemonPID: Darwin.getpid())
         }
         self.enableBackgroundKeeper = enableBackgroundKeeper
@@ -143,8 +149,9 @@ public final class GDDDaemon: Sendable {
         let startup: Task<Void, Never>? =
             (recoverOnStart || autoEnsureOnStart)
             ? Task.detached(priority: .userInitiated) { [self] in
-                if self.autoEnsureOnStart {
+                if self.autoEnsureOnStart, !(await self.manager.isBackendDisabledByPrefs()) {
                     for attempt in 0..<5 where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
+                        if await self.manager.isBackendDisabledByPrefs() { break }
                         let resp = await self.manager.ensureStage(requestedWindowSize: nil)
                         if resp.ok, resp.status?.activeMode == .virtualStage {
                             if resp.status?.geminiWindowFrame != nil {
@@ -196,7 +203,7 @@ public final class GDDDaemon: Sendable {
         let mgr = manager
         MainActor.assumeIsolated {
             let app = NSApplication.shared
-            _ = app.setActivationPolicy(.prohibited)
+            _ = app.setActivationPolicy(.accessory)
             LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
             LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
             let monitor = StageEventMonitor(manager: mgr)

@@ -128,3 +128,161 @@ enum DaemonCommand {
         return 1
     }
 }
+
+enum StageCommand {
+    static func run(args: [String]) async -> Int32 {
+        let opts: StageCLIOptions
+        switch StageCLIParser.parse(args: args) {
+        case .helpRequested:
+            print(StageCLIParser.usageLine)
+            return 0
+        case .error(let msg, let json):
+            return emitError(msg, outputJSON: json)
+        case .options(let parsed):
+            opts = parsed
+        }
+
+        let stateDir = opts.resolvedStateDirURL
+        let socketPath =
+            opts.socketPath.map { NSString(string: $0).expandingTildeInPath }
+            ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
+        let prefsStore = StageUserPrefsStore(stateDir: stateDir)
+
+        do {
+            let out = try await DaemonClient(
+                stateDir: stateDir,
+                socketPath: socketPath,
+                timeoutMilliseconds: 6_000,
+                enableAutoBootstrap: opts.subcommand.shouldAutoBootstrapDaemon
+            ).stage(opts.subcommand.directive)
+            renderOutcome(out, subcommand: opts.subcommand, prefsPath: prefsStore.fileURL.path, json: opts.outputJSON)
+            return out.ok ? 0 : 1
+        } catch {
+            switch opts.subcommand {
+            case .status, .doctor, .off:
+                if opts.subcommand == .off {
+                    _ = prefsStore.update { $0.backend = .none }
+                }
+                let snap = buildOfflineSnapshot(stateDir: stateDir, prefsStore: prefsStore)
+                let msg =
+                    (opts.subcommand == .off)
+                    ? "Persisted virtual stage backend=none while daemon is offline."
+                    : "Daemon offline; showing local stage diagnostics."
+                let ok = (opts.subcommand == .off) ? true : (snap.axTrusted ?? false)
+                let out = StageOutcome(ok: ok, status: snap, message: msg)
+                renderOutcome(
+                    out, subcommand: opts.subcommand, prefsPath: prefsStore.fileURL.path, json: opts.outputJSON)
+                return (opts.subcommand == .off) ? 0 : (ok ? 0 : 1)
+            default:
+                return emitError("Stage RPC failed: \(error.localizedDescription)", outputJSON: opts.outputJSON)
+            }
+        }
+    }
+
+    private static func buildOfflineSnapshot(stateDir: URL?, prefsStore: StageUserPrefsStore) -> StageStatusSnapshot {
+        let displayCtrl = LiveSystemDisplayController()
+        let winPos = LiveGeminiWindowPositioner()
+        let displays = displayCtrl.onlineDisplays()
+        let mainDisp = displays.first(where: \.isMain) ?? displays.first
+        let env = StageSystemEnvironmentResolver.liveRead(
+            mainFrame: mainDisp?.frame, visibleMainFrame: winPos.visibleMainDisplayFrame())
+        let prefs = prefsStore.loadPrefs()
+        let winPrefs = StageWindowPrefsStore(stateDir: stateDir).loadLastMainScreenFrame()
+        return StageStatusSnapshot(
+            daemonRunning: false,
+            daemonPID: nil,
+            virtualDisplayAvailable: displayCtrl.isVirtualDisplayAvailable,
+            activeMode: .keepBehind,
+            isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
+            reusedExternalDisplay: false,
+            mainDisplay: mainDisp,
+            stageDisplay: nil,
+            geminiWindowFrame: winPos.readGeminiWindowFrame(),
+            isGeminiParked: false,
+            recallHoldReason: nil,
+            degradedReason: prefs.backend == .none ? "manual_stage_off" : nil,
+            onlineDisplayCount: displays.count,
+            windowState: .backgroundMain,
+            lastMainScreenFrame: winPrefs,
+            attachedEdge: nil,
+            hostDisplayID: nil,
+            cornerMargins: nil,
+            cursorWallBackend: .disabled,
+            cursorWallActive: false,
+            cursorWallTripped: false,
+            dockOrientation: env.dockOrientation,
+            hotCorners: env.hotCorners,
+            stagePrefs: prefs,
+            axTrusted: env.axTrusted
+        )
+    }
+
+    private static func renderOutcome(
+        _ out: StageOutcome, subcommand: StageCLISubcommand, prefsPath: String, json: Bool
+    ) {
+        if json {
+            if var obj = (try? JSONValue.fromEncodable(out))?.objectValue {
+                obj["prefs_file"] = .string(prefsPath)
+                print(JSONValue.object(obj).prettyPrintedJSONString())
+            } else {
+                print(#"{"ok":true}"#)
+            }
+            return
+        }
+        guard let st = out.status else {
+            print("GDD Virtual Stage: ok=\(out.ok)\(out.message.map { " — \($0)" } ?? "")")
+            return
+        }
+        let prefs = st.stagePrefs ?? StageUserPrefs(updatedAtMs: 0)
+        let axLabel = (st.axTrusted ?? true) ? "trusted" : "untrusted"
+        let daemonLabel = st.daemonRunning ? "running(pid=\(st.daemonPID ?? 0))" : "offline"
+        let stageFrameDesc: String =
+            if let sd = st.stageDisplay {
+                "online id=\(sd.id) \(Int(sd.frame.width))x\(Int(sd.frame.height))@(\(Int(sd.frame.x)),\(Int(sd.frame.y))) edge=\(st.attachedEdge?.rawValue ?? "diagonal_corner")"
+            } else {
+                "offline"
+            }
+        let marginsDesc: String =
+            if let m = st.cornerMargins {
+                [
+                    m.top.map { "top=\(Int($0))pt" },
+                    m.bottom.map { "bottom=\(Int($0))pt" },
+                    m.left.map { "left=\(Int($0))pt" },
+                    m.right.map { "right=\(Int($0))pt" },
+                ].compactMap { $0 }.joined(separator: ", ")
+            } else {
+                "none"
+            }
+        let hc = st.hotCorners ?? .allDisabled
+        let hcDesc =
+            "tl=\(hc.topLeft ? "on" : "off"), tr=\(hc.topRight ? "on" : "off"), bl=\(hc.bottomLeft ? "on" : "off"), br=\(hc.bottomRight ? "on" : "off")"
+        let wallBackend = st.cursorWallBackend?.rawValue ?? "disabled"
+        let wallActive = st.cursorWallActive ?? false
+        let wallTripped = st.cursorWallTripped ?? false
+        let header = (subcommand == .doctor) ? "GDD Virtual Stage Doctor" : "GDD Virtual Stage"
+        print(
+            """
+            \(header) (v\(Tools.version)) — ok=\(out.ok), daemon=\(daemonLabel), ax=\(axLabel)
+              stage: \(stageFrameDesc) | mode=\(st.activeMode.rawValue) | parked=\(st.isGeminiParked)
+              corner_hard_walls: \(marginsDesc.isEmpty ? "none" : marginsDesc)
+              dock_and_hot_corners: dock=\(st.dockOrientation?.rawValue ?? "unknown") | hot_corners(\(hcDesc))
+              cursor_air_wall: backend=\(wallBackend) | active=\(wallActive) | circuit_tripped=\(wallTripped)
+              prefs(\(prefsPath)): backend=\(prefs.backend.rawValue), edge=\(prefs.edge.rawValue), wall=\(prefs.cursorWall ? "on" : "off"), hotkey=\(prefs.passthroughHotkey.rawValue)
+            """)
+        if let msg = out.message, !msg.isEmpty {
+            print("  note: \(msg)")
+        }
+    }
+
+    private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {
+        if outputJSON {
+            print(
+                JSONValue.object([
+                    "ok": .bool(false), "error_code": .string("STAGE_COMMAND_ERROR"), "error": .string(message),
+                ]).prettyPrintedJSONString())
+        } else {
+            StderrLog.write(message)
+        }
+        return 1
+    }
+}

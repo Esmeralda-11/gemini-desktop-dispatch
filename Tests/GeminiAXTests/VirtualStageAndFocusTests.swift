@@ -419,7 +419,9 @@ struct VirtualStageAndFocusTests {
         #expect(recoveredResp.ok == true)
         #expect(recoveredResp.status?.activeMode == .virtualStage)
         #expect(recoveredResp.status?.mainDisplay?.id == 1)
-        #expect(recoveredResp.status?.stageDisplay?.frame == StageRect(x: 1920, y: 1080, width: 1456, height: 944))
+        #expect(recoveredResp.status?.stageDisplay?.frame == StageRect(x: 1920, y: 108, width: 1376, height: 864))
+        #expect(recoveredResp.status?.attachedEdge == .right)
+        #expect(recoveredResp.status?.cornerMargins == StageCornerMargins(top: 108, bottom: 108))
         #expect(recoverableHarness.state.withLock { $0.correctionCalls } == 2)
         #expect(recoverableHarness.state.withLock { $0.activeTokens.count } == 1)
 
@@ -1201,7 +1203,7 @@ struct VirtualStageAndFocusTests {
 
         let reparked = await manager.parkGeminiWindow(respectRecallHold: false)
         #expect(reparked.ok == true)
-        #expect(reparked.status?.stageDisplay?.frame.origin == StagePoint(x: 1920, y: 1080))
+        #expect(reparked.status?.stageDisplay?.frame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
 
         let hotpluggedRightDell = DisplayInfo(
             id: 77,
@@ -1215,7 +1217,7 @@ struct VirtualStageAndFocusTests {
         let hotplugResp = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
         #expect(hotplugResp.ok == true)
         let relocatedStage = try #require(hotplugResp.status?.stageDisplay)
-        #expect(relocatedStage.frame.origin == StagePoint(x: 4480, y: 1640))
+        #expect(relocatedStage.frame == StageRect(x: 4480, y: 472, width: 1360, height: 896))
         #expect(relocatedStage.frame.intersects(hotpluggedRightDell.frame) == false)
         #expect(hotplugResp.status?.isGeminiParked == true)
         #expect(hotplugResp.status?.windowState == .cloakedOnStage)
@@ -1924,7 +1926,8 @@ struct VirtualStageAndFocusTests {
         #expect(ensureResp.ok == true)
         let geom = try #require(monitor.cachedCursorFenceGeometryForTesting)
         #expect(geom.mainFrame == StageRect(x: 0, y: 0, width: 1920, height: 1080))
-        #expect(geom.stageFrame == StageRect(x: 1920, y: 1080, width: 1456, height: 944))
+        #expect(geom.stageFrame == StageRect(x: 1920, y: 108, width: 1376, height: 864))
+        #expect(geom.attachedEdge == .right)
         #expect(geom.otherPhysicalFrames.isEmpty == true)
 
         for pt in [
@@ -1933,6 +1936,7 @@ struct VirtualStageAndFocusTests {
             StagePoint(x: 0, y: 1079),
             StagePoint(x: 1919, y: 500),
             StagePoint(x: 1919, y: 1079),
+            StagePoint(x: 1925, y: 1080), // Protected by 108pt pure physical corner wall!
             StagePoint(x: 800, y: 450),
         ] {
             sim.withLock { $0.cursor = pt }
@@ -1941,20 +1945,19 @@ struct VirtualStageAndFocusTests {
         #expect(sim.withLock { $0.warpedPoints.isEmpty } == true)
 
         sim.withLock {
-            $0.cursor = StagePoint(x: 1920, y: 1080)
+            $0.cursor = StagePoint(x: 1920, y: 500)
             $0.nowNs = 200_000_000
         }
-        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
-        #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079)])
+        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 500))
+        #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 500)])
 
-        // Carbon P1-5 regression: rapid high-Hz second crossing 5ms later MUST ALSO warp (never dropped by throttle!)
-        // so stopping hand at t=5ms never leaves cursor stranded inside the virtual display.
+        // Rapid high-Hz second crossing 5ms later MUST ALSO single-axis clamp without throttling!
         sim.withLock {
-            $0.cursor = StagePoint(x: 1955, y: 1120)
+            $0.cursor = StagePoint(x: 1955, y: 520)
             $0.nowNs = 205_000_000
         }
-        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
-        #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 1079), StagePoint(x: 1919, y: 1079)])
+        #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 520))
+        #expect(sim.withLock { $0.warpedPoints } == [StagePoint(x: 1919, y: 500), StagePoint(x: 1919, y: 520)])
 
         // Once cursor is back inside main screen at t=213ms, zero spurious warps happen:
         sim.withLock {
@@ -1976,7 +1979,7 @@ struct VirtualStageAndFocusTests {
         _ = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
         let dualGeom = try #require(monitor.cachedCursorFenceGeometryForTesting)
         #expect(dualGeom.otherPhysicalFrames == [externalDell.frame])
-        #expect(dualGeom.stageFrame.origin == StagePoint(x: 4480, y: 1440))
+        #expect(dualGeom.stageFrame == StageRect(x: 4480, y: 272, width: 1376, height: 896))
 
         sim.withLock {
             $0.cursor = StagePoint(x: 2400, y: 600)
@@ -2032,7 +2035,7 @@ struct VirtualStageAndFocusTests {
             displayController: harness,
             windowPositioner: harness,
             environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
-            cursorLocationProvider: { StagePoint(x: 1930, y: 1090) },
+            cursorLocationProvider: { StagePoint(x: 1930, y: 540) },
             cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } }
         )
         disabledMonitor.start()
@@ -2047,13 +2050,13 @@ struct VirtualStageAndFocusTests {
                 automationState: gate,
                 displayController: harness,
                 windowPositioner: harness,
-                cursorLocationProvider: { StagePoint(x: 1930, y: 1090) },
+                cursorLocationProvider: { StagePoint(x: 1930, y: 540) },
                 cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } }
             )
             ephemeral.start()
             #expect(manager.cursorFenceObserverCountForTesting == 1)
             #expect(ephemeral.cachedCursorFenceGeometryForTesting != nil)
-            #expect(ephemeral.evaluateCursorFence() == StagePoint(x: 1919, y: 1079))
+            #expect(ephemeral.evaluateCursorFence() == StagePoint(x: 1919, y: 540))
         }
         #expect(manager.cursorFenceObserverCountForTesting == 0)
         #expect(sim.withLock { $0.warpedPoints.count } == 3)
@@ -2328,5 +2331,483 @@ struct VirtualStageAndFocusTests {
             #expect(StageRect(x: 0, y: 0, width: st1.frame.width, height: st1.frame.height).contains(humanWin.center))
             #expect(!st2.frame.contains(humanWin.center))
         }
+    }
+
+    // MARK: - v5.2.0 CursorWallController, StageSystemEnvironmentResolver, Persistent Prefs & In-Place Migration Tests
+
+    @Test("v5.2.0 CursorWallController: eventMask, single-axis CGEvent mutation, automation magic & hotkey passthrough, timeout re-enable, 10s >5 circuit breaker, NSEvent 12ms fallback, and dedicated thread teardown")
+    @MainActor
+    func v520CursorWallControllerHotPathMagicHotkeyTimeoutSelfHealCircuitBreakerAndFallback() async throws {
+        // 1. Subscribed event mask contains ONLY the 4 mouse move/drag event types (no keyboard, no scroll, no clicks).
+        let expectedMask: CGEventMask =
+            (1 << CGEventType.mouseMoved.rawValue)
+            | (1 << CGEventType.leftMouseDragged.rawValue)
+            | (1 << CGEventType.rightMouseDragged.rawValue)
+            | (1 << CGEventType.otherMouseDragged.rawValue)
+        #expect(CursorWallController.subscribedEventMask == expectedMask)
+        #expect((CursorWallController.subscribedEventMask & (1 << CGEventType.keyDown.rawValue)) == 0)
+        #expect((CursorWallController.subscribedEventMask & (1 << CGEventType.scrollWheel.rawValue)) == 0)
+        #expect((CursorWallController.subscribedEventMask & (1 << CGEventType.leftMouseUp.rawValue)) == 0)
+
+        struct WallSim {
+            var nowNs: UInt64 = 1_000_000_000
+            var cursor = StagePoint(x: 500, y: 500)
+            var warps: [StagePoint] = []
+            var enableCalls: [Bool] = []
+            var diagnostics: [CursorWallDiagnosticState] = []
+        }
+        let sim = OSAllocatedUnfairLock<WallSim>(initialState: WallSim())
+
+        let geom = CursorFenceGeometry(
+            stageFrame: StageRect(x: 1920, y: 108, width: 1360, height: 864),
+            mainFrame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            otherPhysicalFrames: [StageRect(x: -1920, y: 0, width: 1920, height: 1080)],
+            attachedEdge: .right,
+            hostFrame: StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        )
+
+        // 2. Dedicated `.userInteractive` CFRunLoop thread start/stop with real dummy CFMachPort:
+        let ctrl = CursorWallController(
+            allowSessionEventTap: true,
+            tapCreator: { _, _ in
+                var ctx = CFMachPortContext(version: 0, info: nil, retain: nil, release: nil, copyDescription: nil)
+                return CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, &ctx, nil)
+            },
+            tapEnabler: { _, en in sim.withLock { $0.enableCalls.append(en) } },
+            cursorLocationProvider: { sim.withLock { $0.cursor } },
+            warpHandler: { pt in sim.withLock { $0.warps.append(pt) } },
+            uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } },
+            fallbackDebounceNanoseconds: 12_000_000,
+            diagnosticsSink: { d in sim.withLock { $0.diagnostics.append(d) } }
+        )
+        ctrl.start(installFallbackMonitorOnMainThread: false)
+        ctrl.updateSnapshot(CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: .ctrlOpt))
+        #expect(ctrl.diagnosticState == CursorWallDiagnosticState(backend: .cgeventtap, isActive: true, isTripped: false))
+        #expect(sim.withLock { $0.enableCalls } == [true])
+
+        // 3. Simulated CGEvents: interior & secondary display pass-through, single-axis seam clamp + event.location rewrite,
+        //    automation magic passthrough, and `ctrl+opt` / `opt` / `none` hotkey passthrough.
+        let interiorEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 900, y: 500), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: interiorEv) == nil)
+        #expect(sim.withLock { $0.warps.isEmpty } == true)
+
+        let leftScreenEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: -800, y: 400), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: leftScreenEv) == nil)
+
+        let seamDragEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: CGPoint(x: 1948, y: 420), mouseButton: .left))
+        let clampedPt = ctrl.handleSimulatedEvent(type: .leftMouseDragged, event: seamDragEv)
+        #expect(clampedPt == StagePoint(x: 1919, y: 420))
+        #expect(StagePoint(seamDragEv.location) == StagePoint(x: 1919, y: 420))
+        #expect(sim.withLock { $0.warps } == [StagePoint(x: 1919, y: 420)])
+
+        // Automation magic event (`gddAutomationEventMagic` in `.eventSourceUserData`) passes straight through!
+        let autoEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 2100, y: 500), mouseButton: .left))
+        autoEv.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: autoEv) == nil)
+        #expect(StagePoint(autoEv.location) == StagePoint(x: 2100, y: 500))
+
+        // `ctrl+opt` passthrough hotkey:
+        let ctrlOptEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 2050, y: 500), mouseButton: .left))
+        ctrlOptEv.flags = [.maskControl, .maskAlternate]
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ctrlOptEv) == nil)
+
+        // Plain `opt` alone does NOT bypass when hotkey is `ctrl+opt`, DOES bypass when switched to `.opt`, and NEVER bypasses when `.none`:
+        let optOnlyEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 2050, y: 510), mouseButton: .left))
+        optOnlyEv.flags = [.maskAlternate]
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: optOnlyEv) == StagePoint(x: 1919, y: 510))
+
+        ctrl.updateSnapshot(CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: .opt))
+        let optPassEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 2050, y: 515), mouseButton: .left))
+        optPassEv.flags = [.maskAlternate]
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: optPassEv) == nil)
+
+        ctrl.updateSnapshot(CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: StagePassthroughHotkey.none))
+        let blockedCtrlOptEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 2050, y: 525), mouseButton: .left))
+        blockedCtrlOptEv.flags = [.maskControl, .maskAlternate]
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: blockedCtrlOptEv) == StagePoint(x: 1919, y: 525))
+
+        // 4. Timeout self-healing (1..5 timeouts re-enable immediately) + 6th timeout within 10s trips circuit breaker!
+        sim.withLock { $0.enableCalls.removeAll() }
+        let dummyEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: .zero, mouseButton: .left))
+        for step in 1...5 {
+            sim.withLock { $0.nowNs = 2_000_000_000 + UInt64(step) * 500_000_000 } // within 10s window
+            _ = ctrl.handleSimulatedEvent(type: .tapDisabledByTimeout, event: dummyEv)
+        }
+        #expect(sim.withLock { $0.enableCalls } == [true, true, true, true, true])
+        #expect(ctrl.diagnosticState.isTripped == false)
+        #expect(ctrl.diagnosticState.isActive == true)
+
+        // 6th timeout within 10s (> 5) trips circuit breaker and disables wall safely so OS mouse never freezes!
+        sim.withLock { $0.nowNs = 5_000_000_000 }
+        _ = ctrl.handleSimulatedEvent(type: .tapDisabledByTimeout, event: dummyEv)
+        #expect(sim.withLock { $0.enableCalls.last } == false)
+        #expect(ctrl.diagnosticState == CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: true))
+
+        let postTripEv = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 2050, y: 530), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: postTripEv) == nil)
+
+        // Explicit `resetCircuitBreaker: true` (e.g. `gdd stage wall on` or `gdd stage on`) resets circuit breaker and re-enables tap!
+        ctrl.updateSnapshot(
+            CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: .ctrlOpt),
+            resetCircuitBreaker: true
+        )
+        #expect(ctrl.diagnosticState == CursorWallDiagnosticState(backend: .cgeventtap, isActive: true, isTripped: false))
+        #expect(sim.withLock { $0.enableCalls.last } == true)
+
+        // Clean teardown stops background CFRunLoop thread cleanly.
+        ctrl.stop()
+        #expect(ctrl.diagnosticState.backend == .disabled)
+
+        // 5. Graceful fallback when `CGEventTapCreate` returns `nil`: installs `NSEvent` monitor with `12ms` debounce!
+        sim.withLock {
+            $0.warps.removeAll()
+            $0.nowNs = 10_000_000_000
+            $0.cursor = StagePoint(x: 1940, y: 600)
+        }
+        let fallbackCtrl = CursorWallController(
+            allowSessionEventTap: true,
+            tapCreator: { _, _ in nil },
+            cursorLocationProvider: { sim.withLock { $0.cursor } },
+            warpHandler: { pt in sim.withLock { $0.warps.append(pt) } },
+            uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } },
+            fallbackDebounceNanoseconds: 12_000_000
+        )
+        fallbackCtrl.updateSnapshot(CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: .ctrlOpt))
+        fallbackCtrl.start(installFallbackMonitorOnMainThread: true)
+        #expect(fallbackCtrl.diagnosticState.backend == .nseventFallback)
+
+        // First tick warps; second tick +5ms (< 12ms) is debounced; third tick +13ms warps!
+        #expect(fallbackCtrl.evaluateFallbackMonitorTick() == StagePoint(x: 1919, y: 600))
+        sim.withLock { $0.nowNs += 5_000_000 }
+        #expect(fallbackCtrl.evaluateFallbackMonitorTick() == nil)
+        sim.withLock { $0.nowNs += 8_000_000 }
+        #expect(fallbackCtrl.evaluateFallbackMonitorTick() == StagePoint(x: 1919, y: 600))
+        #expect(sim.withLock { $0.warps.count } == 2)
+        fallbackCtrl.stop()
+    }
+
+    @Test("v5.2.0 StageSystemEnvironmentResolver, persistent stage off across park/driver/daemon restart, stage on restore, in-place edge migration, and sleep/0-display wall pause")
+    func v520PersistentStageOffAcrossParkDriverAndDaemonRestartInPlaceEdgeMigrationAndSleepZeroDisplayPause() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-v52-mgr-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. StageSystemEnvironmentResolver Dock orientation cross-validation & hot corner action codes:
+        let main1080 = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        #expect(StageSystemEnvironmentResolver.isHotCornerActionEnabled(nil) == false)
+        #expect(StageSystemEnvironmentResolver.isHotCornerActionEnabled(0) == false)
+        #expect(StageSystemEnvironmentResolver.isHotCornerActionEnabled(1) == false) // 1 = '-' disabled in macOS Dock
+        #expect(StageSystemEnvironmentResolver.isHotCornerActionEnabled(2) == true)  // Mission Control
+        #expect(StageSystemEnvironmentResolver.isHotCornerActionEnabled(4) == true)  // Desktop
+        #expect(
+            StageSystemEnvironmentResolver.resolveDockOrientation(
+                defaultsOrientation: .bottom,
+                mainFrame: main1080,
+                visibleMainFrame: StageRect(x: 72, y: 38, width: 1848, height: 1042)
+            ) == .left
+        )
+        #expect(
+            StageSystemEnvironmentResolver.resolveDockOrientation(
+                defaultsOrientation: .bottom,
+                mainFrame: main1080,
+                visibleMainFrame: StageRect(x: 0, y: 38, width: 1848, height: 1042)
+            ) == .right
+        )
+        #expect(
+            StageSystemEnvironmentResolver.resolveDockOrientation(
+                defaultsOrientation: .left,
+                mainFrame: main1080,
+                visibleMainFrame: StageRect(x: 0, y: 38, width: 1920, height: 1042) // auto-hidden Dock -> trusts defaults!
+            ) == .left
+        )
+
+        // 2. Setup VirtualStageManager + StageUserPrefsStore + injected environment:
+        let stagePrefsStore = StageUserPrefsStore(stateDir: tempDir)
+        let winPrefsStore = StageWindowPrefsStore(stateDir: tempDir)
+        let envState = OSAllocatedUnfairLock(initialState: StageSystemEnvironment(dockOrientation: .bottom, hotCorners: .allEnabled, axTrusted: true))
+        let harness = MockStageHarness(
+            displays: [makePrimaryMacBookDisplay()],
+            mainID: 1,
+            windowFrame: StageRect(x: 160, y: 100, width: 1280, height: 800)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            prefsStore: winPrefsStore,
+            stagePrefsStore: stagePrefsStore,
+            systemEnvironmentReader: { _, _ in envState.withLock { $0 } },
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 9520
+        )
+
+        // Initial park places adaptive stage on `.right` `(1920, 108, 1360, 864)`.
+        let initialPark = await manager.parkGeminiWindow()
+        #expect(initialPark.ok == true)
+        let stageID = try #require(initialPark.status?.stageDisplay?.id)
+        #expect(initialPark.status?.attachedEdge == .right)
+        #expect(initialPark.status?.stageDisplay?.frame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
+
+        // 3. In-place `gdd stage edge left` / `top` / `corner` relocates WITHOUT destroying virtual display (zero flicker)!
+        harness.state.withLock { $0.destroyedDisplayIDs.removeAll() }
+        let edgeLeftOut = await manager.handle(.configure(edge: .left, reason: "cli_stage_edge"))
+        #expect(edgeLeftOut.ok == true)
+        #expect(edgeLeftOut.status?.stageDisplay?.id == stageID)
+        #expect(edgeLeftOut.status?.attachedEdge == .left)
+        #expect(edgeLeftOut.status?.stageDisplay?.frame == StageRect(x: -1360, y: 108, width: 1360, height: 864))
+        #expect(edgeLeftOut.status?.isGeminiParked == true)
+        #expect(stagePrefsStore.loadPrefs().edge == .left)
+
+        let edgeTopOut = await manager.handle(.configure(edge: .top, reason: "cli_stage_edge"))
+        #expect(edgeTopOut.ok == true)
+        #expect(edgeTopOut.status?.stageDisplay?.id == stageID)
+        #expect(edgeTopOut.status?.attachedEdge == .top)
+        #expect(edgeTopOut.status?.stageDisplay?.frame == StageRect(x: 280, y: -720, width: 1360, height: 720))
+        #expect(edgeTopOut.status?.isGeminiParked == true)
+
+        let edgeCornerOut = await manager.handle(.configure(edge: .corner, reason: "cli_stage_edge"))
+        #expect(edgeCornerOut.ok == true)
+        #expect(edgeCornerOut.status?.stageDisplay?.id == stageID)
+        #expect(edgeCornerOut.status?.attachedEdge == .diagonalCorner)
+        #expect(edgeCornerOut.status?.stageDisplay?.frame == StageRect(x: 1920, y: 1080, width: 1440, height: 900))
+        #expect(harness.state.withLock { $0.destroyedDisplayIDs.isEmpty } == true)
+
+        // 4. `willSleep` pauses fast cursor wall snapshot; wake unpauses it:
+        #expect(manager.currentFastSnapshot.isEnabled == true)
+        manager.setSleepPaused(true)
+        #expect(manager.currentFastSnapshot.isEnabled == false)
+        _ = await manager.reconcileTopologyAfterSystemEvent(reason: "system_wake")
+        #expect(manager.currentFastSnapshot.isEnabled == true)
+
+        // 5. Persistent `gdd stage off` (`backend = .none`) recalls window, destroys stage, persists to `stage_prefs.json`,
+        //    and NEVER auto-resurrects on `parkGeminiWindow(respectRecallHold: true)`, `GeminiDriver.parkWindowOnStageIfEnabled()`,
+        //    or a brand-new `VirtualStageManager` + `GDDDaemon(autoEnsureOnStart: true)` restart!
+        let offOut = await manager.handle(.configure(backend: StageBackendPreference.none, reason: "cli_stage_off"))
+        #expect(offOut.ok == true)
+        #expect(offOut.status?.activeMode == .keepBehind)
+        #expect(offOut.status?.stageDisplay == nil)
+        #expect(stagePrefsStore.loadSavedPrefs()?.backend == StageBackendPreference.none)
+
+        let autoParkWhileOff = await manager.parkGeminiWindow(respectRecallHold: true)
+        #expect(autoParkWhileOff.ok == true)
+        #expect(autoParkWhileOff.status?.stageDisplay == nil)
+        #expect(harness.state.withLock { $0.activeTokens.isEmpty } == true)
+
+        let driver = GeminiDriver(
+            displayController: harness,
+            windowPositioner: harness,
+            stageController: manager,
+            stagePrefsStore: stagePrefsStore,
+            stageMoveVerifyDelayNanoseconds: 0
+        )
+        await driver.parkWindowOnStageIfEnabled()
+        #expect(await manager.statusSnapshot().stageDisplay == nil)
+
+        // Simulate daemon restart reading persisted `stage_prefs.json` (`backend == .none`):
+        let restartedManager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            prefsStore: winPrefsStore,
+            stagePrefsStore: stagePrefsStore,
+            systemEnvironmentReader: { _, _ in envState.withLock { $0 } },
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 9521
+        )
+        #expect(await restartedManager.isBackendDisabledByPrefs() == true)
+        let autoParkAfterRestart = await restartedManager.parkGeminiWindow(respectRecallHold: true)
+        #expect(autoParkAfterRestart.status?.stageDisplay == nil)
+
+        if isFilesystemUnixBindAllowed(in: tempDir) {
+            let sockPath = tempDir.appendingPathComponent("restart.sock").path
+            let lockPath = tempDir.appendingPathComponent("restart.lock").path
+            let restartedDaemon = try makeTestDaemon(
+                stateDir: tempDir, socketPath: sockPath, lockPath: lockPath,
+                manager: restartedManager, autoEnsureOnStart: true
+            )
+            let runTask = Task { try await restartedDaemon.run(installSignalHandlers: false, useAppKitRunLoop: false) }
+            defer {
+                restartedDaemon.requestStop()
+                runTask.cancel()
+            }
+            let client = DaemonClient(stateDir: tempDir, socketPath: sockPath, timeoutMilliseconds: 500, enableAutoBootstrap: false)
+            for _ in 0..<30 {
+                if (try? await client.ping()) != nil { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+            let stAfterBoot = try await client.stage(.status)
+            #expect(stAfterBoot.status?.stageDisplay == nil)
+            #expect(stAfterBoot.status?.activeMode == .keepBehind)
+            _ = try? await client.call(DaemonRPCRequest(method: .shutdown, identity: .resolved()))
+            try await runTask.value
+        }
+
+        // 6. Calling `gdd stage on` (`.configure(backend: .auto, edge: .auto)`) restores `backend = .auto` on disk and brings stage back online!
+        let reOnOut = await restartedManager.handle(.configure(backend: .auto, edge: .auto, reason: "cli_stage_on"))
+        #expect(reOnOut.ok == true)
+        #expect(reOnOut.status?.activeMode == .virtualStage)
+        #expect(reOnOut.status?.stageDisplay != nil)
+        #expect(stagePrefsStore.loadSavedPrefs()?.backend == .auto)
+
+        // 7. Daemon shutdown (`.stop` with `daemon_shutdown` reason) does NOT clobber `backend = .auto` into `.none`!
+        _ = await restartedManager.handle(StageDirective(action: .stop, reason: "daemon_shutdown"))
+        #expect(stagePrefsStore.loadSavedPrefs()?.backend == .auto)
+
+        // 8. Zero physical displays (headless pair) keeps cursor air-wall paused (`currentFenceGeometry == nil`)!
+        let headlessHarness = MockStageHarness(displays: [], mainID: 0, windowFrame: StageRect(x: 0, y: 0, width: 1024, height: 700))
+        let headlessMgr = VirtualStageManager(
+            displayController: headlessHarness,
+            windowPositioner: headlessHarness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let headlessEnsured = await headlessMgr.ensureStage()
+        #expect(headlessEnsured.ok == true)
+        #expect(headlessMgr.currentFastSnapshot.isEnabled == false)
+    }
+
+    @Test("V5.2 Secondary-display 30pt menu bar clearance: parking 1521x827 window onto 1600x864 right-edge stage succeeds with full 24px bottom inset")
+    func testSecondaryDisplayMenuBarClearanceOnAdaptiveSideStage() async throws {
+        final class MenuBarClampingPositioner: GeminiWindowPositioning, @unchecked Sendable {
+            private let harness: MockStageHarness
+            private let secondaryMenuBarHeight: Double
+            init(harness: MockStageHarness, secondaryMenuBarHeight: Double = 30.0) {
+                self.harness = harness
+                self.secondaryMenuBarHeight = secondaryMenuBarHeight
+            }
+            func readGeminiWindowFrame() -> StageRect? { harness.readGeminiWindowFrame() }
+            func visibleMainDisplayFrame() -> StageRect? { harness.visibleMainDisplayFrame() }
+            func isGeminiFrontmost() -> Bool { harness.isGeminiFrontmost() }
+            func revealAndRaiseGeminiWindow() -> Bool { harness.revealAndRaiseGeminiWindow() }
+            func setGeminiWindowSize(_ size: StageSize) -> Bool { harness.setGeminiWindowSize(size) }
+            func setGeminiWindowOrigin(_ origin: StagePoint) -> Bool {
+                var clamped = origin
+                if let stage = harness.onlineDisplays().first(where: { !$0.isMain }),
+                   origin.x >= stage.frame.minX - 1.0 && origin.x < stage.frame.maxX
+                {
+                    let minAllowedY = stage.frame.minY + secondaryMenuBarHeight
+                    if clamped.y < minAllowedY { clamped.y = minAllowedY }
+                }
+                return harness.setGeminiWindowOrigin(clamped)
+            }
+        }
+
+        let main = DisplayInfo(id: 6, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true, isBuiltin: false, vendorNumber: 0x61A9, name: "Mi 27 NU")
+        let harness = MockStageHarness(displays: [main], mainID: 6, windowFrame: StageRect(x: 366, y: 130, width: 1521, height: 827))
+        let pos = MenuBarClampingPositioner(harness: harness, secondaryMenuBarHeight: 30.0)
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: pos,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 66222
+        )
+
+        let parked = await manager.parkGeminiWindow(respectRecallHold: false)
+        #expect(parked.ok == true)
+        #expect(parked.status?.activeMode == .virtualStage)
+        #expect(parked.status?.attachedEdge == .right)
+        #expect(parked.status?.stageDisplay?.frame == StageRect(x: 1920, y: 108, width: 1600, height: 864))
+        #expect(parked.status?.isGeminiParked == true)
+        #expect(parked.status?.windowState == .cloakedOnStage)
+        #expect(parked.status?.degradedReason == nil)
+        let wf = try #require(parked.status?.geminiWindowFrame)
+        #expect(wf.minY >= 108.0 + 30.0)
+        #expect(wf.maxY <= 108.0 + 864.0 - StageTopologyPlanner.safeWindowInset + 2.0)
+
+        // Recalling restores original main-screen frame height (827):
+        let recalled = await manager.recallGeminiWindow(reason: "verify_restore")
+        #expect(recalled.ok == true)
+        let restored = try #require(recalled.status?.geminiWindowFrame)
+        #expect(restored.height == 827.0)
+    }
+
+    @Test("V5.2 blind-review F2/F4/F5 regressions: fallback passthrough hotkey works, off-stage move failure never inflates topClearance, and park never overrides persistent stage off")
+    func testBlindReviewF2F4F5Regressions() async throws {
+        // F2: Fallback monitor respects live modifierFlagsProvider for ctrl+opt passthrough hotkey:
+        let host = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let stage = StageRect(x: 1920, y: 108, width: 1600, height: 864)
+        let flagsBox = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        let warpedBox = OSAllocatedUnfairLock<[StagePoint]>(initialState: [])
+        let nowBox = OSAllocatedUnfairLock<UInt64>(initialState: 1_000_000_000)
+        let wall = CursorWallController(
+            allowSessionEventTap: false,
+            cursorLocationProvider: { StagePoint(x: 1950, y: 400) },
+            modifierFlagsProvider: { flagsBox.withLock { $0 } },
+            warpHandler: { pt in warpedBox.withLock { $0.append(pt) } },
+            uptimeNanosecondsProvider: { nowBox.withLock { $0 } },
+            fallbackDebounceNanoseconds: 12_000_000
+        )
+        wall.updateSnapshot(
+            CursorWallFastSnapshot(
+                geometry: CursorFenceGeometry(stageFrame: stage, mainFrame: host, attachedEdge: .right, hostFrame: host),
+                cursorWallEnabled: true,
+                passthroughHotkey: .ctrlOpt
+            ))
+        // Without hotkey: warps back to seam x=1919:
+        #expect(wall.evaluateFallbackMonitorTick() == StagePoint(x: 1919, y: 400))
+        // With ctrl+opt held (after debounce window): passes through without warping:
+        nowBox.withLock { $0 += 20_000_000 }
+        flagsBox.withLock { $0 = CGEventFlags([.maskControl, .maskAlternate]).rawValue }
+        #expect(wall.evaluateFallbackMonitorTick() == nil)
+        #expect(warpedBox.withLock { $0.count } == 1)
+
+        // F4: When initial move onto a top-extended stage (`y = -120`) fails and leaves window on main screen (`x = 50, y = 120`),
+        //     `relocateWindow` MUST NOT treat `120 - (-120) = 240pt` as menu bar clearance and shrink window down to 456pt!
+        final class RejectFirstMovePositioner: GeminiWindowPositioning, @unchecked Sendable {
+            private let harness: MockStageHarness
+            private let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+            init(harness: MockStageHarness) { self.harness = harness }
+            func readGeminiWindowFrame() -> StageRect? { harness.readGeminiWindowFrame() }
+            func visibleMainDisplayFrame() -> StageRect? { harness.visibleMainDisplayFrame() }
+            func isGeminiFrontmost() -> Bool { harness.isGeminiFrontmost() }
+            func revealAndRaiseGeminiWindow() -> Bool { harness.revealAndRaiseGeminiWindow() }
+            func setGeminiWindowSize(_ size: StageSize) -> Bool { harness.setGeminiWindowSize(size) }
+            func setGeminiWindowOrigin(_ origin: StagePoint) -> Bool {
+                let n = attempts.withLock { v -> Int in v += 1; return v }
+                if n == 1 { return false } // simulate first AX move rejected, window stays on main screen!
+                return harness.setGeminiWindowOrigin(origin)
+            }
+        }
+        let compact = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1024, height: 640), isMain: true, isBuiltin: true, vendorNumber: 0x0610, name: "Scaled 1024x640")
+        let harnessF4 = MockStageHarness(displays: [compact], mainID: 1, windowFrame: StageRect(x: 50, y: 120, width: 900, height: 600))
+        let posF4 = RejectFirstMovePositioner(harness: harnessF4)
+        let mgrF4 = VirtualStageManager(
+            displayController: harnessF4,
+            windowPositioner: posF4,
+            systemEnvironmentReader: { _, _ in
+                StageSystemEnvironment(
+                    dockOrientation: .bottom,
+                    hotCorners: HotCornerConfig(topLeft: false, topRight: false, bottomLeft: true, bottomRight: true),
+                    axTrusted: true)
+            },
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let parkF4 = await mgrF4.parkGeminiWindow(respectRecallHold: false)
+        #expect(parkF4.ok == true)
+        #expect((parkF4.status?.geminiWindowFrame?.height ?? 0) >= 600.0)
+
+        // F5: Persistent `stage off` (`backend = .none`) blocks BOTH auto-park and explicit `gdd stage park` (`respectRecallHold: false`)!
+        let tempDir = URL(fileURLWithPath: "/tmp/gdd-f5-park-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let prefsStore = StageUserPrefsStore(stateDir: tempDir)
+        let main1080 = DisplayInfo(id: 6, frame: host, isMain: true, isBuiltin: false, vendorNumber: 0x61A9, name: "Mi 27 NU")
+        let harnessF5 = MockStageHarness(displays: [main1080], mainID: 6, windowFrame: StageRect(x: 200, y: 120, width: 1200, height: 760))
+        let mgrF5 = VirtualStageManager(
+            displayController: harnessF5,
+            windowPositioner: harnessF5,
+            stagePrefsStore: prefsStore,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let offOut = await mgrF5.handle(.configure(backend: StageBackendPreference.none, reason: "cli_stage_off"))
+        #expect(offOut.ok == true)
+        let explicitParkWhileOff = await mgrF5.handle(.park)
+        #expect(explicitParkWhileOff.ok == false)
+        #expect(explicitParkWhileOff.errorCode == "STAGE_DISABLED_BY_PREFS")
+        #expect(explicitParkWhileOff.status?.stageDisplay == nil)
+        #expect(prefsStore.loadSavedPrefs()?.backend == StageBackendPreference.none)
     }
 }

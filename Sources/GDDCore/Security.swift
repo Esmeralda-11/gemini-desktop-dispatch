@@ -330,6 +330,10 @@ public enum GDDPaths {
         item("stage_window_prefs.json", stateDir).path
     }
 
+    public static func stagePrefsPath(stateDir: URL? = nil) -> String {
+        item("stage_prefs.json", stateDir).path
+    }
+
     public static func privateShortSocketDirectoryPath() -> String {
         var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
         if Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 {

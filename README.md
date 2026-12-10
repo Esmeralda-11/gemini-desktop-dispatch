@@ -1,8 +1,8 @@
-# Gemini Desktop Dispatch (`gdd` v5.1.0)
+# 桌面派单插件 Gemini Desktop Dispatch（主程序 `gdd` v5.2.0）
 
-`gdd` 是一个面向 macOS 的纯原生 Swift 6 单引擎常驻守护进程与 MCP 插件（`./bin/gdd`，v5.1.0），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端 `Gemini.app` 并发与自动排队执行。
+桌面派单主程序 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单引擎常驻守护进程与模型上下文协议（MCP）插件（可执行文件 `./bin/gdd`，版本 `v5.2.0`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端应用 `Gemini.app` 并发与自动排队执行。
 
-零 Python、零 Node、零外部运行时依赖。通过单实例常驻引擎 `gdd daemon`（私有 `0600` 权限本地套接字 `gdd.sock`）、3 个紧凑 MCP 工具（`dispatch` / `continue` / `inspect`）、全链路统一的普通持久化侧边栏会话（Ask 与 Task 均绑定原生唯一编号 `c_...` 严格防串台，完工后按 5 护栏自动消未读小蓝点）、跨客户端共享的 SQLite WAL 账本与 FIFO 自动排队队列、原生生命周期钩子（`hooks.json`）、原生虚拟舞台与批量焦点守卫（`VirtualStageManager` + `FocusGuard`）、6 个隔离工作槽位（`~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + APFS 半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
+零 Python、零 Node、零外部运行时依赖。通过单实例常驻引擎命令 `gdd daemon`（运行于后台辅助进程激活策略 `.accessory`，绑定私有 `0600` 权限本地套接字 `gdd.sock`）、3 个紧凑派单工具（派发工具 `dispatch` / 续等与审批工具 `continue` / 状态检查工具 `inspect`）、顶层虚拟舞台快捷命令 `gdd stage`、全链路统一的普通持久化侧边栏会话（问答与任务模式均绑定原生会话唯一编号 `c_...` 严格防串台，完工后按 5 护栏自动消未读小蓝点）、跨客户端共享的本地关系型账本（SQLite WAL 账本）与先进先出（FIFO）自动排队队列、原生生命周期钩子配置文件 `hooks.json`、全机型自适应避角虚拟舞台与会话层光标空气墙（虚拟舞台管理器 `VirtualStageManager` + 光标空气墙控制器 `CursorWallController` + 批量焦点守卫 `FocusGuard`）、6 个隔离工作槽位（槽位根目录 `~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + 苹果文件系统（APFS）半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
 
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
@@ -23,7 +23,7 @@ Antigravity / Codex / Claude Desktop / Cursor
 
 - **6 物理槽位 + 动态授权过滤 + SQLite WAL 满槽自动排队**：物理槽位默认升级至 `slot-1..6`（`power` 档默认并发 `6`，单次 `tasks` / `@g compare` 上限 `12`）。引擎自动按 `Gemini.app` 书签过滤已授权槽位——若尚未补授权 `slot-5`/`slot-6`，平稳调度 `slot-1..4` 绝不报错，补授权后立即解锁 6 槽并发。所需槽位超过空闲槽位时，前 K 个立即入槽执行，超出任务以 `status: "queued"` 原子写入 SQLite WAL，任一槽位释放时按 FIFO 自动弹出顶上。
 - **统一持久化侧边栏会话 + 完工 5 护栏消未读蓝点**：v5.1 起彻底移除不稳定的临时对话路径，Ask 与 Task 全部经「发起新对话」创建普通持久化会话并绑定侧边栏唯一编号 `c_...`，读写前严格确认侧边栏选中状态，彻底杜绝并发串台；完工后按 5 项安全护栏自动消除托管会话的未读小蓝点（不影响个人对话、前台操作或待审批会话），并支持按需开启环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管 Ask 会话（默认关闭）或 `GDD_KEEP_UNREAD_DOT=1` 保留蓝点。
-- **单引擎常驻守护进程与虚拟舞台防抢焦**：所有客户端共用单实例 `gdd daemon`，原生虚拟舞台（`VirtualStageManager`）将 `Gemini.app` 停靠于独立虚拟副屏对角隔离区，配合主屏光标电子围栏与 `withBatchFocusScope` 批量焦点守卫，长任务传 `detach: true` 后由 `gdd wait --job-ids ...` 零令牌等回；无虚拟舞台环境自动平滑退化为 `keepBehind` 底层常驻策略（或 `GDD_BACKGROUND_HIDE=1` 自动隐藏）。
+- **全机型自适应避角虚拟舞台与会话层零黏滞光标空气墙（v5.2.0）**：所有客户端共用单实例常驻守护进程 `gdd daemon`（采用无程序坞图标且稳定接收系统事件的辅助进程策略 `.accessory`）。虚拟舞台管理器 `VirtualStageManager` 按宿主屏高度（`1280x800` 至 `2560x1440+`，以及低分缩放屏 `1024x640` 三级平滑降级）以 `1x` 非高分屏低显存模式生成 `16px` 对齐虚拟副屏，自动避开程序坞方向与多物理屏内部拼接边，在挂载边上下各留纯物理硬角墙保住系统触发角；专用高优交互线程 `.userInteractive` 上的光标空气墙控制器 `CursorWallController`（基于会话层事件拦截器 `CGEventTap`）仅拦截 4 类鼠标移动与拖拽事件，按单轴贴缝顺滑钳制防误入虚拟屏，支持穿透热键（默认组合键 `ctrl+opt`）、自动化事件魔数 `gddAutomationEventMagic` 放行、超时自愈与 10 秒超 5 次熔断保护（无权限时自动优雅降级至全局事件监听 `nsevent_fallback`）；所有偏好持久化于 `0600` 权限虚拟舞台配置文件 `stage_prefs.json`（执行关闭命令 `gdd stage off` 后重启亦不自动复活），无虚拟舞台环境平滑退化为底层常驻策略 `keep_behind`（或开启后台隐藏环境变量 `GDD_BACKGROUND_HIDE=1`）。
 - **中途停止预防 + 2 次分层自动续跑 + APFS 半成品快照保底**：
   - **预防**：`BRIEF.md` 内置 20 分钟阶段落盘契约；`inspect summary` 与 `continue(tick)` 自动巡检并归档超过 1 小时失联的非槽位 `Ask` 僵尸单。
   - **分层自动续跑（最多 2 次）**：槽位遇非限流中断（`TurnState.failed` / `conversationNotFound` / `emptyResponse`）时保留原槽位文件不清空，先通过 APFS `/bin/cp -cR` 留存 `partial-attempt-<n>` 快照并轮换 `run_nonce`，优先在原对话断点续跑，若原对话丢失则新开挂接同一槽位目录的 Task 对话接力；遇限流/额度告警则写入 `tierCooldowns` 冷却并保存快照后立即释槽，不死磕重试；遇 `needs_approval` 严守人工审批硬停红线，绝不自动点击、绝不释槽。
@@ -59,9 +59,12 @@ cd gemini-desktop-dispatch
 GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
 "$GDD" setup            # 交互向导：辅助功能检查、初始化 slot-1..6 并区分已授权与待补授权槽位
-"$GDD" profile          # 查看当前路由档位（默认 balanced）
-"$GDD" profile power    # 切换至 power（6 并发）/ balanced / fast
-"$GDD" inspect summary  # 查看配置档、6 槽位、排队队列（queued_tasks）、运行中与待审批状态
+"$GDD" profile          # 查看当前路由档位（默认均衡档 balanced）
+"$GDD" profile power    # 切换至高并发档 power（6 并发）/ 均衡档 balanced / 快速档 fast
+"$GDD" stage doctor     # 查看虚拟舞台坐标、四角物理硬墙留白、程序坞方向、触发角与光标空气墙诊断
+"$GDD" stage edge left  # 持久化切换挂载边（自动 auto / 右侧 right / 左侧 left / 顶边 top / 对角 corner）并原地平移
+"$GDD" stage wall on    # 持久化开关光标空气墙（支持穿透热键命令 gdd stage hotkey ctrl+opt|opt|none，以及开关命令 gdd stage on|off）
+"$GDD" inspect summary  # 查看配置档、6 槽位、排队队列（待排队列表字段 queued_tasks）、运行中与待审批状态
 ```
 
 > 若要在 `Gemini.app` 内使用本地编码护栏与槽位交付技能，请参阅 [assets/gemini-app-skills/README-SETUP.md](./assets/gemini-app-skills/README-SETUP.md)。已授权 `slot-1..4` 的老用户升级后可立即可用，在 `Gemini.app` Task 模式补授权 `slot-5` 与 `slot-6` 即可解锁完整 6 槽并发。

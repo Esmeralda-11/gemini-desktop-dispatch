@@ -544,6 +544,8 @@ public struct AXClient: Sendable {
         else { return }
         keyDown.flags = flags
         keyUp.flags = flags
+        keyDown.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
         keyDown.postToPid(pid)
         usleep(15_000)
         keyUp.postToPid(pid)
