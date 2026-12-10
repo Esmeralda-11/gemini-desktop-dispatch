@@ -1098,12 +1098,14 @@ public enum GeminiSelectors {
                 if let deeper = findTightest(child) {
                     if deeper.firstDescendant(where: isToolsMenuButton) != nil
                         || deeper.firstDescendant(where: isGenerateImageActiveChip) != nil
+                        || deeper.firstDescendant(where: isRemoveImageToolButton) != nil
                         || deeper.firstDescendant(where: isAspectRatioButton) != nil
                     {
                         return deeper
                     }
                     if node.firstDescendant(where: isToolsMenuButton) != nil
                         || node.firstDescendant(where: isGenerateImageActiveChip) != nil
+                        || node.firstDescendant(where: isRemoveImageToolButton) != nil
                         || node.firstDescendant(where: isAspectRatioButton) != nil
                     {
                         return node
@@ -1126,10 +1128,41 @@ public enum GeminiSelectors {
         }
     }
 
+    public static func isImageGenComposerInput(_ node: AXNode) -> Bool {
+        guard node.role == "AXTextArea" || node.role == "AXTextField" else { return false }
+        return node.textCandidates.contains { cand in
+            let low = cand.lowercased()
+            return low.contains("描述要创作的图片") || low.contains("创作的图片")
+                || low.contains("describe the image") || low.contains("describe an image")
+                || low.contains("describe your image") || low.contains("image you want to create")
+        }
+    }
+
+    private static func isImageToolChipLabel(_ node: AXNode) -> Bool {
+        guard node.role == "AXStaticText" || node.role == "AXButton" || node.role == "AXGroup" else {
+            return false
+        }
+        let help = (node.help ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["图片", "图像", "圖片", "圖像", "image", "create image", "generate image"].contains(help) {
+            return true
+        }
+        return node.textCandidates.contains { cand in
+            let norm = normalizeControlLabel(cand)
+            return ["图片", "图像", "圖片", "圖像", "image"].contains(norm)
+        }
+    }
+
     public static func hasActiveGenerateImageChip(in root: AXNode) -> Bool {
         let scope = findComposerToolbarScope(in: root)
         if scope.firstDescendant(where: isGenerateImageActiveChip) != nil { return true }
-        return scope.firstDescendant(where: isAspectRatioButton) != nil
+        if scope.firstDescendant(where: isAspectRatioButton) != nil { return true }
+        if scope.firstDescendant(where: isRemoveImageToolButton) != nil,
+            scope.firstDescendant(where: isImageGenComposerInput) != nil
+                || scope.firstDescendant(where: isImageToolChipLabel) != nil
+        {
+            return true
+        }
+        return false
     }
 
     private static let knownAspectRatioRegex = try? NSRegularExpression(

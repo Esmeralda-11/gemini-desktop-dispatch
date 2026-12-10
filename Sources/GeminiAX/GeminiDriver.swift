@@ -1042,7 +1042,8 @@ public struct GeminiDriver: GeminiDriving {
         let appliedFolder: String? =
             (req.mode == .task) ? try await ensureTaskFolder(req.folder, in: window, appEl: appEl, pid: pid) : nil
         if let imageGen = req.imageGen {
-            try await configureImageGenerationIfNeeded(imageGen, in: window, appEl: appEl, pid: pid)
+            try await configureImageGenerationIfNeeded(
+                imageGen, promptText: req.prompt, in: window, appEl: appEl, pid: pid)
         }
         // Re-snapshot pre-existing sidebar conversation IDs right before sending (covers mini-window
         // expansion or delayed sidebar hydration so we never bind an existing conversation as the new chat).
@@ -1159,7 +1160,8 @@ public struct GeminiDriver: GeminiDriving {
         }
         let beforeImageCardCount: Int? = preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) }
         if let imageGen = req.imageGen {
-            try await configureImageGenerationIfNeeded(imageGen, in: window, appEl: appEl, pid: pid)
+            try await configureImageGenerationIfNeeded(
+                imageGen, promptText: req.prompt, in: window, appEl: appEl, pid: pid)
         } else if req.clearImageGenTool {
             await clearActiveImageGenToolIfPresent(in: window)
         }
@@ -1824,10 +1826,20 @@ public struct GeminiDriver: GeminiDriving {
     // MARK: - Native Desktop Image Generation & Extraction (Plan E)
 
     private func configureImageGenerationIfNeeded(
-        _ options: ImageGenerationOptions, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
+        _ options: ImageGenerationOptions, promptText: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws {
         try await ensureGenerateImageToolEnabled(in: window, appEl: appEl, pid: pid)
         if let rawRatio = options.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRatio.isEmpty {
+            // In blank image-creation gallery mode, Gemini.app hides the Aspect Ratio button until
+            // the composer textarea contains non-empty prompt text.
+            let pane = ax.findRightPaneElement(in: window) ?? window
+            if findComposerToolbarLiveButton(in: pane, matching: GeminiSelectors.isAspectRatioButton) == nil,
+                !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                let composer = findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window)
+            {
+                try? ax.setValue(promptText, on: composer)
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
             try await ensureAspectRatioSelected(rawRatio, in: window, appEl: appEl, pid: pid)
         }
         for imagePath in options.inputFiles {
