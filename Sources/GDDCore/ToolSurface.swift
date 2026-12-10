@@ -123,7 +123,7 @@ public enum Tools {
                     "array", "Context files or {path, start_line?, end_line?, as_name?}.",
                     itemsSchema: strOrObjItems),
                 "input_files": p(
-                    "array", "Reference image paths for image follow-up (max 6, <=20MB each).",
+                    "array", "Reference image paths for Ask/image follow-up (max 6, <=20MB each).",
                     items: "string"),
                 "aspect_ratio": p("string", "Aspect ratio override for image follow-up."),
                 "repo": p("string", "Local repo path."), "diff": p(nil, "Git diff selector.", anyOf: strOrBoolAnyOf),
@@ -462,20 +462,30 @@ public struct ToolExecutor: Sendable {
             }
             let outputDir = try rawOutputDir.map(Security.validateOutputDirectoryPath)
             let aspectRatio = trim(args["aspect_ratio"])
+            if aspectRatio != nil && !isDesktopImageCmd && !isApiMediaCmd {
+                return .error(
+                    "Parameter 'aspect_ratio' is only supported for image generation (command: 'image').",
+                    errorCode: "validation_error")
+            }
+            let isExplicitTaskOrSlot =
+                explicitMode == .task || folder != nil || sourceRepo != nil
+                || slotMode == "git" || slotMode == "pack"
             let topInputFiles: [String]
             if isDesktopImageCmd {
                 topInputFiles = try parseReferenceImageFiles(args["input_files"])
             } else if isApiMediaCmd {
                 topInputFiles = (args["input_files"]?.arrayValue ?? []).compactMap(\.stringValue)
-            } else {
-                if let rawIn = args["input_files"], rawIn != .null,
-                    !(rawIn.arrayValue?.isEmpty ?? false)
-                {
+            } else if let rawIn = args["input_files"], rawIn != .null,
+                !(rawIn.arrayValue?.isEmpty ?? false)
+            {
+                if isExplicitTaskOrSlot {
                     return .error(
-                        "Parameter 'input_files' is only supported for image or API media commands; "
-                            + "use 'files' for context attachments.",
+                        "Parameter 'input_files' is only supported for desktop Ask, image generation, or API media; "
+                            + "use 'files' for Task/slot runs.",
                         errorCode: "validation_error")
                 }
+                topInputFiles = try parseReferenceImageFiles(rawIn)
+            } else {
                 topInputFiles = []
             }
             let files = try parseFiles(args["files"])
@@ -533,11 +543,16 @@ public struct ToolExecutor: Sendable {
                             URL(fileURLWithPath: $0, isDirectory: true)
                                 .appendingPathComponent(String(format: "cand-%02d.png", idx + 1)).path
                         }
+                    let taskRatio = trim(o["aspect_ratio"])
+                    if taskRatio != nil && !isDesktopImageCmd && !isApiMediaCmd {
+                        throw CommandParseError.invalidInput(
+                            "Per-task 'aspect_ratio' is only supported for image generation (command: 'image').")
+                    }
                     let taskImgs: [String]?
                     if let rawVal = o["input_files"], rawVal != .null {
-                        guard isDesktopImageCmd else {
+                        if !isDesktopImageCmd && isExplicitTaskOrSlot {
                             throw CommandParseError.invalidInput(
-                                "Per-task 'input_files' is only supported for desktop image generation.")
+                                "Per-task 'input_files' is not supported for Task/slot runs; use 'files'.")
                         }
                         taskImgs = try parseReferenceImageFiles(rawVal)
                     } else {
@@ -547,7 +562,7 @@ public struct ToolExecutor: Sendable {
                         prompt: p,
                         roleLabel: trim(o["role"]),
                         outputFile: taskOut,
-                        aspectRatio: trim(o["aspect_ratio"]),
+                        aspectRatio: taskRatio,
                         inputFiles: taskImgs)
                 }
                 stringTasks = explicitTrackInputs?.map(\.prompt)
@@ -761,7 +776,7 @@ public struct ToolExecutor: Sendable {
                         ?? convId.flatMap(pipeline.ledger.findRun(byConversationId:))
                     let isExistingImgRun = existingRun?.strategy == .askImage
                     let isUnrecordedConv = existingRun == nil && singleId == nil && convId != nil
-                    let wantsImageOut = !replyInputFiles.isEmpty || trim(args["aspect_ratio"]) != nil
+                    let wantsImageOut = trim(args["aspect_ratio"]) != nil
                         || (isExistingImgRun && WorkspaceEngine.isKnownBinaryExtension(out))
                         || (isUnrecordedConv && WorkspaceEngine.isKnownBinaryExtension(out))
                     if wantsImageOut, !ext.isEmpty, !Security.isSupportedDesktopImageOutputExtension(out) {

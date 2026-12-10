@@ -209,7 +209,7 @@ public struct DaemonHealthSnapshot: Codable, Sendable, Equatable {
 }
 
 public enum DaemonRPCMethod: String, Codable, Sendable, Equatable {
-    case ping, health, stage, dispatch, inspect, shutdown
+    case ping, health, stage, dispatch, inspect, gc, shutdown
     case continueTool = "continue"
 }
 
@@ -256,6 +256,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
             else { return false }
             let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return act == nil || ["wait", "tick", "harvest"].contains(act)
+        case .gc: return obj["dry_run"]?.boolValue == true
         case .dispatch, .shutdown: return false
         }
     }
@@ -602,6 +603,16 @@ public final class GDDEngine: Sendable {
             return DaemonRPCResponse(
                 requestId: request.requestId, ok: out.ok, lifecycleState: lifecycleState, stageOutcome: out,
                 errorCode: out.errorCode, errorMessage: out.ok ? nil : out.message)
+        case .gc:
+            let gcReq = SidebarGCRequest.fromJSON(request.arguments)
+            if gcReq.dryRun {
+                let res = await executor.pipeline.runSidebarGC(gcReq, isBackgroundAuto: false)
+                return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
+            }
+            guard beginOperation(allowDuringDrain: false) else { return drainingRejectionResponse(for: request) }
+            defer { adjustInFlight(-1) }
+            let res = await executor.pipeline.runSidebarGC(gcReq, isBackgroundAuto: false)
+            return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
         case .dispatch, .continueTool, .inspect:
             if request.method == .continueTool && request.isBlockingReadOnlyWait {
                 return await executeCancellableWaitRPC(request)

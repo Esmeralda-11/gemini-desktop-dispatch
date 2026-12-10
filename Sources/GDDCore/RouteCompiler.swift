@@ -497,6 +497,10 @@ public enum RouteCompiler {
         var escalated = false
         var escalationReason: String?
 
+        let hasReferenceImages =
+            !(imageInputFiles?.isEmpty ?? true)
+            || (cleanedTrackInputs?.contains(where: { !($0.inputFiles?.isEmpty ?? true) }) ?? false)
+
         if lowerApiCmd == "image" {
             // Desktop-first routing: only explicit engine="api" goes to paid API media.
             if lowerEngine == "api" {
@@ -522,7 +526,7 @@ public enum RouteCompiler {
         } else if resolvedSourceRepo != nil {
             strategy = .slotGit
         } else if explicitFolder == nil {
-            if resolvedIntent == .build && explicitMode != .ask {
+            if resolvedIntent == .build && explicitMode != .ask && !hasReferenceImages {
                 strategy = useGit ? .slotGit : .slotPack
                 resolvedSourceRepo = useGit ? repoDir : nil
                 escalated = true
@@ -551,6 +555,14 @@ public enum RouteCompiler {
             strategy = .slotPack
             escalated = true
             escalationReason = "binary input files routed to File Bus slot (zero-copy staging)"
+        }
+
+        if hasReferenceImages && strategy != .askImage && strategy != .apiMedia
+            && (strategy.usesSlot || explicitFolder != nil || explicitMode == .task)
+        {
+            throw CommandParseError.invalidInput(
+                "Reference images ('input_files') cannot be combined with Task/slot execution; "
+                    + "use 'files' for zero-copy binary slot staging.")
         }
 
         let mode: GeminiMode = (strategy.usesSlot || explicitFolder != nil || explicitMode == .task) ? .task : .ask

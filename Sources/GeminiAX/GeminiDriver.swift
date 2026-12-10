@@ -626,31 +626,85 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
+    private func findSidebarOutlineElement(in window: AXUIElement) -> AXUIElement? {
+        ax.findFirstElement(
+            in: window, maxDepth: 6, outlineRowLimit: Self.sidebarOutlineRowLimit, skipMessageListRows: true,
+            matching: { $0.role == kAXOutlineRole })
+    }
+
     public func deleteManagedConversation(_ conversationId: String) async -> Bool {
-        await withSidebarContextMenuAction(
-            convId: conversationId, op: "delete_managed_conv", menuTitles: Self.deleteConversationMenuTitles
-        ) { appEl, window, btn, pid in
-            let confirmed = try? await Self.awaitCondition(
-                timeout: 0.32, pollNanoseconds: 50_000_000, evaluateFirst: false
+        await deleteManagedConversationDetailed(conversationId) == .deleted
+    }
+
+    public func deleteManagedConversationDetailed(_ conversationId: String) async -> SidebarDeletionOutcome {
+        let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return .yieldedOrFailed }
+        return await withBackgroundSidebarWindow(op: "delete_managed_conv") { window, pid -> SidebarDeletionOutcome in
+            let appEl = ax.appElement(for: pid)
+            _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
+            guard let btn = findSidebarConversationButton(clean, in: window) else {
+                guard let outline = findSidebarOutlineElement(in: window) else { return .yieldedOrFailed }
+                let totalRows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute).count
+                return totalRows <= Self.sidebarOutlineRowLimit ? .absentFromFullSidebar : .notVisibleInSidebar
+            }
+            let menuToken = ax.showMenuAsync(btn, timeout: 0.8)
+            let menuItem = try? await Self.awaitCondition(
+                timeout: 0.35, pollNanoseconds: 35_000_000, evaluateFirst: false
+            ) { () -> AXUIElement? in
+                ax.findPopupMenuItems(
+                    in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
+                ).first {
+                    Self.deleteConversationMenuTitles.contains(
+                        GeminiSelectors.stripShortcutSuffix($0.node.primaryLabel ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased())
+                }?.element
+            }
+            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
+            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
+                if !menuToken.isFinished { try? await Task.sleep(nanoseconds: 120_000_000) }
+                ax.dismissMenuSafely(
+                    appEl: appEl, window: window, anchor: btn, pid: pid,
+                    alwaysSendEscapeFallback: !menuToken.isFinished)
+                return .yieldedOrFailed
+            }
+            let confirmLabels: Set<String> = [
+                "delete", "delete chat", "confirm", "删除", "删除对话", "确认删除",
+            ]
+            let outcome = try? await Self.awaitCondition(
+                timeout: 0.65, pollNanoseconds: 50_000_000, evaluateFirst: false
             ) { () -> Bool? in
-                for modal in ax.findOpenModalContainers(appEl: appEl, window: window) {
+                let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
+                for modal in modals {
                     if let confirmBtn = ax.findFirstElement(
                         in: modal, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
                         matching: {
                             $0.role == "AXButton" && $0.enabled != false
-                                && ["delete", "delete chat", "confirm", "删除", "删除对话", "确认删除"].contains(
-                                    GeminiSelectors.stripShortcutSuffix($0.primaryLabel ?? "").trimmingCharacters(
-                                        in: .whitespacesAndNewlines
-                                    ).lowercased())
+                                && confirmLabels.contains(
+                                    GeminiSelectors.stripShortcutSuffix($0.primaryLabel ?? "")
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                        .lowercased())
                         })
                     {
                         ax.setMessagingTimeout(confirmBtn, seconds: 1.0)
                         if Self.isPressAccepted(ax.press(confirmBtn)) { return true }
                     }
                 }
+                if modals.isEmpty && findSidebarConversationButton(clean, in: window) == nil {
+                    return true
+                }
                 return nil
             }
-            if confirmed == true { return true }
+            if outcome == true {
+                _ = try? await Self.awaitCondition(
+                    timeout: 0.65, pollNanoseconds: 50_000_000, evaluateFirst: true
+                ) { () -> Bool? in
+                    findSidebarConversationButton(clean, in: window) == nil ? true : nil
+                }
+                if findSidebarConversationButton(clean, in: window) == nil {
+                    return .deleted
+                }
+            }
             for modal in ax.findOpenModalContainers(appEl: appEl, window: window) {
                 ax.setMessagingTimeout(modal, seconds: 0.8)
                 if ax.cancel(modal) != .success,
@@ -667,8 +721,8 @@ public struct GeminiDriver: GeminiDriving {
                 }
             }
             ax.dismissMenuSafely(appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: true)
-            return false
-        }
+            return .yieldedOrFailed
+        } ?? .yieldedOrFailed
     }
 
     public func releaseRecallHold(reason: String?) async {
@@ -1045,13 +1099,17 @@ public struct GeminiDriver: GeminiDriving {
             try await configureImageGenerationIfNeeded(
                 imageGen, promptText: req.prompt, in: window, appEl: appEl, pid: pid)
         }
+        let refImages = req.effectiveReferenceImages
+        for imagePath in refImages {
+            try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
+        }
         // Re-snapshot pre-existing sidebar conversation IDs right before sending (covers mini-window
         // expansion or delayed sidebar hydration so we never bind an existing conversation as the new chat).
         _ = try? await ensureSidebarExpandedIfNeeded(in: window)
         beforeSidebarIDs.formUnion(
             readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
         try await enterPromptAndSend(
-            req.prompt, in: window, pid: pid, expectedAttachmentCount: req.imageGen?.inputFiles.count ?? 0)
+            req.prompt, in: window, pid: pid, expectedAttachmentCount: refImages.count)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
         let polled =
             try await Self.awaitCondition(timeout: 12.0, pollNanoseconds: 200_000_000) {
@@ -1139,9 +1197,10 @@ public struct GeminiDriver: GeminiDriving {
         let detectedMode =
             (try? await ax.snapshotTree(rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true)).flatMap
         { GeminiSelectors.detectMode(in: $0) } ?? req.mode
-        if detectedMode == .task && req.imageGen != nil {
+        if detectedMode == .task && (req.imageGen != nil || !req.referenceImages.isEmpty) {
             throw DriverError.submissionFailed(
-                "Image generation parameters ('input_files'/'aspect_ratio') are not supported on Task conversations.")
+                "Reference images ('input_files') and image generation parameters ('aspect_ratio') "
+                    + "are not supported on Task conversations.")
         }
         let (appliedModel, appliedLevel, modelNote) = try await ensureModelAndLevel(
             mode: detectedMode, requestedModel: req.model, requestedLevel: req.level, in: window, pid: pid)
@@ -1165,9 +1224,13 @@ public struct GeminiDriver: GeminiDriving {
         } else if req.clearImageGenTool {
             await clearActiveImageGenToolIfPresent(in: window)
         }
+        let refImages = req.effectiveReferenceImages
+        for imagePath in refImages {
+            try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
+        }
         var mountGate = preSnapshot.flatMap { GeminiSelectors.makeFollowupMountGate(from: $0) }
         try await enterPromptAndSend(
-            req.prompt, in: window, pid: pid, expectedAttachmentCount: req.imageGen?.inputFiles.count ?? 0)
+            req.prompt, in: window, pid: pid, expectedAttachmentCount: refImages.count)
         if let gate = mountGate {
             var mounted = false
             _ = try? await Self.awaitCondition(timeout: 0.8, pollNanoseconds: 100_000_000, evaluateFirst: true) {
@@ -1841,9 +1904,6 @@ public struct GeminiDriver: GeminiDriving {
                 try? await Task.sleep(nanoseconds: 120_000_000)
             }
             try await ensureAspectRatioSelected(rawRatio, in: window, appEl: appEl, pid: pid)
-        }
-        for imagePath in options.inputFiles {
-            try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
         }
     }
 

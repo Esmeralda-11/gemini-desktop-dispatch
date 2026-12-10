@@ -13,10 +13,11 @@ public struct BatchWaitResult: Sendable, Equatable {
 }
 
 public struct BackgroundKeeperTickReport: Sendable, Equatable {
-    public var shortCircuited: Bool, harvestedIds, approvalIds, failedIds, reapedOrphanIds, dequeuedIds: [String]
+    public var shortCircuited: Bool, harvestedIds, approvalIds, failedIds, reapedOrphanIds, dequeuedIds,
+        gcDeletedIds: [String]
     public init(
         shortCircuited: Bool = false, harvestedIds: [String] = [], approvalIds: [String] = [], failedIds: [String] = [],
-        reapedOrphanIds: [String] = [], dequeuedIds: [String] = []
+        reapedOrphanIds: [String] = [], dequeuedIds: [String] = [], gcDeletedIds: [String] = []
     ) {
         self.shortCircuited = shortCircuited
         self.harvestedIds = harvestedIds
@@ -24,6 +25,7 @@ public struct BackgroundKeeperTickReport: Sendable, Equatable {
         self.failedIds = failedIds
         self.reapedOrphanIds = reapedOrphanIds
         self.dequeuedIds = dequeuedIds
+        self.gcDeletedIds = gcDeletedIds
     }
 }
 
@@ -38,6 +40,7 @@ public actor UIActor {
     private var pendingUnreadConvIds: [String] = [], pendingAutoDeleteAskConvIds: Set<String> = []
     private var lastUnreadReconcileAt: Double?
     private var unreadClearStates: [String: (updatedAt: Double, failureCount: Int, cleared: Bool)] = [:]
+    private var gcBackoffUntil: [String: Double] = [:]
     public init() {}
 
     public nonisolated func installAtomicWriteHooks(
@@ -192,6 +195,22 @@ public actor UIActor {
     }
 
     public func endUnreadFlush() { isFlushingUnread = false }
+
+    public func activeGCBackoffIds(now: Double) -> Set<String> {
+        gcBackoffUntil = gcBackoffUntil.filter { now < $0.value }
+        return Set(gcBackoffUntil.keys)
+    }
+
+    public func recordGCBackoff(convId: String, until: Double) {
+        if gcBackoffUntil[convId] == nil && gcBackoffUntil.count >= 512,
+            let oldest = gcBackoffUntil.min(by: { $0.value < $1.value })?.key
+        {
+            gcBackoffUntil.removeValue(forKey: oldest)
+        }
+        gcBackoffUntil[convId] = until
+    }
+
+    public func clearGCBackoff(convId: String) { gcBackoffUntil.removeValue(forKey: convId) }
 }
 
 /// Core execution orchestrator managing serial UI submissions (`UIActor`), parallel 6-slot execution,
@@ -431,7 +450,10 @@ public struct ExecutionPipeline: Sendable {
                         if item.autoDeleteAsk {
                             if ledger.isManagedAutoDeletableAskConversation(item.convId) {
                                 if await driver.deleteManagedConversation(item.convId) {
+                                    ledger.markConversationSidebarCleaned(
+                                        item.convId, state: "deleted", at: now ?? nowProvider())
                                     await uiActor.clearUnreadClearAttempts(convId: item.convId)
+                                    await uiActor.clearGCBackoff(convId: item.convId)
                                     continue
                                 }
                                 if await yieldRequeue(tail) { break batchLoop }
@@ -469,6 +491,86 @@ public struct ExecutionPipeline: Sendable {
             }
         }
         await uiActor.endUnreadFlush()
+    }
+
+    public func runSidebarGC(
+        _ request: SidebarGCRequest, now: Double? = nil, isBackgroundAuto: Bool = false
+    ) async -> SidebarGCResult {
+        let tickNow = now ?? nowProvider()
+        let config = SidebarGCConfig.fromEnvironment(environmentProvider())
+        if isBackgroundAuto && !config.enabled {
+            return SidebarGCResult(dryRun: request.dryRun)
+        }
+        let excluded: Set<String> = isBackgroundAuto ? await uiActor.activeGCBackoffIds(now: tickNow) : []
+        let managedRuns = ledger.listAllManagedSidebarRuns(limit: 5000)
+        let plan = SidebarGCPlanner.selectCandidates(
+            runs: managedRuns, now: tickNow, config: config, request: request, isBackgroundAuto: isBackgroundAuto,
+            excludedConversationIds: excluded)
+        var result = SidebarGCResult(
+            dryRun: request.dryRun,
+            candidates: plan.candidates,
+            totalEligibleBeforeLimit: plan.totalEligibleBeforeLimit,
+            skippedActiveCount: plan.skippedActiveCount,
+            skippedPendingDeliveryCount: plan.skippedPendingDeliveryCount,
+            skippedProtectedImageCount: plan.skippedProtectedImageCount,
+            skippedWithinTTLCount: plan.skippedWithinTTLCount,
+            alreadyCleanedCount: plan.alreadyCleanedCount,
+            personalChatsUntouched: true
+        )
+        guard !request.dryRun, !plan.candidates.isEmpty else { return result }
+        if isBackgroundAuto, await shouldYieldSidebarCleanup() {
+            result.failedOrYieldedIds = plan.candidates.map(\.conversationId)
+            return result
+        }
+        let candidates = plan.candidates
+        let outcome = try? await uiActor.withSerialUI {
+            var deleted: [String] = []
+            var missing: [String] = []
+            var notVisible: [String] = []
+            var yielded: [String] = []
+            for idx in candidates.indices {
+                let cid = candidates[idx].conversationId
+                if Task.isCancelled { break }
+                if isBackgroundAuto, await shouldYieldSidebarCleanup() {
+                    yielded.append(contentsOf: candidates[idx...].map(\.conversationId))
+                    break
+                }
+                guard ledger.isManagedConversationSafeForGC(cid) else { continue }
+                let step = await driver.deleteManagedConversationDetailed(cid)
+                switch step {
+                case .deleted:
+                    ledger.markConversationSidebarCleaned(cid, state: "deleted", at: tickNow)
+                    await uiActor.clearUnreadClearAttempts(convId: cid)
+                    await uiActor.clearGCBackoff(convId: cid)
+                    deleted.append(cid)
+                case .absentFromFullSidebar:
+                    ledger.markConversationSidebarCleaned(cid, state: "missing", at: tickNow)
+                    await uiActor.clearUnreadClearAttempts(convId: cid)
+                    await uiActor.clearGCBackoff(convId: cid)
+                    missing.append(cid)
+                case .notVisibleInSidebar:
+                    if isBackgroundAuto {
+                        await uiActor.recordGCBackoff(convId: cid, until: tickNow + 900)
+                    }
+                    notVisible.append(cid)
+                case .yieldedOrFailed:
+                    if isBackgroundAuto {
+                        await uiActor.recordGCBackoff(convId: cid, until: tickNow + 120)
+                    }
+                    yielded.append(cid)
+                }
+            }
+            return (deleted, missing, notVisible, yielded)
+        }
+        if let outcome {
+            result.deletedIds = outcome.0
+            result.alreadyMissingIds = outcome.1
+            result.notVisibleInSidebarIds = outcome.2
+            result.failedOrYieldedIds = outcome.3
+        } else {
+            result.failedOrYieldedIds = candidates.map(\.conversationId)
+        }
+        return result
     }
     @discardableResult
     public func reapStaleRuns(staleAskSeconds: TimeInterval = 3600, now: Double = Date().timeIntervalSince1970)
@@ -542,8 +644,22 @@ public struct ExecutionPipeline: Sendable {
 
     public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
         let counts = Task.isCancelled ? (running: 0, queued: 0) : ledger.activeRunningAndQueuedCounts()
-        if Task.isCancelled || (counts.running == 0 && counts.queued == 0) {
+        if Task.isCancelled {
             return BackgroundKeeperTickReport(shortCircuited: true)
+        }
+        if counts.running == 0 && counts.queued == 0 {
+            let gcConfig = SidebarGCConfig.fromEnvironment(environmentProvider())
+            guard gcConfig.enabled else { return BackgroundKeeperTickReport(shortCircuited: true) }
+            let excluded = await uiActor.activeGCBackoffIds(now: now)
+            let preview = SidebarGCPlanner.selectCandidates(
+                runs: ledger.listAllManagedSidebarRuns(limit: 5000),
+                now: now, config: gcConfig, request: SidebarGCRequest(), isBackgroundAuto: true,
+                excludedConversationIds: excluded)
+            if preview.candidates.isEmpty {
+                return BackgroundKeeperTickReport(shortCircuited: true)
+            }
+            let gcRes = await runSidebarGC(SidebarGCRequest(), now: now, isBackgroundAuto: true)
+            return BackgroundKeeperTickReport(shortCircuited: false, gcDeletedIds: gcRes.deletedIds)
         }
         var report = BackgroundKeeperTickReport()
         for run in ledger.listActiveSlotRuns(limit: 24) {
@@ -623,10 +739,12 @@ public struct ExecutionPipeline: Sendable {
                 report.reapedOrphanIds.append(run.runId)
             }
         }
+        var activeImgCount = 0
         if !Task.isCancelled {
             let activeImgRuns = ledger.listRuns(limit: 100, activeOnly: true).filter {
                 $0.strategy == .askImage && $0.status == .running
             }
+            activeImgCount = activeImgRuns.count
             if !activeImgRuns.isEmpty {
                 let snap = (try? await uiActor.withSerialUI {
                     await driver.readSidebarReadySnapshot()
@@ -661,6 +779,10 @@ public struct ExecutionPipeline: Sendable {
             report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
             if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
                 report.dequeuedIds = (await drainQueueIfPossible()).map(\.runId)
+            }
+            if activeImgCount == 0 {
+                let gcRes = await runSidebarGC(SidebarGCRequest(), now: now, isBackgroundAuto: true)
+                report.gcDeletedIds = gcRes.deletedIds
             }
         }
         return report
@@ -1014,6 +1136,11 @@ public struct ExecutionPipeline: Sendable {
                                         beforeImageCardCount: 0)))
                         }
                     } else {
+                        let trackImgs = track.inputFiles ?? []
+                        if !trackImgs.isEmpty && track.mode == .task {
+                            throw SecurityError.invalidPath(
+                                "Reference images ('input_files') are not supported on Task runs; use 'files'.")
+                        }
                         let packed = try await WorkspaceEngine.packSmallContext(
                             basePrompt: track.prompt, files: files, repoDir: repoDir, diff: effectiveDiff)
                         if let w = packed.warning { warnings.append(w) }
@@ -1022,7 +1149,8 @@ public struct ExecutionPipeline: Sendable {
                                 let sub = try await driver.submit(
                                     SubmitRequest(
                                         prompt: packed.prompt, mode: track.mode, model: track.model,
-                                        level: track.mode == .task ? nil : track.level, folder: track.folder))
+                                        level: track.mode == .task ? nil : track.level, folder: track.folder,
+                                        referenceImages: trackImgs))
                                 return try upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
@@ -2565,12 +2693,18 @@ public struct ExecutionPipeline: Sendable {
         if !inputFiles.isEmpty {
             _ = try Security.validateReferenceImageFiles(inputFiles)
         }
+        let isStrictImageOut = validatedOut.map {
+            Security.isSupportedDesktopImageOutputExtension($0)
+        } ?? false
         let isExplicitImageOut = validatedOut.map {
             let ext = URL(fileURLWithPath: $0).pathExtension.lowercased()
             return ext.isEmpty || Security.isSupportedDesktopImageOutputExtension($0)
         } ?? false
-        let shouldConfigureImageGen = !inputFiles.isEmpty || aspectRatio != nil
-            || (existing?.strategy == .askImage && isExplicitImageOut)
+        let hasExplicitNonImageOut = validatedOut != nil && !isExplicitImageOut
+        let shouldConfigureImageGen = (aspectRatio != nil)
+            || (existing?.strategy == .askImage && !hasExplicitNonImageOut
+                && (isExplicitImageOut || !inputFiles.isEmpty))
+            || (existing == nil && isStrictImageOut)
         let isImageFollowup = (existing?.strategy == .askImage) || shouldConfigureImageGen
         let clearImageGenTool = (existing?.strategy == .askImage && !shouldConfigureImageGen)
         let imgOpts: ImageGenerationOptions? = shouldConfigureImageGen
@@ -2578,10 +2712,11 @@ public struct ExecutionPipeline: Sendable {
                 aspectRatio: aspectRatio ?? existing?.aspectRatio,
                 inputFiles: inputFiles)
             : nil
+        let plainRefImages: [String] = shouldConfigureImageGen ? [] : inputFiles
         let req = SubmitRequest(
             prompt: finalPrompt, mode: mode, model: model, level: level, folder: nil, conversation: convRef,
             approvalButton: isFileBusApproval ? nil : cleanApproveBtn, imageGen: imgOpts,
-            clearImageGenTool: clearImageGenTool)
+            referenceImages: plainRefImages, clearImageGenTool: clearImageGenTool)
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
         let wasTerminalBeforeSubmit = existing?.status.isTerminal ?? false
         let wasCancelledBeforeSubmit = (existing?.status == .cancelled)
@@ -2630,6 +2765,8 @@ public struct ExecutionPipeline: Sendable {
                         $0.approvalButtons = []
                         $0.errorReason = nil
                         $0.ignoredDomDoneCount = 0
+                        $0.sidebarCleanedAt = nil
+                        $0.sidebarCleanupState = nil
                         $0.lastProgressAt = now
                         if cleanApproveBtn == nil {
                             $0.elapsedSeconds = 0

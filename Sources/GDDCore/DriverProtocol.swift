@@ -57,6 +57,13 @@ public struct ExtractedImageResult: Codable, Sendable, Equatable {
     }
 }
 
+public enum SidebarDeletionOutcome: String, Codable, Sendable, Equatable {
+    case deleted
+    case absentFromFullSidebar = "absent_from_full_sidebar"
+    case notVisibleInSidebar = "not_visible_in_sidebar"
+    case yieldedOrFailed = "yielded_or_failed"
+}
+
 public struct SubmitRequest: Codable, Sendable, Equatable {
     public var prompt: String
     public var mode: GeminiMode
@@ -66,7 +73,17 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
     public var conversation: ConversationRef?
     public var approvalButton: String?
     public var imageGen: ImageGenerationOptions?
+    public var referenceImages: [String]
     public var clearImageGenTool: Bool
+
+    public var effectiveReferenceImages: [String] {
+        var combined: [String] = []
+        var seen: Set<String> = []
+        for path in (imageGen?.inputFiles ?? []) + referenceImages {
+            if seen.insert(path).inserted { combined.append(path) }
+        }
+        return combined
+    }
 
     public init(
         prompt: String,
@@ -77,6 +94,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         conversation: ConversationRef? = nil,
         approvalButton: String? = nil,
         imageGen: ImageGenerationOptions? = nil,
+        referenceImages: [String] = [],
         clearImageGenTool: Bool = false
     ) {
         self.prompt = prompt
@@ -87,6 +105,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         self.conversation = conversation
         self.approvalButton = approvalButton
         self.imageGen = imageGen
+        self.referenceImages = referenceImages
         self.clearImageGenTool = clearImageGenTool
     }
 }
@@ -228,6 +247,7 @@ public protocol GeminiDriving: Sendable {
     func listUnreadSidebarConversationIds() async -> [String]
     func markSidebarConversationAsRead(_ convId: String) async -> Bool
     func deleteManagedConversation(_ convId: String) async -> Bool
+    func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome
     func extractLatestImage(
         _ conv: ConversationRef,
         beforeCardCount: Int,
@@ -281,6 +301,10 @@ extension GeminiDriving {
     public func markSidebarConversationAsRead(_ convId: String) async -> Bool { false }
 
     public func deleteManagedConversation(_ convId: String) async -> Bool { false }
+
+    public func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome {
+        await deleteManagedConversation(convId) ? .deleted : .yieldedOrFailed
+    }
 
     public func extractLatestImage(
         _ conv: ConversationRef,

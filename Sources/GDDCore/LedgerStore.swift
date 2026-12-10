@@ -81,6 +81,8 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var imageSha256Prefix: String?
     public var aspectRatio: String?
     public var beforeImageCardCount: Int?
+    public var sidebarCleanedAt: Double?
+    public var sidebarCleanupState: String?
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title)
     }
@@ -104,7 +106,8 @@ public struct RunRecord: Codable, Sendable, Equatable {
         lastProgressAt: Double? = nil, ownerClientKind: String? = nil, ownerClientPID: Int32? = nil,
         ignoredDomDoneCount: Int = 0, imageGenerated: Bool? = nil, imageWidth: Int? = nil,
         imageHeight: Int? = nil, imageByteCount: Int? = nil, imageSha256Prefix: String? = nil,
-        aspectRatio: String? = nil, beforeImageCardCount: Int? = nil
+        aspectRatio: String? = nil, beforeImageCardCount: Int? = nil,
+        sidebarCleanedAt: Double? = nil, sidebarCleanupState: String? = nil
     ) {
         self.runId = runId
         self.conversationId = conversationId
@@ -166,6 +169,8 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.imageSha256Prefix = imageSha256Prefix
         self.aspectRatio = aspectRatio
         self.beforeImageCardCount = beforeImageCardCount
+        self.sidebarCleanedAt = sidebarCleanedAt
+        self.sidebarCleanupState = sidebarCleanupState
     }
 
     enum CodingKeys: String, CodingKey {
@@ -178,7 +183,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
             queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, ownerClientKind,
             ownerClientPID, ignoredDomDoneCount
         case imageGenerated, imageWidth, imageHeight, imageByteCount, imageSha256Prefix, aspectRatio,
-            beforeImageCardCount
+            beforeImageCardCount, sidebarCleanedAt, sidebarCleanupState
     }
 
     public init(from decoder: Decoder) throws {
@@ -248,6 +253,8 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.imageSha256Prefix = try opt(.imageSha256Prefix)
         self.aspectRatio = try opt(.aspectRatio)
         self.beforeImageCardCount = try opt(.beforeImageCardCount)
+        self.sidebarCleanedAt = try opt(.sidebarCleanedAt)
+        self.sidebarCleanupState = try opt(.sidebarCleanupState)
 
         enum LegacyKeys: String, CodingKey { case backgroundCompleted, notifiedStop, harvested }
         if let explicit: DeliveryState = try opt(.deliveryState) {
@@ -958,6 +965,44 @@ public final class LedgerStore: @unchecked Sendable {
         completedConversationRows(convId)?.allSatisfy {
             !$0.isTemporary && $0.mode == .ask && !$0.strategy.usesSlot && $0.strategy != .askImage
         } ?? false
+    }
+
+    public func isManagedConversationSafeForGC(_ convId: String) -> Bool {
+        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return false }
+        guard let rows = completedConversationRows(clean), !rows.isEmpty else { return false }
+        return rows.allSatisfy {
+            !$0.isTemporary && $0.status.isTerminal
+                && !($0.status == .done && $0.deliveryState == .pendingDelivery)
+        }
+    }
+
+    public func listAllManagedSidebarRuns(limit: Int = 5000) -> [RunRecord] {
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE conversation_id LIKE 'c_%' "
+                + "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+            [max(1, limit)])
+    }
+
+    @discardableResult
+    public func markConversationSidebarCleaned(
+        _ convId: String, state: String, at timestamp: Double = Date().timeIntervalSince1970
+    ) -> Int {
+        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return 0 }
+        return (try? withTransaction { handle in
+            let rows: [RunRecord] = queryJSONUnlocked(
+                handle, "SELECT payload_json FROM runs WHERE conversation_id = ?", [clean])
+            var updated = 0
+            for var rec in rows {
+                guard rec.status.isTerminal else { continue }
+                rec.sidebarCleanedAt = timestamp
+                rec.sidebarCleanupState = state
+                try writeRunUnlocked(handle, Self.sanitizedForPersistence(rec))
+                updated += 1
+            }
+            return updated
+        }) ?? 0
     }
 
     public func managedUnreadClearableUpdatedAt(_ convId: String) -> Double? {

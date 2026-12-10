@@ -24,6 +24,7 @@ func printUsage() {
           gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|api|profile] [--models] [--list-folders] [--json]
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
           gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release] | gdd api [status]
+          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
         """)
 }
 
@@ -425,6 +426,71 @@ enum SetupWizard {
     }
 }
 
+func runGC(args: [String], client: DaemonClient) async -> Int32 {
+    let wantJSON = args.contains("--json")
+    do {
+        let parsed = try SidebarGCCLIParser.parse(args: args)
+        if parsed.help {
+            print(
+                """
+                Usage: gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
+                  Recycles expired gdd-managed Gemini.app sidebar conversations strictly from the SQLite ledger.
+                  User personal chats are never touched.
+                  Defaults: task/ask >= 30m, ask_image >= 24h AND outside latest 15.
+                  Durations: e.g. 0s, 30m, 2h, 24h, 7d.
+                """)
+            return 0
+        }
+        let out = await client.gc(parsed.request)
+        if parsed.json {
+            print(out.payload.prettyPrintedJSONString())
+        } else if out.isError {
+            StderrLog.write(out.payload["error"]?.stringValue ?? "Sidebar GC failed.")
+        } else {
+            let dry = out.payload["dry_run"]?.boolValue ?? parsed.request.dryRun
+            let candCount = out.payload["candidate_count"]?.intValue ?? 0
+            let totalElig = out.payload["total_eligible"]?.intValue ?? candCount
+            let delCount = out.payload["deleted_count"]?.intValue ?? 0
+            let missCount = out.payload["already_missing_count"]?.intValue ?? 0
+            let notVisCount = out.payload["not_visible_in_sidebar_count"]?.intValue ?? 0
+            let failCount = out.payload["failed_or_yielded_count"]?.intValue ?? 0
+            let prot = out.payload["skipped_protected"]?.objectValue ?? [:]
+            let pImg = prot["protected_images"]?.intValue ?? 0
+            let pAct = prot["active"]?.intValue ?? 0
+            let pPend = prot["pending_delivery"]?.intValue ?? 0
+            let pTTL = prot["within_ttl"]?.intValue ?? 0
+            let pClean = prot["already_cleaned"]?.intValue ?? 0
+            if dry {
+                print(
+                    "GDD Sidebar GC Preview (v\(Tools.version), dry-run): "
+                        + "candidates=\(candCount)/\(totalElig) "
+                        + "| protected(images=\(pImg), active=\(pAct), pending=\(pPend), "
+                        + "within_ttl=\(pTTL), cleaned=\(pClean)) | personal_chats_untouched=true")
+                if let items = out.payload["candidates"]?.arrayValue {
+                    for item in items.prefix(20) {
+                        let cid = item["conversation_id"]?.stringValue ?? ""
+                        let cat = item["category"]?.stringValue ?? "ask"
+                        let age = item["age_seconds"]?.intValue ?? 0
+                        let title = item["title"]?.stringValue ?? ""
+                        let suffix = title.isEmpty ? "" : " (\(title))"
+                        print("  - \(cid) [\(cat), age=\(age)s]\(suffix)")
+                    }
+                    if items.count > 20 { print("  ... and \(items.count - 20) more") }
+                }
+            } else {
+                print(
+                    "GDD Sidebar GC (v\(Tools.version)): deleted=\(delCount), already_missing=\(missCount), "
+                        + "not_visible_in_sidebar=\(notVisCount), failed_or_yielded=\(failCount) "
+                        + "| candidates=\(candCount)/\(totalElig) | protected(images=\(pImg), "
+                        + "active=\(pAct), pending=\(pPend)) | personal_chats_untouched=true")
+            }
+        }
+        return out.isError ? 1 : 0
+    } catch {
+        return emitCLIError(error.localizedDescription, json: wantJSON)
+    }
+}
+
 let command = cliArgs.first ?? "mcp"
 let subArgs = Array(cliArgs.dropFirst())
 let client = DaemonClient()
@@ -462,6 +528,7 @@ case "continue", "followup": exit(await runStdinTool("continue", subcommand: com
 case "inspect": exit(await runInspect(args: subArgs, client: client))
 case "doctor": exit(await runDoctor(args: subArgs, client: client))
 case "wait": exit(await runWait(args: subArgs, client: client))
+case "gc": exit(await runGC(args: subArgs, client: client))
 case "ask":
     do {
         let p = try ParsedCLIArgs(

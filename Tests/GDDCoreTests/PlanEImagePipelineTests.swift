@@ -793,7 +793,7 @@ struct PlanEImagePipelineTests {
         )
         #expect(webpOut.isError == true)
 
-        // 2. Non-image command rejects output_dir and input_files.
+        // 2. Non-image command rejects output_dir, aspect_ratio, and Task/slot input_files.
         let badOutDir = await exec.execute(
             name: "dispatch",
             arguments: .object([
@@ -803,16 +803,26 @@ struct PlanEImagePipelineTests {
         )
         #expect(badOutDir.isError == true)
 
-        let goodPng = root.appendingPathComponent("valid.png")
-        try writeFakePNG(at: goodPng, marker: 0x33)
-        let badNonImgInput = await exec.execute(
+        let badAspect = await exec.execute(
             name: "dispatch",
             arguments: .object([
                 "prompt": .string("Hello"),
+                "aspect_ratio": .string("1:1"),
+            ])
+        )
+        #expect(badAspect.isError == true)
+
+        let goodPng = root.appendingPathComponent("valid.png")
+        try writeFakePNG(at: goodPng, marker: 0x33)
+        let badSlotInput = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Hello"),
+                "slot_mode": .string("pack"),
                 "input_files": .array([.string(goodPng.path)]),
             ])
         )
-        #expect(badNonImgInput.isError == true)
+        #expect(badSlotInput.isError == true)
 
         // 3. Corrupt PNG bytes fail header validation.
         let corruptPng = root.appendingPathComponent("corrupt.png")
@@ -1115,5 +1125,119 @@ struct PlanEImagePipelineTests {
             ])
         )
         #expect(slotReplyByConv.isError == false)
+    }
+
+    @Test(
+        "Orthogonal plain-Ask reference images stay .ask without enabling Generate Image chip across dispatch & reply"
+    )
+    func orthogonalPlainAskReferenceImages() async throws {
+        let root = try makeTempDir("gdd-plane-ask-refimg")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        let ref1 = root.appendingPathComponent("ui-v1.png")
+        let ref2 = root.appendingPathComponent("ui-v2.png")
+        try writeFakePNG(at: ref1, marker: 0x51)
+        try writeFakePNG(at: ref2, marker: 0x52)
+        let canonRef1 = try Security.validateReferenceImageFiles([ref1.path])[0]
+        let canonRef2 = try Security.validateReferenceImageFiles([ref2.path])[0]
+        await driver.setResponses(
+            for: "conv-img-1", states: [.done(markdown: "Layout critique v1", steps: [])])
+        await driver.setResponses(
+            for: "conv-img-3", states: [.done(markdown: "Header review ok", steps: [])])
+        await driver.setResponses(
+            for: "conv-img-4", states: [.done(markdown: "Footer review ok", steps: [])])
+
+        // 1. Plain Ask with a design/build-sounding prompt + input_files must stay `.ask` (no Generate Image chip).
+        let askOut = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("帮我分析这张页面布局并给出修改建议"),
+                "input_files": .array([.string(ref1.path)]),
+            ])
+        )
+        #expect(askOut.isError == false)
+        #expect(askOut.payload["strategy"]?.stringValue == "ask")
+        #expect(askOut.payload["mode"]?.stringValue == "ask")
+        #expect(askOut.payload["image_generated"] == nil)
+        #expect(askOut.payload["markdown"]?.stringValue == "Layout critique v1")
+        let jobId = try #require(askOut.payload["job_id"]?.stringValue)
+        let firstReq = try #require(await driver.submittedRequests.last)
+        #expect(firstReq.mode == .ask)
+        #expect(firstReq.imageGen == nil)
+        #expect(firstReq.referenceImages == [canonRef1])
+        #expect(firstReq.effectiveReferenceImages == [canonRef1])
+
+        // 2. Follow-up reply on plain Ask with new input_files + .md output_file stays `.ask` & saves text.
+        await driver.setResponses(
+            for: "conv-img-1", states: [.done(markdown: "Typography comparison v2", steps: [])])
+        let notesMd = root.appendingPathComponent("compare.md")
+        let replyOut = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("对比第二版截图的字号层级"),
+                "input_files": .array([.string(ref2.path)]),
+                "output_file": .string(notesMd.path),
+            ])
+        )
+        #expect(replyOut.isError == false)
+        #expect(replyOut.payload["strategy"]?.stringValue == "ask")
+        let replyReq = try #require(await driver.submittedRequests.last)
+        #expect(replyReq.mode == .ask)
+        #expect(replyReq.imageGen == nil)
+        #expect(replyReq.referenceImages == [canonRef2])
+        #expect(try String(contentsOf: notesMd, encoding: .utf8) == "Typography comparison v2")
+
+        // 3. Per-task input_files on plain Ask tasks works, while aspect_ratio & Task mode are rejected.
+        let multiAsk = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "tasks": .array([
+                    .object([
+                        "prompt": .string("Review header"),
+                        "input_files": .array([.string(ref1.path)]),
+                    ]),
+                    .object([
+                        "prompt": .string("Review footer"),
+                        "input_files": .array([.string(ref2.path)]),
+                    ]),
+                ]),
+            ])
+        )
+        #expect(multiAsk.isError == false)
+        let allReqs = await driver.submittedRequests
+        #expect(allReqs.suffix(2).allSatisfy { $0.imageGen == nil && $0.referenceImages.count == 1 })
+
+        let badTaskMode = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "mode": .string("task"),
+                "prompt": .string("Check image"),
+                "input_files": .array([.string(ref1.path)]),
+            ])
+        )
+        #expect(badTaskMode.isError == true)
+
+        let badPerTaskRatio = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "tasks": .array([
+                    .object([
+                        "prompt": .string("Review"),
+                        "aspect_ratio": .string("16:9"),
+                        "input_files": .array([.string(ref1.path)]),
+                    ]),
+                ]),
+            ])
+        )
+        #expect(badPerTaskRatio.isError == true)
     }
 }

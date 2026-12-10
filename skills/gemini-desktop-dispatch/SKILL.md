@@ -5,7 +5,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
 
 # 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.3.0）调度手册
 
-所有功能由纯原生 macOS Swift 6 单引擎常驻守护进程可执行文件 **`./bin/gdd`**（采用辅助进程策略 `.accessory`，绑定统一本地套接字 `gdd.sock`）执行：问答与任务全链路统一走普通持久化侧边栏会话（原生会话唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点，可选自动清理环境变量 `GDD_AUTO_DELETE_MANAGED_ASK=1` 自动清理托管问答会话，默认关闭）；本地关系型账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 个物理隔离槽位 `slot-1..6` + 动态过滤已授权目录 + 满槽先进先出自动排队 + 全机型自适应避角虚拟舞台与会话层事件拦截器 `CGEventTap` 零黏滞光标空气墙防抢焦 + 2 次分层自动续跑与写时复制文件系统半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），文件总线通过内核事件源 `DispatchSource` 唤醒，后台等待期消耗 `0` 主控令牌。
+所有功能由纯原生 macOS Swift 6 单引擎常驻守护进程可执行文件 **`./bin/gdd`**（采用辅助进程策略 `.accessory`，绑定统一本地套接字 `gdd.sock`）执行：问答与任务全链路统一走普通持久化侧边栏会话（原生会话唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点并分层延时回收：普通任务/问答完工交付 ≥30 分钟自动清理，生图会话默认保护 ≥24 小时且至少最近 15 条，严格仅清理账本登记会话、绝不触碰个人对话，支持 `GDD_AUTO_GC=0` 总开关、`GDD_AUTO_DELETE_MANAGED_ASK=1` 零秒清普通问答及顶层一键清理命令 `gdd gc`）；本地关系型账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 个物理隔离槽位 `slot-1..6` + 动态过滤已授权目录 + 满槽先进先出自动排队 + 全机型自适应避角虚拟舞台与会话层事件拦截器 `CGEventTap` 零黏滞光标空气墙防抢焦 + 2 次分层自动续跑与写时复制文件系统半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），文件总线通过内核事件源 `DispatchSource` 唤醒，后台等待期消耗 `0` 主控令牌。
 
 ---
 
@@ -47,7 +47,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
   - `intent`（`auto` | `quick` | `deep` | `brainstorm` | `review` | `build`）
   - `parallel`（`bool`）、`mode`（`ask` | `task`）、`model`、`level`（Task 模式自动跳过）
   - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`（支持文本切片及 `slot_pack` 二进制图片/文档零拷贝入槽与稳定别名 `{ path, as_name }`）、`diff`
-  - **桌面原生生图并发池（`command: "image"`）**：默认走桌面端 Ask 模式「生成图片」（支持 `1..6` 路并发、绝不静默回退付费 API）；配合 `aspect_ratio`（`1:1` | `16:9` | `9:16` | `4:3` | `3:4`）、`input_files`（最多 6 张参考图，自动 1536px PNG 无损预处理与剪贴板守护）、`output_file`（单图）或 `output_dir`（批量自动输出 `cand-01.png..` + `manifest.json`）；支持原对话 `continue({ action: "reply", job_id, input_files?, aspect_ratio?, output_file? })` 保留上下文局部追改。
+  - **桌面原生生图并发池与普通 Ask 看图问答**：`command: "image"` 默认走桌面端 Ask 模式原生「生成图片」（支持 `1..6` 路并发、绝不静默回退付费 API）；配合 `aspect_ratio`（`1:1` | `16:9` | `9:16` | `4:3` | `3:4`）、`input_files`（最多 6 张参考图，自动 1536px PNG 无损预处理与剪贴板守护）、`output_file`（单图）或 `output_dir`（批量自动输出 `cand-01.png..` + `manifest.json`）；普通文字 Ask（不传 `command: "image"`）亦支持直接传图片类 `input_files` 及原对话 `continue({ action: "reply", job_id, input_files })` 续图纯文本发问（不开生图芯片、不走提图分支，Task/槽位仍用 `files` 零拷贝入槽）。
   - `folder`（**日常留空**！仅在显式直挂已在 `Gemini.app` 手动授权的特定目录时使用；普通仓库/文件请用 `slot_mode` + `source_repo`/`repo`/`files`）
   - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审）
   - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（Schema 上限 `15..1800`，默认 `100`；Codex 单次等齐多路推荐传 `1500`）
@@ -108,6 +108,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
 - **顶层虚拟舞台管理命令 `gdd stage`（同时 100% 兼容旧版守护进程子命令 `gdd daemon [stage-status|stage-on|stage-off|park|recall]`）**：
   - 状态与诊断命令 `gdd stage status [--json]` / `gdd stage doctor [--json]`：展示辅助功能授权状态、自适应虚拟屏在线坐标与挂载边、四角纯物理硬墙留白、程序坞方向与四触发角状态、光标空气墙后端（会话拦截后端 `cgeventtap` / 全局监听降级后端 `nsevent_fallback` / 已停用 `disabled`）及熔断状态、私有持久化配置文件 `stage_prefs.json`。
   - 持久化控制命令：启用舞台 `gdd stage on`、彻底持久化关闭舞台 `gdd stage off`（写入后端偏好 `backend = none`，后续自动停靠与重启守护进程均不再自动拉起）、原地无闪烁换边 `gdd stage edge <auto|right|left|top|corner>`、开关光标空气墙 `gdd stage wall <on|off>`、设置穿透热键 `gdd stage hotkey <ctrl+opt|opt|none>`、手动停靠 `gdd stage park` 与召回主屏 `gdd stage recall`。
+- **顶层侧边栏一键回收命令 `gdd gc`**：共享同一套分层回收策略引擎（仅清理账本登记的 `c_...` 托管会话，绝不触碰个人对话）：`gdd gc [--dry-run] [--older-than <30m|2h|24h|0s>] [--include-images] [--limit <1..200>] [--json]`。默认保护生图会话（≥24h 且至少最近 15 条），`--dry-run` 零界面预览，超出侧边栏可视窗口的旧会话如实归入 `not_visible_in_sidebar` 绝不伪造删除成功。
 
 ---
 

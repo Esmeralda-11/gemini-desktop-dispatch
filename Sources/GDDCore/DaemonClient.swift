@@ -407,12 +407,61 @@ public struct DaemonClient: Sendable {
         case .continueTool:
             return (!noWait && obj["action"]?.stringValue?.lowercased() != "cancel")
                 ? longMs : Int32(max(Int(baseTimeoutMs), 30_000))
+        case .gc:
+            return (obj["dry_run"]?.boolValue == true)
+                ? Int32(max(Int(baseTimeoutMs), 15_000)) : Int32(max(Int(baseTimeoutMs), 180_000))
         default: return Int32(max(50, Int(baseTimeoutMs)))
         }
     }
 
     public static func classifyToolMethod(name: String, arguments: JSONValue) -> DaemonRPCMethod {
         name == "dispatch" ? .dispatch : (name == "continue" ? .continueTool : .inspect)
+    }
+
+    public func gc(_ request: SidebarGCRequest, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
+        let args = request.toJSON()
+        if request.dryRun && transportOverride == nil && !FileManager.default.fileExists(atPath: socketPath) {
+            let config = SidebarGCConfig.fromEnvironment(ProcessInfo.processInfo.environment)
+            let runs = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)?
+                .listAllManagedSidebarRuns(limit: 5000) ?? []
+            let plan = SidebarGCPlanner.selectCandidates(
+                runs: runs, now: Date().timeIntervalSince1970, config: config, request: request,
+                isBackgroundAuto: false)
+            let res = SidebarGCResult(
+                dryRun: true,
+                candidates: plan.candidates,
+                totalEligibleBeforeLimit: plan.totalEligibleBeforeLimit,
+                skippedActiveCount: plan.skippedActiveCount,
+                skippedPendingDeliveryCount: plan.skippedPendingDeliveryCount,
+                skippedProtectedImageCount: plan.skippedProtectedImageCount,
+                skippedWithinTTLCount: plan.skippedWithinTTLCount,
+                alreadyCleanedCount: plan.alreadyCleanedCount,
+                personalChatsUntouched: true
+            )
+            return ToolCallOutcome(payload: res.toJSON(), isError: false)
+        }
+        let req = DaemonRPCRequest(method: .gc, identity: identity, toolName: "gc", arguments: args)
+        let effMs =
+            timeoutOverrideMs
+            ?? Self.resolveEffectiveTimeoutMilliseconds(
+                method: .gc, toolName: "gc", arguments: args, baseTimeoutMs: timeoutMilliseconds)
+        do {
+            let resp = try await call(req, timeoutOverrideMs: effMs)
+            if let payload = resp.toolPayload {
+                return ToolCallOutcome(payload: payload, isError: resp.toolIsError ?? !resp.ok)
+            }
+            return .error(
+                resp.errorMessage ?? "Empty gc payload.", errorCode: resp.errorCode ?? "daemon_rpc_failed",
+                recoverable: resp.errorCode == GDDEngine.drainingErrorCode)
+        } catch let err as DaemonTransportError {
+            return .error(
+                "Daemon error: \(err.localizedDescription)",
+                errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
+                recoverable: err.isTransientReconnectable)
+        } catch {
+            return .error(
+                "Daemon error: \(error.localizedDescription)", errorCode: "daemon_unavailable", recoverable: false)
+        }
     }
 
     public func executeTool(name: String, arguments: JSONValue, timeoutOverrideMs: Int32? = nil) async
