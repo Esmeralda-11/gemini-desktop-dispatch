@@ -461,10 +461,11 @@ public struct LedgerSummary: Sendable, Equatable {
 }
 
 public struct QuickAttentionSummary: Sendable, Equatable {
-    public var approvalRuns: [RunRecord], pendingDeliveryRuns: Int
-    public init(approvalRuns: [RunRecord], pendingDeliveryRuns: Int) {
+    public var approvalRuns: [RunRecord], pendingDeliveryRuns: Int, pendingDeliveryRunIds: [String]
+    public init(approvalRuns: [RunRecord], pendingDeliveryRuns: Int, pendingDeliveryRunIds: [String] = []) {
         self.approvalRuns = approvalRuns
         self.pendingDeliveryRuns = pendingDeliveryRuns
+        self.pendingDeliveryRunIds = pendingDeliveryRunIds
     }
 }
 
@@ -924,18 +925,24 @@ public final class LedgerStore: @unchecked Sendable {
             ?? false
     }
 
-    public func managedCompletedConversationIds(excluding excludedConvId: String? = nil, limit: Int = 32) -> Set<String>
-    {
-        let excluded = excludedConvId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ids: [String] =
-            (try? withDB {
-                queryUnlocked(
-                    $0,
-                    "SELECT DISTINCT conversation_id FROM runs WHERE status = 'done' AND length(conversation_id) > 0 AND conversation_id NOT LIKE 'pending-%' AND conversation_id NOT LIKE 'ephemeral-%' AND conversation_id NOT IN (SELECT conversation_id FROM runs WHERE status IN ('queued','running','needs_approval')) ORDER BY updated_at DESC LIMIT ?",
-                    [max(1, limit)]
-                ) { r in r.text(0).flatMap { $0 != excluded ? $0 : nil } }
-            }) ?? []
-        return Set(ids.filter { isManagedCompletedConversation($0) })
+    public func managedUnreadClearableUpdatedAt(_ convId: String) -> Double? {
+        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return nil }
+        return
+            (try? withDB { handle -> Double? in
+                let hasActive = queryIntUnlocked(
+                    handle,
+                    "SELECT 1 FROM runs WHERE conversation_id = ? AND status IN ('queued','running','needs_approval') LIMIT 1",
+                    [clean])
+                guard hasActive == 0 else { return nil }
+                let latest: RunRecord? = queryJSONUnlocked(
+                    handle,
+                    "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    [clean]
+                ).first
+                guard let latest, !latest.isTemporary, latest.status.isTerminal else { return nil }
+                return latest.updatedAt
+            }) ?? nil
     }
 
     public func findRuns(byBatchId batchId: String) -> [RunRecord] {
@@ -950,7 +957,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func hasPendingApprovalRuns() -> Bool {
-        queryInt("SELECT COUNT(*) FROM runs WHERE status = 'needs_approval' LIMIT 1") > 0
+        queryInt("SELECT 1 FROM runs WHERE status = 'needs_approval' LIMIT 1") > 0
     }
 
     public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {
@@ -1052,13 +1059,18 @@ public final class LedgerStore: @unchecked Sendable {
             pendingDeliveryRuns: stats.3, recentRuns: recent, approvalRuns: stats.4)
     }
 
-    public func quickAttentionSummary(sessionId: String?) -> QuickAttentionSummary {
+    public func quickAttentionSummary(sessionId: String?, now: Double = Date().timeIntervalSince1970)
+        -> QuickAttentionSummary
+    {
         (try? withDB { handle in
             let hasScope = (sessionId?.isEmpty == false && sessionId != "default")
-            let (clause, params) = (
-                hasScope ? " AND (session_id = ? OR session_id IS NULL)" : "",
-                (hasScope && sessionId != nil) ? [sessionId! as any SQLBindable] : []
-            )
+            let nullCutoff = now - 86_400
+            let clause =
+                hasScope
+                ? " AND (session_id = ? OR (session_id IS NULL AND updated_at >= ?))"
+                : " AND (session_id IS NOT NULL OR updated_at >= ?)"
+            let params: [any SQLBindable] =
+                (hasScope && sessionId != nil) ? [sessionId!, nullCutoff] : [nullCutoff]
             return QuickAttentionSummary(
                 approvalRuns: queryJSONUnlocked(
                     handle,
@@ -1067,7 +1079,12 @@ public final class LedgerStore: @unchecked Sendable {
                 pendingDeliveryRuns: queryIntUnlocked(
                     handle,
                     "SELECT COUNT(*) FROM runs WHERE status = 'done' AND delivery_state = 'pending_delivery'\(clause)",
-                    params))
+                    params),
+                pendingDeliveryRunIds: queryUnlocked(
+                    handle,
+                    "SELECT run_id FROM runs WHERE status = 'done' AND delivery_state = 'pending_delivery'\(clause) ORDER BY updated_at DESC LIMIT 5",
+                    params
+                ) { $0.text(0) })
         }) ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
     }
 
@@ -1207,7 +1224,7 @@ public final class LedgerStore: @unchecked Sendable {
             conversationId: conversationId, stickyActive: nb ? d.stickyActive : h.stickyActive,
             lastRunId: nb ? (d.lastRunId ?? h.lastRunId) : (h.lastRunId ?? d.lastRunId),
             lastSlotId: nb ? (d.lastSlotId ?? h.lastSlotId) : (h.lastSlotId ?? d.lastSlotId),
-            lastDigest: h.lastDigest ?? d.lastDigest, lastGlobalDigest: h.lastGlobalDigest ?? d.lastGlobalDigest,
+            lastDigest: h.lastDigest ?? d.lastDigest, lastGlobalDigest: nb ? d.lastGlobalDigest : h.lastGlobalDigest,
             lastStopDigest: h.lastStopDigest ?? d.lastStopDigest,
             phase: nb ? (d.phase ?? h.phase) : (h.phase ?? d.phase), midTurnKey: h.midTurnKey ?? d.midTurnKey,
             updatedAt: max(h.updatedAt, d.updatedAt))

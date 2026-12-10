@@ -160,9 +160,8 @@ public protocol GeminiDriving: Sendable {
     func parkWindowOnStageIfEnabled() async
     func rescueWindowIfOffscreen() async
     func readSidebarConversationDescription(_ convId: String) async -> String?
-    func pressSidebarConversation(_ convId: String) async -> Bool
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async -> Bool
+    func listUnreadSidebarConversationIds() async -> [String]
+    func markSidebarConversationAsRead(_ convId: String) async -> Bool
     func deleteManagedConversation(_ convId: String) async -> Bool
 }
 
@@ -204,13 +203,9 @@ extension GeminiDriving {
 
     public func readSidebarConversationDescription(_ convId: String) async -> String? { nil }
 
-    public func pressSidebarConversation(_ convId: String) async -> Bool { false }
+    public func listUnreadSidebarConversationIds() async -> [String] { [] }
 
-    public func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool { false }
-
-    public func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async
-        -> Bool
-    { await pressBounceAwayForUnreadClear(excluding: targetConvId) }
+    public func markSidebarConversationAsRead(_ convId: String) async -> Bool { false }
 
     public func deleteManagedConversation(_ convId: String) async -> Bool { false }
 }

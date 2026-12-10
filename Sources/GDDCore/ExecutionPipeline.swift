@@ -35,6 +35,9 @@ public actor UIActor {
         (begin: (@Sendable () -> Void)?, end: (@Sendable () -> Void)?)
     >(initialState: (nil, nil))
     private var pendingUnreadConvIds: [String] = [], pendingAutoDeleteAskConvIds: Set<String> = []
+    private var lastUnreadReconcileAt: Double?
+    private var unreadClearAttempts: [String: (updatedAt: Double, count: Int)] = [:]
+    private var clearedUnreadUpdatedAt: [String: Double] = [:]
     public init() {}
 
     public nonisolated func installAtomicWriteHooks(
@@ -99,16 +102,65 @@ public actor UIActor {
     public func enqueuePostCompletionSidebarCleanup(convId: String, autoDeleteManagedAsk: Bool = false) {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return }
+        clearedUnreadUpdatedAt.removeValue(forKey: clean)
         if !pendingUnreadConvIds.contains(clean) { pendingUnreadConvIds.append(clean) }
         if autoDeleteManagedAsk { pendingAutoDeleteAskConvIds.insert(clean) }
     }
 
     public func pendingUnreadConversationIds() -> [String] { pendingUnreadConvIds }
 
-    public func tryBeginUnreadFlush() -> Bool {
-        guard !isFlushingUnread, !pendingUnreadConvIds.isEmpty else { return false }
-        defer { isFlushingUnread = true }
-        return true
+    public func tryBeginUnreadFlush(
+        now: Double, reconcileIntervalSeconds: Double, includeReconcile: Bool
+    ) -> (started: Bool, shouldReconcile: Bool) {
+        guard !isFlushingUnread else { return (false, false) }
+        let due: Bool
+        if !includeReconcile {
+            due = false
+        } else if let last = lastUnreadReconcileAt {
+            due = (now - last) >= reconcileIntervalSeconds || (last - now) >= 60.0
+        } else {
+            due = true
+        }
+        guard !pendingUnreadConvIds.isEmpty || due else { return (false, false) }
+        isFlushingUnread = true
+        return (true, due)
+    }
+
+    public func recordUnreadReconcileCompleted(at now: Double) { lastUnreadReconcileAt = now }
+
+    public func canAttemptUnreadClear(convId: String, updatedAt: Double, maxAttempts: Int = 2) -> Bool {
+        guard let entry = unreadClearAttempts[convId], entry.updatedAt == updatedAt else { return true }
+        return entry.count < maxAttempts
+    }
+
+    @discardableResult
+    public func recordUnreadClearFailure(convId: String, updatedAt: Double) -> Int {
+        let nextCount =
+            (unreadClearAttempts[convId]?.updatedAt == updatedAt)
+            ? (unreadClearAttempts[convId]!.count + 1) : 1
+        if unreadClearAttempts[convId] == nil && unreadClearAttempts.count >= 512,
+            let oldest = unreadClearAttempts.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key
+        {
+            unreadClearAttempts.removeValue(forKey: oldest)
+        }
+        unreadClearAttempts[convId] = (updatedAt: updatedAt, count: nextCount)
+        return nextCount
+    }
+
+    public func clearUnreadClearAttempts(convId: String) { unreadClearAttempts.removeValue(forKey: convId) }
+
+    public func hasAlreadyClearedUnread(convId: String, updatedAt: Double) -> Bool {
+        clearedUnreadUpdatedAt[convId] == updatedAt
+    }
+
+    public func recordUnreadCleared(convId: String, updatedAt: Double) {
+        unreadClearAttempts.removeValue(forKey: convId)
+        if clearedUnreadUpdatedAt[convId] == nil && clearedUnreadUpdatedAt.count >= 512,
+            let oldest = clearedUnreadUpdatedAt.min(by: { $0.value < $1.value })?.key
+        {
+            clearedUnreadUpdatedAt.removeValue(forKey: oldest)
+        }
+        clearedUnreadUpdatedAt[convId] = updatedAt
     }
 
     public func drainPendingSidebarCleanupBatch() -> [(convId: String, autoDeleteAsk: Bool)] {
@@ -133,8 +185,9 @@ public struct ExecutionPipeline: Sendable {
         apiClient: ApiMediaClient
     public let pollIntervalNanoseconds, relayRetryDelayNanoseconds, unreadVerifyDelayNanoseconds: UInt64
     public let deadlineOverrideSeconds, progressHeartbeatSeconds: TimeInterval?, maxIgnoredDomDoneChecks: Int,
-        pendingConversationTimeoutSeconds: TimeInterval
+        pendingConversationTimeoutSeconds: TimeInterval, unreadReconcileIntervalSeconds: TimeInterval
     public let environmentProvider: @Sendable () -> [String: String]
+    public let nowProvider: @Sendable () -> Double
     private let autoDrainGate: OSAllocatedUnfairLock<@Sendable () -> Bool>
     @TaskLocal private static var currentPollApprovalReleaseFlag: OSAllocatedUnfairLock<Bool>? = nil
     public var shouldAutoDrainProvider: @Sendable () -> Bool {
@@ -152,7 +205,9 @@ public struct ExecutionPipeline: Sendable {
         relayRetryDelayNanoseconds: UInt64 = 350_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, maxIgnoredDomDoneChecks: Int = 3,
         pendingConversationTimeoutSeconds: TimeInterval = 20.0, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000,
+        unreadReconcileIntervalSeconds: TimeInterval = 10.0,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
+        nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
         shouldAutoDrainProvider: @escaping @Sendable () -> Bool = { true }
     ) {
         self.driver = driver
@@ -163,9 +218,11 @@ public struct ExecutionPipeline: Sendable {
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
         self.relayRetryDelayNanoseconds = relayRetryDelayNanoseconds
         self.unreadVerifyDelayNanoseconds = unreadVerifyDelayNanoseconds
+        self.unreadReconcileIntervalSeconds = max(0, unreadReconcileIntervalSeconds)
         self.deadlineOverrideSeconds = deadlineOverrideSeconds
         self.progressHeartbeatSeconds = progressHeartbeatSeconds
         self.environmentProvider = environmentProvider
+        self.nowProvider = nowProvider
         self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
         self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
         self.autoDrainGate = OSAllocatedUnfairLock(initialState: shouldAutoDrainProvider)
@@ -293,8 +350,9 @@ public struct ExecutionPipeline: Sendable {
 
     public func schedulePostCompletionSidebarCleanup(for run: RunRecord, synchronousForTesting: Bool = false) async {
         let convId = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let autoDeleteAsk = isAutoDeleteManagedAskEnabled && run.mode == .ask && !run.strategy.usesSlot
-        guard run.status == .done, !run.isTemporary, !convId.isEmpty, !convId.hasPrefix("pending-"),
+        let autoDeleteAsk =
+            run.status == .done && isAutoDeleteManagedAskEnabled && run.mode == .ask && !run.strategy.usesSlot
+        guard run.status.isTerminal, !run.isTemporary, !convId.isEmpty, !convId.hasPrefix("pending-"),
             !convId.hasPrefix("ephemeral-"), !isKeepUnreadDotEnabled || autoDeleteAsk
         else { return }
         await uiActor.enqueuePostCompletionSidebarCleanup(convId: convId, autoDeleteManagedAsk: autoDeleteAsk)
@@ -308,70 +366,87 @@ public struct ExecutionPipeline: Sendable {
 
     public func clearUnreadDot(_ convId: String) async {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !isKeepUnreadDotEnabled, ledger.isManagedCompletedConversation(clean) else { return }
+        guard !isKeepUnreadDotEnabled, ledger.managedUnreadClearableUpdatedAt(clean) != nil else { return }
         await uiActor.enqueuePostCompletionSidebarCleanup(convId: clean, autoDeleteManagedAsk: false)
         await flushPendingUnreadDotsIfIdle()
     }
 
-    public func flushPendingUnreadDotsIfIdle() async {
+    public func flushPendingUnreadDotsIfIdle(now: Double? = nil) async {
         let keepUnread = isKeepUnreadDotEnabled
         let autoDeleteEnabled = isAutoDeleteManagedAskEnabled
-        guard !keepUnread || autoDeleteEnabled, !(await shouldYieldSidebarCleanup()),
-            await uiActor.tryBeginUnreadFlush()
-        else { return }
-        try? await uiActor.withSerialUI {
-            func yieldRequeue(_ items: [(convId: String, autoDeleteAsk: Bool)]) async -> Bool {
-                guard await shouldYieldSidebarCleanup() else { return false }
-                await uiActor.requeueDeferredSidebarCleanup(items)
-                return true
-            }
-            while true {
-                let batch = await uiActor.drainPendingSidebarCleanupBatch()
-                guard !batch.isEmpty, !(await yieldRequeue(batch)) else { return }
-                for idx in batch.indices {
-                    let tail = Array(batch[idx...])
-                    let item = batch[idx]
-                    if await yieldRequeue(tail) { return }
-                    if item.autoDeleteAsk {
-                        if ledger.isManagedAutoDeletableAskConversation(item.convId) {
-                            if await driver.deleteManagedConversation(item.convId) { continue }
-                            if await yieldRequeue(tail) { return }
-                            // If delete menu did not complete and `!keepUnread`, fall through to unread-dot clearing.
-                        } else {
-                            continue
+        guard !keepUnread || autoDeleteEnabled else { return }
+        let tickNow = now ?? nowProvider()
+        let begin = await uiActor.tryBeginUnreadFlush(
+            now: tickNow, reconcileIntervalSeconds: unreadReconcileIntervalSeconds, includeReconcile: !keepUnread)
+        guard begin.started else { return }
+        if !(await shouldYieldSidebarCleanup()) {
+            try? await uiActor.withSerialUI {
+                var didReconcile = false
+                func yieldRequeue(_ items: [(convId: String, autoDeleteAsk: Bool)]) async -> Bool {
+                    guard await shouldYieldSidebarCleanup() else { return false }
+                    await uiActor.requeueDeferredSidebarCleanup(items)
+                    return true
+                }
+                batchLoop: while true {
+                    var batch = await uiActor.drainPendingSidebarCleanupBatch()
+                    if begin.shouldReconcile && !didReconcile {
+                        if await yieldRequeue(batch) { break batchLoop }
+                        didReconcile = true
+                        let unreadIds = await driver.listUnreadSidebarConversationIds()
+                        await uiActor.recordUnreadReconcileCompleted(at: now ?? nowProvider())
+                        var seen = Set(batch.map(\.convId))
+                        for id in unreadIds where !seen.contains(id) {
+                            guard let updatedAt = ledger.managedUnreadClearableUpdatedAt(id),
+                                !(await uiActor.hasAlreadyClearedUnread(convId: id, updatedAt: updatedAt)),
+                                await uiActor.canAttemptUnreadClear(convId: id, updatedAt: updatedAt)
+                            else { continue }
+                            seen.insert(id)
+                            let canDelete =
+                                autoDeleteEnabled && ledger.isManagedAutoDeletableAskConversation(id)
+                            batch.append((convId: id, autoDeleteAsk: canDelete))
                         }
                     }
-                    guard !keepUnread, ledger.isManagedCompletedConversation(item.convId),
-                        let desc = await driver.readSidebarConversationDescription(item.convId),
-                        UnreadSidebarInspector.hasUnreadReadySuffix(desc)
-                    else { continue }
-                    guard await driver.pressSidebarConversation(item.convId) else {
-                        if await yieldRequeue(tail) { return }
-                        continue
-                    }
-                    await sleepNs(unreadVerifyDelayNanoseconds)
-                    guard let afterDesc = await driver.readSidebarConversationDescription(item.convId),
-                        UnreadSidebarInspector.hasUnreadReadySuffix(afterDesc)
-                    else { continue }
-                    if await yieldRequeue(tail) { return }
-                    let bounceDelay = min(unreadVerifyDelayNanoseconds, 60_000_000)
-                    if await driver.pressBounceAwayForUnreadClear(
-                        excluding: item.convId,
-                        allowedManagedConvIds: ledger.managedCompletedConversationIds(excluding: item.convId))
-                    {
-                        await sleepNs(bounceDelay)
-                        if await yieldRequeue(tail) { return }
-                        _ = await driver.pressSidebarConversation(item.convId)
-                        await sleepNs(bounceDelay)
-                    } else if await yieldRequeue(tail) {
-                        return
-                    }
-                    if let finalDesc = await driver.readSidebarConversationDescription(item.convId),
-                        UnreadSidebarInspector.hasUnreadReadySuffix(finalDesc)
-                    {
-                        StderrLog.write(
-                            "[gdd] clearUnreadDot bounded fallback exhausted for \(item.convId); giving up without loop."
-                        )
+                    guard !batch.isEmpty, !(await yieldRequeue(batch)) else { break batchLoop }
+                    for idx in batch.indices {
+                        let tail = Array(batch[idx...])
+                        let item = batch[idx]
+                        if await yieldRequeue(tail) { break batchLoop }
+                        if item.autoDeleteAsk {
+                            if ledger.isManagedAutoDeletableAskConversation(item.convId) {
+                                if await driver.deleteManagedConversation(item.convId) {
+                                    await uiActor.clearUnreadClearAttempts(convId: item.convId)
+                                    continue
+                                }
+                                if await yieldRequeue(tail) { break batchLoop }
+                                // If delete menu did not complete and `!keepUnread`, fall through to mark-as-read.
+                            } else {
+                                continue
+                            }
+                        }
+                        guard !keepUnread,
+                            let updatedAt = ledger.managedUnreadClearableUpdatedAt(item.convId),
+                            await uiActor.canAttemptUnreadClear(convId: item.convId, updatedAt: updatedAt),
+                            let desc = await driver.readSidebarConversationDescription(item.convId),
+                            UnreadSidebarInspector.hasUnreadReadySuffix(desc)
+                        else { continue }
+                        let marked = await driver.markSidebarConversationAsRead(item.convId)
+                        if !marked, await yieldRequeue(tail) { break batchLoop }
+                        if marked { await sleepNs(unreadVerifyDelayNanoseconds) }
+                        guard let afterDesc = await driver.readSidebarConversationDescription(item.convId) else {
+                            if await yieldRequeue(tail) { break batchLoop }
+                            continue
+                        }
+                        if UnreadSidebarInspector.hasUnreadReadySuffix(afterDesc) {
+                            let attempts = await uiActor.recordUnreadClearFailure(
+                                convId: item.convId, updatedAt: updatedAt)
+                            if attempts >= 2 {
+                                StderrLog.write(
+                                    "[gdd] markSidebarConversationAsRead exhausted after \(attempts) attempts for \(item.convId); skipping until next turn."
+                                )
+                            }
+                        } else {
+                            await uiActor.recordUnreadCleared(convId: item.convId, updatedAt: updatedAt)
+                        }
                     }
                 }
             }
@@ -1077,6 +1152,7 @@ public struct ExecutionPipeline: Sendable {
         }
         if current.status != .needsApproval { await driver.recallWindowToMainDisplay(reason: "needs_approval") }
         return try ledger.mutateRun(current.runId) {
+            if !current.strategy.usesSlot, $0.status.isTerminal || $0.createdAt != current.createdAt { return }
             $0.status = .needsApproval
             $0.deliveryState = .running
             $0.elapsedSeconds = wallElapsed
@@ -1089,6 +1165,7 @@ public struct ExecutionPipeline: Sendable {
 
     private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) throws -> RunRecord {
         try ledger.mutateRun(run.runId) {
+            guard !$0.status.isTerminal, $0.createdAt == run.createdAt else { return }
             $0.status = .failed
             $0.errorReason = reason
             $0.elapsedSeconds = wallElapsed
@@ -1235,6 +1312,9 @@ public struct ExecutionPipeline: Sendable {
                             || active.ignoredDomDoneCount > 0
                     else { return Self.withElapsed(active, max(elapsed, wallElapsed)) }
                     return try ledger.mutateRun(active.runId) {
+                        if !active.strategy.usesSlot, $0.status.isTerminal || $0.createdAt != active.createdAt {
+                            return
+                        }
                         $0.status = .running
                         $0.elapsedSeconds = max(elapsed, wallElapsed)
                         $0.lastProgressAt = now
@@ -1323,10 +1403,16 @@ public struct ExecutionPipeline: Sendable {
                                 "empty_response_after_completion: Gemini.app finished with no readable output (retry safe).",
                             wallElapsed: wallElapsed)
                     }
+                    if let live = ledger.getRun(active.runId),
+                        live.status.isTerminal || live.createdAt != active.createdAt
+                    {
+                        return live
+                    }
                     let (savedTo, writeErr) = Self.writeExplicitOutputSafely(
                         to: active.outputFile, existingSavedTo: active.savedTo, content: cleaned)
                     let completedAsk =
                         try ledger.mutateRun(active.runId) {
+                            guard !$0.status.isTerminal, $0.createdAt == active.createdAt else { return }
                             $0.status = .done
                             $0.deliveryState = .pendingDelivery
                             $0.markdown = cleaned
@@ -1342,7 +1428,9 @@ public struct ExecutionPipeline: Sendable {
                                 $0.note = Self.joinNotes($0.note, writeErr)
                             }
                         } ?? active
-                    await schedulePostCompletionSidebarCleanup(for: completedAsk)
+                    if completedAsk.status == .done && completedAsk.createdAt == active.createdAt {
+                        await schedulePostCompletionSidebarCleanup(for: completedAsk)
+                    }
                     return completedAsk
                 }
             }()
@@ -1989,9 +2077,10 @@ public struct ExecutionPipeline: Sendable {
         let wasNeedsApproval = (existing?.status == .needsApproval) || (cleanApproveBtn != nil)
         let wasTerminalBeforeSubmit = existing?.status.isTerminal ?? false
         let wasCancelledBeforeSubmit = (existing?.status == .cancelled)
-        let sub: SubmitResult
+        let didSubmitBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let target: RunRecord
         do {
-            sub = try await uiActor.withSerialUI {
+            target = try await uiActor.withSerialUI {
                 if let ex = existing, !wasCancelledBeforeSubmit, ledger.getRun(ex.runId)?.status == .cancelled {
                     throw CancellationError()
                 }
@@ -2002,72 +2091,74 @@ public struct ExecutionPipeline: Sendable {
                         "Job '\(ex.runId)' changed to status '\(latest.status.rawValue)' before approval was submitted."
                     )
                 }
-                return try await driver.submit(req)
+                let sub = try await driver.submit(req)
+                didSubmitBox.withLock { $0 = true }
+                let now = Date().timeIntervalSince1970
+                if let ex = existing {
+                    let resolvedConvId = !sub.conversation.id.isEmpty ? sub.conversation.id : ex.conversationId
+                    if ex.strategy.usesSlot, let sid = ex.slotId {
+                        if !resolvedConvId.isEmpty && resolvedConvId != ex.conversationId {
+                            workspace.bindConversation(slotId: sid, convId: resolvedConvId)
+                        }
+                        workspace.renewSlotLease(slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId)
+                    }
+                    return try ledger.mutateRun(ex.runId) {
+                        // Preserve concurrent cancellation (and terminal transitions on UI approvals); for normal
+                        // replies, Turn 2 has already been sent so natural Turn-1 completion must still reopen.
+                        if cleanApproveBtn != nil && !isFileBusApproval {
+                            if !wasTerminalBeforeSubmit && $0.status.isTerminal { return }
+                        } else if !wasCancelledBeforeSubmit && $0.status == .cancelled {
+                            return
+                        }
+                        if !resolvedConvId.isEmpty { $0.conversationId = resolvedConvId }
+                        if let t = sub.conversation.title, $0.title == nil || $0.title?.isEmpty == true {
+                            $0.title = t
+                        }
+                        $0.status = .running
+                        $0.deliveryState = .running
+                        $0.model = sub.appliedModel
+                        $0.level = mode == .task ? nil : sub.appliedLevel
+                        $0.approvalPrompt = nil
+                        $0.approvalButtons = []
+                        $0.errorReason = nil
+                        $0.ignoredDomDoneCount = 0
+                        $0.lastProgressAt = now
+                        if cleanApproveBtn == nil {
+                            $0.elapsedSeconds = 0
+                            $0.createdAt = now
+                            $0.savedTo = nil
+                            if !ex.strategy.usesSlot {
+                                $0.markdown = nil
+                                $0.steps = []
+                            }
+                        } else if ex.strategy.usesSlot {
+                            $0.savedTo = nil
+                        }
+                        if let newNonce = rotatedNonce { $0.runNonce = newNonce }
+                        if let validatedOut {
+                            $0.outputFile = validatedOut
+                            $0.savedTo = nil
+                        }
+                    } ?? ex
+                } else {
+                    return try upsertAndReturn(
+                        RunRecord(
+                            conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ask,
+                            model: sub.appliedModel, level: sub.appliedLevel, status: .running,
+                            deliveryState: .running, keepHistory: true, isTemporary: false,
+                            outputFile: validatedOut, lastProgressAt: now))
+                }
             }
         } catch {
-            if let newNonce = rotatedNonce, let ex = existing, let slotPath = ex.folder {
+            if !didSubmitBox.withLock({ $0 }),
+                let newNonce = rotatedNonce, let ex = existing, let slotPath = ex.folder
+            {
                 workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: ex.runNonce)
                 if let backup = backedUpBeacon, !Security.isSymlink(backup.url.path) {
                     try? GDDPaths.atomicWritePrivate(backup.data, to: backup.url)
                 }
             }
             throw error
-        }
-        let now = Date().timeIntervalSince1970
-        let target: RunRecord
-        if let ex = existing {
-            let resolvedConvId = !sub.conversation.id.isEmpty ? sub.conversation.id : ex.conversationId
-            if ex.strategy.usesSlot, let sid = ex.slotId {
-                if !resolvedConvId.isEmpty && resolvedConvId != ex.conversationId {
-                    workspace.bindConversation(slotId: sid, convId: resolvedConvId)
-                }
-                workspace.renewSlotLease(slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId)
-            }
-            target =
-                try ledger.mutateRun(ex.runId) {
-                    // Preserve concurrent cancellation (and terminal transitions on UI approvals); for normal
-                    // replies, Turn 2 has already been sent so natural Turn-1 completion must still reopen.
-                    if cleanApproveBtn != nil && !isFileBusApproval {
-                        if !wasTerminalBeforeSubmit && $0.status.isTerminal { return }
-                    } else if !wasCancelledBeforeSubmit && $0.status == .cancelled {
-                        return
-                    }
-                    if !resolvedConvId.isEmpty { $0.conversationId = resolvedConvId }
-                    if let t = sub.conversation.title, $0.title == nil || $0.title?.isEmpty == true {
-                        $0.title = t
-                    }
-                    $0.status = .running
-                    $0.deliveryState = .running
-                    $0.model = sub.appliedModel
-                    $0.level = mode == .task ? nil : sub.appliedLevel
-                    $0.approvalPrompt = nil
-                    $0.approvalButtons = []
-                    $0.errorReason = nil
-                    $0.ignoredDomDoneCount = 0
-                    $0.lastProgressAt = now
-                    if cleanApproveBtn == nil {
-                        $0.elapsedSeconds = 0
-                        $0.createdAt = now
-                        $0.savedTo = nil
-                        if !ex.strategy.usesSlot {
-                            $0.markdown = nil
-                            $0.steps = []
-                        }
-                    } else if ex.strategy.usesSlot {
-                        $0.savedTo = nil
-                    }
-                    if let newNonce = rotatedNonce { $0.runNonce = newNonce }
-                    if let validatedOut {
-                        $0.outputFile = validatedOut
-                        $0.savedTo = nil
-                    }
-                } ?? ex
-        } else {
-            target = try upsertAndReturn(
-                RunRecord(
-                    conversationId: sub.conversation.id, mode: sub.appliedMode, strategy: .ask,
-                    model: sub.appliedModel, level: sub.appliedLevel, status: .running, deliveryState: .running,
-                    keepHistory: true, isTemporary: false, outputFile: validatedOut, lastProgressAt: now))
         }
         await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
         if holdsClaim, let cid = claimedRunId {

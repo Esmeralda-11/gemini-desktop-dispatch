@@ -44,7 +44,7 @@ public enum HookEngine {
                 inputObj["invocationNum"]?.intValue ?? 0,
                 (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            guard (invNum == 0 || invNum == 4), !userInput.isEmpty else { return emptyJSON }
+            guard invNum == 0 || invNum == 4, !userInput.isEmpty else { return emptyJSON }
             let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
             return (invNum == 4 && ro == nil)
                 ? emptyJSON
@@ -162,10 +162,30 @@ public enum HookEngine {
             )
         }
         let attention =
-            ledger?.quickAttentionSummary(sessionId: convId)
+            ledger?.quickAttentionSummary(sessionId: convId, now: now)
             ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
         var (globalHint, globalDigest, hint, digestKey, stickyDirty) = (String?.none, "", String?.none, "", cls.hasAtG)
-        if let ro = ledger, attention.approvalRuns.isEmpty && attention.pendingDeliveryRuns == 0 {
+        if !attention.approvalRuns.isEmpty || attention.pendingDeliveryRuns > 0 {
+            var (gParts, dParts) = ([String](), [String]())
+            if let appr = attention.approvalRuns.first {
+                dParts.append("approval:\(appr.runId):\(Int(appr.updatedAt))")
+                gParts.append(approvalNotice("桌面端任务", appr))
+            } else if let ro = ledger,
+                let gAppr = ro.pendingAttentionRuns(sessionId: nil, sinceEpoch: now - 86_400, limit: 5).approvalRuns
+                    .first
+            {
+                dParts.append("global-approval:\(gAppr.runId):\(Int(gAppr.updatedAt))")
+                gParts.append(approvalNotice("后台任务", gAppr))
+            }
+            if attention.pendingDeliveryRuns > 0 {
+                let idsTag = attention.pendingDeliveryRunIds.joined(separator: ",")
+                dParts.append("pending:\(attention.pendingDeliveryRuns):\(idsTag)")
+                gParts.append(
+                    "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。")
+            }
+            globalDigest = dParts.joined(separator: "+")
+            globalHint = gParts.joined(separator: " ")
+        } else if let ro = ledger {
             let global = ro.pendingAttentionRuns(sessionId: nil, sinceEpoch: now - 86_400, limit: 5)
             var (gParts, dParts) = ([String](), [String]())
             if let appr = global.approvalRuns.first {
@@ -184,13 +204,7 @@ public enum HookEngine {
             }
         }
         let slotTag = "\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
-        if let appr = attention.approvalRuns.first {
-            digestKey = "approval:\(appr.runId)"
-            hint = approvalNotice("桌面端任务", appr)
-        } else if attention.pendingDeliveryRuns > 0 {
-            digestKey = "pending:\(attention.pendingDeliveryRuns)"
-            hint = "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。"
-        } else if cls.hasAtG {
+        if cls.hasAtG {
             sticky.stickyActive = true
             sticky.phase = cls.hasGrillMe ? "explore" : "build"
             sticky.updatedAt = now
@@ -230,11 +244,16 @@ public enum HookEngine {
                 "[gdd] 命中重活且桌面端有 \(idleSlots)/\(totalSlots) 空闲槽位\(queueNote)（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
         }
         var emitted: [String] = []
-        if let gHint = globalHint, !globalDigest.isEmpty, sticky.lastGlobalDigest != globalDigest {
-            emitted.append(gHint)
-            sticky.lastGlobalDigest = globalDigest
+        if let gHint = globalHint, !globalDigest.isEmpty {
+            if sticky.lastGlobalDigest != globalDigest {
+                emitted.append(gHint)
+                sticky.lastGlobalDigest = globalDigest
+                stickyDirty = true
+                if hint == nil { sticky.lastDigest = globalDigest }
+            }
+        } else if sticky.lastGlobalDigest != nil {
+            sticky.lastGlobalDigest = nil
             stickyDirty = true
-            if hint == nil { sticky.lastDigest = globalDigest }
         }
         if let lHint = hint, !digestKey.isEmpty, sticky.lastDigest != digestKey {
             emitted.append(lHint)

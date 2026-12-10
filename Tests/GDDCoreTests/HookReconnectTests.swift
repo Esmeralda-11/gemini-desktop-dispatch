@@ -353,4 +353,123 @@ struct HookReconnectTests {
         #expect(ledger.getRun("job-global-done-live")?.deliveryState == .delivered)
         #expect(ledger.summary().pendingDeliveryRuns == 0)
     }
+
+    @Test("Pending delivery never hijacks @g / sticky / proactive heavy hooks, >24h NULL-session rows are excluded, and ANTIGRAVITY_CONVERSATION_ID resolves session identity")
+    func pendingDeliveryDoesNotSwallowRoutingAndAntigravityConversationIdResolves() throws {
+        let dir = try makeTempDir("gdd-hook-priority")
+        let slots = dir.appendingPathComponent("slots", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+        try ProfileStore.save(.power, stateDir: dir)
+        let now = Date().timeIntervalSince1970
+
+        // 1. Stale (>24h) NULL-session pending_delivery row MUST NOT pollute scoped quickAttentionSummary!
+        try ledger.upsertRun(RunRecord(
+            runId: "job-stale-null-48h",
+            conversationId: "c_old_null",
+            sessionId: nil,
+            mode: .task,
+            strategy: .slotPack,
+            status: .done,
+            deliveryState: .pendingDelivery,
+            createdAt: now - 172_800,
+            updatedAt: now - 172_800
+        ))
+        #expect(ledger.quickAttentionSummary(sessionId: "sess-fresh-1", now: now).pendingDeliveryRuns == 0)
+
+        // 2. Active same-session pending_delivery MUST NOT swallow `@g` or block activating `stickyActive`!
+        try ledger.upsertRun(RunRecord(
+            runId: "job-own-pending-1",
+            conversationId: "c_own_1",
+            sessionId: "sess-fresh-1",
+            mode: .task,
+            strategy: .slotPack,
+            status: .done,
+            deliveryState: .pendingDelivery,
+            createdAt: now - 120,
+            updatedAt: now - 30
+        ))
+        let atGInput = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-fresh-1","invocationNum":0,"lastUserInput":"@g 帮我重构这个模块"}"#.utf8)
+        let msg1 = try #require(try extractInjectedMessage(
+            HookEngine.handleEvent(eventName: "PreInvocation", stdinData: atGInput, stateDir: dir, slotsRoot: slots)
+        ))
+        #expect(msg1.contains("待交付验收"))
+        #expect(msg1.contains("直调 dispatch"))
+        #expect(ledger.getStickySession("sess-fresh-1")?.stickyActive == true)
+
+        // Turn 2 with another `@g` still emits dispatch hint while deduping pending notice!
+        let atGInput2 = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-fresh-1","invocationNum":0,"lastUserInput":"@g 再跑一轮盲审"}"#.utf8)
+        let msg2 = try #require(try extractInjectedMessage(
+            HookEngine.handleEvent(eventName: "PreInvocation", stdinData: atGInput2, stateDir: dir, slotsRoot: slots)
+        ))
+        #expect(!msg2.contains("待交付验收"))
+        #expect(msg2.contains("直调 dispatch"))
+
+        // 2B. [Blind-Review P1-2] Delivering `job-own-pending-1` and later completing a brand-new `job-own-pending-2`
+        //     in the same session MUST NOT be silenced by stale `lastGlobalDigest == "pending:1"`!
+        _ = try ledger.mutateRun("job-own-pending-1") { $0.deliveryState = .delivered }
+        let clearTurn = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-fresh-1","invocationNum":0,"lastUserInput":"好了"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: clearTurn, stateDir: dir, slotsRoot: slots)
+        #expect(ledger.getStickySession("sess-fresh-1")?.lastGlobalDigest == nil)
+
+        try ledger.upsertRun(RunRecord(
+            runId: "job-own-pending-2",
+            conversationId: "c_own_2",
+            sessionId: "sess-fresh-1",
+            mode: .task,
+            strategy: .slotPack,
+            status: .done,
+            deliveryState: .pendingDelivery,
+            createdAt: now - 10,
+            updatedAt: now
+        ))
+        let msg3 = try #require(try extractInjectedMessage(
+            HookEngine.handleEvent(eventName: "PreInvocation", stdinData: clearTurn, stateDir: dir, slotsRoot: slots)
+        ))
+        #expect(msg3.contains("待交付验收"))
+        _ = try ledger.mutateRun("job-own-pending-2") { $0.deliveryState = .delivered }
+
+        // 3. Recent NULL-session pending_delivery MUST NOT swallow proactive heavy hook in a fresh session!
+        try ledger.upsertRun(RunRecord(
+            runId: "job-recent-null",
+            conversationId: "c_recent_null",
+            sessionId: nil,
+            mode: .task,
+            strategy: .slotPack,
+            status: .done,
+            deliveryState: .pendingDelivery,
+            createdAt: now - 60,
+            updatedAt: now - 30
+        ))
+        let heavyInput = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-heavy-2","invocationNum":0,"lastUserInput":"帮我整体优化这个架构方案并重构核心模块"}"#.utf8)
+        let msgHeavy = try #require(try extractInjectedMessage(
+            HookEngine.handleEvent(eventName: "PreInvocation", stdinData: heavyInput, stateDir: dir, slotsRoot: slots)
+        ))
+        #expect(msgHeavy.contains("命中重活"))
+        #expect(msgHeavy.contains("直调 dispatch"))
+
+        // 4. `ANTIGRAVITY_CONVERSATION_ID` resolves directly to `.antigravity`, stays isolated from `.codex`,
+        //    beats global `CODEX_HOME`, and empty strings stay `.cli`!
+        let agId = DaemonClientIdentity.resolved(environment: [
+            "CODEX_HOME": "/Users/test/.codex",
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "cec57c67-0730-498a-a683-0c33931f46f4",
+        ])
+        #expect(agId.clientKind == .antigravity)
+        #expect(agId.sessionId == "cec57c67-0730-498a-a683-0c33931f46f4")
+        #expect(agId.isSyntheticSession == false)
+
+        let codexInAG = DaemonClientIdentity.resolved(
+            environment: ["ANTIGRAVITY_CONVERSATION_ID": "ag-parent-conv"],
+            clientName: "codex-cli",
+            fallbackSessionId: "codex-own-session"
+        )
+        #expect(codexInAG.clientKind == .codex)
+        #expect(codexInAG.sessionId == "codex-own-session")
+
+        let emptyEnvCLI = DaemonClientIdentity.resolved(environment: ["ANTIGRAVITY_CONVERSATION_ID": "   "])
+        #expect(emptyEnvCLI.clientKind == .cli)
+        #expect(emptyEnvCLI.sessionId == "global")
+    }
 }

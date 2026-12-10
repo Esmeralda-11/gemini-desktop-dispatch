@@ -249,7 +249,8 @@ public struct GeminiDriver: GeminiDriving {
         if let running, trusted {
             await rescueWindowIfOffscreen()
             do {
-                let win = try await ax.findMainWindow(appEl: ax.appElement(for: running.processIdentifier))
+                let win = try await ax.findMainWindow(
+                    appEl: ax.appElement(for: running.processIdentifier), allowUnminimize: false)
                 windowHandle = AXElementHandle(win)
                 await state.setCachedWindow(windowHandle, pid: running.processIdentifier)
                 if let msBtn = ax.findFirstElement(
@@ -388,7 +389,7 @@ public struct GeminiDriver: GeminiDriving {
         let running = ax.runningApp()
         return await resolveAttachedFolderHint(pid: running?.processIdentifier) {
             guard ax.isAXTrusted(), let running, !FocusGuard.isAppHidden(running),
-                let window = await resolveAccessibleWindow(pid: running.processIdentifier),
+                let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false),
                 let snap = try? await ax.snapshotTree(
                     ax.findRightPaneElement(in: window) ?? window, maxDepth: 6, outlineRowLimit: 1,
                     skipMessageListRows: true, maxAttempts: 1)
@@ -397,11 +398,16 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    private func resolveAccessibleWindow(pid: pid_t) async -> AXUIElement? {
+    private func resolveAccessibleWindow(pid: pid_t, allowUnminimize: Bool = true) async -> AXUIElement? {
         if let cachedWin = await state.cachedWindow(for: pid), ax.isWindowElementAlive(cachedWin.element) {
-            return cachedWin.element
+            if allowUnminimize || !ax.isWindowMinimized(cachedWin.element) {
+                return cachedWin.element
+            }
         }
-        guard let found = try? await ax.findMainWindow(appEl: ax.appElement(for: pid), maxAttempts: 1) else {
+        guard
+            let found = try? await ax.findMainWindow(
+                appEl: ax.appElement(for: pid), maxAttempts: 1, allowUnminimize: allowUnminimize)
+        else {
             return nil
         }
         await state.setCachedWindow(AXElementHandle(found), pid: pid)
@@ -447,12 +453,15 @@ public struct GeminiDriver: GeminiDriving {
         return GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(composer))
     }
 
-    /// Defers background sidebar cleanup (unread-dot clearing / optional managed Ask deletion) when the user
-    /// manually opened a personal Temporary Chat or left an unsent composer draft in `Gemini.app`.
+    /// Defers background sidebar cleanup (unread-dot clearing / optional managed Ask deletion) when `Gemini.app`
+    /// is not running, hidden, or minimized, or when the user opened a Temporary Chat or left an unsent draft.
     public func shouldDeferBackgroundSidebarCleanup() async -> Bool {
-        guard ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
-            let window = await resolveAccessibleWindow(pid: running.processIdentifier)
-        else { return false }
+        guard ax.isAXTrusted() else { return false }
+        guard let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
+            let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
+        else {
+            return windowPositioner is LiveGeminiWindowPositioner
+        }
         return isRightPaneShowingUserTemporaryChat(in: window) || hasUnsentUserComposerDraft(in: window)
     }
 
@@ -473,7 +482,7 @@ public struct GeminiDriver: GeminiDriving {
         await evaluateForegroundUserActivity(hidIdleSeconds: Self.liveHIDIdleSeconds()) {
             guard windowPositioner is LiveGeminiWindowPositioner, ax.isAXTrusted(),
                 let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
-                let window = await resolveAccessibleWindow(pid: running.processIdentifier)
+                let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
             else { return false }
             if isRightPaneShowingUserTemporaryChat(in: window) { return true }
             return hasUnsentUserComposerDraft(in: window)
@@ -495,7 +504,7 @@ public struct GeminiDriver: GeminiDriving {
             let focusSnap = FocusGuard.capture(geminiApp: running)
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
             let pid = running.processIdentifier
-            guard let window = await resolveAccessibleWindow(pid: pid),
+            guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false),
                 await canPerformBackgroundSidebarCleanupLocked(in: window)
             else { return nil }
             _ = try? await ensureSidebarExpandedIfNeeded(in: window)
@@ -503,15 +512,10 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    private func pressSidebarButton(_ btn: AXUIElement) -> Bool {
-        let err = ax.press(btn)
-        return err == .success || err == .attributeUnsupported || err == .cannotComplete
-    }
-
     public func readSidebarConversationDescription(_ conversationId: String) async -> String? {
         let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
-            let window = await resolveAccessibleWindow(pid: running.processIdentifier)
+            let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
         else { return nil }
         if let btn = findSidebarConversationButton(clean, in: window) { return ax.readShallowNode(btn).primaryLabel }
         guard !hasSidebarOutline(in: window) else { return nil }
@@ -520,60 +524,84 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    public func pressSidebarConversation(_ conversationId: String) async -> Bool {
-        let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return false }
-        return await withBackgroundSidebarWindow(op: "clear_unread_press") { window, _ in
-            guard let btn = findSidebarConversationButton(clean, in: window) else { return false }
-            return pressSidebarButton(btn)
-        } ?? false
+    public func listUnreadSidebarConversationIds() async -> [String] {
+        guard ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
+            !windowPositioner.isGeminiFrontmost()
+        else { return [] }
+        return await withAutomationCriticalSection(op: "list_unread_sidebar") {
+            let pid = running.processIdentifier
+            guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false),
+                await canPerformBackgroundSidebarCleanupLocked(in: window)
+            else { return [] }
+            return readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
+                .filter(\.ready)
+                .map(\.id)
+        }
     }
 
-    public func pressBounceAwayForUnreadClear(excluding conversationId: String) async -> Bool { false }
+    private static let markAsReadMenuTitles: Set<String> = ["mark as read", "标记为已读", "標記為已讀"]
+    private static let deleteConversationMenuTitles: Set<String> = [
+        "delete", "delete chat", "delete conversation", "删除", "删除对话", "刪除", "刪除對話",
+    ]
 
-    public func pressBounceAwayForUnreadClear(excluding conversationId: String, allowedManagedConvIds: Set<String>)
-        async -> Bool
-    {
-        guard !allowedManagedConvIds.isEmpty else { return false }
-        return await withBackgroundSidebarWindow(op: "clear_unread_bounce") { window, _ in
-            for conv in readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-            where conv.id != conversationId && allowedManagedConvIds.contains(conv.id) {
-                guard let btn = findSidebarConversationButton(conv.id, in: window) else { continue }
-                let shallow = ax.readShallowNode(btn)
-                if !UnreadSidebarInspector.hasUnreadReadySuffix(shallow.description ?? shallow.title ?? conv.title) {
-                    return pressSidebarButton(btn)
-                }
-            }
-            return false
-        } ?? false
-    }
-
-    public func deleteManagedConversation(_ conversationId: String) async -> Bool {
-        let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func withSidebarContextMenuAction(
+        convId: String,
+        op: String,
+        menuTitles: Set<String>,
+        afterPress: (_ appEl: AXUIElement, _ window: AXUIElement, _ btn: AXUIElement, _ pid: pid_t) async -> Bool
+    ) async -> Bool {
+        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return false }
-        return await withBackgroundSidebarWindow(op: "delete_managed_conv") { window, pid in
+        return await withBackgroundSidebarWindow(op: op) { window, pid in
             let appEl = ax.appElement(for: pid)
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
             guard let btn = findSidebarConversationButton(clean, in: window) else { return false }
-            _ = ax.showMenuAsync(btn, timeout: 1.5)
-            let deleteItem = try? await Self.awaitCondition(
-                timeout: 0.30, pollNanoseconds: 35_000_000, evaluateFirst: false
+            let menuToken = ax.showMenuAsync(btn, timeout: 0.8)
+            let menuItem = try? await Self.awaitCondition(
+                timeout: 0.35, pollNanoseconds: 35_000_000, evaluateFirst: false
             ) { () -> AXUIElement? in
                 ax.findPopupMenuItems(
                     in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
                 ).first {
-                    ["delete", "delete chat", "delete conversation", "删除", "删除对话"].contains(
-                        GeminiSelectors.stripShortcutSuffix($0.node.primaryLabel ?? "").trimmingCharacters(
-                            in: .whitespacesAndNewlines
-                        ).lowercased())
+                    menuTitles.contains(
+                        GeminiSelectors.stripShortcutSuffix($0.node.primaryLabel ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased())
                 }?.element
             }
-            if let deleteItem { ax.setMessagingTimeout(deleteItem, seconds: 1.0) }
-            guard let deleteItem, Self.isPressAccepted(ax.press(deleteItem)) else {
+            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
+            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
+                if !menuToken.isFinished { try? await Task.sleep(nanoseconds: 120_000_000) }
                 ax.dismissMenuSafely(
-                    appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: true)
+                    appEl: appEl, window: window, anchor: btn, pid: pid,
+                    alwaysSendEscapeFallback: !menuToken.isFinished)
                 return false
             }
+            return await afterPress(appEl, window, btn, pid)
+        } ?? false
+    }
+
+    public func markSidebarConversationAsRead(_ conversationId: String) async -> Bool {
+        await withSidebarContextMenuAction(
+            convId: conversationId, op: "mark_sidebar_read", menuTitles: Self.markAsReadMenuTitles
+        ) { appEl, window, btn, pid in
+            _ = try? await Self.awaitCondition(
+                timeout: 0.25, pollNanoseconds: 35_000_000, evaluateFirst: false
+            ) { () -> Bool? in
+                ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn).isEmpty ? true : nil
+            }
+            if !ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn).isEmpty {
+                ax.dismissMenuSafely(
+                    appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: false)
+            }
+            return true
+        }
+    }
+
+    public func deleteManagedConversation(_ conversationId: String) async -> Bool {
+        await withSidebarContextMenuAction(
+            convId: conversationId, op: "delete_managed_conv", menuTitles: Self.deleteConversationMenuTitles
+        ) { appEl, window, btn, pid in
             let confirmed = try? await Self.awaitCondition(
                 timeout: 0.32, pollNanoseconds: 50_000_000, evaluateFirst: false
             ) { () -> Bool? in
@@ -612,7 +640,7 @@ public struct GeminiDriver: GeminiDriving {
             }
             ax.dismissMenuSafely(appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: true)
             return false
-        } ?? false
+        }
     }
 
     public func releaseRecallHold(reason: String?) async {
@@ -708,8 +736,8 @@ public struct GeminiDriver: GeminiDriving {
     public func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async {
         let boundedWait = max(0.01, maxWait)
         guard !Task.isCancelled else { return }
-        guard ax.isAXTrusted(), let running = ax.runningApp(),
-            let window = await resolveAccessibleWindow(pid: running.processIdentifier)
+        guard ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
+            let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
         else {
             try? await Task.sleep(nanoseconds: UInt64(boundedWait * 1_000_000_000))
             return
@@ -1738,7 +1766,9 @@ public struct GeminiDriver: GeminiDriving {
             ? rawObservedTop : stageTopClearance
         let second = await runClampPass(
             currentSize: afterFirst.size, preferredOrigin: first.originUsed,
-            topReserve: min(observedTop, max(stageTopClearance, clampBounds.height - StageWindowPrefsStore.minimumValidHeight - inset)),
+            topReserve: min(
+                observedTop,
+                max(stageTopClearance, clampBounds.height - StageWindowPrefsStore.minimumValidHeight - inset)),
             useEffectiveSize: true)
         return second.contained
     }

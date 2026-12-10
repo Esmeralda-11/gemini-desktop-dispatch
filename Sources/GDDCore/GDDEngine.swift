@@ -7,10 +7,17 @@ private func enginePosixStat(_ path: UnsafePointer<CChar>, _ buf: UnsafeMutableP
 
 public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable {
     case antigravity, codex, cli
+    private static func nonEmptyEnv(_ env: [String: String], _ key: String) -> String? {
+        guard let trimmed = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     public static func detect(
         environment: [String: String] = ProcessInfo.processInfo.environment, clientName: String? = nil
     ) -> DaemonClientKind {
-        if let raw = environment["GDD_CLIENT_KIND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        if let raw = nonEmptyEnv(environment, "GDD_CLIENT_KIND")?.lowercased(),
             let parsed = DaemonClientKind(rawValue: raw)
         {
             return parsed
@@ -20,12 +27,16 @@ public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable
             if n.contains("antigravity") || n.contains("gemini") { return .antigravity }
             if n.contains("cli") { return .cli }
         }
-        if environment["CODEX_SESSION_ID"] != nil || environment["CODEX_HOME"] != nil || environment["CODEX_ENV"] != nil
+        if nonEmptyEnv(environment, "CODEX_SESSION_ID") != nil { return .codex }
+        if nonEmptyEnv(environment, "ANTIGRAVITY_SESSION_ID") != nil
+            || nonEmptyEnv(environment, "ANTIGRAVITY_CONVERSATION_ID") != nil
         {
+            return .antigravity
+        }
+        if nonEmptyEnv(environment, "CODEX_HOME") != nil || nonEmptyEnv(environment, "CODEX_ENV") != nil {
             return .codex
         }
-        return (environment["ANTIGRAVITY_SESSION_ID"] != nil || environment["ANTIGRAVITY_AGENT"] != nil)
-            ? .antigravity : .cli
+        return nonEmptyEnv(environment, "ANTIGRAVITY_AGENT") != nil ? .antigravity : .cli
     }
 }
 
@@ -76,9 +87,15 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
                 in: .whitespacesAndNewlines)
             return DaemonClientIdentity(clientKind: .cli, sessionId: sid.isEmpty ? "global" : sid, clientPID: pid)
         }
-        if let envSid = [
-            environment["GDD_SESSION_ID"], environment["CODEX_SESSION_ID"], environment["ANTIGRAVITY_SESSION_ID"],
-        ].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+        let scopedEnvKeys: [String] =
+            switch kind {
+            case .codex: ["GDD_SESSION_ID", "CODEX_SESSION_ID"]
+            case .antigravity: ["GDD_SESSION_ID", "ANTIGRAVITY_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"]
+            case .cli: ["GDD_SESSION_ID"]
+            }
+        if let envSid = scopedEnvKeys.compactMap({
+            environment[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }).first(where: { !$0.isEmpty }) {
             return DaemonClientIdentity(clientKind: kind, sessionId: envSid, clientPID: pid)
         }
         let clean = (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -221,7 +238,9 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
         switch method {
         case .ping, .health: return true
         case .stage:
-            return stageDirective.map { [.status, .ensure, .park, .recall, .releaseHold, .configure].contains($0.action) }
+            return stageDirective.map {
+                [.status, .ensure, .park, .recall, .releaseHold, .configure].contains($0.action)
+            }
                 ?? false
         case .inspect:
             return (obj["set_profile"] == nil || obj["set_profile"] == .null)
@@ -464,11 +483,12 @@ public final class GDDEngine: Sendable {
         return recovered
     }
     @discardableResult
-    public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
+    public func tickBackgroundKeeper(now: Double? = nil) async -> BackgroundKeeperTickReport {
         guard beginOperation(allowDuringDrain: false) else { return BackgroundKeeperTickReport(shortCircuited: true) }
         defer { adjustInFlight(-1) }
-        let report = await executor.pipeline.tickBackgroundKeeper(now: now)
-        await executor.pipeline.flushPendingUnreadDotsIfIdle()
+        let keeperNow = now ?? executor.pipeline.nowProvider()
+        let report = await executor.pipeline.tickBackgroundKeeper(now: keeperNow)
+        await executor.pipeline.flushPendingUnreadDotsIfIdle(now: now ?? executor.pipeline.nowProvider())
         return report
     }
     @discardableResult
@@ -557,7 +577,8 @@ public final class GDDEngine: Sendable {
         case .stage:
             let dir = request.stageDirective ?? .status
             let isStopLike =
-                (dir.action == .stop || (dir.action == .configure && dir.backendPreference == StageBackendPreference.none))
+                (dir.action == .stop
+                    || (dir.action == .configure && dir.backendPreference == StageBackendPreference.none))
             guard
                 beginOperation(
                     allowDuringDrain: [.status, .stop, .recall, .releaseHold].contains(dir.action) || isStopLike)
@@ -570,7 +591,7 @@ public final class GDDEngine: Sendable {
                 ?? (isStopLike
                     ? StageOutcome(ok: true, message: "Stage stopped.")
                     : StageOutcome(ok: false, message: "Stage controller unavailable.", errorCode: "STAGE_UNAVAILABLE"))
-            if (isStopLike || dir.action == .configure), lifecycleState != .stopped, var st = out.status {
+            if isStopLike || dir.action == .configure, lifecycleState != .stopped, var st = out.status {
                 (st.daemonRunning, st.daemonPID) = (true, st.daemonPID ?? daemonPID)
                 out.status = st
             }
@@ -643,8 +664,8 @@ public final class GDDEngine: Sendable {
         }
         _ = state.withLock { $0.waiterTasks.removeValue(forKey: id) }
         if lifecycleState != .running, out.isError,
-            (task.isCancelled || out.payload["error_code"]?.stringValue == "cancelled"
-                || out.payload["error"]?.stringValue?.lowercased().contains("cancel") == true)
+            task.isCancelled || out.payload["error_code"]?.stringValue == "cancelled"
+                || out.payload["error"]?.stringValue?.lowercased().contains("cancel") == true
         {
             return drainingRejectionResponse(for: request)
         }

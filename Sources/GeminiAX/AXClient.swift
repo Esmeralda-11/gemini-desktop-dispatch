@@ -83,7 +83,7 @@ public final class AXAsyncPressToken: Sendable {
 
 public typealias AsyncPressToken = AXAsyncPressToken
 
-fileprivate func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIElement]) {
+private func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIElement]) {
     if !list.contains(where: { CFEqual($0, element) }) { list.append(element) }
 }
 
@@ -291,7 +291,9 @@ public struct AXClient: Sendable {
         return nil
     }
 
-    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3) async throws -> AXUIElement {
+    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3, allowUnminimize: Bool = true) async throws
+        -> AXUIElement
+    {
         var lastError: AXError = .failure
         var triedUnminimize = false
         let found: AXUIElement? = try await retryAX(maxAttempts: maxAttempts) {
@@ -299,7 +301,7 @@ public struct AXClient: Sendable {
             lastError = err
             guard err == .success, let windows = raw as? [AXUIElement], !windows.isEmpty else { return nil }
             if let bestIdx = Self.selectBestWindowIndex(from: makeCandidates(for: windows)) { return windows[bestIdx] }
-            if !triedUnminimize {
+            if allowUnminimize && !triedUnminimize {
                 triedUnminimize = true
                 unminimizePrimaryWindowIfNeeded(appEl)
                 try await Task.sleep(nanoseconds: 150_000_000)
@@ -388,6 +390,10 @@ public struct AXClient: Sendable {
 
     public func isWindowElementAlive(_ element: AXUIElement) -> Bool { readRole(element) == "AXWindow" }
 
+    public func isWindowMinimized(_ element: AXUIElement) -> Bool {
+        boolValue(copyAttributeWithError(element, kAXMinimizedAttribute).0) == true
+    }
+
     public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
         guard trailingCount > 0,
             let rows = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
@@ -472,6 +478,26 @@ public struct AXClient: Sendable {
                 findAllElements(
                     in: anchor, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipInAnchor
                 ) { $0.role == "AXMenu" }, into: &found)
+            // Sidebar conversation buttons (`AXOutline/.../AXCell/AXButton`) mount context menus
+            // on an ancestor container inside `AXOutline`, which the window scan skips (`kAXOutlineRole`).
+            var ancestor = copyParentElement(anchor)
+            for _ in 0..<4 {
+                guard let current = ancestor else { break }
+                collectUnique(copyChildren(current).filter { readRole($0) == "AXMenu" }, into: &found)
+                if readRole(current) == kAXOutlineRole { break }
+                ancestor = copyParentElement(current)
+            }
+        } else if let outline = findFirstElement(
+            in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
+            matching: { $0.role == kAXOutlineRole })
+        {
+            collectUnique(copyChildren(outline).filter { readRole($0) == "AXMenu" }, into: &found)
+            for row in copyElementArrayAttribute(outline, attribute: kAXSelectedRowsAttribute) {
+                collectUnique(copyChildren(row).filter { readRole($0) == "AXMenu" }, into: &found)
+                for cell in copyChildren(row) where readRole(cell) == "AXCell" {
+                    collectUnique(copyChildren(cell).filter { readRole($0) == "AXMenu" }, into: &found)
+                }
+            }
         }
         collectUnique(
             findAllElements(
@@ -559,10 +585,8 @@ public struct AXClient: Sendable {
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
         alwaysSendEscapeFallback: Bool = true
     ) {
-        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
-        if alwaysSendEscapeFallback || cancelled
-            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
-        {
+        _ = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        if alwaysSendEscapeFallback || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty {
             postEscapeToPid(pid)
         }
     }
@@ -680,6 +704,13 @@ public struct AXClient: Sendable {
 
     private func copyChildren(_ element: AXUIElement) -> [AXUIElement] {
         copyElementArrayAttribute(element, attribute: kAXChildrenAttribute)
+    }
+
+    private func copyParentElement(_ element: AXUIElement) -> AXUIElement? {
+        guard let raw = copyAttributeWithError(element, kAXParentAttribute).0,
+            CFGetTypeID(raw) == AXUIElementGetTypeID()
+        else { return nil }
+        return (raw as! AXUIElement)
     }
 
     private func readRole(_ element: AXUIElement) -> String { copyAttr(element, kAXRoleAttribute) ?? "" }

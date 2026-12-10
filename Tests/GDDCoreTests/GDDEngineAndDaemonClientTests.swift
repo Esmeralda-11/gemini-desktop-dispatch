@@ -11,18 +11,16 @@ private actor V5MockDriver: GeminiDriving {
     var submitGateNanoseconds: UInt64 = 0
     var frontmost = false
     var sidebarDescriptions: [String: String] = [:]
-    var pressedSidebarConversations: [String] = []
-    var bounceAwayCalls: [String] = []
+    var markedReadConversations: [String] = []
     var deletedManagedConversations: [String] = []
+    var listUnreadCalls = 0
+    var shouldDeferCalls = 0
     var deferCleanup = false
     var failDeleteConvIds: Set<String> = []
     var pendingFollowupResolutionMap: [String: String] = [:]
     var onBeforeSubmit: (@Sendable (SubmitRequest) async -> Void)?
-    /// Conversations where pressing alone does NOT clear unread suffix (simulates already-selected active sidebar row)
-    var stickySelectedConvIds: Set<String> = []
-    /// Conversations where even bounce-away cannot clear unread suffix (tests bounded 1-retry fallback without infinite loop)
+    /// Conversations where `markSidebarConversationAsRead` cannot clear unread suffix (tests 2-attempt cap)
     var stubbornUnreadConvIds: Set<String> = []
-    private var bouncedOnce: Set<String> = []
     private var nextConvSeq = 0
 
     func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]) { authorizedFolders = folders }
@@ -40,25 +38,28 @@ private actor V5MockDriver: GeminiDriving {
 
     func configureSidebar(
         descriptions: [String: String],
-        stickySelected: Set<String> = [],
         stubbornUnread: Set<String> = []
     ) {
         sidebarDescriptions = descriptions
-        stickySelectedConvIds = stickySelected
         stubbornUnreadConvIds = stubbornUnread
-        bouncedOnce.removeAll()
-        pressedSidebarConversations.removeAll()
-        bounceAwayCalls.removeAll()
+        markedReadConversations.removeAll()
         deletedManagedConversations.removeAll()
+        listUnreadCalls = 0
+        shouldDeferCalls = 0
+    }
+
+    func setSidebarDescription(_ desc: String, for convId: String) {
+        sidebarDescriptions[convId] = desc
     }
 
     func sidebarInteractionSnapshot() -> (
         descriptions: [String: String],
-        pressed: [String],
-        bounced: [String],
-        deleted: [String]
+        markedRead: [String],
+        deleted: [String],
+        listUnreadCalls: Int,
+        shouldDeferCalls: Int
     ) {
-        (sidebarDescriptions, pressedSidebarConversations, bounceAwayCalls, deletedManagedConversations)
+        (sidebarDescriptions, markedReadConversations, deletedManagedConversations, listUnreadCalls, shouldDeferCalls)
     }
 
     func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
@@ -110,19 +111,28 @@ private actor V5MockDriver: GeminiDriving {
 
     func isGeminiWindowFrontmost() async -> Bool { frontmost }
     func isUserActivelyUsingGeminiForeground() async -> Bool { frontmost }
-    func shouldDeferBackgroundSidebarCleanup() async -> Bool { deferCleanup }
+    func shouldDeferBackgroundSidebarCleanup() async -> Bool {
+        shouldDeferCalls += 1
+        return deferCleanup
+    }
 
     func readSidebarConversationDescription(_ convId: String) async -> String? {
         sidebarDescriptions[convId]
     }
 
-    func pressSidebarConversation(_ convId: String) async -> Bool {
+    func listUnreadSidebarConversationIds() async -> [String] {
+        listUnreadCalls += 1
+        guard !frontmost, !deferCleanup else { return [] }
+        return sidebarDescriptions
+            .filter { UnreadSidebarInspector.hasUnreadReadySuffix($0.value) }
+            .map(\.key)
+            .sorted()
+    }
+
+    func markSidebarConversationAsRead(_ convId: String) async -> Bool {
         guard !frontmost, !deferCleanup else { return false }
-        pressedSidebarConversations.append(convId)
+        markedReadConversations.append(convId)
         if stubbornUnreadConvIds.contains(convId) { return true }
-        if stickySelectedConvIds.contains(convId) && !bouncedOnce.contains(convId) {
-            return true
-        }
         if let desc = sidebarDescriptions[convId] {
             sidebarDescriptions[convId] = desc
                 .replacingOccurrences(of: "，准备就绪", with: "")
@@ -130,13 +140,6 @@ private actor V5MockDriver: GeminiDriving {
                 .replacingOccurrences(of: ", ready", with: "")
                 .replacingOccurrences(of: ", Ready", with: "")
         }
-        return true
-    }
-
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool {
-        guard !frontmost else { return false }
-        bounceAwayCalls.append(targetConvId)
-        bouncedOnce.insert(targetConvId)
         return true
     }
 
@@ -833,7 +836,7 @@ struct GDDEngineAndDaemonClientTests {
         #expect(healedRO.summary(sessionId: "codex-mcp-sess-9").totalRuns == 1)
     }
 
-    @Test("M2 Auto-Clear Sidebar Unread Blue Dot: covers all 5 hard guardrails (managed+done only, frontmost/approval defer & idle flush, AXDescription ready check & batch coalesce, self-verify + bounded 1x bounce fallback, and GDD_KEEP_UNREAD_DOT=1)")
+    @Test("M2 Auto-Clear Sidebar Unread Blue Dot: covers all 5 hard guardrails (managed+terminal only, frontmost/approval defer & idle flush, context-menu mark-as-read & batch coalesce, 2-attempt bounded retry, and GDD_KEEP_UNREAD_DOT=1)")
     func autoClearUnreadDotAllFiveHardGuardrails() async throws {
         let root = try makeTempDir("gdd-v5-unread")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -844,6 +847,7 @@ struct GDDEngineAndDaemonClientTests {
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
         let envBox = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+        let clockBox = OSAllocatedUnfairLock<Double>(initialState: 1_000.0)
         let uiActor = UIActor()
         let pipeline = ExecutionPipeline(
             driver: driver,
@@ -852,15 +856,11 @@ struct GDDEngineAndDaemonClientTests {
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
             unreadVerifyDelayNanoseconds: 0,
-            environmentProvider: { envBox.withLock { $0 } }
+            unreadReconcileIntervalSeconds: 10.0,
+            environmentProvider: { envBox.withLock { $0 } },
+            nowProvider: { clockBox.withLock { $0 } }
         )
 
-        // Seed conversations in ledger:
-        // - `c_done_1`, `c_done_2`: gdd-managed completed non-temporary conversations (eligible)
-        // - `c_already_read`: gdd-managed completed non-temporary conversation WITHOUT unread suffix (must skip click!)
-        // - `c_running`: gdd-managed STILL RUNNING conversation (Guardrail 1: must ignore!)
-        // - `c_temp`: gdd-managed temporary conversation (Guardrail 1: must ignore!)
-        // - `c_personal`: user's personal chat NOT in ledger (Guardrail 1: must ignore!)
         try ledger.upsertRun(RunRecord(runId: "job-u1", conversationId: "c_done_1", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         try ledger.upsertRun(RunRecord(runId: "job-u2", conversationId: "c_done_2", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         try ledger.upsertRun(RunRecord(runId: "job-read", conversationId: "c_already_read", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
@@ -880,7 +880,7 @@ struct GDDEngineAndDaemonClientTests {
         envBox.withLock { $0["GDD_KEEP_UNREAD_DOT"] = "1" }
         await pipeline.clearUnreadDot("c_done_1")
         #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
-        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
         envBox.withLock { $0.removeAll() }
 
         // Guardrail 1: Personal chat, running chat, and temporary chat are all strictly rejected!
@@ -888,7 +888,7 @@ struct GDDEngineAndDaemonClientTests {
         await pipeline.clearUnreadDot("c_running")
         await pipeline.clearUnreadDot("c_temp")
         #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
-        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
 
         // Guardrail 2 (Part A - Frontmost yield): While user has Gemini.app frontmost, `clearUnreadDot` defers into pending queue with ZERO clicks!
         await driver.setFrontmost(true)
@@ -896,26 +896,26 @@ struct GDDEngineAndDaemonClientTests {
         await pipeline.clearUnreadDot("c_done_2")
         await pipeline.clearUnreadDot("c_already_read")
         #expect(await uiActor.pendingUnreadConversationIds() == ["c_done_1", "c_done_2", "c_already_read"])
-        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
 
         // Guardrail 2 (Part B - `needs_approval` recall hold yield): Even after user leaves frontmost, an active `.needsApproval` run blocks clearing!
         await driver.setFrontmost(false)
         try ledger.upsertRun(RunRecord(runId: "job-hold-appr", conversationId: "c_appr", mode: .task, strategy: .slotPack, status: .needsApproval, keepHistory: true, isTemporary: false))
         await pipeline.flushPendingUnreadDotsIfIdle()
         #expect(await uiActor.pendingUnreadConversationIds() == ["c_done_1", "c_done_2", "c_already_read"])
-        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
 
-        // Clear approval -> Guardrail 3 coalesced batch flush runs once: clicks ONLY `c_done_1` (`准备就绪`) & `c_done_2` (`ready`), skipping `c_already_read`!
+        // Clear approval -> Guardrail 3 coalesced batch flush marks ONLY `c_done_1` & `c_done_2` as read, skipping `c_already_read`, `c_running`, `c_temp`, `c_personal`!
         _ = try ledger.mutateRun("job-hold-appr") { $0.status = .cancelled }
         await pipeline.flushPendingUnreadDotsIfIdle()
         let snapAfterBatch = await driver.sidebarInteractionSnapshot()
         #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
-        #expect(snapAfterBatch.pressed == ["c_done_1", "c_done_2"])
+        #expect(snapAfterBatch.markedRead == ["c_done_1", "c_done_2"])
         #expect(snapAfterBatch.descriptions["c_done_1"] == "“任务一报告”")
         #expect(snapAfterBatch.descriptions["c_done_2"] == "\"Blind Review 2\"")
         #expect(snapAfterBatch.descriptions["c_personal"] == "“我的私人笔记”，准备就绪")
 
-        // Guardrail 4: Closed-loop self-verification + bounded 1x bounce fallback (both sticky-selected recovery AND stubborn non-loop termination)!
+        // Guardrail 4: Context-menu mark-as-read clears active selected row in 1 call and caps stubborn unread at 2 attempts (zero infinite loop)!
         try ledger.upsertRun(RunRecord(runId: "job-sticky", conversationId: "c_sticky_sel", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         try ledger.upsertRun(RunRecord(runId: "job-stubborn", conversationId: "c_stubborn", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
         await driver.configureSidebar(
@@ -923,16 +923,128 @@ struct GDDEngineAndDaemonClientTests {
                 "c_sticky_sel": "“当前已选中会话”，准备就绪",
                 "c_stubborn": "“异常固执蓝点”，准备就绪",
             ],
-            stickySelected: ["c_sticky_sel"],
             stubbornUnread: ["c_stubborn"]
         )
         await pipeline.clearUnreadDot("c_sticky_sel")
         await pipeline.clearUnreadDot("c_stubborn")
+        clockBox.withLock { $0 += 15.0 }
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        clockBox.withLock { $0 += 15.0 }
+        await pipeline.flushPendingUnreadDotsIfIdle()
         let snapFallback = await driver.sidebarInteractionSnapshot()
-        // Each conversation pressed initially once + bounced once + re-pressed once = 2 presses max, zero infinite loop!
-        #expect(snapFallback.bounced == ["c_sticky_sel", "c_stubborn"])
-        #expect(snapFallback.pressed == ["c_sticky_sel", "c_sticky_sel", "c_stubborn", "c_stubborn"])
+        #expect(snapFallback.markedRead == ["c_sticky_sel", "c_stubborn", "c_stubborn"])
         #expect(snapFallback.descriptions["c_sticky_sel"] == "“当前已选中会话”")
+    }
+
+    @Test("Periodic Unread Reconcile: catches delayed streaming blue dots, self-heals after restart, clears cancelled/failed without deleting Ask, resets 2-attempt cap on new turn, and skips idle AX under KEEP_UNREAD+AUTO_DELETE")
+    func periodicUnreadReconcileDelayedDotRestartCancelledAndIdleZeroAX() async throws {
+        let root = try makeTempDir("gdd-v5-reconcile")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+
+        let driver = V5MockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+        let envBox = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+        let clockBox = OSAllocatedUnfairLock<Double>(initialState: 2_000.0)
+        let pipeline = ExecutionPipeline(
+            driver: driver,
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            unreadVerifyDelayNanoseconds: 0,
+            unreadReconcileIntervalSeconds: 10.0,
+            environmentProvider: { envBox.withLock { $0 } },
+            nowProvider: { clockBox.withLock { $0 } }
+        )
+
+        // 1. Delayed blue dot (STATUS.json wrote before Gemini finished streaming): initial flush sees NO suffix,
+        //    throttled tick (+5s) skips AX, and 10s reconcile tick catches & clears it!
+        try ledger.upsertRun(RunRecord(runId: "job-delayed", conversationId: "c_delayed", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        await driver.configureSidebar(descriptions: ["c_delayed": "“仍在收尾的槽位任务”"])
+        await pipeline.schedulePostCompletionSidebarCleanup(for: ledger.getRun("job-delayed")!, synchronousForTesting: true)
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
+
+        // Gemini finishes streaming 3s later and paints the blue dot; tick at +5s is throttled (zero extra listUnread).
+        await driver.setSidebarDescription("“仍在收尾的槽位任务”，准备就绪", for: "c_delayed")
+        clockBox.withLock { $0 += 5.0 }
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
+
+        // Tick at +10s reconciles and clears the delayed blue dot cleanly!
+        clockBox.withLock { $0 += 5.0 }
+        await pipeline.flushPendingUnreadDotsIfIdle()
+        let afterDelaySnap = await driver.sidebarInteractionSnapshot()
+        #expect(afterDelaySnap.markedRead == ["c_delayed"])
+        #expect(afterDelaySnap.descriptions["c_delayed"] == "“仍在收尾的槽位任务”")
+
+        // 2. Daemon restart (brand new UIActor with empty RAM queue) + cancelled Ask conversation:
+        //    even with GDD_AUTO_DELETE_MANAGED_ASK=1, cancelled Ask clears blue dot ONLY and is NEVER deleted!
+        envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
+        try ledger.upsertRun(RunRecord(runId: "job-cancel-ask", conversationId: "c_cancel_ask", mode: .ask, strategy: .ask, status: .cancelled, keepHistory: true, isTemporary: false))
+        await driver.configureSidebar(descriptions: [
+            "c_cancel_ask": "“中途取消的问答”，准备就绪",
+            "c_personal_untouched": "“个人聊天”，准备就绪",
+        ])
+        let restartedPipeline = ExecutionPipeline(
+            driver: driver,
+            uiActor: UIActor(),
+            ledger: ledger,
+            workspace: ws,
+            pollIntervalNanoseconds: 5_000_000,
+            unreadVerifyDelayNanoseconds: 0,
+            unreadReconcileIntervalSeconds: 10.0,
+            environmentProvider: { envBox.withLock { $0 } },
+            nowProvider: { clockBox.withLock { $0 } }
+        )
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        let restartSnap = await driver.sidebarInteractionSnapshot()
+        #expect(restartSnap.deleted.isEmpty)
+        #expect(restartSnap.markedRead == ["c_cancel_ask"])
+        #expect(restartSnap.descriptions["c_cancel_ask"] == "“中途取消的问答”")
+        #expect(restartSnap.descriptions["c_personal_untouched"] == "“个人聊天”，准备就绪")
+
+        // 3. Stubborn 2-attempt cap resets automatically when a new turn updates `updatedAt`:
+        envBox.withLock { $0.removeAll() }
+        try ledger.upsertRun(RunRecord(runId: "job-reset", conversationId: "c_reset_cap", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: true, isTemporary: false, updatedAt: 2_010.0))
+        await driver.configureSidebar(descriptions: ["c_reset_cap": "“可恢复对话”，准备就绪"], stubbornUnread: ["c_reset_cap"])
+        clockBox.withLock { $0 += 15.0 }
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        clockBox.withLock { $0 += 15.0 }
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        clockBox.withLock { $0 += 15.0 }
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        #expect(await driver.sidebarInteractionSnapshot().markedRead == ["c_reset_cap", "c_reset_cap"])
+
+        // New turn completes (updatedAt advances) and menu now succeeds -> cap resets and dot clears!
+        _ = try ledger.mutateRun("job-reset") { $0.markdown = "Turn 2" }
+        await driver.configureSidebar(descriptions: ["c_reset_cap": "“可恢复对话”，准备就绪"], stubbornUnread: [])
+        clockBox.withLock { $0 += 15.0 }
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        #expect(await driver.sidebarInteractionSnapshot().markedRead == ["c_reset_cap"])
+        #expect(await driver.sidebarInteractionSnapshot().descriptions["c_reset_cap"] == "“可恢复对话”")
+
+        // 3B. [Blind-Review P2-1] User manually resumes that historical gdd conversation in Gemini.app
+        //     (ledger updatedAt unchanged) -> periodic 10s reconcile MUST NOT clear their manual blue dot!
+        await driver.configureSidebar(descriptions: ["c_reset_cap": "“用户手动续聊”，准备就绪"])
+        clockBox.withLock { $0 += 15.0 }
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().descriptions["c_reset_cap"] == "“用户手动续聊”，准备就绪")
+
+        // 4. Combo (GDD_KEEP_UNREAD_DOT=1, GDD_AUTO_DELETE_MANAGED_ASK=1) with empty queue performs ZERO idle AX probes!
+        envBox.withLock {
+            $0["GDD_KEEP_UNREAD_DOT"] = "1"
+            $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1"
+        }
+        await driver.configureSidebar(descriptions: ["c_reset_cap": "“保留蓝点”，准备就绪"])
+        clockBox.withLock { $0 += 30.0 }
+        await restartedPipeline.flushPendingUnreadDotsIfIdle()
+        let zeroAXSnap = await driver.sidebarInteractionSnapshot()
+        #expect(zeroAXSnap.shouldDeferCalls == 0)
+        #expect(zeroAXSnap.listUnreadCalls == 0)
+        #expect(zeroAXSnap.markedRead.isEmpty)
     }
 
     @Test("V5.1 Unified Persistent Ask/Task & Optional GDD_AUTO_DELETE_MANAGED_ASK=1: all Ask/Task runs generate persistent sidebar conversations, unread-dot clears cleanly, and optional managed Ask auto-deletion works")
@@ -1049,11 +1161,11 @@ struct GDDEngineAndDaemonClientTests {
         await driver.configureSidebar(descriptions: ["c_defer_1": "“延迟清理”，准备就绪"])
         await driver.setDeferCleanup(true)
         await pipeline.clearUnreadDot("c_defer_1")
-        #expect(await driver.sidebarInteractionSnapshot().pressed.isEmpty)
+        #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
         #expect(await driver.sidebarInteractionSnapshot().descriptions["c_defer_1"] == "“延迟清理”，准备就绪")
         await driver.setDeferCleanup(false)
         await pipeline.flushPendingUnreadDotsIfIdle()
-        #expect(await driver.sidebarInteractionSnapshot().pressed == ["c_defer_1"])
+        #expect(await driver.sidebarInteractionSnapshot().markedRead == ["c_defer_1"])
         #expect(await driver.sidebarInteractionSnapshot().descriptions["c_defer_1"] == "“延迟清理”")
 
         // [V5.1 Blind-Review P2-3] When `GDD_AUTO_DELETE_MANAGED_ASK=1` and menu delete fails (without yielding),
@@ -1064,7 +1176,7 @@ struct GDDEngineAndDaemonClientTests {
         await driver.setFailDeleteConvIds(["c_del_fb"])
         await pipeline.schedulePostCompletionSidebarCleanup(for: ledger.getRun("job-del-fb")!, synchronousForTesting: true)
         #expect(await driver.sidebarInteractionSnapshot().deleted.isEmpty)
-        #expect(await driver.sidebarInteractionSnapshot().pressed == ["c_del_fb"])
+        #expect(await driver.sidebarInteractionSnapshot().markedRead == ["c_del_fb"])
         #expect(await driver.sidebarInteractionSnapshot().descriptions["c_del_fb"] == "“删菜单失败降级”")
         await driver.setFailDeleteConvIds([])
         envBox.withLock { $0.removeAll() }
