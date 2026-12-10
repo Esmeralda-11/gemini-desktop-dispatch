@@ -7,7 +7,7 @@ private func enginePosixStat(_ path: UnsafePointer<CChar>, _ buf: UnsafeMutableP
 
 public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable {
     case antigravity, codex, cli
-    private static func nonEmptyEnv(_ env: [String: String], _ key: String) -> String? {
+    internal static func nonEmptyEnv(_ env: [String: String], _ key: String) -> String? {
         guard let trimmed = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
@@ -83,9 +83,13 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
         let kind = DaemonClientKind.detect(environment: environment, clientName: clientName)
         let pid = Darwin.getpid()
         if kind == .cli {
-            let sid = (environment["GDD_SESSION_ID"] ?? fallbackSessionId ?? "").trimmingCharacters(
-                in: .whitespacesAndNewlines)
-            return DaemonClientIdentity(clientKind: .cli, sessionId: sid.isEmpty ? "global" : sid, clientPID: pid)
+            let envSid = DaemonClientKind.nonEmptyEnv(environment, "GDD_SESSION_ID")
+            let sid = envSid ?? (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let synthetic =
+                (envSid == nil && !sid.isEmpty) && (fallbackIsSynthetic || Self.looksLikeSyntheticMCPFallback(sid))
+            return DaemonClientIdentity(
+                clientKind: .cli, sessionId: sid.isEmpty ? "global" : sid, clientPID: pid,
+                isSyntheticSession: synthetic)
         }
         let scopedEnvKeys: [String] =
             switch kind {

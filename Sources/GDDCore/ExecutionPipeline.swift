@@ -1152,7 +1152,10 @@ public struct ExecutionPipeline: Sendable {
         }
         if current.status != .needsApproval { await driver.recallWindowToMainDisplay(reason: "needs_approval") }
         return try ledger.mutateRun(current.runId) {
-            if !current.strategy.usesSlot, $0.status.isTerminal || $0.createdAt != current.createdAt { return }
+            guard !$0.status.isTerminal, $0.createdAt == current.createdAt, $0.runNonce == current.runNonce else {
+                return
+            }
+            if $0.updatedAt > current.updatedAt && $0.status == .running && $0.approvalPrompt == nil { return }
             $0.status = .needsApproval
             $0.deliveryState = .running
             $0.elapsedSeconds = wallElapsed
@@ -1165,7 +1168,7 @@ public struct ExecutionPipeline: Sendable {
 
     private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) throws -> RunRecord {
         try ledger.mutateRun(run.runId) {
-            guard !$0.status.isTerminal, $0.createdAt == run.createdAt else { return }
+            guard !$0.status.isTerminal, $0.createdAt == run.createdAt, $0.runNonce == run.runNonce else { return }
             $0.status = .failed
             $0.errorReason = reason
             $0.elapsedSeconds = wallElapsed
@@ -1181,6 +1184,9 @@ public struct ExecutionPipeline: Sendable {
                 active, reason: timeoutReason(nextIgnored), forceNewConversation: false, wallElapsed: wallElapsed,
                 autoDrain: autoDrain)
             : (try ledger.mutateRun(active.runId) {
+                guard !$0.status.isTerminal, $0.createdAt == active.createdAt, $0.runNonce == active.runNonce else {
+                    return
+                }
                 $0.status = .running
                 $0.elapsedSeconds = wallElapsed
                 $0.note = note
@@ -1282,6 +1288,8 @@ public struct ExecutionPipeline: Sendable {
                         workspace.renewSlotLease(slotId: sid)
                     }
                     return try ledger.mutateRun(active.runId) {
+                        guard !$0.status.isTerminal, $0.createdAt == active.createdAt, $0.runNonce == active.runNonce
+                        else { return }
                         $0.elapsedSeconds = wallElapsed
                         $0.lastProgressAt = now
                         $0.note = nextNote
@@ -1312,9 +1320,8 @@ public struct ExecutionPipeline: Sendable {
                             || active.ignoredDomDoneCount > 0
                     else { return Self.withElapsed(active, max(elapsed, wallElapsed)) }
                     return try ledger.mutateRun(active.runId) {
-                        if !active.strategy.usesSlot, $0.status.isTerminal || $0.createdAt != active.createdAt {
-                            return
-                        }
+                        guard !$0.status.isTerminal, $0.createdAt == active.createdAt, $0.runNonce == active.runNonce
+                        else { return }
                         $0.status = .running
                         $0.elapsedSeconds = max(elapsed, wallElapsed)
                         $0.lastProgressAt = now
@@ -1404,7 +1411,7 @@ public struct ExecutionPipeline: Sendable {
                             wallElapsed: wallElapsed)
                     }
                     if let live = ledger.getRun(active.runId),
-                        live.status.isTerminal || live.createdAt != active.createdAt
+                        live.status.isTerminal || live.createdAt != active.createdAt || live.runNonce != active.runNonce
                     {
                         return live
                     }
@@ -1412,7 +1419,9 @@ public struct ExecutionPipeline: Sendable {
                         to: active.outputFile, existingSavedTo: active.savedTo, content: cleaned)
                     let completedAsk =
                         try ledger.mutateRun(active.runId) {
-                            guard !$0.status.isTerminal, $0.createdAt == active.createdAt else { return }
+                            guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
+                                $0.runNonce == active.runNonce
+                            else { return }
                             $0.status = .done
                             $0.deliveryState = .pendingDelivery
                             $0.markdown = cleaned
@@ -2134,7 +2143,11 @@ public struct ExecutionPipeline: Sendable {
                         } else if ex.strategy.usesSlot {
                             $0.savedTo = nil
                         }
-                        if let newNonce = rotatedNonce { $0.runNonce = newNonce }
+                        if let newNonce = rotatedNonce {
+                            $0.runNonce = newNonce
+                        } else if cleanApproveBtn != nil && !ex.strategy.usesSlot {
+                            $0.runNonce = UUID().uuidString.lowercased()
+                        }
                         if let validatedOut {
                             $0.outputFile = validatedOut
                             $0.savedTo = nil

@@ -491,13 +491,10 @@ public struct AXClient: Sendable {
             in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
             matching: { $0.role == kAXOutlineRole })
         {
-            collectUnique(copyChildren(outline).filter { readRole($0) == "AXMenu" }, into: &found)
-            for row in copyElementArrayAttribute(outline, attribute: kAXSelectedRowsAttribute) {
-                collectUnique(copyChildren(row).filter { readRole($0) == "AXMenu" }, into: &found)
-                for cell in copyChildren(row) where readRole(cell) == "AXCell" {
-                    collectUnique(copyChildren(cell).filter { readRole($0) == "AXMenu" }, into: &found)
-                }
-            }
+            collectUnique(
+                findAllElements(
+                    in: outline, maxDepth: 5, outlineRowLimit: 50, skipMessageListRows: true, skipRoles: skipInAnchor
+                ) { $0.role == "AXMenu" }, into: &found)
         }
         collectUnique(
             findAllElements(
@@ -585,8 +582,10 @@ public struct AXClient: Sendable {
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
         alwaysSendEscapeFallback: Bool = true
     ) {
-        _ = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
-        if alwaysSendEscapeFallback || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty {
+        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        if (!cancelled && alwaysSendEscapeFallback)
+            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+        {
             postEscapeToPid(pid)
         }
     }
