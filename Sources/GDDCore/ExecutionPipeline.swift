@@ -36,8 +36,7 @@ public actor UIActor {
     >(initialState: (nil, nil))
     private var pendingUnreadConvIds: [String] = [], pendingAutoDeleteAskConvIds: Set<String> = []
     private var lastUnreadReconcileAt: Double?
-    private var unreadClearAttempts: [String: (updatedAt: Double, count: Int)] = [:]
-    private var clearedUnreadUpdatedAt: [String: Double] = [:]
+    private var unreadClearStates: [String: (updatedAt: Double, failureCount: Int, cleared: Bool)] = [:]
     public init() {}
 
     public nonisolated func installAtomicWriteHooks(
@@ -102,7 +101,7 @@ public actor UIActor {
     public func enqueuePostCompletionSidebarCleanup(convId: String, autoDeleteManagedAsk: Bool = false) {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return }
-        clearedUnreadUpdatedAt.removeValue(forKey: clean)
+        if unreadClearStates[clean]?.cleared == true { unreadClearStates.removeValue(forKey: clean) }
         if !pendingUnreadConvIds.contains(clean) { pendingUnreadConvIds.append(clean) }
         if autoDeleteManagedAsk { pendingAutoDeleteAskConvIds.insert(clean) }
     }
@@ -128,39 +127,40 @@ public actor UIActor {
 
     public func recordUnreadReconcileCompleted(at now: Double) { lastUnreadReconcileAt = now }
 
+    private func setUnreadClearState(
+        _ state: (updatedAt: Double, failureCount: Int, cleared: Bool), for convId: String
+    ) {
+        if unreadClearStates[convId] == nil && unreadClearStates.count >= 512,
+            let oldest = unreadClearStates.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key
+        {
+            unreadClearStates.removeValue(forKey: oldest)
+        }
+        unreadClearStates[convId] = state
+    }
+
     public func canAttemptUnreadClear(convId: String, updatedAt: Double, maxAttempts: Int = 2) -> Bool {
-        guard let entry = unreadClearAttempts[convId], entry.updatedAt == updatedAt else { return true }
-        return entry.count < maxAttempts
+        guard let entry = unreadClearStates[convId], entry.updatedAt == updatedAt else { return true }
+        return entry.failureCount < maxAttempts
     }
 
     @discardableResult
     public func recordUnreadClearFailure(convId: String, updatedAt: Double) -> Int {
         let nextCount =
-            (unreadClearAttempts[convId]?.updatedAt == updatedAt)
-            ? (unreadClearAttempts[convId]!.count + 1) : 1
-        if unreadClearAttempts[convId] == nil && unreadClearAttempts.count >= 512,
-            let oldest = unreadClearAttempts.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key
-        {
-            unreadClearAttempts.removeValue(forKey: oldest)
-        }
-        unreadClearAttempts[convId] = (updatedAt: updatedAt, count: nextCount)
+            (unreadClearStates[convId]?.updatedAt == updatedAt)
+            ? (unreadClearStates[convId]!.failureCount + 1) : 1
+        setUnreadClearState((updatedAt: updatedAt, failureCount: nextCount, cleared: false), for: convId)
         return nextCount
     }
 
-    public func clearUnreadClearAttempts(convId: String) { unreadClearAttempts.removeValue(forKey: convId) }
+    public func clearUnreadClearAttempts(convId: String) { unreadClearStates.removeValue(forKey: convId) }
 
     public func hasAlreadyClearedUnread(convId: String, updatedAt: Double) -> Bool {
-        clearedUnreadUpdatedAt[convId] == updatedAt
+        guard let entry = unreadClearStates[convId], entry.updatedAt == updatedAt else { return false }
+        return entry.cleared
     }
 
     public func recordUnreadCleared(convId: String, updatedAt: Double) {
-        unreadClearAttempts.removeValue(forKey: convId)
-        if clearedUnreadUpdatedAt[convId] == nil && clearedUnreadUpdatedAt.count >= 512,
-            let oldest = clearedUnreadUpdatedAt.min(by: { $0.value < $1.value })?.key
-        {
-            clearedUnreadUpdatedAt.removeValue(forKey: oldest)
-        }
-        clearedUnreadUpdatedAt[convId] = updatedAt
+        setUnreadClearState((updatedAt: updatedAt, failureCount: 0, cleared: true), for: convId)
     }
 
     public func drainPendingSidebarCleanupBatch() -> [(convId: String, autoDeleteAsk: Bool)] {
