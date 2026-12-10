@@ -1267,10 +1267,22 @@ public enum GeminiSelectors {
             $0.role == "AXButton"
         }
         var removeCount = 0
+        var previewAttachmentCount = 0
+        let imageHelpExts = [".png", ".jpg", ".jpeg", ".heic", ".tiff", ".tif", ".gif", ".bmp"]
         for (idx, btn) in composerButtons.enumerated() {
             if isRemoveImageToolLabel(btn) || isGenerateImageActiveChip(btn) { continue }
             let norm = normalizeControlLabel(btn.primaryLabel ?? "")
             let ident = (btn.identifier ?? "").lowercased()
+            let helpLow = (btn.help ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isPreviewAttachment =
+                norm == "preview attachment" || norm.contains("preview attachment")
+                || norm == "预览附件" || norm.contains("预览附件")
+                || norm == "預覽附件" || norm.contains("預覽附件")
+                || imageHelpExts.contains(where: { helpLow.hasSuffix($0) })
+            if isPreviewAttachment {
+                previewAttachmentCount += 1
+                continue
+            }
             let isRemoveBtn = norm == "remove" || norm == "移除" || norm.hasPrefix("remove ")
                 || norm.hasPrefix("移除") || ident.contains("remove_attachment")
                 || ident.contains("attachment_remove")
@@ -1282,7 +1294,9 @@ public enum GeminiSelectors {
             }
             removeCount += 1
         }
-        if removeCount > 0 { return removeCount }
+        if previewAttachmentCount > 0 || removeCount > 0 {
+            return max(previewAttachmentCount, removeCount)
+        }
         let attachmentImages = prunedDescendants(in: rightPane, skipRoles: attachmentSkipRoles) { node in
             guard node.role == "AXImage" else { return false }
             let ident = (node.identifier ?? "").lowercased()

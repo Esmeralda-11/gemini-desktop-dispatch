@@ -786,5 +786,16 @@ struct PlanEClipboardAndSelectorTests {
                 expectedConversationId: "c_followup_ok", hasActiveMessageRows: true,
                 selectedConversationId: "c_other_personal")
         }
+        // 9. Live-hardware Gemini.app mounted reference image chips:
+        //    AXButton(description: "Preview attachment", help: "<UUID>.png").
+        let realPastedComposer = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "Preview attachment", help: "E2F9F1B3.png"),
+                AXNode(role: "AXButton", description: "Preview attachment", help: "B33BC8BC.png"),
+                AXNode(role: "AXTextArea", description: "问问 Gemini"),
+            ]
+        )
+        #expect(GeminiSelectors.countComposerImageAttachments(in: realPastedComposer) == 2)
     }
 }
