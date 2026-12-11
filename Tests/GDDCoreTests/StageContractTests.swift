@@ -1089,12 +1089,12 @@ struct StageContractTests {
         )
     }
 
-    @Test("v5.2.0 StageUserPrefsStore 0600 atomic IO, missing-file defaults, coexistence with stage_window_prefs.json, and StageStatusSnapshot backward compatibility")
+    @Test("v5.4 Wave B: Unified config.json (0600, mtime hot-reload, legacy profile.json + stage_prefs.json migration, symlink rejection), CLIParser, and StageStatusSnapshot backward compatibility")
     func v520StageUserPrefsStoreAtomicPermissionsCoexistenceAndSnapshotCompat() throws {
         let tempDir = URL(fileURLWithPath: "/tmp/gdd-stage-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        #expect(GDDPaths.stagePrefsPath(stateDir: tempDir).hasSuffix("/stage_prefs.json"))
+        #expect(GDDPaths.configFileURL(stateDir: tempDir).path.hasSuffix("/config.json"))
 
         let userStore = StageUserPrefsStore(stateDir: tempDir)
         let winStore = StageWindowPrefsStore(stateDir: tempDir)
@@ -1106,8 +1106,9 @@ struct StageContractTests {
         #expect(defaults.edge == .auto)
         #expect(defaults.cursorWall == true)
         #expect(defaults.passthroughHotkey == .ctrlOpt)
+        #expect(GDDConfigStore.loadSnapshot(stateDir: tempDir).source == .defaults)
 
-        // 2. Coexists cleanly with `stage_window_prefs.json` and enforces `0600` POSIX permissions.
+        // 2. Coexists cleanly with `stage_window_prefs.json` and enforces `0600` POSIX permissions on `config.json`.
         #expect(winStore.saveLastMainScreenFrame(StageRect(x: 120, y: 80, width: 1280, height: 800), updatedAtMs: 1_111) == true)
         let updated = userStore.update(nowMs: 2_222) { prefs in
             prefs.backend = StageBackendPreference.none
@@ -1118,25 +1119,89 @@ struct StageContractTests {
         #expect(updated == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 2_222))
         #expect(userStore.loadSavedPrefs() == updated)
         #expect(winStore.loadLastMainScreenFrame() == StageRect(x: 120, y: 80, width: 1280, height: 800))
+        #expect(GDDConfigStore.loadSnapshot(stateDir: tempDir).source == .configFile)
 
         var st = Darwin.stat()
         #expect(Darwin.lstat(userStore.fileURL.path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o600)
 
-        // 3. Partial JSON on disk fills omitted keys with safe defaults.
-        try GDDPaths.atomicWritePrivate(Data(#"{"backend":"none"}"#.utf8), to: userStore.fileURL)
-        let partial = userStore.loadPrefs()
-        #expect(partial.backend == StageBackendPreference.none)
-        #expect(partial.edge == .auto)
-        #expect(partial.cursorWall == true)
-        #expect(partial.passthroughHotkey == .ctrlOpt)
+        // 3. Partial JSON on disk hot-reloads immediately and fills omitted keys with safe defaults.
+        try GDDPaths.atomicWritePrivate(Data(#"{"profile":"power","stage":{"backend":"none"},"keep_unread_dot":true}"#.utf8), to: userStore.fileURL)
+        let hotCfg = GDDConfigStore.load(stateDir: tempDir)
+        #expect(hotCfg.profile == .power)
+        #expect(hotCfg.keepUnreadDot == true)
+        #expect(hotCfg.stage.backend == StageBackendPreference.none)
+        #expect(hotCfg.stage.edge == .auto)
+        #expect(hotCfg.stage.cursorWall == true)
+        #expect(hotCfg.stage.passthroughHotkey == .ctrlOpt)
 
-        // 4. Symlinked `stage_prefs.json` is rejected on read.
+        // 4. Symlinked `config.json` is rejected on read.
         try FileManager.default.removeItem(at: userStore.fileURL)
         let targetFile = tempDir.appendingPathComponent("other.json")
-        try Data(#"{"backend":"none"}"#.utf8).write(to: targetFile)
+        try Data(#"{"stage":{"backend":"none"}}"#.utf8).write(to: targetFile)
         try FileManager.default.createSymbolicLink(at: userStore.fileURL, withDestinationURL: targetFile)
         #expect(userStore.loadSavedPrefs() == nil)
+        try FileManager.default.removeItem(at: userStore.fileURL)
+
+        // 4B. Seamless legacy `profile.json` + `stage_prefs.json` read & one-time migration into `config.json`:
+        let migDir = URL(fileURLWithPath: "/tmp/gdd-cfg-mig-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: migDir) }
+        try GDDPaths.atomicWritePrivate(
+            Data(#"{"profile":"fast","updated_at":"2026-12-10T00:00:00Z"}"#.utf8),
+            to: migDir.appendingPathComponent("profile.json"))
+        try GDDPaths.atomicWritePrivate(
+            Data(#"{"backend":"none","edge":"top","cursorWall":false,"passthroughHotkey":"opt","updatedAtMs":77}"#.utf8),
+            to: migDir.appendingPathComponent("stage_prefs.json"))
+        let preMig = GDDConfigStore.loadSnapshot(stateDir: migDir)
+        #expect(preMig.source == .migratedLegacy)
+        #expect(preMig.config.profile == .fast)
+        #expect(preMig.config.stage.backend == StageBackendPreference.none)
+        #expect(preMig.config.stage.edge == .top)
+        #expect(GDDConfigStore.migrateLegacyFilesIfNeeded(stateDir: migDir) == true)
+        #expect(FileManager.default.fileExists(atPath: GDDPaths.configFileURL(stateDir: migDir).path))
+        #expect(!FileManager.default.fileExists(atPath: migDir.appendingPathComponent("profile.json").path))
+        #expect(!FileManager.default.fileExists(atPath: migDir.appendingPathComponent("stage_prefs.json").path))
+        let postMig = GDDConfigStore.loadSnapshot(stateDir: migDir)
+        #expect(postMig.source == .configFile)
+        #expect(postMig.config.profile == .fast)
+        #expect(postMig.config.stage.edge == .top)
+
+        // 4C. Unified CLIParser & DaemonClient direct app-binary bootstrap (no `/usr/bin/open` env stripping):
+        let cliParsed = try CLIParser.parse(
+            ["--json", "--state-dir=/tmp/demo", "--limit", "5", "status"],
+            valued: ["--state-dir", "--limit"],
+            allowedFlags: ["--json"],
+            helpTokens: ["--help"]
+        )
+        #expect(cliParsed.has("--json"))
+        #expect(cliParsed.last("--state-dir") == "/tmp/demo")
+        #expect(cliParsed.last("--limit") == "5")
+        #expect(cliParsed.positional == ["status"])
+
+        let bootEnv = DaemonClient.bootstrapLaunchEnvironment(from: [
+            "PATH": "/usr/bin",
+            "GDD_STATE_DIR": "/tmp/custom-state",
+            "GDD_SLOTS_ROOT": "/tmp/custom-slots",
+            "GDD_CLIENT_KIND": "codex",
+            "GDD_SESSION_ID": "sess-99",
+            "AWS_SECRET_ACCESS_KEY": "should-strip",
+            "GDD_AUTO_GC": "0",
+        ])
+        #expect(bootEnv["GDD_STATE_DIR"] == "/tmp/custom-state")
+        #expect(bootEnv["GDD_SLOTS_ROOT"] == "/tmp/custom-slots")
+        #expect(bootEnv["GDD_CLIENT_KIND"] == "codex")
+        #expect(bootEnv["GDD_SESSION_ID"] == "sess-99")
+        #expect(bootEnv["AWS_SECRET_ACCESS_KEY"] == nil)
+        #expect(bootEnv["GDD_AUTO_GC"] == nil)
+
+        let fakeBundle = migDir.appendingPathComponent("gdd.app", isDirectory: true)
+        let fakeExec = fakeBundle.appendingPathComponent("Contents/MacOS/gdd")
+        try FileManager.default.createDirectory(at: fakeExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeExec)
+        _ = Darwin.chmod(fakeExec.path, 0o755)
+        let bootSpec = try DaemonClient.resolveBootstrapLaunchSpec(appBundleURL: fakeBundle, currentExecutablePath: nil)
+        #expect(bootSpec.executablePath == fakeExec.path)
+        #expect(bootSpec.arguments == ["daemon"])
 
         // 5. Legacy v5.1 `StageStatusSnapshot` payload without v5.2 optional keys decodes cleanly.
         let legacySnapshotJSON = Data(#"""

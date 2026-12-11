@@ -185,8 +185,8 @@ struct SidebarGCTests {
         #expect(autoPlan.skippedWithinTTLCount == 1)
         #expect(autoPlan.alreadyCleanedCount == 1)
 
-        // GDD_AUTO_GC=0 disables background auto-GC, while manual gdd gc still sees all 4 candidates.
-        let disabledCfg = SidebarGCConfig.fromEnvironment(["GDD_AUTO_GC": "0"])
+        // Disabled background auto-GC config still allows manual `gdd gc` to see all 4 candidates.
+        let disabledCfg = SidebarGCConfig(enabled: false)
         #expect(disabledCfg.enabled == false)
         let disabledAuto = SidebarGCPlanner.selectCandidates(
             runs: runs, now: now, config: disabledCfg, request: SidebarGCRequest(), isBackgroundAuto: true)
@@ -197,13 +197,10 @@ struct SidebarGCTests {
             "c_ask_old", "c_task_old", "c_img_15", "c_img_16",
         ])
 
-        // Environment overrides for idle/cooldown/unread/ask TTL thresholds.
-        let tunedCfg = SidebarGCConfig.fromEnvironment([
-            "GDD_AUTO_GC_IDLE_SECONDS": "10m",
-            "GDD_AUTO_GC_COOLDOWN_SECONDS": "45s",
-            "GDD_UNREAD_CLEAR_IDLE_SECONDS": "15",
-            "GDD_GC_ASK_TTL_SECONDS": "0",
-        ])
+        // JSON decode of partial `SidebarGCConfig` honors tuned overrides and fills omitted defaults.
+        let tunedJSON = Data(
+            #"{"idle_seconds":600,"cooldown_seconds":45,"unread_clear_idle_seconds":15,"ask_ttl_seconds":0}"#.utf8)
+        let tunedCfg = (try? JSONDecoder().decode(SidebarGCConfig.self, from: tunedJSON)) ?? SidebarGCConfig()
         #expect(tunedCfg.backgroundIdleSeconds == 600)
         #expect(tunedCfg.backgroundCooldownSeconds == 45)
         #expect(tunedCfg.unreadClearIdleSeconds == 15)
@@ -643,13 +640,14 @@ struct SidebarGCTests {
         #expect(FileManager.default.fileExists(atPath: toctouDir.path))
         #expect(FileManager.default.fileExists(atPath: orphanPartial48h.path))
 
-        // 3. [R9 P2-2] GDD_SNAPSHOT_GC=0 skips disk snapshot GC even on manual runSidebarGC!
+        // 3. [R9 P2-2] Disabling snapshotGC in config.json skips disk snapshot GC even on manual runSidebarGC!
+        try GDDConfigStore.update(stateDir: stateDir) { $0.snapshotGC.enabled = false }
         let disabledSnapPipe = ExecutionPipeline(
-            driver: driver, ledger: ledger, workspace: ws, automationState: autoState,
-            environmentProvider: { ["GDD_SNAPSHOT_GC": "0"] })
+            driver: driver, ledger: ledger, workspace: ws, automationState: autoState)
         let manualWithSnapOff = await disabledSnapPipe.runSidebarGC(
             SidebarGCRequest(dryRun: true), now: now, isBackgroundAuto: false)
         #expect(manualWithSnapOff.diskSnapshots == nil)
+        try GDDConfigStore.update(stateDir: stateDir) { $0.snapshotGC.enabled = true }
 
         // 4. [R9 P1-3] Generation-guarded registration rejects stale generation atomically, and
         //    isOnlyBackgroundMaintenanceActive separates background cleanup from foreground dispatches!

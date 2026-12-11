@@ -118,22 +118,7 @@ public struct DaemonCLIOptions: Sendable, Equatable {
     public var outputJSON = false, noBackgroundKeeper = false, autoEnsure = false
     public init() {}
     public var resolvedStateDirURL: URL? {
-        if let raw = stateDirPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
-                .standardizedFileURL
-        }
-        for (raw, defPath, skipShort) in [
-            (lockPath, GDDPaths.defaultDaemonLockFilePath, false),
-            (socketPath, GDDPaths.defaultDaemonSocketFilePath, true),
-        ] {
-            if let p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty, p != defPath,
-                !(skipShort && GDDPaths.isShortSocketFallbackPath(p))
-            {
-                return URL(fileURLWithPath: NSString(string: p).expandingTildeInPath).deletingLastPathComponent()
-                    .standardizedFileURL
-            }
-        }
-        return nil
+        GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath, lockPath: lockPath)
     }
 }
 
@@ -144,58 +129,52 @@ public enum DaemonCLIParseResult: Sendable, Equatable {
 }
 
 public enum DaemonCLIParser {
+    private static let allowedSubcommands: Set<String> = [
+        "serve", "status", "ping", "health", "stop", "off", "shutdown",
+    ]
+    private static let removedStageAliases: Set<String> = [
+        "stage-status", "stage-on", "stage-off", "park", "recall",
+    ]
+
     public static func isForegroundServeInvocation(args: [String]) -> Bool {
         guard case .options(let opts) = parse(args: args) else { return false }
         return (opts.subcommand ?? "serve") == "serve"
     }
 
     public static func parse(args: [String]) -> DaemonCLIParseResult {
-        var opts = DaemonCLIOptions()
-        var i = 0
-        func assign(_ k: String, _ v: String) -> Bool {
-            let p =
-                v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? v : NSString(string: v).expandingTildeInPath
-            if k == "--socket" {
-                opts.socketPath = p
-            } else if k == "--lock" {
-                opts.lockPath = p
-            } else if k == "--state-dir" {
-                opts.stateDirPath = p
-            } else {
-                return false
-            }
-            return true
+        let wantJSON = args.contains("--json")
+        let parsed: ParsedCLIArgs
+        do {
+            parsed = try CLIParser.parse(
+                args,
+                valued: ["--socket", "--lock", "--state-dir"],
+                allowedFlags: ["--json", "--no-queue-keeper", "--no-keeper", "--auto-ensure"],
+                helpTokens: ["-h", "--help", "help"],
+                commandLabel: "`gdd daemon`"
+            )
+        } catch {
+            return .error(message: error.localizedDescription, outputJSON: wantJSON)
         }
-        while i < args.count {
-            let a = args[i]
-            if a == "--json" {
-                opts.outputJSON = true
-            } else if a == "--no-queue-keeper" || a == "--no-keeper" {
-                opts.noBackgroundKeeper = true
-            } else if a == "--auto-ensure" {
-                opts.autoEnsure = true
-            } else if ["-h", "--help", "help"].contains(a) {
-                return .helpRequested
-            } else if let eq = a.firstIndex(of: "="), assign(String(a[..<eq]), String(a[a.index(after: eq)...])) {
-            } else if ["--socket", "--lock", "--state-dir"].contains(a) {
-                guard i + 1 < args.count else {
-                    return .error(message: "Missing value for \(a).", outputJSON: opts.outputJSON)
-                }
-                _ = assign(a, args[i + 1])
-                i += 1
-            } else if !a.hasPrefix("-"), opts.subcommand == nil {
-                let cmd = a.lowercased()
-                guard ["serve", "status", "ping", "health", "stop", "off", "shutdown"].contains(cmd) else {
-                    let hint = ["stage-status", "stage-on", "stage-off", "park", "recall"].contains(cmd)
-                        ? " Use `gdd stage ...` instead." : ""
-                    return .error(
-                        message: "Unknown daemon subcommand '\(a)'.\(hint)", outputJSON: opts.outputJSON)
-                }
-                opts.subcommand = cmd
-            } else {
-                return .error(message: "Unknown argument '\(a)' for `gdd daemon`.", outputJSON: opts.outputJSON)
+        if parsed.helpRequested { return .helpRequested }
+        var opts = DaemonCLIOptions()
+        opts.outputJSON = parsed.has("--json")
+        opts.noBackgroundKeeper = parsed.has("--no-queue-keeper") || parsed.has("--no-keeper")
+        opts.autoEnsure = parsed.has("--auto-ensure")
+        opts.socketPath = parsed.expandedPath("--socket")
+        opts.lockPath = parsed.expandedPath("--lock")
+        opts.stateDirPath = parsed.expandedPath("--state-dir")
+        if let first = parsed.positional.first {
+            let cmd = first.lowercased()
+            guard allowedSubcommands.contains(cmd) else {
+                let hint = removedStageAliases.contains(cmd) ? " Use `gdd stage ...` instead." : ""
+                return .error(message: "Unknown daemon subcommand '\(first)'.\(hint)", outputJSON: opts.outputJSON)
             }
-            i += 1
+            if parsed.positional.count > 1 {
+                return .error(
+                    message: "Unknown argument '\(parsed.positional[1])' for `gdd daemon`.",
+                    outputJSON: opts.outputJSON)
+            }
+            opts.subcommand = cmd
         }
         return .options(opts)
     }
@@ -384,10 +363,8 @@ public final class DaemonUpgradeWatcher: Sendable {
         self.statProvider = statProvider
     }
 
-    public static func liveForCurrentProcess(environment: [String: String] = ProcessInfo.processInfo.environment)
-        -> DaemonUpgradeWatcher?
-    {
-        guard environment["GDD_DISABLE_DAEMON_UPGRADE_WATCH"] != "1", let path = resolveExecutablePath(),
+    public static func liveForCurrentProcess() -> DaemonUpgradeWatcher? {
+        guard let path = resolveExecutablePath(),
             case .stat(let st) = liveStat(path), (st.st_mode & S_IFMT) == S_IFREG, (st.st_mode & 0o022) == 0
         else { return nil }
         return DaemonUpgradeWatcher(

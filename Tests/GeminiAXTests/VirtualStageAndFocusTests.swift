@@ -1898,7 +1898,6 @@ struct VirtualStageAndFocusTests {
             automationState: gate,
             displayController: harness,
             windowPositioner: harness,
-            environmentProvider: { sim.withLock { $0.env } },
             cursorLocationProvider: { sim.withLock { $0.cursor } },
             cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } },
             uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } },
@@ -2015,16 +2014,12 @@ struct VirtualStageAndFocusTests {
         harness.state.withLock { $0.displays = [mainDisplay] }
         _ = await manager.ensureStage()
 
-        #expect(StageEventMonitor.isCursorFenceEnabled(environment: [:]) == true)
-        #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "0"]) == true)
-        #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "1"]) == false)
-
         let disabledMonitor = StageEventMonitor(
             manager: manager,
             automationState: gate,
             displayController: harness,
             windowPositioner: harness,
-            environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
+            cursorFenceEnabled: false,
             cursorLocationProvider: { StagePoint(x: 1930, y: 540) },
             cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } }
         )

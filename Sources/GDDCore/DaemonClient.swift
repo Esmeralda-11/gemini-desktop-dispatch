@@ -255,7 +255,8 @@ public enum DaemonTransportError: Error, Sendable, Equatable, LocalizedError {
 
 /// Thin `AF_UNIX` RPC client for `gdd` CLI and MCP thin shells.
 ///
-/// Auto-bootstraps `~/Applications/gdd.app` via detached `open -n -g -j` when the socket is absent,
+/// Auto-bootstraps `~/Applications/gdd.app/Contents/MacOS/gdd` directly (preserving signed bundle TCC
+/// identity and explicit bootstrap environment variables without LaunchServices stripping),
 /// and retries `DAEMON_DRAINING_FOR_UPGRADE` transparently only when zero side effects occurred.
 public struct DaemonClient: Sendable {
     public static let maxPayloadBytes = 32 * 1024 * 1024, defaultLongWaitSeconds = 1_800
@@ -334,12 +335,38 @@ public struct DaemonClient: Sendable {
         return args
     }
 
-    public static func defaultBootstrapLaunch(stateDir: URL? = nil, socketPath: String? = nil) throws {
+    public static let bootstrapEnvWhitelist: Set<String> = [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+        "GDD_STATE_DIR", "GDD_SLOTS_ROOT", "GDD_CLIENT_KIND", "GDD_SESSION_ID",
+    ]
+
+    /// Builds a sanitized bootstrap environment carrying only base POSIX keys and the 4 process
+    /// bootstrap locators (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, `GDD_CLIENT_KIND`, `GDD_SESSION_ID`).
+    public static func bootstrapLaunchEnvironment(
+        from base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in base where bootstrapEnvWhitelist.contains(k) {
+            out[k] = v
+        }
+        if out["PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            out["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        }
+        return out
+    }
+
+    /// Resolves the direct executable path and arguments for launching `gdd daemon`, bypassing
+    /// `/usr/bin/open` so LaunchServices cannot strip `GDD_STATE_DIR` / `GDD_SLOTS_ROOT`.
+    public static func resolveBootstrapLaunchSpec(
+        stateDir: URL? = nil,
+        socketPath: String? = nil,
+        appBundleURL: URL = GDDPaths.canonicalAppBundleURL,
+        currentExecutablePath: String? = DaemonUpgradeWatcher.resolveExecutablePath()
+    ) throws -> (executablePath: String, arguments: [String]) {
         let daemonArgs = buildBootstrapDaemonArguments(stateDir: stateDir, socketPath: socketPath)
-        let appURL = GDDPaths.canonicalAppBundleURL
-        let hasApp = FileManager.default.isExecutableFile(
-            atPath: appURL.appendingPathComponent("Contents/MacOS/gdd").path)
-        let curExec = DaemonUpgradeWatcher.resolveExecutablePath().flatMap {
+        let appExec = appBundleURL.appendingPathComponent("Contents/MacOS/gdd").path
+        let hasApp = FileManager.default.isExecutableFile(atPath: appExec)
+        let curExec = currentExecutablePath.flatMap {
             URL(fileURLWithPath: $0).lastPathComponent == "gdd" && FileManager.default.isExecutableFile(atPath: $0)
                 ? $0 : nil
         }
@@ -349,12 +376,17 @@ public struct DaemonClient: Sendable {
                 && (socketPath == nil || socketPath == GDDPaths.defaultDaemonSocketFilePath
                     || socketPath.map(GDDPaths.isShortSocketFallbackPath) == true))
                 || curExec == nil)
-        guard useApp || curExec != nil else {
-            throw DaemonTransportError.bootstrapFailed("Unable to locate ~/Applications/gdd.app or current gdd binary.")
-        }
+        if useApp { return (appExec, daemonArgs) }
+        if let curExec { return (curExec, daemonArgs) }
+        throw DaemonTransportError.bootstrapFailed("Unable to locate ~/Applications/gdd.app or current gdd binary.")
+    }
+
+    public static func defaultBootstrapLaunch(stateDir: URL? = nil, socketPath: String? = nil) throws {
+        let spec = try resolveBootstrapLaunchSpec(stateDir: stateDir, socketPath: socketPath)
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: useApp ? "/usr/bin/open" : curExec!)
-        proc.arguments = useApp ? (["-n", "-g", "-j", appURL.path, "--args"] + daemonArgs) : daemonArgs
+        proc.executableURL = URL(fileURLWithPath: spec.executablePath)
+        proc.arguments = spec.arguments
+        proc.environment = bootstrapLaunchEnvironment()
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -425,15 +457,15 @@ public struct DaemonClient: Sendable {
     public func gc(_ request: SidebarGCRequest, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
         let args = request.toJSON()
         func runOfflineDryRun() -> ToolCallOutcome {
-            let env = ProcessInfo.processInfo.environment
             let now = Date().timeIntervalSince1970
-            let config = SidebarGCConfig.fromEnvironment(env)
+            let cfg = GDDConfigStore.load(stateDir: stateDir)
+            let config = cfg.sidebarGC
             let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)
             let runs = roLedger?.listAllManagedSidebarRuns() ?? []
             let plan = SidebarGCPlanner.selectCandidates(
                 runs: runs, now: now, config: config, request: request,
                 isBackgroundAuto: false)
-            let snapshotConfig = RunSnapshotGCConfig.fromEnvironment(env)
+            let snapshotConfig = cfg.snapshotGC
             let diskRes: RunSnapshotGCResult?
             if snapshotConfig.enabled {
                 let runsDir = stateDir?.appendingPathComponent("runs", isDirectory: true)

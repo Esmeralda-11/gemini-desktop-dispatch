@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-public struct RunSnapshotGCConfig: Sendable, Equatable {
+public struct RunSnapshotGCConfig: Codable, Sendable, Equatable {
     public static let defaultCompletedTTLSeconds: TimeInterval = 86_400
     public static let defaultPartialTTLSeconds: TimeInterval = 259_200
     public static let defaultMaxTotalBytes: UInt64 = 4_294_967_296
@@ -31,27 +31,28 @@ public struct RunSnapshotGCConfig: Sendable, Equatable {
         self.backgroundIntervalSeconds = max(30, backgroundIntervalSeconds)
     }
 
-    public static func fromEnvironment(_ env: [String: String]) -> RunSnapshotGCConfig {
-        let rawEnabled = env["GDD_SNAPSHOT_GC"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let enabled = !["0", "false", "no", "off"].contains(rawEnabled ?? "")
-        func parseSeconds(_ key: String, fallback: TimeInterval) -> TimeInterval {
-            guard let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                return fallback
-            }
-            if let num = Double(raw), num.isFinite, num >= 0 { return num }
-            return SidebarGCPlanner.parseDuration(raw) ?? fallback
-        }
-        let maxBytes = env["GDD_SNAPSHOT_MAX_BYTES"].flatMap(parseByteSize) ?? defaultMaxTotalBytes
-        return RunSnapshotGCConfig(
-            enabled: enabled,
-            completedTTLSeconds: parseSeconds(
-                "GDD_SNAPSHOT_COMPLETED_TTL_SECONDS", fallback: defaultCompletedTTLSeconds),
-            partialTTLSeconds: parseSeconds("GDD_SNAPSHOT_PARTIAL_TTL_SECONDS", fallback: defaultPartialTTLSeconds),
-            maxTotalBytes: maxBytes,
-            minProtectAgeSeconds: parseSeconds(
-                "GDD_SNAPSHOT_MIN_PROTECT_SECONDS", fallback: defaultMinProtectAgeSeconds),
-            backgroundIntervalSeconds: parseSeconds(
-                "GDD_SNAPSHOT_GC_INTERVAL_SECONDS", fallback: defaultBackgroundIntervalSeconds)
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case completedTTLSeconds = "completed_ttl_seconds"
+        case partialTTLSeconds = "partial_ttl_seconds"
+        case maxTotalBytes = "max_total_bytes"
+        case minProtectAgeSeconds = "min_protect_age_seconds"
+        case backgroundIntervalSeconds = "interval_seconds"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true,
+            completedTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .completedTTLSeconds))
+                ?? Self.defaultCompletedTTLSeconds,
+            partialTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .partialTTLSeconds))
+                ?? Self.defaultPartialTTLSeconds,
+            maxTotalBytes: (try? c.decodeIfPresent(UInt64.self, forKey: .maxTotalBytes)) ?? Self.defaultMaxTotalBytes,
+            minProtectAgeSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .minProtectAgeSeconds))
+                ?? Self.defaultMinProtectAgeSeconds,
+            backgroundIntervalSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .backgroundIntervalSeconds))
+                ?? Self.defaultBackgroundIntervalSeconds
         )
     }
 

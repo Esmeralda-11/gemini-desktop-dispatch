@@ -492,7 +492,13 @@ public actor ClipboardGuard {
                 default: (UTType.png, nil)
                 }
             let encoded = try encodeImage(cgImage, utType: utType, quality: quality)
-            try atomicWriteImage(encoded, to: targetURL)
+            do {
+                try GDDPaths.atomicWritePrivate(encoded, to: targetURL, preserveExistingParentPermissions: true)
+            } catch let secErr as SecurityError {
+                throw secErr
+            } catch {
+                throw ClipboardGuardError.outputWriteFailed(error.localizedDescription)
+            }
             let digest = SHA256.hash(data: encoded)
             let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
             return ExtractedImageResult(
@@ -519,36 +525,5 @@ public actor ClipboardGuard {
             throw ClipboardGuardError.encodingFailed("CGImageDestinationFinalize failed for '\(utType.identifier)'.")
         }
         return buffer as Data
-    }
-
-    private static func atomicWriteImage(_ data: Data, to targetURL: URL) throws {
-        let fm = FileManager.default
-        let dir = targetURL.deletingLastPathComponent()
-        if Security.isSymlink(dir.path) {
-            throw SecurityError.symlinkRejected(dir.path)
-        }
-        let tmpURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: tmpURL) }
-        do {
-            try fm.createDirectory(
-                at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if Security.isSymlink(dir.path) {
-                throw SecurityError.symlinkRejected(dir.path)
-            }
-            try data.write(to: tmpURL)
-            _ = Darwin.chmod(tmpURL.path, 0o600)
-            if Security.isSymlink(targetURL.path) {
-                throw SecurityError.symlinkRejected(targetURL.path)
-            }
-            if fm.fileExists(atPath: targetURL.path) {
-                _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
-            } else {
-                try fm.moveItem(at: tmpURL, to: targetURL)
-            }
-        } catch let secErr as SecurityError {
-            throw secErr
-        } catch {
-            throw ClipboardGuardError.outputWriteFailed(error.localizedDescription)
-        }
     }
 }

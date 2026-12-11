@@ -1396,13 +1396,19 @@ struct PlanEImagePipelineTests {
         let root = try makeTempDir("gdd-v530-br")
         defer { try? FileManager.default.removeItem(at: root) }
         let driver = PlanEMockDriver()
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        try GDDConfigStore.update(stateDir: stateDir) { $0.snapshotGC.enabled = false }
         let exec = try ToolExecutor(
             driver: driver,
             pollIntervalNanoseconds: 5_000_000,
-            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
-            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
-            environmentProvider: { ["GDD_SNAPSHOT_GC": "0"] }
+            profileStateDir: stateDir,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
         )
+
+        // Doctor echoes unified config snapshot & source.
+        let docRes = await exec.execute(name: "inspect", arguments: .object(["scope": .string("doctor")]))
+        #expect(docRes.payload["config"]?["source"]?.stringValue == "config.json")
+        #expect(docRes.payload["config"]?["snapshot_gc"]?["enabled"]?.boolValue == false)
 
         // 1. Existing 0755 output_dir stays 0755 when writing image + manifest.json (manifest.json itself is 0600).
         let sharedDir = root.appendingPathComponent("shared-out", isDirectory: true)

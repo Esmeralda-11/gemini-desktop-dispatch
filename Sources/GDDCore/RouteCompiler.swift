@@ -11,40 +11,18 @@ public enum RoutingProfile: String, Codable, Sendable, CaseIterable, Equatable {
 
 public enum QuotaPolicy: String, Codable, Sendable, CaseIterable, Equatable { case desktopFirst = "desktop_first" }
 
+/// Thin facade over unified `GDDConfigStore` (`config.json`) for reading and updating `RoutingProfile`.
 public enum ProfileStore {
-    private struct StoredProfile: Codable, Sendable {
-        var profile: RoutingProfile, updatedAt: String
-
-        enum CodingKeys: String, CodingKey { case profile, updatedAt = "updated_at" }
-    }
-    public static let environmentKey = "GDD_PROFILE"
     public static func profileFileURL(stateDir: URL? = nil) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).appendingPathComponent("profile.json")
+        GDDConfigStore.configFileURL(stateDir: stateDir)
     }
 
-    public static func load(stateDir: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment)
-        -> RoutingProfile
-    {
-        if let raw = environment[environmentKey], let p = RoutingProfile.parse(raw) { return p }
-        guard let data = try? Data(contentsOf: profileFileURL(stateDir: stateDir)), !data.isEmpty else {
-            return .balanced
-        }
-        if let s = try? JSONDecoder().decode(StoredProfile.self, from: data) { return s.profile }
-        if let raw = try? JSONDecoder().decode(String.self, from: data), let p = RoutingProfile.parse(raw) { return p }
-        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let raw = dict["profile"] as? String, let p = RoutingProfile.parse(raw)
-        {
-            return p
-        }
-        return .balanced
+    public static func load(stateDir: URL? = nil) -> RoutingProfile {
+        GDDConfigStore.load(stateDir: stateDir).profile
     }
 
     public static func save(_ profile: RoutingProfile, stateDir: URL? = nil) throws {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try GDDPaths.atomicWritePrivate(
-            try enc.encode(StoredProfile(profile: profile, updatedAt: ISO8601DateFormatter().string(from: Date()))),
-            to: profileFileURL(stateDir: stateDir))
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = profile }
     }
 }
 

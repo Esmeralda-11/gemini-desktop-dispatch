@@ -467,7 +467,9 @@ public struct ExecutionPipeline: Sendable {
         return ["rate limit", "rate_limit", "quota", "429"].contains(where: { lower.contains($0) })
             || message.contains("限流") || message.contains("额度")
     }
-    private var isKeepUnreadDotEnabled: Bool { environmentProvider()["GDD_KEEP_UNREAD_DOT"] == "1" }
+    private var configStateDir: URL { ledger.databaseURL.deletingLastPathComponent() }
+    private func loadConfig() -> GDDConfig { GDDConfigStore.load(stateDir: configStateDir) }
+    private var isKeepUnreadDotEnabled: Bool { loadConfig().keepUnreadDot }
 
     public func schedulePostCompletionSidebarCleanup(for run: RunRecord, synchronousForTesting: Bool = false) async {
         let convId = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -491,10 +493,10 @@ public struct ExecutionPipeline: Sendable {
     }
 
     public func flushPendingUnreadDotsIfIdle(now: Double? = nil) async {
-        guard !isKeepUnreadDotEnabled else { return }
+        let cfg = loadConfig()
+        guard !cfg.keepUnreadDot else { return }
         let tickNow = now ?? nowProvider()
-        let gcConfig = SidebarGCConfig.fromEnvironment(environmentProvider())
-        let requiredIdle = gcConfig.unreadClearIdleSeconds
+        let requiredIdle = cfg.sidebarGC.unreadClearIdleSeconds
         let begin = await uiActor.tryBeginUnreadFlush(
             now: tickNow, reconcileIntervalSeconds: unreadReconcileIntervalSeconds, includeReconcile: true)
         guard begin.started else { return }
@@ -571,7 +573,7 @@ public struct ExecutionPipeline: Sendable {
 
     public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async -> RunSnapshotGCResult? {
         let tickNow = now ?? nowProvider()
-        let config = RunSnapshotGCConfig.fromEnvironment(environmentProvider())
+        let config = loadConfig().snapshotGC
         guard config.enabled else {
             if !dryRun && !Task.isCancelled {
                 _ = ledger.pruneExpiredDatabaseRecords(now: tickNow)
@@ -625,7 +627,7 @@ public struct ExecutionPipeline: Sendable {
         _ request: SidebarGCRequest, now: Double? = nil, isBackgroundAuto: Bool = false
     ) async -> SidebarGCResult {
         let tickNow = now ?? nowProvider()
-        let config = SidebarGCConfig.fromEnvironment(environmentProvider())
+        let config = loadConfig().sidebarGC
         if isBackgroundAuto && !config.enabled {
             return SidebarGCResult(dryRun: request.dryRun)
         }
@@ -826,8 +828,8 @@ public struct ExecutionPipeline: Sendable {
         if Task.isCancelled {
             return BackgroundKeeperTickReport(shortCircuited: true)
         }
-        let env = environmentProvider()
-        let snapshotConfig = RunSnapshotGCConfig.fromEnvironment(env)
+        let cfg = loadConfig()
+        let snapshotConfig = cfg.snapshotGC
         var diskDeletedCount = 0
         var diskReclaimedBytes: UInt64 = 0
         if snapshotConfig.enabled,
@@ -839,12 +841,12 @@ public struct ExecutionPipeline: Sendable {
                 diskReclaimedBytes = snapRes.reclaimedBytes
             }
         }
-        let gcConfig = SidebarGCConfig.fromEnvironment(env)
+        let gcConfig = cfg.sidebarGC
         if counts.running == 0 && counts.queued == 0 {
             var didWork = diskDeletedCount > 0
             let hadPending = await uiActor.hasPendingUnreadClears()
             let reconcileDue =
-                isKeepUnreadDotEnabled
+                cfg.keepUnreadDot
                 ? false
                 : await uiActor.isUnreadReconcileDue(now: now, intervalSeconds: unreadReconcileIntervalSeconds)
             if hadPending || reconcileDue,
@@ -1195,20 +1197,8 @@ public struct ExecutionPipeline: Sendable {
         do {
             let validTarget = try Security.validateOutputPath(targetPath)
             let targetURL = URL(fileURLWithPath: validTarget)
-            try Security.ensureExplicitOutputDirectory(targetURL.deletingLastPathComponent())
-            let tmpURL = targetURL.deletingLastPathComponent()
-                .appendingPathComponent(".gdd-bin-\(UUID().uuidString.lowercased()).tmp")
-            defer { try? FileManager.default.removeItem(at: tmpURL) }
-            try WorkspaceEngine.copyCoWSync(from: sourcePath, to: tmpURL.path)
-            _ = Darwin.chmod(tmpURL.path, 0o600)
-            if Security.isSymlink(targetURL.path) || Security.isSymlink(targetURL.deletingLastPathComponent().path) {
-                throw SecurityError.symlinkRejected(targetURL.path)
-            }
-            if FileManager.default.fileExists(atPath: targetURL.path) {
-                _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
-            } else {
-                try FileManager.default.moveItem(at: tmpURL, to: targetURL)
-            }
+            try GDDPaths.atomicCopyPrivate(
+                from: URL(fileURLWithPath: sourcePath), to: targetURL, preserveExistingParentPermissions: true)
             return (validTarget, nil)
         } catch {
             return (existingSavedTo, "output_file_write_failed: \(Security.scrubSecrets(error.localizedDescription))")

@@ -344,13 +344,26 @@ public struct StageUserPrefs: Codable, Sendable, Equatable {
 }
 
 public struct StageUserPrefsStore: Sendable {
+    public let stateDir: URL?
     public let fileURL: URL
+    private let usesUnifiedConfig: Bool
 
     public init(stateDir: URL? = nil, filePath: String? = nil) {
-        self.fileURL = URL(fileURLWithPath: filePath ?? GDDPaths.stagePrefsPath(stateDir: stateDir))
+        self.stateDir = stateDir
+        if let filePath {
+            self.fileURL = URL(fileURLWithPath: filePath)
+            self.usesUnifiedConfig = false
+        } else {
+            self.fileURL = GDDConfigStore.configFileURL(stateDir: stateDir)
+            self.usesUnifiedConfig = true
+        }
     }
 
     public func loadSavedPrefs() -> StageUserPrefs? {
+        if usesUnifiedConfig {
+            guard GDDConfigStore.hasSavedStagePrefs(stateDir: stateDir) else { return nil }
+            return GDDConfigStore.load(stateDir: stateDir).stage
+        }
         guard !Security.isSymlink(fileURL.path), let data = try? Data(contentsOf: fileURL) else { return nil }
         return try? JSONDecoder().decode(StageUserPrefs.self, from: data)
     }
@@ -360,6 +373,9 @@ public struct StageUserPrefsStore: Sendable {
     }
 
     @discardableResult public func savePrefs(_ prefs: StageUserPrefs) -> Bool {
+        if usesUnifiedConfig {
+            return (try? GDDConfigStore.update(stateDir: stateDir, nowMs: prefs.updatedAtMs) { $0.stage = prefs }) != nil
+        }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? enc.encode(prefs) else { return false }
@@ -696,17 +712,7 @@ public struct StageCLIOptions: Sendable, Equatable {
     }
 
     public var resolvedStateDirURL: URL? {
-        if let raw = stateDirPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
-                .standardizedFileURL
-        }
-        if let p = socketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
-            p != GDDPaths.defaultDaemonSocketFilePath, !GDDPaths.isShortSocketFallbackPath(p)
-        {
-            return URL(fileURLWithPath: NSString(string: p).expandingTildeInPath).deletingLastPathComponent()
-                .standardizedFileURL
-        }
-        return nil
+        GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath)
     }
 }
 
@@ -721,87 +727,43 @@ public enum StageCLIParser {
         "Usage: gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--state-dir PATH] [--socket PATH] [--json]"
 
     public static func parse(args: [String]) -> StageCLIParseResult {
-        var opts = StageCLIOptions()
-        var positionals: [String] = []
-        var i = 0
-        func assign(_ k: String, _ v: String) -> Bool {
-            let p =
-                v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? v : NSString(string: v).expandingTildeInPath
-            if k == "--socket" {
-                opts.socketPath = p
-            } else if k == "--state-dir" {
-                opts.stateDirPath = p
-            } else {
-                return false
-            }
-            return true
+        let wantJSON = args.contains("--json")
+        let parsed: ParsedCLIArgs
+        do {
+            parsed = try CLIParser.parse(
+                args,
+                valued: ["--socket", "--state-dir"],
+                allowedFlags: ["--json"],
+                helpTokens: ["-h", "--help", "help"],
+                commandLabel: "`gdd stage`"
+            )
+        } catch {
+            return .error(message: error.localizedDescription, outputJSON: wantJSON)
         }
-        while i < args.count {
-            let a = args[i]
-            if a == "--json" {
-                opts.outputJSON = true
-            } else if ["-h", "--help", "help"].contains(a) {
-                return .helpRequested
-            } else if let eq = a.firstIndex(of: "="), a.hasPrefix("--"),
-                assign(String(a[..<eq]), String(a[a.index(after: eq)...]))
-            {
-            } else if ["--socket", "--state-dir"].contains(a) {
-                guard i + 1 < args.count else {
-                    return .error(message: "Missing value for \(a).", outputJSON: opts.outputJSON)
-                }
-                _ = assign(a, args[i + 1])
-                i += 1
-            } else if a.hasPrefix("-") {
-                return .error(message: "Unknown option '\(a)' for `gdd stage`.", outputJSON: opts.outputJSON)
-            } else {
-                positionals.append(a)
-            }
-            i += 1
-        }
+        if parsed.helpRequested { return .helpRequested }
+        var opts = StageCLIOptions(
+            stateDirPath: parsed.expandedPath("--state-dir"),
+            socketPath: parsed.expandedPath("--socket"),
+            outputJSON: parsed.has("--json")
+        )
+        let positionals = parsed.positional
         guard let first = positionals.first?.lowercased() else { return .options(opts) }
+        func noExtra(_ sub: StageCLISubcommand) -> StageCLIParseResult {
+            guard positionals.count == 1 else {
+                return .error(
+                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage \(first)`.",
+                    outputJSON: opts.outputJSON)
+            }
+            opts.subcommand = sub
+            return .options(opts)
+        }
         switch first {
-        case "status":
-            guard positionals.count == 1 else {
-                return .error(
-                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage status`.",
-                    outputJSON: opts.outputJSON)
-            }
-            opts.subcommand = .status
-        case "doctor":
-            guard positionals.count == 1 else {
-                return .error(
-                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage doctor`.",
-                    outputJSON: opts.outputJSON)
-            }
-            opts.subcommand = .doctor
-        case "on":
-            guard positionals.count == 1 else {
-                return .error(
-                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage on`.",
-                    outputJSON: opts.outputJSON)
-            }
-            opts.subcommand = .on
-        case "off":
-            guard positionals.count == 1 else {
-                return .error(
-                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage off`.",
-                    outputJSON: opts.outputJSON)
-            }
-            opts.subcommand = .off
-        case "park":
-            guard positionals.count == 1 else {
-                return .error(
-                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage park`.",
-                    outputJSON: opts.outputJSON)
-            }
-            opts.subcommand = .park
-        case "recall":
-            guard positionals.count == 1 else {
-                return .error(
-                    message: "Unexpected extra argument '\(positionals[1])' after `gdd stage recall`.",
-                    outputJSON: opts.outputJSON)
-            }
-            opts.subcommand = .recall
+        case "status": return noExtra(.status)
+        case "doctor": return noExtra(.doctor)
+        case "on": return noExtra(.on)
+        case "off": return noExtra(.off)
+        case "park": return noExtra(.park)
+        case "recall": return noExtra(.recall)
         case "edge":
             guard positionals.count == 2 else {
                 return .error(

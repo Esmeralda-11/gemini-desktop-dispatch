@@ -439,5 +439,35 @@ struct SecurityTests {
                 #expect(res.exitCode == 0)
             }
         }
+
+        // 6. [v5.4 Wave B] Unified GDDPaths.atomicCopyPrivate enforces 0600, preserves 0755 parent, and rejects symlinks.
+        let copyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gdd-atomic-copy-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: copyDir) }
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+        let dstParent = copyDir.appendingPathComponent("out-0755", isDirectory: true)
+        try FileManager.default.createDirectory(at: dstParent, withIntermediateDirectories: true)
+        _ = Darwin.chmod(dstParent.path, 0o755)
+        let srcFile = copyDir.appendingPathComponent("payload.bin")
+        let payload = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        try payload.write(to: srcFile)
+        _ = Darwin.chmod(srcFile.path, 0o755)
+        let dstFile = dstParent.appendingPathComponent("copied.bin")
+        try GDDPaths.atomicCopyPrivate(from: srcFile, to: dstFile, preserveExistingParentPermissions: true)
+        #expect(try Data(contentsOf: dstFile) == payload)
+        var dstStat = Darwin.stat(), parentStat = Darwin.stat()
+        #expect(Darwin.lstat(dstFile.path, &dstStat) == 0 && (dstStat.st_mode & 0o777) == 0o600)
+        #expect(Darwin.lstat(dstParent.path, &parentStat) == 0 && (parentStat.st_mode & 0o777) == 0o755)
+
+        let symSrc = copyDir.appendingPathComponent("sym-src.bin")
+        try FileManager.default.createSymbolicLink(at: symSrc, withDestinationURL: srcFile)
+        #expect(throws: SecurityError.symlinkRejected(symSrc.path)) {
+            try GDDPaths.atomicCopyPrivate(from: symSrc, to: dstParent.appendingPathComponent("bad1.bin"))
+        }
+        let symDst = dstParent.appendingPathComponent("sym-dst.bin")
+        try FileManager.default.createSymbolicLink(at: symDst, withDestinationURL: srcFile)
+        #expect(throws: SecurityError.symlinkRejected(symDst.path)) {
+            try GDDPaths.atomicCopyPrivate(from: srcFile, to: symDst)
+        }
     }
 }

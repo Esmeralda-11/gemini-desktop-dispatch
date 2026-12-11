@@ -127,13 +127,11 @@ public enum HookEngine {
         _ input: [String: JSONValue], invNum: Int, userInput: String, ledger: LedgerStore?, stateDir: URL?
     ) -> Data {
         let rawConv = (input["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let (now, convId, profile) = (
-            Date().timeIntervalSince1970, rawConv.isEmpty ? "default" : rawConv, ProfileStore.load(stateDir: stateDir)
-        )
-        let envP = ProcessInfo.processInfo.environment["GDD_PROACTIVE_HOOK"]?.trimmingCharacters(
-            in: .whitespacesAndNewlines
-        ).lowercased()
-        let proactive = (envP == "1" || envP == "true") || (envP != "0" && envP != "false" && profile == .power)
+        let now = Date().timeIntervalSince1970
+        let convId = rawConv.isEmpty ? "default" : rawConv
+        let config = GDDConfigStore.load(stateDir: stateDir)
+        let profile = config.profile
+        let proactive = config.effectiveProactiveHook
         let (cls, slots, queuedCount) = (
             classifyUserPrompt(userInput), ledger?.loadAllSlots() ?? [], ledger?.queuedRunCount() ?? 0
         )

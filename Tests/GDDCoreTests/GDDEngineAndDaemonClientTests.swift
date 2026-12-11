@@ -858,12 +858,12 @@ struct GDDEngineAndDaemonClientTests {
             "c_personal": "“我的私人笔记”，准备就绪",
         ])
 
-        // Guardrail 5: `GDD_KEEP_UNREAD_DOT=1` completely disables unread clearing!
-        envBox.withLock { $0["GDD_KEEP_UNREAD_DOT"] = "1" }
+        // Guardrail 5: `config.json` `keep_unread_dot: true` hot-reloads and completely disables unread clearing!
+        try GDDConfigStore.update(stateDir: stateDir) { $0.keepUnreadDot = true }
         await pipeline.clearUnreadDot("c_done_1")
         #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
-        envBox.withLock { $0.removeAll() }
+        try GDDConfigStore.update(stateDir: stateDir) { $0.keepUnreadDot = false }
 
         // Guardrail 1: Personal chat, running chat, and unconfirmed pending chat are all strictly rejected!
         await pipeline.clearUnreadDot("c_personal")
@@ -1014,10 +1014,8 @@ struct GDDEngineAndDaemonClientTests {
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
         #expect(await driver.sidebarInteractionSnapshot().descriptions["c_reset_cap"] == "“用户手动续聊”，准备就绪")
 
-        // 4. `GDD_KEEP_UNREAD_DOT=1` with empty queue performs ZERO idle AX probes!
-        envBox.withLock {
-            $0["GDD_KEEP_UNREAD_DOT"] = "1"
-        }
+        // 4. `config.json` `keep_unread_dot: true` with empty queue performs ZERO idle AX probes!
+        try GDDConfigStore.update(stateDir: stateDir) { $0.keepUnreadDot = true }
         await driver.configureSidebar(descriptions: ["c_reset_cap": "“保留蓝点”，准备就绪"])
         clockBox.withLock { $0 += 30.0 }
         await restartedPipeline.flushPendingUnreadDotsIfIdle()

@@ -2542,8 +2542,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
 }
 
 @MainActor public final class StageEventMonitor {
-    public nonisolated static let disableCursorFenceEnvKey = "GDD_DISABLE_CURSOR_FENCE",
-        defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000,
+    public nonisolated static let defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000,
         defaultTopologyDebounceNanoseconds: UInt64 = 1_000_000_000,
         defaultDockReclickSettleNanoseconds: UInt64 = 80_000_000,
         defaultIdleFallbackDelayNanoseconds: UInt64 = UInt64(StageAutomationState.defaultTailDebounceMs + 40)
@@ -2552,12 +2551,6 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         "com.apple.dock",
         "com.apple.notificationcenterui",
     ]
-    public nonisolated static func isCursorFenceEnabled(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        !["1", "true", "yes", "on"].contains(
-            environment[disableCursorFenceEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
-    }
 
     public nonisolated static func defaultWarpCursor(_ point: StagePoint) {
         _ = CGWarpMouseCursorPosition(point.cgPoint)
@@ -2593,7 +2586,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     private nonisolated let manager: VirtualStageManager, automationState: StageAutomationState, axClient: AXClient,
         displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning
     private nonisolated let deferredRecheckScheduleMilliseconds: [Int],
-        environmentProvider: @Sendable () -> [String: String], cursorLocationProvider: @Sendable () -> StagePoint?,
+        cursorFenceEnabled: Bool, cursorLocationProvider: @Sendable () -> StagePoint?,
         cursorWarpHandler: @Sendable (StagePoint) -> Void,
         uptimeNanosecondsProvider: @Sendable () -> UInt64,
         cursorFenceDebounceNanoseconds: UInt64,
@@ -2610,7 +2603,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(), axClient: AXClient = AXClient(),
         deferredRecheckScheduleMilliseconds: [Int] = StageActivationClassifier
             .defaultDeferredRecheckScheduleMilliseconds,
-        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
+        cursorFenceEnabled: Bool = true,
         cursorLocationProvider: @escaping @Sendable () -> StagePoint? = {
             CGEvent(source: nil).map { StagePoint($0.location) }
         }, cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
@@ -2628,7 +2621,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         self.displayController = displayController
         self.windowPositioner = windowPositioner
         self.axClient = axClient
-        self.environmentProvider = environmentProvider
+        self.cursorFenceEnabled = cursorFenceEnabled
         self.cursorLocationProvider = cursorLocationProvider
         self.cursorWarpHandler = cursorWarpHandler
         self.uptimeNanosecondsProvider = uptimeNanosecondsProvider
@@ -2717,8 +2710,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         var prev = true
         cleanupState.withLockUnchecked { (prev, $0.isStarted) = ($0.isStarted, true) }
         guard !prev else { return }
-        let fenceEnabled = Self.isCursorFenceEnabled(environment: environmentProvider())
-        let fenceID: UUID? = fenceEnabled ? UUID() : nil
+        let fenceID: UUID? = cursorFenceEnabled ? UUID() : nil
         LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
         LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
 

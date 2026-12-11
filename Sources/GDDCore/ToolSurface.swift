@@ -949,11 +949,13 @@ public struct ToolExecutor: Sendable {
             }
             let slotFolders = doc.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
             let sum = pipeline.ledger.summary(limit: 10, sessionId: scopedSid)
+            let cfgSnap = GDDConfigStore.loadSnapshot(stateDir: profileStateDir)
             return ToolCallOutcome(
                 payload: .object([
                     "ok": .bool(doc.ok), "version": .string(Tools.version), "scope": .string("doctor"),
                     "execution_mode": .string("daemon"),
-                    "profile": .string(ProfileStore.load(stateDir: profileStateDir).rawValue),
+                    "profile": .string(cfgSnap.config.profile.rawValue),
+                    "config": cfgSnap.toJSON(),
                     "app_installed": .bool(doc.appInstalled), "app_running": .bool(doc.appRunning),
                     "ax_trusted": .bool(doc.axTrusted), "focus_preserved": .bool(doc.focusPreserved),
                     "available_models": .array(doc.availableModels.map(JSONValue.string)),

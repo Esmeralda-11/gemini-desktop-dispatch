@@ -254,7 +254,6 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
                 automationState: StageAutomationState(),
                 displayController: harness,
                 windowPositioner: harness,
-                environmentProvider: { [:] },
                 cursorLocationProvider: { cursorPos.withLock { $0 } },
                 cursorWarpHandler: { pt in warpedPoints.withLock { $0.append(pt) } },
                 uptimeNanosecondsProvider: { clockNs.withLock { $0 += 20_000_000; return $0 } },
@@ -296,14 +295,14 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         cursorPos.withLock { $0 = StagePoint(x: 1940, y: 600) }
         #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 600))
 
-        // `GDD_DISABLE_CURSOR_FENCE=1` completely bypasses fence registration.
+        // `cursorFenceEnabled: false` completely bypasses fence registration.
         let disabledMonitor = await MainActor.run {
             let mon = StageEventMonitor(
                 manager: daemon.manager,
                 automationState: StageAutomationState(),
                 displayController: harness,
                 windowPositioner: harness,
-                environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
+                cursorFenceEnabled: false,
                 cursorLocationProvider: { StagePoint(x: 1940, y: 1120) },
                 cursorWarpHandler: { _ in Issue.record("Disabled cursor fence must never warp") }
             )

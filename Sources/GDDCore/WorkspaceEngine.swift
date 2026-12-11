@@ -63,9 +63,7 @@ public struct VerifyOutcome: Codable, Sendable, Equatable {
 /// to isolated `.slotGit` runs, and blocks execution whenever protected build/toolchain manifests were modified.
 public enum VerifyGate {
     public static var previewBaseURL: String? {
-        let raw = ProcessInfo.processInfo.environment["GDD_PREVIEW_URL"]?.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        return (raw?.isEmpty == false) ? raw : nil
+        GDDConfigStore.load().previewURL
     }
     private static let manifestFileNames: Set<String> = [
         "package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "setup.cfg",
