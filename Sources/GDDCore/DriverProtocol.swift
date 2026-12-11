@@ -268,6 +268,7 @@ public protocol GeminiDriving: Sendable {
     ) async throws -> ExtractedImageResult
     func listReadySidebarConversationIds() async throws -> Set<String>
     func readSidebarReadySnapshot() async -> SidebarReadySnapshot
+    func prepareForClipboardOperation() async throws
 }
 
 extension GeminiDriving {
@@ -364,6 +365,8 @@ extension GeminiDriving {
         let ready = (try? await listReadySidebarConversationIds()) ?? []
         return SidebarReadySnapshot(readyIds: ready, selectedId: nil)
     }
+
+    public func prepareForClipboardOperation() async throws {}
 }
 
 public enum FailureReasonSanitizer {

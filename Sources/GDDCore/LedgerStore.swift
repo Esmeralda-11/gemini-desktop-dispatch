@@ -30,15 +30,24 @@ public enum RunStrategyKind: String, Codable, Sendable, Equatable {
 }
 
 public struct QueuedTaskSpec: Codable, Sendable, Equatable {
-    public var prompt, slotMode, verifyProfile, model: String, files: [ContextFileSpec], reviewGate, attachDiff: Bool
-    public var repoDir, sourceRepo, diff, roleLabel, outputFile, note, restoreSnapshotPath: String?, mode: GeminiMode,
-        strategy: RunStrategyKind
+    public var prompt, slotMode, verifyProfile, model: String
+    public var files: [ContextFileSpec]
+    public var reviewGate, attachDiff: Bool
+    public var repoDir, sourceRepo, diff, roleLabel, outputFile, note, restoreSnapshotPath: String?
+    public var level, folder, aspectRatio, batchOutputDir, batchId, batchOutputFile: String?
+    public var inputFiles: [String]?
+    public var trackIndex: Int?
+    public var mode: GeminiMode
+    public var strategy: RunStrategyKind
+
     public init(
         prompt: String, files: [ContextFileSpec] = [], repoDir: String? = nil, sourceRepo: String? = nil,
         diff: String? = nil, slotMode: String = "pack", verifyProfile: String = "none", reviewGate: Bool = false,
         roleLabel: String? = nil, attachDiff: Bool = false, model: String = "carbon", mode: GeminiMode = .task,
         strategy: RunStrategyKind = .slotPack, outputFile: String? = nil, note: String? = nil,
-        restoreSnapshotPath: String? = nil
+        restoreSnapshotPath: String? = nil, level: String? = nil, folder: String? = nil,
+        aspectRatio: String? = nil, inputFiles: [String]? = nil, batchOutputDir: String? = nil,
+        trackIndex: Int? = nil, batchId: String? = nil, batchOutputFile: String? = nil
     ) {
         self.prompt = prompt
         self.files = files
@@ -56,6 +65,14 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
         self.outputFile = outputFile
         self.note = note
         self.restoreSnapshotPath = restoreSnapshotPath
+        self.level = level
+        self.folder = folder
+        self.aspectRatio = aspectRatio
+        self.inputFiles = inputFiles
+        self.batchOutputDir = batchOutputDir
+        self.trackIndex = trackIndex
+        self.batchId = batchId
+        self.batchOutputFile = batchOutputFile
     }
 }
 

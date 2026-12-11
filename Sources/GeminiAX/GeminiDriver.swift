@@ -988,6 +988,56 @@ public struct GeminiDriver: GeminiDriving {
         )
     }
 
+    public func prepareForClipboardOperation() async throws {
+        try await clipboardGuard.waitForUserIdleBeforeUI()
+    }
+
+    /// Captures the trailing 8 message rows along with the shallow total `AXRow` count so long
+    /// conversations avoid repeated 25-level full-history AX tree scans; falls back to bounded
+    /// tree snapshot only when no `AXRow` list is present (e.g. blank or unframed error views).
+    private func snapshotLatestMessageWindow(
+        in messageRoot: AXUIElement, window: AXUIElement, trailingCount: Int = 8, maxDepth: Int = 20
+    ) async throws -> AXNode {
+        let trailing = ax.snapshotTrailingMessageRowsWithTotalCount(
+            in: messageRoot, trailingCount: trailingCount, maxDepth: maxDepth)
+        if !trailing.trailingRows.isEmpty {
+            return AXNode(
+                role: "AXGroup",
+                identifier: "gdd.trailingRowsWindow",
+                value: "\(trailing.totalRowCount)",
+                children: trailing.trailingRows)
+        }
+        do {
+            return try await ax.snapshotTree(
+                messageRoot, maxDepth: 16, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return try await ax.snapshotTree(
+                window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false, maxAttempts: 1)
+        }
+    }
+
+    /// Single shared live trailing-assistant row slicer backed by `GeminiSelectors.sliceTrailingAssistantRowIndices`.
+    private func resolveTrailingAssistantRowElements(
+        in msgRoot: AXUIElement, rowSnapshotDepth: Int, expectedPromptPrefix: String? = nil
+    ) async -> (hasRows: Bool, activeRows: [AXUIElement]) {
+        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
+        guard !trailingRows.isEmpty else { return (false, []) }
+        var rowSnaps: [AXNode] = []
+        rowSnaps.reserveCapacity(trailingRows.count)
+        for rowEl in trailingRows {
+            let snap =
+                (try? await ax.snapshotTree(
+                    rowEl, maxDepth: rowSnapshotDepth, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1))
+                ?? ax.readShallowNode(rowEl)
+            rowSnaps.append(snap)
+        }
+        let range = GeminiSelectors.sliceTrailingAssistantRowIndices(
+            in: rowSnaps, expectedPromptPrefix: expectedPromptPrefix)
+        return (true, Array(trailingRows[range]))
+    }
+
     private func readOnce(_ conv: ConversationRef) async throws -> TurnState {
         try Task.checkCancellation()
         guard let running = ax.runningApp() else { throw DriverError.unavailable("Gemini.app is not running.") }
@@ -1037,14 +1087,7 @@ public struct GeminiDriver: GeminiDriving {
                 return .running(elapsed: elapsed)
             }
         }
-        let snapshot: AXNode
-        do {
-            snapshot = try await ax.snapshotTree(
-                messageRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1)
-        } catch is CancellationError { throw CancellationError() } catch {
-            snapshot = try await ax.snapshotTree(
-                window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false, maxAttempts: 1)
-        }
+        let snapshot = try await snapshotLatestMessageWindow(in: messageRoot, window: window)
         let (turn, shouldClearGate) = Self.evaluateTurnStateWithMountGate(
             snapshot: snapshot, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed,
             gate: meta?.followupMountGate)
@@ -1066,9 +1109,7 @@ public struct GeminiDriver: GeminiDriving {
                     "Gemini.app restarted mid-turn (PID \(submittedPID) -> \(pid)), extracted response is empty.")
             }
             try await Task.sleep(nanoseconds: 400_000_000)
-            if let retrySnap = try? await ax.snapshotTree(
-                messageRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1)
-            {
+            if let retrySnap = try? await snapshotLatestMessageWindow(in: messageRoot, window: window) {
                 let retried = GeminiSelectors.extractTurnState(
                     from: retrySnap, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed)
                 if case .done(let md2, let steps2, let imageCardCount2) = retried,
@@ -1312,12 +1353,7 @@ public struct GeminiDriver: GeminiDriving {
                 in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
                 matching: { $0.role == "AXScrollArea" }
             ).last ?? rightPane
-        var preSnapshot = try? await ax.snapshotTree(
-            preMsgRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1)
-        if preSnapshot == nil {
-            preSnapshot = try? await ax.snapshotTree(
-                window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false, maxAttempts: 1)
-        }
+        let preSnapshot = try? await snapshotLatestMessageWindow(in: preMsgRoot, window: window)
         let beforeImageCardCount: Int? = preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) }
         if let imageGen = req.imageGen {
             try await configureImageGenerationIfNeeded(
@@ -1349,8 +1385,7 @@ public struct GeminiDriver: GeminiDriving {
                         in: currentPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
                         matching: { $0.role == "AXScrollArea" }
                     ).last ?? currentPane
-                if let postSnap = try? await ax.snapshotTree(
-                    currentMsgRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1),
+                if let postSnap = try? await snapshotLatestMessageWindow(in: currentMsgRoot, window: window),
                     GeminiSelectors.hasFollowupTurnMounted(in: postSnap, gate: gate)
                 {
                     mounted = true
@@ -1374,25 +1409,10 @@ public struct GeminiDriver: GeminiDriving {
     private func findApprovalButtonInLatestTurn(named buttonName: String, in msgRoot: AXUIElement) async
         -> (button: AXUIElement?, hasActiveRows: Bool)
     {
-        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
-        var activeRows: [AXUIElement] = []
-        if !trailingRows.isEmpty {
-            var lastUserIdx: Int?
-            for (idx, rowEl) in trailingRows.enumerated() {
-                let rowSnap =
-                    (try? await ax.snapshotTree(
-                        rowEl, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1))
-                    ?? ax.readShallowNode(rowEl)
-                if GeminiSelectors.isUserMessageRow(rowSnap) { lastUserIdx = idx }
-            }
-            if let lastUserIdx, lastUserIdx + 1 < trailingRows.count {
-                activeRows = Array(trailingRows[(lastUserIdx + 1)...])
-            } else if lastUserIdx == nil {
-                activeRows = trailingRows
-            }
-            if activeRows.isEmpty { return (nil, false) }
-        }
-        let button = (trailingRows.isEmpty ? [msgRoot] : activeRows).lazy.compactMap({ root in
+        let sliced = await resolveTrailingAssistantRowElements(in: msgRoot, rowSnapshotDepth: 6)
+        if sliced.hasRows && sliced.activeRows.isEmpty { return (nil, false) }
+        let roots = sliced.hasRows ? sliced.activeRows : [msgRoot]
+        let button = roots.lazy.compactMap({ root in
             ax.findFirstElement(in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false) {
                 $0.role == "AXButton" && $0.enabled != false
                     && GeminiSelectors.matchesExactApprovalButton(
@@ -2287,7 +2307,7 @@ public struct GeminiDriver: GeminiDriving {
         let winHandle = AXElementHandle(window)
         let appHandle = AXElementHandle(appEl)
         let compHandle = AXElementHandle(composer)
-        _ = try await clipboardGuard.withUploadClipboard(imagePath: imagePath) {
+        _ = try await clipboardGuard.withUploadClipboard(imagePath: imagePath, skipIdleWait: true) {
             let selection = try await self.driveFolderPopupSelection(
                 initialButton: compHandle,
                 refreshButton: { compHandle },
@@ -2362,15 +2382,14 @@ public struct GeminiDriver: GeminiDriving {
             ).last ?? rightPane
             let meta = await state.meta(for: conv.id)
             if beforeCardCount > 0 {
-                guard let fullSnap = try? await ax.snapshotTree(
-                    msgRoot, maxDepth: 25, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1)
+                guard let trailingSnap = try? await snapshotLatestMessageWindow(in: msgRoot, window: window)
                 else {
                     throw DriverError.transientWindowLost(
                         "Failed to verify new image card count before extraction.")
                 }
                 let trailingCards = GeminiSelectors.countTrailingTurnImageCards(
-                    in: fullSnap, expectedPromptPrefix: meta?.promptPrefix)
-                if trailingCards == 0 && GeminiSelectors.countAllImageCards(in: fullSnap) <= beforeCardCount {
+                    in: trailingSnap, expectedPromptPrefix: meta?.promptPrefix)
+                if trailingCards == 0 && GeminiSelectors.countAllImageCards(in: trailingSnap) <= beforeCardCount {
                     throw DriverError.emptyResponse(
                         "No new generated image card appeared after follow-up (before=\(beforeCardCount)).")
                 }
@@ -2388,7 +2407,8 @@ public struct GeminiDriver: GeminiDriving {
                 do {
                     let extracted = try await clipboardGuard.extractImageToFile(
                         outputPath: outputPath,
-                        minShortEdge: minShortEdge
+                        minShortEdge: minShortEdge,
+                        skipIdleWait: true
                     ) {
                         let selection = try await self.driveFolderPopupSelection(
                             initialButton: cardHandle,
@@ -2423,6 +2443,10 @@ public struct GeminiDriver: GeminiDriving {
                         }
                     }
                     return extracted.result
+                } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
+                    throw DriverError.transientWindowLost(
+                        "User clipboard holds a large or promised item (>16MB); deferring image extraction to protect clipboard."
+                    )
                 } catch ClipboardGuardError.thumbnailTooSmall where attempt == 0 {
                     // P3 probe mitigation: wait 600ms for full-res image hydration and retry once.
                     try await Task.sleep(nanoseconds: 600_000_000)
@@ -2435,24 +2459,9 @@ public struct GeminiDriver: GeminiDriving {
     /// P4 mitigation: isolates trailing assistant rows after the last user message row so multi-turn
     /// reuse of `tab_stop_rich_image_card_0` always targets the latest turn's image card.
     private func findLatestImageCardElement(in msgRoot: AXUIElement) async -> AXUIElement? {
-        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
-        var activeRows: [AXUIElement] = []
-        if !trailingRows.isEmpty {
-            var lastUserIdx: Int?
-            for (idx, rowEl) in trailingRows.enumerated() {
-                let rowSnap = (try? await ax.snapshotTree(
-                    rowEl, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false, maxAttempts: 1))
-                    ?? ax.readShallowNode(rowEl)
-                if GeminiSelectors.isUserMessageRow(rowSnap) { lastUserIdx = idx }
-            }
-            if let lastUserIdx, lastUserIdx + 1 < trailingRows.count {
-                activeRows = Array(trailingRows[(lastUserIdx + 1)...])
-            } else if lastUserIdx == nil {
-                activeRows = trailingRows
-            }
-            if activeRows.isEmpty { return nil }
-        }
-        let roots = trailingRows.isEmpty ? [msgRoot] : activeRows
+        let sliced = await resolveTrailingAssistantRowElements(in: msgRoot, rowSnapshotDepth: 8)
+        if sliced.hasRows && sliced.activeRows.isEmpty { return nil }
+        let roots = sliced.hasRows ? sliced.activeRows : [msgRoot]
         var cards: [AXUIElement] = []
         for root in roots {
             cards.append(contentsOf: ax.findAllElements(

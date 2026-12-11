@@ -15,7 +15,27 @@ private actor PlanEMockDriver: GeminiDriving {
     var submitErrorAtIndex: [Int: Error] = [:]
     var beforeCardCountForFollowup: Int = 1
     var onSubmit: (@Sendable (SubmitRequest) -> Void)?
+    var extractErrorOnceByConvId: [String: Error] = [:]
+    var prepareClipboardCalls: Int = 0
+    var onPrepareClipboard: (@Sendable () async throws -> Void)?
     private var nextId = 0
+
+    func setExtractErrorOnce(for convId: String, error: Error) {
+        extractErrorOnceByConvId[convId] = error
+    }
+
+    func setOnPrepareClipboard(_ hook: (@Sendable () async throws -> Void)?) {
+        onPrepareClipboard = hook
+    }
+
+    func getPrepareClipboardCalls() -> Int { prepareClipboardCalls }
+
+    func prepareForClipboardOperation() async throws {
+        prepareClipboardCalls += 1
+        if let hook = onPrepareClipboard {
+            try await hook()
+        }
+    }
 
     func setResponses(for convId: String, states: [TurnState]) {
         turnStatesByConvId[convId] = states
@@ -102,6 +122,9 @@ private actor PlanEMockDriver: GeminiDriving {
         outputPath: String,
         minShortEdge: Int
     ) async throws -> ExtractedImageResult {
+        if let err = extractErrorOnceByConvId.removeValue(forKey: conv.id) {
+            throw err
+        }
         extractedCalls.append((conv.id, beforeCardCount, outputPath))
         let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
         let url = URL(fileURLWithPath: outputPath)
@@ -188,8 +211,19 @@ struct PlanEImagePipelineTests {
         )
         #expect(apiImg.tracks[0].strategy == .apiMedia)
 
-        // 3. Hard cap of 6 concurrent desktop image tracks.
-        let sevenTasks = (1...7).map { ExplicitTrackInput(prompt: "Cat \($0)") }
+        // 3. Desktop image pool supports 1..12 tracks (first 6 run concurrently, 7..12 queue FIFO); >12 rejected.
+        let twelveTasks = (1...12).map { ExplicitTrackInput(prompt: "Cat \($0)") }
+        let twelvePlan = try RouteCompiler.compile(
+            prompt: "",
+            profile: .power,
+            engine: "desktop",
+            apiCommand: "image",
+            explicitTrackInputs: twelveTasks
+        )
+        #expect(twelvePlan.tracks.count == 12)
+        #expect(twelvePlan.tracks.allSatisfy { $0.strategy == .askImage })
+
+        let thirteenTasks = (1...13).map { ExplicitTrackInput(prompt: "Cat \($0)") }
         var capError: String?
         do {
             _ = try RouteCompiler.compile(
@@ -197,12 +231,12 @@ struct PlanEImagePipelineTests {
                 profile: .power,
                 engine: "desktop",
                 apiCommand: "image",
-                explicitTrackInputs: sevenTasks
+                explicitTrackInputs: thirteenTasks
             )
         } catch {
             capError = error.localizedDescription
         }
-        #expect(capError?.contains("at most 6 concurrent tracks") == true)
+        #expect(capError?.contains("at most 12 tracks per batch") == true)
 
         // 4. Brainstorm / review lens fan-out is disabled on .askImage.
         let brainstormImg = try RouteCompiler.compile(
@@ -1539,5 +1573,112 @@ struct PlanEImagePipelineTests {
         #expect(
             ExecutionPipeline.hasRecentSlotDiskActivity(
                 slotPath: fakeSlot.path, withinSeconds: 600, now: staleNow, maxScannedEntries: 256) == true)
+    }
+
+    @Test("v5.4 Wave C: unified 1..12 desktop image FIFO queue, sub-second detach pre-enqueue, out-of-lock clipboard idle, and transient clipboard protection")
+    func waveCUnified12TrackFIFOImageQueueAndOutOfLockClipboardPrepare() async throws {
+        let root = try makeTempDir("gdd-wavec-fifo12")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outDir = root.appendingPathComponent("batch-8", isDirectory: true)
+        let refPng = root.appendingPathComponent("ref.png")
+        try writeFakePNG(at: refPng, marker: 0x61)
+
+        let driver = PlanEMockDriver()
+        for i in 1...8 {
+            await driver.setResponses(for: "conv-img-\(i)", states: [.running(elapsed: 1.0)])
+        }
+
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. Multi-track detach: true pre-enqueues all 8 tracks immediately without blocking on driver.submit!
+        let enqueuedWakeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        exec.pipeline.setOnQueueEnqueued { enqueuedWakeCount.withLock { $0 += 1 } }
+        let tasksPayload: [JSONValue] = (1...8).map { idx in
+            .object(["prompt": .string("Draw cat variant \(idx)"), "role": .string("v\(idx)")])
+        }
+        let launch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "output_dir": .string(outDir.path),
+                "detach": .bool(true),
+                "tasks": .array(tasksPayload),
+            ])
+        )
+        #expect(launch.isError == false)
+        let rawJobIds = try #require(launch.payload["job_ids"]?.arrayValue)
+        let jobIds = rawJobIds.compactMap(\.stringValue)
+        #expect(jobIds.count == 8)
+        #expect(await driver.getSubmittedRequests().isEmpty)
+        #expect(enqueuedWakeCount.withLock { $0 } == 1)
+        #expect(jobIds.allSatisfy { exec.pipeline.ledger.getRun($0)?.status == .queued })
+
+        // 2. First drain starts strictly the first 6 tracks FIFO; tracks 7 & 8 stay .queued until capacity frees!
+        let firstWave = await exec.pipeline.drainQueueIfPossible()
+        #expect(firstWave.map(\.runId) == Array(jobIds.prefix(6)))
+        #expect(exec.pipeline.ledger.listActiveImageRuns().count == 6)
+        #expect(exec.pipeline.ledger.getRun(jobIds[6])?.status == .queued)
+        #expect(exec.pipeline.ledger.getRun(jobIds[7])?.status == .queued)
+
+        // 3. Completing tracks 1 & 2 via tickBackgroundKeeper harvests 1..2 AND automatically dequeues 7 & 8 FIFO!
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setResponses(for: "conv-img-2", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setReadySidebarIds(["conv-img-1", "conv-img-2"])
+        let tick = await exec.pipeline.tickBackgroundKeeper()
+        #expect(Set(tick.harvestedIds) == Set([jobIds[0], jobIds[1]]))
+        #expect(tick.dequeuedIds == [jobIds[6], jobIds[7]])
+        #expect(exec.pipeline.ledger.getRun(jobIds[6])?.status == .running)
+        #expect(exec.pipeline.ledger.getRun(jobIds[7])?.status == .running)
+
+        // 4. Protected user clipboard on extractLatestImage throws transientWindowLost -> run stays .running and succeeds next poll!
+        await driver.setExtractErrorOnce(
+            for: "conv-img-3",
+            error: DriverError.transientWindowLost("User clipboard holds a large or promised item (>16MB)")
+        )
+        for i in 3...8 {
+            await driver.setResponses(
+                for: "conv-img-\(i)",
+                states: [
+                    .done(markdown: "", steps: [], imageCardCount: 1),
+                    .done(markdown: "", steps: [], imageCardCount: 1),
+                ])
+        }
+        await driver.setReadySidebarIds(Set((1...8).map { "conv-img-\($0)" }))
+        let waited = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("wait"),
+                "job_ids": .array(jobIds.map(JSONValue.string)),
+            ])
+        )
+        #expect(waited.isError == false)
+        let arts = try #require(waited.payload["artifacts"]?.arrayValue)
+        #expect(arts.count == 8)
+        #expect(arts.map { $0["candidate_id"]?.stringValue } == (1...8).map { String(format: "cand-%02d", $0) })
+
+        // 5. prepareForClipboardOperation executes OUTSIDE UIActor.withSerialUI so unrelated UI calls are never starved!
+        let uiWasFreeDuringPrepare = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let uiActorRef = exec.pipeline.uiActor
+        await driver.setOnPrepareClipboard {
+            let acquiredWhilePreparing = (try? await uiActorRef.withSerialUI { true }) ?? false
+            uiWasFreeDuringPrepare.withLock { $0 = acquiredWhilePreparing }
+        }
+        let prepBefore = await driver.getPrepareClipboardCalls()
+        await driver.setResponses(for: "conv-img-9", states: [.done(markdown: "Layout looks balanced", steps: [])])
+        let refDispatch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Analyze this image"),
+                "input_files": .array([.string(refPng.path)]),
+            ])
+        )
+        #expect(refDispatch.isError == false)
+        #expect(await driver.getPrepareClipboardCalls() > prepBefore)
+        #expect(uiWasFreeDuringPrepare.withLock { $0 } == true)
     }
 }

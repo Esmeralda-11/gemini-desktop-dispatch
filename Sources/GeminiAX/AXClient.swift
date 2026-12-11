@@ -452,33 +452,59 @@ public struct AXClient: Sendable {
         boolValue(copyAttributeWithError(element, kAXMinimizedAttribute).0) == true
     }
 
-    public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
+    public struct TrailingMessageRowsSnapshot: Sendable {
+        public let totalRowCount: Int
+        public let trailingRows: [AXNode]
+
+        public init(totalRowCount: Int, trailingRows: [AXNode]) {
+            self.totalRowCount = totalRowCount
+            self.trailingRows = trailingRows
+        }
+    }
+
+    /// Shallow-counts total `AXRow` children and returns the trailing `trailingCount` row elements
+    /// without recursing into historical message rows.
+    public func countAndFindTrailingMessageRowElements(
+        in messageRoot: AXUIElement, trailingCount: Int = 8
+    ) -> (totalRowCount: Int, elements: [AXUIElement]) {
         guard trailingCount > 0,
             let rows = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
-        else { return [] }
+        else { return (0, []) }
+        var totalRows = 0
         var trailing: [AXUIElement] = []
         trailing.reserveCapacity(trailingCount)
-        var nonRowSkipped = 0
-        for idx in stride(from: rows.count - 1, through: 0, by: -1) {
-            if readRole(rows[idx]) == "AXRow" {
-                trailing.append(rows[idx])
-                if trailing.count >= trailingCount { break }
-            } else {
-                nonRowSkipped += 1
-                if nonRowSkipped >= 6 && !trailing.isEmpty { break }
-            }
+        for child in rows where readRole(child) == "AXRow" {
+            totalRows += 1
+            if trailing.count == trailingCount { trailing.removeFirst() }
+            trailing.append(child)
         }
-        trailing.reverse()
-        return trailing
+        return (totalRows, trailing)
+    }
+
+    public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
+        countAndFindTrailingMessageRowElements(in: messageRoot, trailingCount: trailingCount).elements
     }
 
     public func snapshotTrailingMessageRows(in messageRoot: AXUIElement, trailingCount: Int = 4, maxDepth: Int = 8)
         -> [AXNode]
     {
-        guard trailingCount > 0, maxDepth > 0 else { return [] }
-        return findTrailingMessageRowElements(in: messageRoot, trailingCount: trailingCount).compactMap {
+        snapshotTrailingMessageRowsWithTotalCount(
+            in: messageRoot, trailingCount: trailingCount, maxDepth: maxDepth
+        ).trailingRows
+    }
+
+    public func snapshotTrailingMessageRowsWithTotalCount(
+        in messageRoot: AXUIElement, trailingCount: Int = 8, maxDepth: Int = 20
+    ) -> TrailingMessageRowsSnapshot {
+        guard trailingCount > 0, maxDepth > 0 else {
+            return TrailingMessageRowsSnapshot(totalRowCount: 0, trailingRows: [])
+        }
+        let (total, elements) = countAndFindTrailingMessageRowElements(
+            in: messageRoot, trailingCount: trailingCount)
+        let nodes = elements.compactMap {
             buildNode($0, depth: 0, maxDepth: maxDepth, outlineRowLimit: 1, skipMessageListRows: false)
         }
+        return TrailingMessageRowsSnapshot(totalRowCount: total, trailingRows: nodes)
     }
 
     private func findMessageRowContainerChildren(in element: AXUIElement, depth: Int, maxSearchDepth: Int)
@@ -852,9 +878,47 @@ public struct AXClient: Sendable {
     }
 }
 
-/// Event-driven `AXObserver` waiter bridged into Swift concurrency via `CheckedContinuation` (<50ms wakeup).
+/// Event-driven `AXObserver` waiter backed by a single lazily-started resident `CFRunLoop` thread
+/// (`com.gdd.ax-observer-shared`), avoiding per-wait OS thread creation/destruction churn (<50ms wakeup).
 public enum TurnObserver {
-    private struct RunLoopBox: @unchecked Sendable { let loop: CFRunLoop }
+    private final class SharedObserverThread: @unchecked Sendable {
+        static let shared = SharedObserverThread()
+        private static let spawnCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        static var spawnedThreadCount: Int { spawnCountLock.withLock { $0 } }
+
+        private let runLoop: CFRunLoop
+
+        private init() {
+            final class LoopBox: @unchecked Sendable { var loop: CFRunLoop? }
+            let box = LoopBox()
+            let ready = DispatchSemaphore(value: 0)
+            Self.spawnCountLock.withLock { $0 += 1 }
+            let thread = Thread {
+                let current = CFRunLoopGetCurrent()
+                var ctx = CFRunLoopSourceContext(
+                    version: 0, info: nil, retain: nil, release: nil, copyDescription: nil, equal: nil, hash: nil,
+                    schedule: nil, cancel: nil, perform: nil)
+                if let keepAlive = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx) {
+                    CFRunLoopAddSource(current, keepAlive, .defaultMode)
+                }
+                box.loop = current
+                ready.signal()
+                CFRunLoopRun()
+            }
+            thread.name = "com.gdd.ax-observer-shared"
+            thread.qualityOfService = .userInitiated
+            thread.start()
+            ready.wait()
+            self.runLoop = box.loop!
+        }
+
+        func perform(_ block: @escaping @Sendable () -> Void) {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue, block)
+            CFRunLoopWakeUp(runLoop)
+        }
+    }
+
+    internal static var sharedThreadSpawnCountForTesting: Int { SharedObserverThread.spawnedThreadCount }
 
     internal final class WaitGate: Sendable {
         private let lock = OSAllocatedUnfairLock<
@@ -881,33 +945,101 @@ public enum TurnObserver {
         }
     }
 
-    private final class ObserverContext: Sendable {
+    private final class ObserverSession: @unchecked Sendable {
         let gate: WaitGate
-        private let stateLock = OSAllocatedUnfairLock<(runLoop: RunLoopBox?, stopped: Bool)>(initialState: (nil, false))
-        init(gate: WaitGate) { self.gate = gate }
-        var isStopped: Bool { stateLock.withLock { $0.stopped } }
+        private let cancelLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        // Accessed exclusively on `SharedObserverThread`'s single CFRunLoop thread.
+        private var tornDown = false
+        private var observer: AXObserver?
+        private var source: CFRunLoopSource?
+        private var timer: CFRunLoopTimer?
+        private var registered: [(handle: AXElementHandle, name: String)] = []
+        private var retainedPtr: UnsafeMutableRawPointer?
 
-        func registerRunLoop(_ loop: CFRunLoop) -> Bool {
-            stateLock.withLock { state in
-                guard !state.stopped else { return false }
-                state.runLoop = RunLoopBox(loop: loop)
-                return true
+        init(gate: WaitGate) { self.gate = gate }
+
+        func requestCancel() {
+            cancelLock.withLock { $0 = true }
+            gate.finish(changed: false)
+            SharedObserverThread.shared.perform { [self] in
+                teardownOnRunLoop(changed: false)
             }
         }
 
-        func clearRunLoop() { stateLock.withLock { $0.runLoop = nil } }
+        func installOnRunLoop(
+            pid: pid_t, handles: [AXElementHandle], notifications: [String], timeout: TimeInterval
+        ) {
+            guard !cancelLock.withLock({ $0 }), !tornDown, let loop = CFRunLoopGetCurrent() else {
+                gate.finish(changed: false)
+                return
+            }
+            let ptr = Unmanaged.passRetained(self).toOpaque()
+            self.retainedPtr = ptr
+            var createdObserver: AXObserver?
+            let err = AXObserverCreate(
+                pid,
+                { _, _, _, refcon in
+                    guard let refcon else { return }
+                    Unmanaged<ObserverSession>.fromOpaque(refcon).takeUnretainedValue()
+                        .teardownOnRunLoop(changed: true)
+                }, &createdObserver)
+            guard err == .success, let obs = createdObserver else {
+                teardownOnRunLoop(changed: false)
+                return
+            }
+            self.observer = obs
+            let src = AXObserverGetRunLoopSource(obs)
+            self.source = src
+            CFRunLoopAddSource(loop, src, .defaultMode)
+            registered.reserveCapacity(handles.count * notifications.count)
+            for handle in handles {
+                for name in notifications
+                where AXObserverAddNotification(obs, handle.element, name as CFString, ptr) == .success {
+                    registered.append((handle, name))
+                }
+            }
+            guard !registered.isEmpty, !cancelLock.withLock({ $0 }) else {
+                teardownOnRunLoop(changed: false)
+                return
+            }
+            let fireTime = CFAbsoluteTimeGetCurrent() + timeout
+            let tmr = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, fireTime, 0, 0, 0) { [weak self] _ in
+                self?.teardownOnRunLoop(changed: false)
+            }
+            if let tmr {
+                self.timer = tmr
+                CFRunLoopAddTimer(loop, tmr, .defaultMode)
+            } else {
+                teardownOnRunLoop(changed: false)
+            }
+        }
 
-        func resolve(changed: Bool) {
-            if changed { gate.finish(changed: true) }
-            let loopBox = stateLock.withLock { state -> RunLoopBox? in
-                state.stopped = true
-                return state.runLoop
+        func teardownOnRunLoop(changed: Bool) {
+            guard !tornDown else { return }
+            tornDown = true
+            cancelLock.withLock { $0 = true }
+            let loop = CFRunLoopGetCurrent()
+            if let tmr = timer {
+                CFRunLoopTimerInvalidate(tmr)
+                if let loop { CFRunLoopRemoveTimer(loop, tmr, .defaultMode) }
+                timer = nil
             }
-            if let loopBox {
-                CFRunLoopStop(loopBox.loop)
-                CFRunLoopWakeUp(loopBox.loop)
+            if let obs = observer {
+                for entry in registered {
+                    AXObserverRemoveNotification(obs, entry.handle.element, entry.name as CFString)
+                }
+                registered.removeAll()
+                if let src = source, let loop {
+                    CFRunLoopRemoveSource(loop, src, .defaultMode)
+                }
+                source = nil
+                observer = nil
             }
-            if !changed { gate.finish(changed: false) }
+            gate.finish(changed: changed)
+            if let ptr = retainedPtr {
+                retainedPtr = nil
+                Unmanaged<ObserverSession>.fromOpaque(ptr).release()
+            }
         }
     }
 
@@ -928,72 +1060,16 @@ public enum TurnObserver {
         let uniqueElements = elements.reduce(into: [AXUIElement]()) { appendUniqueElement($1, to: &$0) }
         let boundedTimeout = max(0.01, timeout)
         let gate = WaitGate()
-        let box = ObserverContext(gate: gate)
+        let session = ObserverSession(gate: gate)
         let handles = uniqueElements.map(AXElementHandle.init)
-        let thread = Thread {
-            runObserverLoop(pid: pid, handles: handles, notifications: notifications, timeout: boundedTimeout, box: box)
+        SharedObserverThread.shared.perform {
+            session.installOnRunLoop(
+                pid: pid, handles: handles, notifications: notifications, timeout: boundedTimeout)
         }
-        thread.name = "com.gdd.ax-observer"
-        thread.start()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { gate.install($0) }
         } onCancel: {
-            box.resolve(changed: false)
-        }
-    }
-
-    private static func runObserverLoop(
-        pid: pid_t, handles: [AXElementHandle], notifications: [String], timeout: TimeInterval, box: ObserverContext
-    ) {
-        let retainedPtr = Unmanaged.passRetained(box).toOpaque()
-        defer { Unmanaged<ObserverContext>.fromOpaque(retainedPtr).release() }
-        withExtendedLifetime(box) {
-            var observer: AXObserver?
-            let err = AXObserverCreate(
-                pid,
-                { _, _, _, refcon in
-                    guard let refcon else { return }
-                    Unmanaged<ObserverContext>.fromOpaque(refcon).takeUnretainedValue().resolve(changed: true)
-                }, &observer)
-            guard err == .success, let observer, let loop = CFRunLoopGetCurrent() else {
-                box.gate.finish(changed: false)
-                return
-            }
-            let source = AXObserverGetRunLoopSource(observer)
-            CFRunLoopAddSource(loop, source, .defaultMode)
-            var registered: [(handle: AXElementHandle, name: String)] = []
-            registered.reserveCapacity(handles.count * notifications.count)
-            for handle in handles {
-                for name in notifications
-                where AXObserverAddNotification(observer, handle.element, name as CFString, retainedPtr) == .success {
-                    registered.append((handle, name))
-                }
-            }
-            defer {
-                box.clearRunLoop()
-                for entry in registered {
-                    AXObserverRemoveNotification(observer, entry.handle.element, entry.name as CFString)
-                }
-                CFRunLoopRemoveSource(loop, source, .defaultMode)
-                box.gate.finish(changed: false)
-            }
-            guard !registered.isEmpty else { return }
-            var observerCtx = CFRunLoopObserverContext(
-                version: 0, info: retainedPtr, retain: nil, release: nil, copyDescription: nil)
-            let entryObserver = CFRunLoopObserverCreate(
-                kCFAllocatorDefault, CFRunLoopActivity.entry.rawValue, false, 0,
-                { _, _, info in
-                    guard let info else { return }
-                    if Unmanaged<ObserverContext>.fromOpaque(info).takeUnretainedValue().isStopped,
-                        let cur = CFRunLoopGetCurrent()
-                    {
-                        CFRunLoopStop(cur)
-                    }
-                }, &observerCtx)
-            if let entryObserver { CFRunLoopAddObserver(loop, entryObserver, .defaultMode) }
-            defer { if let entryObserver { CFRunLoopRemoveObserver(loop, entryObserver, .defaultMode) } }
-            guard box.registerRunLoop(loop) else { return }
-            CFRunLoopRunInMode(.defaultMode, timeout, false)
+            session.requestCancel()
         }
     }
 

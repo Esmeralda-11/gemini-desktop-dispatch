@@ -562,6 +562,9 @@ public final class CursorWallController: Sendable {
     public static let circuitWindowNanoseconds: UInt64 = 10_000_000_000
     public static let maxTimeoutsInWindow: Int = 5
     public static let fallbackDebounceNanoseconds: UInt64 = 12_000_000
+    public static let tapWarpMinIntervalNanoseconds: UInt64 = 8_000_000
+    public static let tapWarpMinDistancePoints: Double = 2.0
+    public static let tapWarpForceResyncNanoseconds: UInt64 = 32_000_000
 
     public typealias TapCreator = @Sendable (CGEventTapCallBack, UnsafeMutableRawPointer?) -> CFMachPort?
     public typealias TapEnabler = @Sendable (CFMachPort?, Bool) -> Void
@@ -615,6 +618,7 @@ public final class CursorWallController: Sendable {
         var started = false
         var stopRequested = false
         var tapInstallTimedOut = false
+        var upgradingToTap = false
         var sessionGeneration: UInt64 = 0
         var backend: CursorWallBackend = .disabled
         var tapPort: CFMachPort?
@@ -625,9 +629,16 @@ public final class CursorWallController: Sendable {
         var lastFallbackWarpNs: UInt64 = 0
     }
 
+    private struct TapWarpThrottleState: Sendable {
+        var lastWarpNs: UInt64 = 0
+        var lastX: Double = .nan
+        var lastY: Double = .nan
+    }
+
     private let fastSnapshotLock = OSAllocatedUnfairLock<CursorWallFastSnapshot>(initialState: CursorWallFastSnapshot())
     private let timeoutRingLock = OSAllocatedUnfairLock<TimeoutRing>(initialState: TimeoutRing())
     private let runtimeLock = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
+    private let tapWarpThrottleLock = OSAllocatedUnfairLock<TapWarpThrottleState>(initialState: TapWarpThrottleState())
 
     private let allowSessionEventTap: Bool
     private let tapCreator: TapCreator
@@ -637,6 +648,8 @@ public final class CursorWallController: Sendable {
     private let warpHandler: @Sendable (StagePoint) -> Void
     private let uptimeNanosecondsProvider: @Sendable () -> UInt64
     private let fallbackDebounceNs: UInt64
+    private let tapWarpMinIntervalNs: UInt64
+    private let tapWarpMinDistancePts: Double
     private let diagnosticsSink: DiagnosticsSink?
 
     public static func liveCreateSessionEventTap(
@@ -664,6 +677,8 @@ public final class CursorWallController: Sendable {
         warpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
         uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         fallbackDebounceNanoseconds: UInt64 = CursorWallController.fallbackDebounceNanoseconds,
+        tapWarpMinIntervalNanoseconds: UInt64 = CursorWallController.tapWarpMinIntervalNanoseconds,
+        tapWarpMinDistancePoints: Double = CursorWallController.tapWarpMinDistancePoints,
         diagnosticsSink: DiagnosticsSink? = nil
     ) {
         self.allowSessionEventTap = allowSessionEventTap
@@ -674,6 +689,8 @@ public final class CursorWallController: Sendable {
         self.warpHandler = warpHandler
         self.uptimeNanosecondsProvider = uptimeNanosecondsProvider
         self.fallbackDebounceNs = fallbackDebounceNanoseconds
+        self.tapWarpMinIntervalNs = tapWarpMinIntervalNanoseconds
+        self.tapWarpMinDistancePts = max(0, tapWarpMinDistancePoints)
         self.diagnosticsSink = diagnosticsSink
     }
 
@@ -694,6 +711,7 @@ public final class CursorWallController: Sendable {
 
     public func updateSnapshot(_ snapshot: CursorWallFastSnapshot, resetCircuitBreaker: Bool = false) {
         if resetCircuitBreaker {
+            tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
             let wasTripped = timeoutRingLock.withLock { r -> Bool in
                 let prev = r.tripped
                 r = TimeoutRing()
@@ -717,80 +735,87 @@ public final class CursorWallController: Sendable {
         publishDiagnostics()
     }
 
+    private func installSessionEventTapThread(generation gen: UInt64) -> Bool {
+        CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0.0
+        let box = WeakControllerBox(self)
+        runtimeLock.withLockUnchecked { $0.callbackBox = box }
+        let retainedPtr = Unmanaged.passRetained(box).toOpaque()
+        let pointerValue = UInt(bitPattern: retainedPtr)
+        let readyGate = DispatchSemaphore(value: 0)
+
+        let thread = Thread { [tapCreator, tapEnabler, runtimeLock] in
+            let rawPtr = UnsafeMutableRawPointer(bitPattern: pointerValue)!
+            defer { Unmanaged<WeakControllerBox>.fromOpaque(rawPtr).release() }
+            let port = tapCreator(
+                { _, type, event, userInfo in
+                    guard let userInfo,
+                        let ctrl = Unmanaged<WeakControllerBox>.fromOpaque(userInfo).takeUnretainedValue()
+                            .controller
+                    else {
+                        return Unmanaged.passUnretained(event)
+                    }
+                    return ctrl.processTapCallback(type: type, event: event)
+                },
+                rawPtr
+            )
+            guard let port, let loop = CFRunLoopGetCurrent(),
+                let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+            else {
+                if let port { CFMachPortInvalidate(port) }
+                readyGate.signal()
+                return
+            }
+            CFRunLoopAddSource(loop, source, .commonModes)
+            let shouldRun = runtimeLock.withLockUnchecked { s -> Bool in
+                if s.stopRequested || s.tapInstallTimedOut || s.sessionGeneration != gen { return false }
+                s.tapPort = port
+                s.tapSource = source
+                s.tapRunLoop = loop
+                s.backend = .cgeventtap
+                return true
+            }
+            readyGate.signal()
+            if shouldRun {
+                tapEnabler(port, true)
+                CFRunLoopRun()
+                tapEnabler(port, false)
+            }
+            CFRunLoopRemoveSource(loop, source, .commonModes)
+            CFMachPortInvalidate(port)
+        }
+        thread.name = "com.gdd.cursor-wall"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        _ = readyGate.wait(timeout: .now() + .milliseconds(500))
+
+        return runtimeLock.withLock { s -> Bool in
+            guard s.sessionGeneration == gen else { return false }
+            if s.tapPort != nil { return true }
+            s.tapInstallTimedOut = true
+            return false
+        }
+    }
+
     public func start(installFallbackMonitorOnMainThread: Bool = true) {
         let gen: UInt64? = runtimeLock.withLock { s -> UInt64? in
             if s.started { return nil }
             s.started = true
             s.stopRequested = false
             s.tapInstallTimedOut = false
+            s.upgradingToTap = false
             s.sessionGeneration &+= 1
             return s.sessionGeneration
         }
         guard let gen else { return }
 
         if allowSessionEventTap {
-            CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0.0
-            let box = WeakControllerBox(self)
-            runtimeLock.withLockUnchecked { $0.callbackBox = box }
-            let retainedPtr = Unmanaged.passRetained(box).toOpaque()
-            let pointerValue = UInt(bitPattern: retainedPtr)
-            let readyGate = DispatchSemaphore(value: 0)
-
-            let thread = Thread { [tapCreator, tapEnabler, runtimeLock] in
-                let rawPtr = UnsafeMutableRawPointer(bitPattern: pointerValue)!
-                defer { Unmanaged<WeakControllerBox>.fromOpaque(rawPtr).release() }
-                let port = tapCreator(
-                    { _, type, event, userInfo in
-                        guard let userInfo,
-                            let ctrl = Unmanaged<WeakControllerBox>.fromOpaque(userInfo).takeUnretainedValue()
-                                .controller
-                        else {
-                            return Unmanaged.passUnretained(event)
-                        }
-                        return ctrl.processTapCallback(type: type, event: event)
-                    },
-                    rawPtr
-                )
-                guard let port, let loop = CFRunLoopGetCurrent(),
-                    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-                else {
-                    if let port { CFMachPortInvalidate(port) }
-                    readyGate.signal()
-                    return
-                }
-                CFRunLoopAddSource(loop, source, .commonModes)
-                let shouldRun = runtimeLock.withLockUnchecked { s -> Bool in
-                    if s.stopRequested || s.tapInstallTimedOut || s.sessionGeneration != gen { return false }
-                    s.tapPort = port
-                    s.tapSource = source
-                    s.tapRunLoop = loop
-                    s.backend = .cgeventtap
-                    return true
-                }
-                readyGate.signal()
-                if shouldRun {
-                    tapEnabler(port, true)
-                    CFRunLoopRun()
-                    tapEnabler(port, false)
-                }
-                CFRunLoopRemoveSource(loop, source, .commonModes)
-                CFMachPortInvalidate(port)
-            }
-            thread.name = "com.gdd.cursor-wall"
-            thread.qualityOfService = .userInteractive
-            thread.start()
-            _ = readyGate.wait(timeout: .now() + .milliseconds(500))
-
-            let installedTap = runtimeLock.withLock { s -> Bool in
-                guard s.sessionGeneration == gen else { return true }
-                if s.tapPort != nil { return true }
-                s.tapInstallTimedOut = true
-                return false
-            }
-            if installedTap {
+            if installSessionEventTapThread(generation: gen) {
                 publishDiagnostics()
                 return
             }
+            // If `stop()` ran while `start()` was waiting for the tap thread, abort fallback setup.
+            let stillCurrent = runtimeLock.withLock { $0.started && !$0.stopRequested && $0.sessionGeneration == gen }
+            guard stillCurrent else { return }
         }
 
         // Graceful fallback to `NSEvent.addGlobalMonitorForEvents` with 12ms debounce if `CGEventTapCreate` failed
@@ -826,6 +851,41 @@ public final class CursorWallController: Sendable {
         }
     }
 
+    /// Hot-upgrades a running `.nseventFallback` wall back to `.cgeventtap` once Accessibility permission recovers.
+    @discardableResult
+    public func tryUpgradeToEventTapIfNeeded() -> Bool {
+        guard allowSessionEventTap, !timeoutRingLock.withLock({ $0.tripped }) else { return false }
+        let gen: UInt64? = runtimeLock.withLock { s -> UInt64? in
+            guard s.started, !s.stopRequested, !s.upgradingToTap, s.backend == .nseventFallback, s.tapPort == nil else {
+                return nil
+            }
+            s.upgradingToTap = true
+            s.tapInstallTimedOut = false
+            return s.sessionGeneration
+        }
+        guard let gen else { return false }
+        let upgraded = installSessionEventTapThread(generation: gen)
+        let oldMonitorToken: Any? = runtimeLock.withLockUnchecked { s -> Any? in
+            s.upgradingToTap = false
+            guard upgraded, s.sessionGeneration == gen, s.tapPort != nil else { return nil }
+            let old = s.globalMouseMonitorToken
+            s.globalMouseMonitorToken = nil
+            return old
+        }
+        guard upgraded else { return false }
+        if let oldMonitorToken {
+            let box = MonitorTokenBox(oldMonitorToken)
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(box.token)
+            } else {
+                DispatchQueue.main.async { NSEvent.removeMonitor(box.token) }
+            }
+        }
+        tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
+        publishDiagnostics()
+        return true
+    }
+
     public func stop() {
         var old = RuntimeState()
         var hadStarted = false
@@ -839,6 +899,7 @@ public final class CursorWallController: Sendable {
             s.stopRequested = true
         }
         guard hadStarted else { return }
+        tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
         old.callbackBox?.controller = nil
         if let port = old.tapPort {
             tapEnabler(port, false)
@@ -912,8 +973,46 @@ public final class CursorWallController: Sendable {
             return nil
         }
         event.location = clamped.cgPoint
-        warpHandler(clamped)
+        if shouldPerformTapWarp(to: clamped) {
+            warpHandler(clamped)
+        }
         return clamped
+    }
+
+    /// Limits `CGWarpMouseCursorPosition` IPCs in the `CGEventTap` hot path to <= 125Hz (8ms) and >= 2pt deltas
+    /// (with a 32ms resync safety net), preventing high-polling mice from triggering `tapDisabledByTimeout`.
+    @inline(__always)
+    private func shouldPerformTapWarp(to clamped: StagePoint) -> Bool {
+        let minInterval = tapWarpMinIntervalNs
+        let minDistSq = tapWarpMinDistancePts * tapWarpMinDistancePts
+        if minInterval == 0 && minDistSq <= 0 { return true }
+        let nowNs = uptimeNanosecondsProvider()
+        return tapWarpThrottleLock.withLock { st -> Bool in
+            let hasPrev = st.lastWarpNs != 0 && !st.lastX.isNaN && !st.lastY.isNaN
+            if !hasPrev {
+                st.lastWarpNs = nowNs
+                st.lastX = clamped.x
+                st.lastY = clamped.y
+                return true
+            }
+            let elapsed = nowNs >= st.lastWarpNs ? (nowNs &- st.lastWarpNs) : minInterval
+            if minInterval > 0 && elapsed < minInterval {
+                return false
+            }
+            if minDistSq > 0 {
+                let dx = clamped.x - st.lastX
+                let dy = clamped.y - st.lastY
+                let distSq = dx * dx + dy * dy
+                let stale = elapsed >= Self.tapWarpForceResyncNanoseconds
+                if distSq < minDistSq && !stale {
+                    return false
+                }
+            }
+            st.lastWarpNs = nowNs
+            st.lastX = clamped.x
+            st.lastY = clamped.y
+            return true
+        }
     }
 
     @discardableResult
@@ -962,6 +1061,7 @@ public actor VirtualStageManager: StageControlling {
         var stagePrefs = StageUserPrefs(updatedAtMs: 0), sleepPaused = false
         var wallDiagnostics = CursorWallDiagnosticState()
         var fastSnapshotSink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?
+        var upgradeWallIfNeeded: (@Sendable () -> Void)?
     }
 
     private let displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning,
@@ -1227,6 +1327,7 @@ public actor VirtualStageManager: StageControlling {
             requestedWindowSize ?? windowPositioner.readGeminiWindowFrame()?.size
             ?? StageDisplayConstants.defaultWindowSize
         let displays = displayController.onlineDisplays()
+        maybeHotUpgradeCursorWallIfTrusted(displays: displays)
         if let existing = activeStage(in: displays) {
             if isolatedStage(in: displays) == nil {
                 let win = windowPositioner.readGeminiWindowFrame()
@@ -1495,6 +1596,7 @@ public actor VirtualStageManager: StageControlling {
                 ok: false, "Gemini.app has no accessible main window to park.", code: "GEMINI_WINDOW_UNAVAILABLE")
         }
         let liveDisplays = displayController.onlineDisplays()
+        maybeHotUpgradeCursorWallIfTrusted(displays: liveDisplays)
         let liveMain = mainDisplay(in: liveDisplays)
         guard let stageDisplay = isolatedStage(in: liveDisplays), !stageDisplay.isMain, stageDisplay.id != liveMain?.id,
             liveDisplays.count >= 2
@@ -1818,6 +1920,7 @@ public actor VirtualStageManager: StageControlling {
             actions.append(ok ? "rescued_offscreen_window" : "offscreen_rescue_unverified")
         }
         refreshCursorFenceGeometry()
+        maybeHotUpgradeCursorWallIfTrusted(displays: displays)
         return outcome(
             "Reconciled stage topology after '\(reason)' (\(actions.isEmpty ? "no_change" : actions.joined(separator: ",")))."
         )
@@ -1859,30 +1962,41 @@ public actor VirtualStageManager: StageControlling {
             code: recalled ? nil : "WINDOW_RECALL_VERIFICATION_FAILED", running: manualStageOff ? nil : false)
     }
 
-    nonisolated fileprivate func unregisterFenceSubscriber(
+    private func maybeHotUpgradeCursorWallIfTrusted(displays: [DisplayInfo]) {
+        guard stagePrefs.cursorWall else { return }
+        let (diag, upgrader) = cursorFenceSync.withLock { ($0.wallDiagnostics, $0.upgradeWallIfNeeded) }
+        guard diag.backend == .nseventFallback, !diag.isTripped, let upgrader else { return }
+        guard readEnvironment(for: displays).axTrusted else { return }
+        upgrader()
+    }
+
+    nonisolated internal func unregisterFenceSubscriber(
         _ id: UUID, clearingSink: Bool = false
     ) {
         cursorFenceSync.withLock { s in
             _ = s.subscribers.remove(id)
             if clearingSink && s.subscribers.isEmpty {
                 s.fastSnapshotSink = nil
+                s.upgradeWallIfNeeded = nil
                 s.wallDiagnostics = CursorWallDiagnosticState()
             }
         }
     }
 
-    nonisolated fileprivate func registerWallBindings(
+    nonisolated internal func registerWallBindings(
         subscriberID: UUID?,
-        sink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?
+        sink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?,
+        upgradeIfNeeded: (@Sendable () -> Void)? = nil
     ) {
         cursorFenceSync.withLock { s in
             if let subscriberID { s.subscribers.insert(subscriberID) }
             s.fastSnapshotSink = sink
+            s.upgradeWallIfNeeded = upgradeIfNeeded
         }
         refreshCursorFenceGeometry()
     }
 
-    nonisolated fileprivate func updateWallDiagnostics(_ diag: CursorWallDiagnosticState) {
+    nonisolated internal func updateWallDiagnostics(_ diag: CursorWallDiagnosticState) {
         cursorFenceSync.withLock { $0.wallDiagnostics = diag }
     }
 
@@ -2725,9 +2839,15 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                 fallbackDebounceNanoseconds: cursorFenceDebounceNanoseconds,
                 diagnosticsSink: { diag in mgr.updateWallDiagnostics(diag) }
             )
-            mgr.registerWallBindings(subscriberID: fenceID) { fastSnap, resetTrip in
-                ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip)
-            }
+            mgr.registerWallBindings(
+                subscriberID: fenceID,
+                sink: { fastSnap, resetTrip in
+                    ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip)
+                },
+                upgradeIfNeeded: {
+                    _ = ctrl.tryUpgradeToEventTapIfNeeded()
+                }
+            )
             ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
             wallCtrl = ctrl
         } else {

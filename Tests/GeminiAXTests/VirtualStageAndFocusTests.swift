@@ -3024,4 +3024,112 @@ struct VirtualStageAndFocusTests {
         _ = await manager.summonToMainDisplayPreservingRecallHold(source: "human_dock_reclick_fallback")
         #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
     }
+
+    @Test("v5.4 Wave C: CursorWallController 8ms/2pt warp throttle preserves event.location clamp and hot-upgrades nseventFallback -> cgeventtap on axTrusted recovery")
+    func waveCCursorWallWarpThrottleAndHotUpgradeOnAXRecovery() async throws {
+        struct SimState: Sendable {
+            var nowNs: UInt64 = 1_000_000_000
+            var warps: [StagePoint] = []
+            var allowTapCreation: Bool = false
+            var axTrusted: Bool = false
+        }
+        let sim = OSAllocatedUnfairLock<SimState>(initialState: SimState())
+        let geom = CursorFenceGeometry(
+            stageFrame: StageRect(x: 1920, y: 120, width: 1440, height: 840),
+            mainFrame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            attachedEdge: .right,
+            hostFrame: StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        )
+        let ctrl = CursorWallController(
+            allowSessionEventTap: true,
+            tapCreator: { _, _ in
+                guard sim.withLock({ $0.allowTapCreation }) else { return nil }
+                var ctx = CFMachPortContext(version: 0, info: nil, retain: nil, release: nil, copyDescription: nil)
+                return CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, &ctx, nil)
+            },
+            tapEnabler: { _, _ in },
+            warpHandler: { pt in sim.withLock { $0.warps.append(pt) } },
+            uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } }
+        )
+        ctrl.updateSnapshot(CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: .ctrlOpt))
+
+        // 1. Hot-path warp throttle (8ms / >= 2pt): event.location is ALWAYS rewritten, while warpHandler IPC is throttled.
+        let ev1 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1950, y: 400), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev1) == StagePoint(x: 1919, y: 400))
+        #expect(StagePoint(ev1.location) == StagePoint(x: 1919, y: 400))
+        #expect(sim.withLock { $0.warps.count } == 1)
+
+        // +3ms (< 8ms) with big Y move: event.location clamped, warp throttled.
+        sim.withLock { $0.nowNs += 3_000_000 }
+        let ev2 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 420), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev2) == StagePoint(x: 1919, y: 420))
+        #expect(StagePoint(ev2.location) == StagePoint(x: 1919, y: 420))
+        #expect(sim.withLock { $0.warps.count } == 1)
+
+        // +9ms (>= 8ms) but < 2pt delta (400 -> 401): event.location clamped, warp still suppressed.
+        sim.withLock { $0.nowNs += 6_000_000 }
+        let ev3 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 401), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev3) == StagePoint(x: 1919, y: 401))
+        #expect(StagePoint(ev3.location) == StagePoint(x: 1919, y: 401))
+        #expect(sim.withLock { $0.warps.count } == 1)
+
+        // +9ms total (>= 8ms) with >= 2pt delta (400 -> 405): warp executes!
+        let ev4 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 405), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev4) == StagePoint(x: 1919, y: 405))
+        #expect(sim.withLock { $0.warps.count } == 2)
+
+        // +35ms (>= 32ms resync safety net) even at 0pt delta: warp executes!
+        sim.withLock { $0.nowNs += 35_000_000 }
+        let ev5 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 405), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev5) == StagePoint(x: 1919, y: 405))
+        #expect(sim.withLock { $0.warps.count } == 3)
+
+        // 2. Automatic hot-upgrade from .nseventFallback -> .cgeventtap when Accessibility trust recovers!
+        await MainActor.run {
+            ctrl.start(installFallbackMonitorOnMainThread: true)
+        }
+        #expect(ctrl.diagnosticState.backend == .nseventFallback)
+        #expect(ctrl.tryUpgradeToEventTapIfNeeded() == false)
+        #expect(ctrl.diagnosticState.backend == .nseventFallback)
+
+        let harness = MockStageHarness(
+            displays: [makePrimaryMacBookDisplay()],
+            mainID: 1,
+            windowFrame: StageRect(x: 200, y: 120, width: 1100, height: 800)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            systemEnvironmentReader: { _, _ in
+                StageSystemEnvironment(
+                    dockOrientation: .bottom, hotCorners: HotCornerConfig(), axTrusted: sim.withLock { $0.axTrusted })
+            },
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let subId = UUID()
+        let wallCtrlRef = ctrl
+        manager.updateWallDiagnostics(ctrl.diagnosticState)
+        manager.registerWallBindings(
+            subscriberID: subId,
+            sink: { snap, reset in wallCtrlRef.updateSnapshot(snap, resetCircuitBreaker: reset) },
+            upgradeIfNeeded: {
+                if wallCtrlRef.tryUpgradeToEventTapIfNeeded() {
+                    manager.updateWallDiagnostics(wallCtrlRef.diagnosticState)
+                }
+            }
+        )
+        _ = await manager.ensureStage()
+        #expect(await manager.statusSnapshot().cursorWallBackend == CursorWallBackend.nseventFallback)
+
+        // Simulate user granting Accessibility trust -> next ensureStage() hot-upgrades immediately to .cgeventtap!
+        sim.withLock {
+            $0.allowTapCreation = true
+            $0.axTrusted = true
+        }
+        _ = await manager.ensureStage()
+        #expect(ctrl.diagnosticState.backend == .cgeventtap)
+        #expect(await manager.statusSnapshot().cursorWallBackend == CursorWallBackend.cgeventtap)
+        ctrl.stop()
+    }
 }

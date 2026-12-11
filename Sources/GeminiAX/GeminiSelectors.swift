@@ -794,13 +794,25 @@ public enum GeminiSelectors {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Extracts the effective total row count for both full snapshots and incremental trailing-row windows
+    /// (`gdd.trailingRowsWindow` encodes the full container's shallow `AXRow` count in `value`).
+    private static func effectiveMessageRowCount(in root: AXNode, nonEmptyRows: [AXNode]) -> Int {
+        if root.identifier == "gdd.trailingRowsWindow",
+            let raw = root.value, let total = Int(raw), total >= nonEmptyRows.count
+        {
+            return total
+        }
+        return nonEmptyRows.count
+    }
+
     public static func makeFollowupMountGate(from preSendSnapshot: AXNode) -> FollowupMountGate? {
         let rows = collectMessageRows(from: preSendSnapshot).filter { !isDisclaimerOrEmptyRow($0) }
         guard !rows.isEmpty else { return nil }
+        let effectiveCount = effectiveMessageRowCount(in: preSendSnapshot, nonEmptyRows: rows)
         let userCount = rows.filter(isUserMessageRow).count
         let lastRowIsAssistant = !isUserMessageRow(rows[rows.count - 1])
         return FollowupMountGate(
-            minRowCount: rows.count + 1, minUserRowCount: userCount + 1,
+            minRowCount: effectiveCount + 1, minUserRowCount: userCount + 1,
             previousLastUserHeading: lastUserMessageHeading(in: rows),
             previousTrailingWasAssistant: lastRowIsAssistant)
     }
@@ -808,8 +820,12 @@ public enum GeminiSelectors {
     public static func hasFollowupTurnMounted(in root: AXNode, gate: FollowupMountGate) -> Bool {
         let rows = collectMessageRows(from: root).filter { !isDisclaimerOrEmptyRow($0) }
         guard !rows.isEmpty else { return false }
+        let effectiveCount = effectiveMessageRowCount(in: root, nonEmptyRows: rows)
         let userCount = rows.filter(isUserMessageRow).count
-        if userCount >= gate.minUserRowCount || rows.count >= gate.minRowCount { return true }
+        if effectiveCount >= gate.minRowCount { return true }
+        // In a fixed-size trailing window (`gdd.trailingRowsWindow`), local `userCount` stays bounded;
+        // check `userCount >= gate.minUserRowCount` only for full-tree snapshots.
+        if root.identifier != "gdd.trailingRowsWindow" && userCount >= gate.minUserRowCount { return true }
         if let prevHeading = gate.previousLastUserHeading,
             let currentHeading = lastUserMessageHeading(in: rows),
             currentHeading != prevHeading
@@ -822,18 +838,28 @@ public enum GeminiSelectors {
         return false
     }
 
-    private static func sliceTrailingAssistantRows(from rows: [AXNode], expectedPromptPrefix: String?) -> [AXNode] {
+    /// Single shared trailing-assistant row slicer used by turn extraction, quick probe,
+    /// approval button lookup, and latest generated image card extraction.
+    public static func sliceTrailingAssistantRowIndices(
+        in rows: [AXNode], expectedPromptPrefix: String? = nil
+    ) -> Range<Int> {
         let userIndices = rows.indices.filter { isUserMessageRow(rows[$0]) }
-        guard let lastUser = userIndices.last else { return rows }
+        guard let lastUser = userIndices.last else { return rows.startIndex..<rows.endIndex }
         if let rawPrefix = expectedPromptPrefix?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPrefix.isEmpty {
             let needle = String(rawPrefix.prefix(24)).lowercased()
             if let matchedIdx = userIndices.last(where: {
                 (rows[$0].firstDescendant { $0.role == "AXHeading" }?.primaryLabel ?? "").lowercased().contains(needle)
             }) {
-                return Array(rows[(matchedIdx + 1)...])
+                return (matchedIdx + 1)..<rows.endIndex
             }
         }
-        return Array(rows[(lastUser + 1)...])
+        return (lastUser + 1)..<rows.endIndex
+    }
+
+    public static func sliceTrailingAssistantRows(
+        from rows: [AXNode], expectedPromptPrefix: String? = nil
+    ) -> [AXNode] {
+        Array(rows[sliceTrailingAssistantRowIndices(in: rows, expectedPromptPrefix: expectedPromptPrefix)])
     }
 
     private static func isDisclaimerOrEmptyRow(_ row: AXNode) -> Bool {

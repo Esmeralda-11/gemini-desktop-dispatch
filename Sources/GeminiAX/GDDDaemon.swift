@@ -31,7 +31,8 @@ public final class GDDDaemon: Sendable {
             disconnectTasks: [Int32: (gen: UInt64, task: Task<(Data, Bool), Never>)] = [:]
         var activeClientConnections = 0, activeBlockingWaits = 0, unreapedServeTasks = 0
         var stopRequested = false, signalDrainStarted = false, shutdownCompleted = false, appKitRunLoopActive = false
-        var keeperTask, serveTask, upgradeWatchTask: Task<Void, Never>?
+        var keeperWakePending = false
+        var keeperTask, keeperSleepTask, serveTask, upgradeWatchTask: Task<Void, Never>?
     }
     private let state = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
     private let eventQueue = DispatchQueue(label: "com.gdd.daemon.events", qos: .userInitiated)
@@ -82,6 +83,9 @@ public final class GDDDaemon: Sendable {
         self.keeperIntervalNanoseconds = UInt64(max(0.05, keeperIntervalSeconds) * 1_000_000_000)
         self.upgradeCheckIntervalNanoseconds = max(5_000_000, upgradeCheckIntervalNanoseconds)
         self.upgradeDrainTimeoutNanoseconds = max(50_000_000, upgradeDrainTimeoutNanoseconds)
+        self.engine.executor.pipeline.setOnQueueEnqueued { [weak self] in
+            self?.wakeKeeperImmediately()
+        }
     }
 
     deinit { cleanupDescriptors() }
@@ -90,13 +94,14 @@ public final class GDDDaemon: Sendable {
     internal var unreapedServeTaskCountForTesting: Int { state.withLock { $0.unreapedServeTasks } }
 
     public func requestStop() {
-        let (wake, watch, keeper, serve) = state.withLock {
-            s -> (Bool, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+        let (wake, watch, keeper, sleeper, serve) = state.withLock {
+            s -> (Bool, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             s.stopRequested = true
-            defer { (s.upgradeWatchTask, s.keeperTask) = (nil, nil) }
-            return (s.appKitRunLoopActive, s.upgradeWatchTask, s.keeperTask, s.serveTask)
+            defer { (s.upgradeWatchTask, s.keeperTask, s.keeperSleepTask) = (nil, nil, nil) }
+            return (s.appKitRunLoopActive, s.upgradeWatchTask, s.keeperTask, s.keeperSleepTask, s.serveTask)
         }
         watch?.cancel()
+        sleeper?.cancel()
         keeper?.cancel()
         serve?.cancel()
         guard wake else { return }
@@ -113,6 +118,51 @@ public final class GDDDaemon: Sendable {
         }
     }
 
+    public func wakeKeeperImmediately() {
+        let sleeper = state.withLock { s -> Task<Void, Never>? in
+            if let active = s.keeperSleepTask {
+                s.keeperSleepTask = nil
+                return active
+            }
+            s.keeperWakePending = true
+            return nil
+        }
+        sleeper?.cancel()
+    }
+
+    private func sleepOrWakeKeeper(nanoseconds: UInt64) async {
+        let alreadyPending = state.withLock { s -> Bool in
+            if s.keeperWakePending {
+                s.keeperWakePending = false
+                return true
+            }
+            return false
+        }
+        if alreadyPending { return }
+        let sleeper = Task<Void, Never> { _ = try? await Task.sleep(nanoseconds: nanoseconds) }
+        let cancelledEarly = state.withLock { s -> Bool in
+            if s.keeperWakePending || s.stopRequested {
+                s.keeperWakePending = false
+                return true
+            }
+            s.keeperSleepTask = sleeper
+            return false
+        }
+        if cancelledEarly {
+            sleeper.cancel()
+            return
+        }
+        await withTaskCancellationHandler {
+            await sleeper.value
+        } onCancel: {
+            sleeper.cancel()
+        }
+        state.withLock { s in
+            s.keeperSleepTask = nil
+            s.keeperWakePending = false
+        }
+    }
+
     private func spawnPeriodicTask(intervalNs: UInt64, step: @escaping @Sendable (GDDDaemon) async -> Bool) -> Task<
         Void, Never
     > {
@@ -121,6 +171,18 @@ public final class GDDDaemon: Sendable {
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled, let self, !self.state.withLock({ $0.stopRequested }) else { return }
                 if await step(self) { return }
+            }
+        }
+    }
+
+    private func spawnWakeableKeeperTask(intervalNs: UInt64) -> Task<Void, Never> {
+        Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.sleepOrWakeKeeper(nanoseconds: intervalNs)
+                guard !Task.isCancelled, !self.state.withLock({ $0.stopRequested }) else { return }
+                _ = await self.engine.tickBackgroundKeeper()
+                _ = await self.manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_keeper")
             }
         }
     }
@@ -135,12 +197,7 @@ public final class GDDDaemon: Sendable {
         }
         let signals = installSignalHandlers ? installTerminationSignalSources() : []
         let keeper: Task<Void, Never>? =
-            enableBackgroundKeeper
-            ? spawnPeriodicTask(intervalNs: keeperIntervalNanoseconds) { d in
-                _ = await d.engine.tickBackgroundKeeper()
-                _ = await d.manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_keeper")
-                return false
-            } : nil
+            enableBackgroundKeeper ? spawnWakeableKeeperTask(intervalNs: keeperIntervalNanoseconds) : nil
         let drainNs = upgradeDrainTimeoutNanoseconds
         let watch: Task<Void, Never>? =
             (engine.upgradeWatcher != nil)

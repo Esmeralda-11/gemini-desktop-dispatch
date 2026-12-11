@@ -431,7 +431,7 @@ public enum RouteCompiler {
         }.0
     }
 
-    public static let maxDesktopImageTracks = 6
+    public static let maxDesktopImageTracks = 12
 
     public static func compile(
         prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
@@ -487,9 +487,9 @@ public enum RouteCompiler {
                 let requestedCount = max(1, cleanedTasks?.count ?? 1)
                 if requestedCount > maxDesktopImageTracks {
                     throw CommandParseError.invalidInput(
-                        "Desktop image generation supports at most \(maxDesktopImageTracks) concurrent tracks " +
-                        "(got \(requestedCount)). Split into batches of <= \(maxDesktopImageTracks) or pass " +
-                        "engine: 'api'."
+                        "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch " +
+                        "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO). " +
+                        "Split into batches of <= \(maxDesktopImageTracks) or pass engine: 'api'."
                     )
                 }
                 strategy = .askImage

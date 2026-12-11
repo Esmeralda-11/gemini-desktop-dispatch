@@ -256,8 +256,10 @@ public struct ExecutionPipeline: Sendable {
     public let environmentProvider: @Sendable () -> [String: String]
     public let nowProvider: @Sendable () -> Double
     public let hidIdleSecondsProvider: (@Sendable () async -> Double?)?
+    public static let maxConcurrentDesktopImageRuns = 6
     private struct AutoDrainGateState: Sendable {
         var provider: @Sendable () -> Bool
+        var onQueueEnqueued: (@Sendable () -> Void)? = nil
     }
     private let autoDrainGate: OSAllocatedUnfairLock<AutoDrainGateState>
     private static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
@@ -269,6 +271,14 @@ public struct ExecutionPipeline: Sendable {
 
     public func setShouldAutoDrainProvider(_ provider: @escaping @Sendable () -> Bool) {
         autoDrainGate.withLock { $0.provider = provider }
+    }
+
+    public func setOnQueueEnqueued(_ handler: (@Sendable () -> Void)?) {
+        autoDrainGate.withLock { $0.onQueueEnqueued = handler }
+    }
+
+    private func notifyQueueEnqueued() {
+        autoDrainGate.withLock { $0.onQueueEnqueued }?()
     }
 
     public init(
@@ -962,6 +972,9 @@ public struct ExecutionPipeline: Sendable {
                 report.reapedOrphanIds.append(run.runId)
             }
         }
+        if !Task.isCancelled && ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
+            report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
+        }
         var hasActiveImageRun = false
         if !Task.isCancelled {
             let activeImgRuns = ledger.listActiveImageRuns()
@@ -1005,7 +1018,7 @@ public struct ExecutionPipeline: Sendable {
         if !Task.isCancelled {
             report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
             if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
-                report.dequeuedIds = (await drainQueueIfPossible()).map(\.runId)
+                report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
             }
             if !hasActiveImageRun,
                 await uiActor.hasPendingUnreadClears(),
@@ -1273,17 +1286,24 @@ public struct ExecutionPipeline: Sendable {
                 _ = try Security.validateReferenceImageFiles(imgs)
             }
         }
-        let authFolders: [AuthorizedFolderEntry] =
-            if let provided = authorizedFolders { provided } else { await currentAuthorizedFolders() }
-        await parkStageUnlessApprovalPending()
-        return try await driver.withBatchFocusScope {
-            refreshGraceProtectedLeases()
-            if shouldAutoDrainProvider() && !hasPendingApprovalRuns() {
-                _ = await drainQueueCore(authorizedFolders: authFolders)
+        let purelyDeferredDetached =
+            detach && tracks.count > 1 && tracks.allSatisfy { !$0.strategy.usesSlot }
+        let executeBody: @Sendable () async throws -> (runs: [RunRecord], warnings: [String]) = {
+            let authFolders: [AuthorizedFolderEntry]
+            if purelyDeferredDetached {
+                authFolders = []
+            } else {
+                authFolders =
+                    if let provided = authorizedFolders { provided } else { await self.currentAuthorizedFolders() }
+                self.refreshGraceProtectedLeases()
+                if self.shouldAutoDrainProvider() && !self.hasPendingApprovalRuns() {
+                    _ = await self.drainQueueCore(authorizedFolders: authFolders)
+                }
             }
             var launched: [RunRecord] = []
             var warnings: [String] = []
             var queuedCountInBatch = 0
+            var activeImageCount = purelyDeferredDetached ? 0 : self.ledger.listActiveImageRuns().count
             let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
             let batchOut: String? = tracks.count > 1 ? validatedOut : nil
             let baseNow = Date().timeIntervalSince1970
@@ -1302,10 +1322,10 @@ public struct ExecutionPipeline: Sendable {
                     let nonce = UUID().uuidString.lowercased()
                     if track.strategy.usesSlot {
                         let slotMode = Self.slotMode(for: track.strategy)
-                        if let acq = try await tryAcquireIfIdle(
+                        if let acq = try await self.tryAcquireIfIdle(
                             sessionId: sessionId, authorizedFolders: authFolders,
                             { pref in
-                                try await workspace.acquireSlot(
+                                try await self.workspace.acquireSlot(
                                     mode: slotMode, runId: runId, runNonce: nonce, brief: track.prompt,
                                     sourceRepo: track.sourceRepo ?? repoDir, inputFiles: files, diff: effectiveDiff,
                                     preferredSlot: pref, authorizedFolders: authFolders)
@@ -1315,8 +1335,8 @@ public struct ExecutionPipeline: Sendable {
                             let req = SubmitRequest(
                                 prompt: Self.buildSlotIgnitionPrompt(nonce: nonce), mode: .task, model: track.model,
                                 level: nil, folder: acq.slotPath)
-                            var rec = try await submitBoundSlotRequest(req, workspace: acq) { sub in
-                                try upsertAndReturn(
+                            var rec = try await self.submitBoundSlotRequest(req, workspace: acq) { sub in
+                                try self.upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
                                         batchId: batchId, batchOutputFile: batchOut,
@@ -1334,7 +1354,7 @@ public struct ExecutionPipeline: Sendable {
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
                             }
                             if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
-                                rec = await convergePendingConversationBeforeNextTrack(rec)
+                                rec = await self.convergePendingConversationBeforeNextTrack(rec)
                             }
                             launched.append(rec)
                         } else {
@@ -1346,7 +1366,7 @@ public struct ExecutionPipeline: Sendable {
                                 mode: .task, strategy: track.strategy, outputFile: singleOut,
                                 note: track.note.map(Security.scrubSecrets), restoreSnapshotPath: nil)
                             launched.append(
-                                try upsertAndReturn(
+                                try self.upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: "", sessionId: sessionId, batchId: batchId,
                                         batchOutputFile: batchOut,
@@ -1364,18 +1384,51 @@ public struct ExecutionPipeline: Sendable {
                         }
                     } else if track.strategy == .askImage {
                         let trackImgs = track.inputFiles ?? []
+                        let resolvedTrackIdx = track.trackIndex ?? (idx + 1)
+                        let shouldQueueImage =
+                            (detach && tracks.count > 1) || activeImageCount >= Self.maxConcurrentDesktopImageRuns
+                        if shouldQueueImage {
+                            let spec = QueuedTaskSpec(
+                                prompt: Security.scrubSecrets(track.prompt), slotMode: "none",
+                                roleLabel: track.roleLabel, model: track.model, mode: .ask, strategy: .askImage,
+                                outputFile: singleOut, note: track.note.map(Security.scrubSecrets),
+                                level: track.level, aspectRatio: track.aspectRatio,
+                                inputFiles: trackImgs.isEmpty ? nil : trackImgs,
+                                batchOutputDir: track.batchOutputDir, trackIndex: resolvedTrackIdx,
+                                batchId: batchId, batchOutputFile: batchOut)
+                            launched.append(
+                                try self.upsertAndReturn(
+                                    RunRecord(
+                                        runId: runId, conversationId: "", sessionId: sessionId,
+                                        batchId: batchId, batchOutputFile: batchOut,
+                                        batchOutputDir: track.batchOutputDir, trackIndex: resolvedTrackIdx,
+                                        title: track.roleLabel ?? (tracks.count > 1 ? "Image \(idx + 1)" : nil),
+                                        roleLabel: track.roleLabel, mode: .ask, strategy: .askImage,
+                                        model: track.model, level: track.level,
+                                        status: .queued, deliveryState: .running, stage: "primary",
+                                        reviewGate: false, detach: detach,
+                                        outputFile: singleOut, runNonce: nonce,
+                                        note: Self.joinNotes(track.note, "queued_waiting_for_image_slot"),
+                                        createdAt: orderedAt, updatedAt: orderedAt,
+                                        queuedSpecJSON: try Self.encodeSpec(spec), lastProgressAt: orderedAt,
+                                        aspectRatio: track.aspectRatio, beforeImageCardCount: 0)))
+                            queuedCountInBatch += 1
+                            continue
+                        }
                         let imgOpts = ImageGenerationOptions(
                             aspectRatio: track.aspectRatio,
                             inputFiles: trackImgs)
-                        let resolvedTrackIdx = track.trackIndex ?? (idx + 1)
                         do {
-                            var rec: RunRecord = try await uiActor.withSerialUI {
-                                let sub = try await driver.submit(
+                            if !trackImgs.isEmpty {
+                                try await self.driver.prepareForClipboardOperation()
+                            }
+                            var rec: RunRecord = try await self.uiActor.withSerialUI {
+                                let sub = try await self.driver.submit(
                                     SubmitRequest(
                                         prompt: track.prompt, mode: .ask, model: track.model,
                                         level: track.level, folder: nil, imageGen: imgOpts))
                                 let finalConvId = sub.conversation.id
-                                return try upsertAndReturn(
+                                return try self.upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: finalConvId, sessionId: sessionId,
                                         batchId: batchId, batchOutputFile: batchOut,
@@ -1391,8 +1444,9 @@ public struct ExecutionPipeline: Sendable {
                                         aspectRatio: track.aspectRatio,
                                         beforeImageCardCount: sub.beforeImageCardCount ?? 0))
                             }
+                            activeImageCount += 1
                             if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
-                                rec = await convergePendingConversationBeforeNextTrack(rec)
+                                rec = await self.convergePendingConversationBeforeNextTrack(rec)
                             }
                             launched.append(rec)
                         } catch {
@@ -1400,7 +1454,7 @@ public struct ExecutionPipeline: Sendable {
                             let errMsg = Security.scrubSecrets(error.localizedDescription)
                             warnings.append("Track \(idx + 1) launch failed: \(errMsg)")
                             launched.append(
-                                try upsertAndReturn(
+                                try self.upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: "", sessionId: sessionId,
                                         batchId: batchId, batchOutputFile: batchOut,
@@ -1425,13 +1479,42 @@ public struct ExecutionPipeline: Sendable {
                         let packed = try await WorkspaceEngine.packSmallContext(
                             basePrompt: track.prompt, files: files, repoDir: repoDir, diff: effectiveDiff)
                         if let w = packed.warning { warnings.append(w) }
-                        var rec: RunRecord = try await uiActor.withSerialUI {
-                            let sub = try await driver.submit(
+                        if detach && tracks.count > 1 {
+                            let mergedNote = Self.joinNotes(track.note, packed.warning)
+                            let spec = QueuedTaskSpec(
+                                prompt: Security.scrubSecrets(packed.prompt), slotMode: "none",
+                                roleLabel: track.roleLabel, model: track.model, mode: track.mode, strategy: .ask,
+                                outputFile: singleOut, note: mergedNote.map(Security.scrubSecrets),
+                                level: track.mode == .task ? nil : track.level, folder: track.folder,
+                                inputFiles: trackImgs.isEmpty ? nil : trackImgs,
+                                batchId: batchId, batchOutputFile: batchOut)
+                            launched.append(
+                                try self.upsertAndReturn(
+                                    RunRecord(
+                                        runId: runId, conversationId: "", sessionId: sessionId,
+                                        batchId: batchId, batchOutputFile: batchOut,
+                                        title: track.roleLabel ?? (tracks.count > 1 ? "Track \(idx + 1)" : nil),
+                                        roleLabel: track.roleLabel, mode: track.mode, strategy: .ask,
+                                        model: track.model, level: track.mode == .task ? nil : track.level,
+                                        status: .queued, deliveryState: .running, stage: "primary",
+                                        reviewGate: false, detach: detach,
+                                        folder: track.folder, outputFile: singleOut, runNonce: nonce,
+                                        note: Self.joinNotes(mergedNote, "queued_for_background_dispatch"),
+                                        createdAt: orderedAt, updatedAt: orderedAt,
+                                        queuedSpecJSON: try Self.encodeSpec(spec), lastProgressAt: orderedAt)))
+                            queuedCountInBatch += 1
+                            continue
+                        }
+                        if !trackImgs.isEmpty {
+                            try await self.driver.prepareForClipboardOperation()
+                        }
+                        var rec: RunRecord = try await self.uiActor.withSerialUI {
+                            let sub = try await self.driver.submit(
                                 SubmitRequest(
                                     prompt: packed.prompt, mode: track.mode, model: track.model,
                                     level: track.mode == .task ? nil : track.level, folder: track.folder,
                                     referenceImages: trackImgs))
-                            return try upsertAndReturn(
+                            return try self.upsertAndReturn(
                                 RunRecord(
                                     runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
                                     batchId: batchId, batchOutputFile: batchOut,
@@ -1445,7 +1528,7 @@ public struct ExecutionPipeline: Sendable {
                                     createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
                         }
                         if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
-                            rec = await convergePendingConversationBeforeNextTrack(rec)
+                            rec = await self.convergePendingConversationBeforeNextTrack(rec)
                         }
                         launched.append(rec)
                     }
@@ -1453,9 +1536,9 @@ public struct ExecutionPipeline: Sendable {
             } catch {
                 for prev in launched {
                     if prev.status == .running, let lease = prev.leaseId ?? prev.slotId {
-                        _ = try? workspace.releaseSlot(lease, force: true)
+                        _ = try? self.workspace.releaseSlot(lease, force: true)
                     }
-                    _ = try? ledger.mutateRun(prev.runId) {
+                    _ = try? self.ledger.mutateRun(prev.runId) {
                         $0.status = .cancelled
                         $0.errorReason = "Rolled back after sibling track launch failed."
                     }
@@ -1464,12 +1547,12 @@ public struct ExecutionPipeline: Sendable {
             }
             if queuedCountInBatch > 0 {
                 warnings.append(
-                    "Queued \(queuedCountInBatch) task(s) in SQLite WAL FIFO queue; they will start automatically as authorized slots become idle."
+                    "Queued \(queuedCountInBatch) task(s) in SQLite WAL FIFO queue; they will start automatically as capacity becomes available."
                 )
             }
             if let sessionId, let last = launched.last {
-                let prev = ledger.getStickySession(sessionId)
-                try? ledger.upsertStickySession(
+                let prev = self.ledger.getStickySession(sessionId)
+                try? self.ledger.upsertStickySession(
                     SessionStickyRecord(
                         conversationId: sessionId, stickyActive: true, lastRunId: last.runId,
                         lastSlotId: last.slotId ?? prev?.lastSlotId, lastDigest: prev?.lastDigest,
@@ -1477,33 +1560,50 @@ public struct ExecutionPipeline: Sendable {
                         phase: prev?.phase ?? "build", midTurnKey: prev?.midTurnKey,
                         updatedAt: Date().timeIntervalSince1970))
             }
+            if queuedCountInBatch > 0 {
+                self.notifyQueueEnqueued()
+            }
             return (launched, warnings)
         }
+        if purelyDeferredDetached {
+            return try await executeBody()
+        }
+        await parkStageUnlessApprovalPending()
+        return try await driver.withBatchFocusScope(executeBody)
     }
     @discardableResult
     public func drainQueueIfPossible() async -> [RunRecord] {
         guard shouldAutoDrainProvider(), ledger.queuedRunCount() > 0, !hasPendingApprovalRuns() else { return [] }
         let now = Date().timeIntervalSince1970
         refreshGraceProtectedLeases(now: now)
-        let authFolders = await currentAuthorizedFolders()
-        let eligibleSlots = workspace.slotStatus(authorizedFolders: authFolders)
-        if !eligibleSlots.contains(where: { $0.isClaimable(at: now) }) {
-            let ready = eligibleSlots.compactMap { slot -> RunRecord? in
-                guard slot.status == "leased", let rid = slot.runId, let rec = ledger.getRun(rid),
-                    rec.status == .running, let folder = rec.folder,
-                    let st = workspace.readValidBeacon(slotPath: folder, expectedNonce: rec.runNonce)?.status?
-                        .lowercased(), ["done", "failed", "needs_approval", "blocked"].contains(st)
-                else { return nil }
-                return rec
-            }
-            if ready.isEmpty { return [] }
-            for rec in ready {
-                _ = try? await pollSingleRunOnce(rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+        let queuedSnapshot = ledger.listQueuedRuns(limit: 32)
+        guard !queuedSnapshot.isEmpty else { return [] }
+        let hasQueuedSlot = queuedSnapshot.contains { $0.strategy.usesSlot }
+        let hasQueuedImage = queuedSnapshot.contains { $0.strategy == .askImage }
+        let hasQueuedAsk = queuedSnapshot.contains { $0.strategy == .ask }
+        let authFolders = hasQueuedSlot ? await currentAuthorizedFolders() : []
+        if hasQueuedSlot {
+            let eligibleSlots = workspace.slotStatus(authorizedFolders: authFolders)
+            if !eligibleSlots.contains(where: { $0.isClaimable(at: now) }) {
+                let ready = eligibleSlots.compactMap { slot -> RunRecord? in
+                    guard slot.status == "leased", let rid = slot.runId, let rec = ledger.getRun(rid),
+                        rec.status == .running, let folder = rec.folder,
+                        let st = workspace.readValidBeacon(slotPath: folder, expectedNonce: rec.runNonce)?.status?
+                            .lowercased(), ["done", "failed", "needs_approval", "blocked"].contains(st)
+                    else { return nil }
+                    return rec
+                }
+                for rec in ready {
+                    _ = try? await pollSingleRunOnce(rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+                }
             }
         }
+        let canDrainSlot = hasQueuedSlot && workspace.idleSlotCount(authorizedFolders: authFolders) > 0
+        let canDrainImage = hasQueuedImage && ledger.listActiveImageRuns().count < Self.maxConcurrentDesktopImageRuns
+        let canDrainAsk = hasQueuedAsk
         guard shouldAutoDrainProvider(), !hasPendingApprovalRuns(),
             !(await driver.isUserActivelyUsingGeminiForeground()),
-            ledger.queuedRunCount() > 0, workspace.idleSlotCount(authorizedFolders: authFolders) > 0
+            ledger.queuedRunCount() > 0, (canDrainSlot || canDrainImage || canDrainAsk)
         else { return [] }
         await parkStageUnlessApprovalPending()
         return (try? await driver.withBatchFocusScope { await drainQueueCore(authorizedFolders: authFolders) }) ?? []
@@ -1535,7 +1635,7 @@ public struct ExecutionPipeline: Sendable {
     }
 
     private func drainQueueCore(authorizedFolders: [AuthorizedFolderEntry]) async -> [RunRecord] {
-        let candidates = ledger.listQueuedRuns(limit: 16)
+        let candidates = ledger.listQueuedRuns(limit: 32)
         guard !candidates.isEmpty else { return [] }
         let now = Date().timeIntervalSince1970
         let activeLeaseRunIds = Set(workspace.slotStatus().compactMap { $0.status != "idle" ? $0.runId : nil })
@@ -1546,8 +1646,22 @@ public struct ExecutionPipeline: Sendable {
             }
         }
         var started: [RunRecord] = []
-        for candidate in candidates {
-            if Task.isCancelled || workspace.idleSlotCount(authorizedFolders: authorizedFolders) == 0 { break }
+        var slotPoolBlocked = false
+        var imagePoolBlocked = false
+        var activeImageCount = ledger.listActiveImageRuns().count
+        for (idx, candidate) in candidates.enumerated() {
+            if Task.isCancelled { break }
+            if candidate.strategy.usesSlot {
+                if slotPoolBlocked || workspace.idleSlotCount(authorizedFolders: authorizedFolders) == 0 {
+                    slotPoolBlocked = true
+                    continue
+                }
+            } else if candidate.strategy == .askImage {
+                if imagePoolBlocked || activeImageCount >= Self.maxConcurrentDesktopImageRuns {
+                    imagePoolBlocked = true
+                    continue
+                }
+            }
             var claimedSpec: QueuedTaskSpec?
             _ = try? ledger.mutateRun(candidate.runId) { rec in
                 guard rec.status == .queued, rec.slotId == nil, let data = rec.queuedSpecJSON?.data(using: .utf8),
@@ -1557,85 +1671,167 @@ public struct ExecutionPipeline: Sendable {
                 claimedSpec = decoded
             }
             guard let spec = claimedSpec else { continue }
-            let nonce = UUID().uuidString.lowercased()
-            let preferredSlot = await resolvePreferredSlotId(
-                sessionId: candidate.sessionId, authorizedFolders: authorizedFolders)
 
             enum DrainOutcome: Sendable {
                 case started(RunRecord?)
                 case retryLater
             }
-            let outcome = try? await uiActor.runNonCancellableAtomicWrite { () -> DrainOutcome in
-                do {
-                    let (acq, ignitionPrompt): (AcquiredWorkspace, String) =
-                        if let snapPath = spec.restoreSnapshotPath, !snapPath.isEmpty {
-                            (
-                                try await workspace.acquireSlotFromPartialSnapshot(
-                                    snapshotPath: snapPath, mode: spec.slotMode, runId: candidate.runId,
-                                    oldNonce: candidate.runNonce, newNonce: nonce, fallbackBrief: spec.prompt,
-                                    sourceRepo: spec.sourceRepo ?? candidate.sourceRepo,
-                                    baseCommit: candidate.baseCommit, branch: candidate.branch,
-                                    preferredSlot: preferredSlot, authorizedFolders: authorizedFolders),
-                                Self.buildPartialRestoreIgnitionPrompt(nonce: nonce, extraPrompt: spec.prompt)
-                            )
-                        } else {
-                            (
-                                try await workspace.acquireSlot(
-                                    mode: spec.slotMode, runId: candidate.runId, runNonce: nonce, brief: spec.prompt,
-                                    sourceRepo: spec.sourceRepo ?? spec.repoDir, inputFiles: spec.files,
-                                    diff: spec.diff, preferredSlot: preferredSlot,
-                                    authorizedFolders: authorizedFolders),
-                                Self.buildSlotIgnitionPrompt(nonce: nonce)
-                            )
+
+            if spec.strategy.usesSlot {
+                let nonce = UUID().uuidString.lowercased()
+                let preferredSlot = await resolvePreferredSlotId(
+                    sessionId: candidate.sessionId, authorizedFolders: authorizedFolders)
+                let outcome = try? await uiActor.runNonCancellableAtomicWrite { () -> DrainOutcome in
+                    do {
+                        let (acq, ignitionPrompt): (AcquiredWorkspace, String) =
+                            if let snapPath = spec.restoreSnapshotPath, !snapPath.isEmpty {
+                                (
+                                    try await workspace.acquireSlotFromPartialSnapshot(
+                                        snapshotPath: snapPath, mode: spec.slotMode, runId: candidate.runId,
+                                        oldNonce: candidate.runNonce, newNonce: nonce, fallbackBrief: spec.prompt,
+                                        sourceRepo: spec.sourceRepo ?? candidate.sourceRepo,
+                                        baseCommit: candidate.baseCommit, branch: candidate.branch,
+                                        preferredSlot: preferredSlot, authorizedFolders: authorizedFolders),
+                                    Self.buildPartialRestoreIgnitionPrompt(nonce: nonce, extraPrompt: spec.prompt)
+                                )
+                            } else {
+                                (
+                                    try await workspace.acquireSlot(
+                                        mode: spec.slotMode, runId: candidate.runId, runNonce: nonce,
+                                        brief: spec.prompt, sourceRepo: spec.sourceRepo ?? spec.repoDir,
+                                        inputFiles: spec.files, diff: spec.diff, preferredSlot: preferredSlot,
+                                        authorizedFolders: authorizedFolders),
+                                    Self.buildSlotIgnitionPrompt(nonce: nonce)
+                                )
+                            }
+                        if ledger.getRun(candidate.runId)?.status != .queued {
+                            _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+                            return .started(nil)
                         }
-                    if ledger.getRun(candidate.runId)?.status != .queued {
-                        _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+                        let req = SubmitRequest(
+                            prompt: ignitionPrompt, mode: .task, model: spec.model, level: nil, folder: acq.slotPath)
+                        let updated = try await submitBoundSlotRequest(req, workspace: acq) {
+                            (sub: SubmitResult) -> RunRecord? in
+                            let startedAt = Date().timeIntervalSince1970
+                            let mergedNote = Self.joinNotes(spec.note, sub.note, "dequeued_to_\(acq.slotId)")
+                            var cancelledMidDequeue = false
+                            let mutated = try? ledger.mutateRun(candidate.runId) { rec in
+                                guard rec.status == .queued else {
+                                    cancelledMidDequeue = true
+                                    return
+                                }
+                                rec.title = spec.roleLabel ?? "Slot \(acq.slotId) (\(spec.slotMode))"
+                                Self.activateSlotRun(
+                                    &rec, acq: acq, sub: sub, nonce: nonce, startedAt: startedAt, note: mergedNote)
+                            }
+                            if cancelledMidDequeue { _ = try? workspace.releaseSlot(acq.leaseId, force: true) }
+                            return cancelledMidDequeue ? nil : mutated
+                        }
+                        return .started(updated)
+                    } catch where error is CancellationError || WorkspaceEngine.isAllSlotsBusyError(error) {
+                        _ = try? ledger.mutateRun(candidate.runId) {
+                            if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
+                        }
+                        return .retryLater
+                    } catch {
+                        let safeReason = FailureReasonSanitizer.sanitize(
+                            error.localizedDescription, stage: "queue_drain_launch", runId: candidate.runId,
+                            slotId: candidate.slotId)
+                        _ = try? ledger.mutateRun(candidate.runId) {
+                            if $0.status == .queued {
+                                $0.status = .failed
+                                $0.slotId = nil
+                                $0.queuedSpecJSON = nil
+                                $0.errorReason = safeReason
+                            }
+                        }
                         return .started(nil)
                     }
-                    let req = SubmitRequest(
-                        prompt: ignitionPrompt, mode: .task, model: spec.model, level: nil, folder: acq.slotPath)
-                    let updated = try await submitBoundSlotRequest(req, workspace: acq) {
-                        (sub: SubmitResult) -> RunRecord? in
-                        let startedAt = Date().timeIntervalSince1970
-                        let mergedNote = Self.joinNotes(spec.note, sub.note, "dequeued_to_\(acq.slotId)")
-                        var cancelledMidDequeue = false
-                        let mutated = try? ledger.mutateRun(candidate.runId) { rec in
-                            guard rec.status == .queued else {
-                                cancelledMidDequeue = true
-                                return
-                            }
-                            rec.title = spec.roleLabel ?? "Slot \(acq.slotId) (\(spec.slotMode))"
-                            Self.activateSlotRun(
-                                &rec, acq: acq, sub: sub, nonce: nonce, startedAt: startedAt, note: mergedNote)
-                        }
-                        if cancelledMidDequeue { _ = try? workspace.releaseSlot(acq.leaseId, force: true) }
-                        return cancelledMidDequeue ? nil : mutated
-                    }
-                    return .started(updated)
-                } catch  where error is CancellationError || WorkspaceEngine.isAllSlotsBusyError(error) {
-                    _ = try? ledger.mutateRun(candidate.runId) {
-                        if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
-                    }
-                    return .retryLater
-                } catch {
-                    let safeReason = FailureReasonSanitizer.sanitize(
-                        error.localizedDescription, stage: "queue_drain_launch", runId: candidate.runId,
-                        slotId: candidate.slotId)
-                    _ = try? ledger.mutateRun(candidate.runId) {
-                        if $0.status == .queued {
-                            $0.status = .failed
-                            $0.slotId = nil
-                            $0.queuedSpecJSON = nil
-                            $0.errorReason = safeReason
-                        }
-                    }
-                    return .started(nil)
                 }
-            }
-            if case .started(let updated?) = outcome {
-                started.append(updated)
-            } else if case .retryLater = outcome {
-                break
+                if case .started(let updated?) = outcome {
+                    started.append(updated)
+                } else if case .retryLater = outcome {
+                    slotPoolBlocked = true
+                }
+            } else {
+                let refImgs = spec.inputFiles ?? []
+                let isImage = (spec.strategy == .askImage)
+                let outcome = try? await uiActor.runNonCancellableAtomicWrite { () -> DrainOutcome in
+                    do {
+                        if ledger.getRun(candidate.runId)?.status != .queued { return .started(nil) }
+                        if !refImgs.isEmpty {
+                            try await self.driver.prepareForClipboardOperation()
+                        }
+                        if ledger.getRun(candidate.runId)?.status != .queued { return .started(nil) }
+                        let req = SubmitRequest(
+                            prompt: spec.prompt,
+                            mode: isImage ? .ask : spec.mode,
+                            model: spec.model,
+                            level: (!isImage && spec.mode == .task) ? nil : spec.level,
+                            folder: isImage ? nil : spec.folder,
+                            imageGen: isImage
+                                ? ImageGenerationOptions(aspectRatio: spec.aspectRatio, inputFiles: refImgs) : nil,
+                            referenceImages: isImage ? [] : refImgs)
+                        let updated: RunRecord? = try await self.uiActor.withSerialUI {
+                            let sub = try await self.driver.submit(req)
+                            let startedAt = Date().timeIntervalSince1970
+                            var cancelledMidDequeue = false
+                            let mutated = try? self.ledger.mutateRun(candidate.runId) { rec in
+                                guard rec.status == .queued else {
+                                    cancelledMidDequeue = true
+                                    return
+                                }
+                                rec.status = .running
+                                rec.deliveryState = .running
+                                rec.conversationId = sub.conversation.id
+                                rec.model = sub.appliedModel
+                                rec.level = (!isImage && spec.mode == .task) ? nil : sub.appliedLevel
+                                rec.slotId = nil
+                                rec.queuedSpecJSON = nil
+                                rec.errorReason = nil
+                                rec.folder = isImage ? nil : (sub.appliedFolder ?? spec.folder)
+                                rec.note = Self.joinNotes(spec.note, sub.note)
+                                rec.createdAt = startedAt
+                                rec.lastProgressAt = startedAt
+                                rec.elapsedSeconds = 0
+                                rec.ignoredDomDoneCount = 0
+                                if isImage {
+                                    rec.beforeImageCardCount = sub.beforeImageCardCount ?? 0
+                                }
+                            }
+                            return cancelledMidDequeue ? nil : mutated
+                        }
+                        return .started(updated)
+                    } catch is CancellationError {
+                        _ = try? self.ledger.mutateRun(candidate.runId) {
+                            if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
+                        }
+                        return .retryLater
+                    } catch {
+                        let safeReason = FailureReasonSanitizer.sanitize(
+                            error.localizedDescription, stage: "queue_drain_launch", runId: candidate.runId,
+                            slotId: nil)
+                        _ = try? self.ledger.mutateRun(candidate.runId) {
+                            if $0.status == .queued {
+                                $0.status = .failed
+                                $0.slotId = nil
+                                $0.queuedSpecJSON = nil
+                                $0.errorReason = safeReason
+                                if isImage { $0.imageGenerated = false }
+                            }
+                        }
+                        return .started(nil)
+                    }
+                }
+                if case .started(var updated?) = outcome {
+                    if isImage { activeImageCount += 1 }
+                    if idx + 1 < candidates.count, updated.conversationId.hasPrefix("pending-") {
+                        updated = await convergePendingConversationBeforeNextTrack(updated)
+                    }
+                    started.append(updated)
+                } else if case .retryLater = outcome {
+                    if isImage { imagePoolBlocked = true } else { break }
+                }
             }
         }
         return started
@@ -1840,7 +2036,9 @@ public struct ExecutionPipeline: Sendable {
         return updated
     }
 
-    private func failNonSlotRun(_ run: RunRecord, reason: String, wallElapsed: Double) async throws -> RunRecord {
+    private func failNonSlotRun(
+        _ run: RunRecord, reason: String, wallElapsed: Double, autoDrain: Bool = true
+    ) async throws -> RunRecord {
         let failed = try ledger.mutateRun(run.runId) {
             guard !$0.status.isTerminal, $0.createdAt == run.createdAt, $0.runNonce == run.runNonce else { return }
             $0.status = .failed
@@ -1849,6 +2047,9 @@ public struct ExecutionPipeline: Sendable {
         } ?? run
         if failed.status == .failed && failed.createdAt == run.createdAt {
             await schedulePostCompletionSidebarCleanup(for: failed)
+            if failed.strategy == .askImage {
+                await autoDrainIfAllowed(autoDrain)
+            }
         }
         return failed
     }
@@ -1944,7 +2145,8 @@ public struct ExecutionPipeline: Sendable {
                                 ? try await handleSlotInterruptionFailure(
                                     active, reason: timeoutReason, forceNewConversation: true, wallElapsed: wallElapsed,
                                     autoDrain: autoDrain)
-                                : try await failNonSlotRun(active, reason: timeoutReason, wallElapsed: wallElapsed)
+                                : try await failNonSlotRun(
+                                    active, reason: timeoutReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                         }
                         return Self.withElapsed(active, wallElapsed)
                     }
@@ -1977,7 +2179,8 @@ public struct ExecutionPipeline: Sendable {
                         error.localizedDescription, stage: "driver_read", runId: active.runId, slotId: active.slotId,
                         conversationId: active.conversationId, extraContext: drvErr.map { "code=\($0.errorCode)" })
                     guard active.strategy.usesSlot else {
-                        return try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
+                        return try await failNonSlotRun(
+                            active, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                     }
                     if Self.isQuotaOrRateLimitError(reason) {
                         return try await failSlotOnQuotaCooldown(
@@ -2022,13 +2225,15 @@ public struct ExecutionPipeline: Sendable {
                         }
                         let cooldownTier = (active.strategy == .askImage) ? "ask_image" : active.model
                         ledger.setTierCooldown(tier: cooldownTier, durationSeconds: 900, reason: reason)
-                        return try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
+                        return try await failNonSlotRun(
+                            active, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                     }
                     return active.strategy.usesSlot
                         ? try await handleSlotInterruptionFailure(
                             active, reason: reason, forceNewConversation: false, wallElapsed: wallElapsed,
                             autoDrain: autoDrain)
-                        : try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
+                        : try await failNonSlotRun(
+                            active, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                 case .done(let markdown, let steps, let imageCardCount):
                     let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
                     if active.strategy.usesSlot {
@@ -2125,6 +2330,7 @@ public struct ExecutionPipeline: Sendable {
                                 do {
                                     let imgConvRef = active.conversationRef
                                     let beforeCardCount = active.beforeImageCardCount ?? 0
+                                    try await driver.prepareForClipboardOperation()
                                     let extracted = try await uiActor.withSerialUI {
                                         try await driver.extractLatestImage(
                                             imgConvRef,
@@ -2176,14 +2382,26 @@ public struct ExecutionPipeline: Sendable {
                                     } ?? active
                                     if completedImg.status == .done && completedImg.createdAt == active.createdAt {
                                         await schedulePostCompletionSidebarCleanup(for: completedImg)
+                                        await autoDrainIfAllowed(autoDrain)
                                     }
                                     return completedImg
+                                } catch let err as DriverError where err.isRecoverableTransient {
+                                    let nextNote = "transient_retry: \(err.localizedDescription)"
+                                    return try ledger.mutateRun(active.runId) {
+                                        guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
+                                            $0.runNonce == active.runNonce
+                                        else { return }
+                                        $0.elapsedSeconds = wallElapsed
+                                        $0.lastProgressAt = now
+                                        $0.note = nextNote
+                                    } ?? active
                                 } catch {
                                     let errDetail = Security.scrubSecrets(error.localizedDescription)
                                     return try await failNonSlotRun(
                                         active,
                                         reason: "image_extract_failed: \(errDetail)",
-                                        wallElapsed: wallElapsed)
+                                        wallElapsed: wallElapsed,
+                                        autoDrain: autoDrain)
                                 }
                             }
                             if cleaned.isEmpty && steps.isEmpty {
@@ -2192,7 +2410,8 @@ public struct ExecutionPipeline: Sendable {
                                 return try await failNonSlotRun(
                                     active,
                                     reason: emptyMsg,
-                                    wallElapsed: wallElapsed)
+                                    wallElapsed: wallElapsed,
+                                    autoDrain: autoDrain)
                             }
                             let (textSavedTo, textWriteErr): (String?, String?)
                             if let explicitOut = active.outputFile,
@@ -2222,6 +2441,7 @@ public struct ExecutionPipeline: Sendable {
                             } ?? active
                             if textOnlyImg.status == .done && textOnlyImg.createdAt == active.createdAt {
                                 await schedulePostCompletionSidebarCleanup(for: textOnlyImg)
+                                await autoDrainIfAllowed(autoDrain)
                             }
                             return textOnlyImg
                         }
@@ -3022,6 +3242,9 @@ public struct ExecutionPipeline: Sendable {
         let didSubmitBox = OSAllocatedUnfairLock<Bool>(initialState: false)
         let target: RunRecord
         do {
+            if !inputFiles.isEmpty {
+                try await driver.prepareForClipboardOperation()
+            }
             target = try await uiActor.withSerialUI {
                 if let ex = existing, !wasCancelledBeforeSubmit, ledger.getRun(ex.runId)?.status == .cancelled {
                     throw CancellationError()

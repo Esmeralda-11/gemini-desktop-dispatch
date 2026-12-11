@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import GDDCore
@@ -15,7 +16,10 @@ struct PlanEClipboardAndSelectorTests {
             var items: [PasteboardItemSnapshot] = []
             var imageData: Data?
             var restoreCalls: Int = 0
+            var clearCalls: Int = 0
+            var writeCalls: Int = 0
             var lastRestored: PasteboardSnapshot?
+            var forceHadSkippedLargeOrPromised: Bool = false
         }
 
         let state: OSAllocatedUnfairLock<State>
@@ -34,12 +38,17 @@ struct PlanEClipboardAndSelectorTests {
                 var kept: [PasteboardItemSnapshot] = []
                 var total = 0
                 var truncated = false
+                var hadSkipped = s.forceHadSkippedLargeOrPromised
                 for item in s.items {
                     var pairs: [(String, Data)] = []
                     for (rawType, data) in item.typesAndData {
-                        if SystemPasteboardAccess.shouldSkipType(rawType) { continue }
+                        if SystemPasteboardAccess.shouldSkipType(rawType) {
+                            hadSkipped = true
+                            continue
+                        }
                         if total + data.count > maxTotalBytes {
                             truncated = true
+                            hadSkipped = true
                             continue
                         }
                         total += data.count
@@ -49,7 +58,8 @@ struct PlanEClipboardAndSelectorTests {
                         kept.append(PasteboardItemSnapshot(typesAndData: pairs))
                     }
                 }
-                return PasteboardSnapshot(items: kept, totalBytes: total, truncated: truncated)
+                return PasteboardSnapshot(
+                    items: kept, totalBytes: total, truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
             }
         }
 
@@ -57,6 +67,7 @@ struct PlanEClipboardAndSelectorTests {
         func clearContents() -> Int {
             state.withLock { s in
                 s.count += 1
+                s.clearCalls += 1
                 s.items = []
                 s.imageData = nil
                 return s.count
@@ -67,6 +78,7 @@ struct PlanEClipboardAndSelectorTests {
         func writePNGData(_ data: Data) -> Int {
             state.withLock { s in
                 s.count += 1
+                s.writeCalls += 1
                 s.items = [PasteboardItemSnapshot(typesAndData: [("public.png", data)])]
                 s.imageData = data
                 return s.count
@@ -797,5 +809,87 @@ struct PlanEClipboardAndSelectorTests {
             ]
         )
         #expect(GeminiSelectors.countComposerImageAttachments(in: realPastedComposer) == 2)
+    }
+
+    @Test("v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window mounts cleanly, and TurnObserver reuses 1 resident thread")
+    func waveCClipboardProtectionTrailingWindowAndResidentTurnObserver() async throws {
+        // 1. Oversized / promised clipboard item aborts before clearContents() or writePNGData().
+        let promisedMock = MockPasteboardAccess(initialItems: [])
+        promisedMock.state.withLock { $0.forceHadSkippedLargeOrPromised = true }
+        let idleWaitCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let guardActor = ClipboardGuard(
+            pasteboard: promisedMock,
+            idleThresholdSeconds: 0.5,
+            maxIdleBackoffSeconds: 1.0,
+            harvestBreathingGapSeconds: 0,
+            idleTimeProvider: {
+                let n = idleWaitCalls.withLock { v -> Int in
+                    v += 1
+                    return v
+                }
+                return n >= 2 ? 1.0 : 0.1
+            },
+            sleepFn: { _ in }
+        )
+        try await guardActor.waitForUserIdleBeforeUI()
+        #expect(idleWaitCalls.withLock { $0 } >= 2)
+        do {
+            _ = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47]), skipIdleWait: true) {}
+            Issue.record("Expected clipboardProtectedByLargeOrPromisedItem")
+        } catch let err as ClipboardGuardError {
+            #expect(err == .clipboardProtectedByLargeOrPromisedItem)
+        }
+        #expect(promisedMock.state.withLock { $0.clearCalls } == 0)
+        #expect(promisedMock.state.withLock { $0.writeCalls } == 0)
+
+        // 2. Trailing-8 AX window wrapper carries shallow total row count in `.value` so FollowupMountGate
+        //    accurately detects turn growth even on 40-row conversations, and shared trailing slicer aligns indices.
+        let beforeWindow = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "40",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "Turn 19 answer"),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+            ]
+        )
+        let gate = try #require(GeminiSelectors.makeFollowupMountGate(from: beforeWindow))
+        #expect(gate.minRowCount == 41)
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: beforeWindow, gate: gate) == false)
+
+        let afterWindow = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "42",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "Turn 19 answer"),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 20 follow up")]),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Turn 20 streaming...")]),
+            ]
+        )
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: afterWindow, gate: gate) == true)
+        let slicedRange = GeminiSelectors.sliceTrailingAssistantRowIndices(
+            in: afterWindow.children ?? [], expectedPromptPrefix: "Turn 20")
+        #expect(slicedRange == 3..<4)
+
+        // 3. TurnObserver reuses a single resident CFRunLoop thread across multiple sequential waits and handles cancellation.
+        let selfPid = Darwin.getpid()
+        let appEl = AXUIElementCreateApplication(selfPid)
+        _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 0.03)
+        _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 0.03)
+        let cancellable = Task {
+            _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 2.0)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        cancellable.cancel()
+        await cancellable.value
+        #expect(TurnObserver.sharedThreadSpawnCountForTesting <= 1)
     }
 }

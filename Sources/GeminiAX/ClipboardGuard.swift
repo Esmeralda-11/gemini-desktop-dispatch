@@ -14,6 +14,7 @@ public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
     case emptyClipboardAfterCopy
     case thumbnailTooSmall(width: Int, height: Int, minShortEdge: Int)
     case outputWriteFailed(String)
+    case clipboardProtectedByLargeOrPromisedItem
 
     public var errorDescription: String? {
         switch self {
@@ -27,6 +28,8 @@ public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
             return "Copied image (\(w)x\(h)) is smaller than minimum short edge \(minEdge)px."
         case .outputWriteFailed(let reason):
             return "Failed to atomically write image output: \(reason)"
+        case .clipboardProtectedByLargeOrPromisedItem:
+            return "Clipboard currently holds an oversized or promised item that cannot be safely backed up; deferring to avoid overwriting user data."
         }
     }
 }
@@ -295,27 +298,46 @@ public actor ClipboardGuard {
         return try await body()
     }
 
+    /// Waits for user keyboard/mouse inactivity outside `UIActor`'s serial UI critical section
+    /// so pasting multi-image references or harvesting images never stalls global UI operations.
+    public nonisolated func waitForUserIdleBeforeUI() async throws {
+        guard idleThresholdSeconds > 0, maxIdleBackoffSeconds > 0 else { return }
+        var waited: TimeInterval = 0
+        while waited < maxIdleBackoffSeconds {
+            try Task.checkCancellation()
+            if idleTimeProvider() >= idleThresholdSeconds { return }
+            let step = min(0.25, maxIdleBackoffSeconds - waited)
+            try await sleepFn(step)
+            waited += step
+        }
+    }
+
     /// Stage 1: Compress reference image outside the lock, then briefly take the
     /// clipboard mutex to paste and restore only if the user did not copy something new.
     @discardableResult
     public nonisolated func withUploadClipboard(
         imagePath: String,
         maxLongEdge: Int = ClipboardGuard.defaultMaxReferenceLongEdge,
+        skipIdleWait: Bool = false,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
         try Task.checkCancellation()
         let pngData = try Self.prepareReferencePNG(atPath: imagePath, maxLongEdge: maxLongEdge)
-        return try await withUploadPNGData(pngData, performPaste: performPaste)
+        return try await withUploadPNGData(pngData, skipIdleWait: skipIdleWait, performPaste: performPaste)
     }
 
     @discardableResult
     public func withUploadPNGData(
         _ pngData: Data,
+        skipIdleWait: Bool = false,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
-        try await withClipboardLock {
-            try await waitForUserIdleIfNeeded()
+        if !skipIdleWait { try await waitForUserIdleIfNeeded() }
+        return try await withClipboardLock {
             let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+            if snapshot.hadSkippedLargeOrPromised && snapshot.items.isEmpty {
+                throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
+            }
             let expectedCount = pasteboard.writePNGData(pngData)
             var restored = false
             do {
@@ -338,10 +360,12 @@ public actor ClipboardGuard {
     public nonisolated func extractImageToFile(
         outputPath: String,
         minShortEdge: Int = 1024,
+        skipIdleWait: Bool = false,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (result: ExtractedImageResult, clipboardRestored: Bool) {
         try Task.checkCancellation()
-        let (rawImageData, restored) = try await captureClipboardImage(performCopy: performCopy)
+        let (rawImageData, restored) = try await captureClipboardImage(
+            skipIdleWait: skipIdleWait, performCopy: performCopy)
         let saved = try Self.transcodeAndSaveImage(
             rawData: rawImageData,
             outputPath: outputPath,
@@ -351,12 +375,16 @@ public actor ClipboardGuard {
     }
 
     private func captureClipboardImage(
+        skipIdleWait: Bool,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (data: Data, restored: Bool) {
-        try await withClipboardLock {
+        if !skipIdleWait { try await waitForUserIdleIfNeeded() }
+        return try await withClipboardLock {
             try await waitForHarvestBreathingGapIfNeeded()
-            try await waitForUserIdleIfNeeded()
             let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+            if snapshot.hadSkippedLargeOrPromised && snapshot.items.isEmpty {
+                throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
+            }
             let preCopyCount = pasteboard.clearContents()
             var copiedData: Data?
             var expectedCount = preCopyCount
@@ -402,16 +430,7 @@ public actor ClipboardGuard {
     }
 
     private func waitForUserIdleIfNeeded() async throws {
-        guard idleThresholdSeconds > 0, maxIdleBackoffSeconds > 0 else { return }
-        var waited: TimeInterval = 0
-        while waited < maxIdleBackoffSeconds {
-            try Task.checkCancellation()
-            let idle = idleTimeProvider()
-            if idle >= idleThresholdSeconds { return }
-            let step = min(0.25, maxIdleBackoffSeconds - waited)
-            try await sleepFn(step)
-            waited += step
-        }
+        try await waitForUserIdleBeforeUI()
     }
 
     private func waitForHarvestBreathingGapIfNeeded() async throws {
