@@ -195,6 +195,9 @@ cp "${BUILD_BIN}" "${BUNDLE_DIR}/bin/gdd"
 chmod +x "${BUNDLE_DIR}/bin/gdd"
 
 cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/hooks.json" "${SCRIPT_DIR}/README.md" "${BUNDLE_DIR}/"
+if [[ -f "${SCRIPT_DIR}/README.en.md" ]]; then
+  cp "${SCRIPT_DIR}/README.en.md" "${BUNDLE_DIR}/README.en.md"
+fi
 if [[ -f "${SCRIPT_DIR}/LICENSE" ]]; then
   cp "${SCRIPT_DIR}/LICENSE" "${BUNDLE_DIR}/"
 fi

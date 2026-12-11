@@ -30,7 +30,7 @@ done
 
 echo "========================================================"
 echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v${VERSION})"
-echo "  Apple Silicon macOS 15+ Swift 6 Single-Binary Plugin (./bin/gdd)"
+echo "  Apple Silicon macOS 15+ 高性能轻量原生插件 (./bin/gdd)"
 echo "========================================================"
 
 # 1. OS, macOS 15+, and native Apple Silicon arm64 check
@@ -109,7 +109,7 @@ fi
 # 3. Build or reuse prebuilt single binary
 if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   echo ""
-  echo "正在编译纯原生 Swift 6 单二进制核心 (swift build -c release)..."
+  echo "正在编译高性能 macOS 原生核心 (swift build -c release)..."
   (cd "${SCRIPT_DIR}" && swift build -c release)
 
   BUILD_BIN=""
@@ -284,6 +284,9 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
     cp -R "${SCRIPT_DIR}/.agents" "${STAGE_DIR}/"
   fi
   cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/"
+  if [[ -f "${SCRIPT_DIR}/README.en.md" ]]; then
+    cp "${SCRIPT_DIR}/README.en.md" "${STAGE_DIR}/README.en.md"
+  fi
   if [[ -f "${SCRIPT_DIR}/hooks.json" ]]; then
     cp "${SCRIPT_DIR}/hooks.json" "${STAGE_DIR}/hooks.json"
   fi
