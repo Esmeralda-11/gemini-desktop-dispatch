@@ -9,45 +9,6 @@ public enum RoutingProfile: String, Codable, Sendable, CaseIterable, Equatable {
     public var defaultDesktopModel: String { self == .fast ? "hydrogen" : "carbon" }
 }
 
-public enum QuotaPolicy: String, Codable, Sendable, CaseIterable, Equatable { case desktopFirst = "desktop_first" }
-
-public enum ProfileStore {
-    private struct StoredProfile: Codable, Sendable {
-        var profile: RoutingProfile, updatedAt: String
-
-        enum CodingKeys: String, CodingKey { case profile, updatedAt = "updated_at" }
-    }
-    public static let environmentKey = "GDD_PROFILE"
-    public static func profileFileURL(stateDir: URL? = nil) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).appendingPathComponent("profile.json")
-    }
-
-    public static func load(stateDir: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment)
-        -> RoutingProfile
-    {
-        if let raw = environment[environmentKey], let p = RoutingProfile.parse(raw) { return p }
-        guard let data = try? Data(contentsOf: profileFileURL(stateDir: stateDir)), !data.isEmpty else {
-            return .balanced
-        }
-        if let s = try? JSONDecoder().decode(StoredProfile.self, from: data) { return s.profile }
-        if let raw = try? JSONDecoder().decode(String.self, from: data), let p = RoutingProfile.parse(raw) { return p }
-        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let raw = dict["profile"] as? String, let p = RoutingProfile.parse(raw)
-        {
-            return p
-        }
-        return .balanced
-    }
-
-    public static func save(_ profile: RoutingProfile, stateDir: URL? = nil) throws {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try GDDPaths.atomicWritePrivate(
-            try enc.encode(StoredProfile(profile: profile, updatedAt: ISO8601DateFormatter().string(from: Date()))),
-            to: profileFileURL(stateDir: stateDir))
-    }
-}
-
 public enum DispatchIntent: String, Codable, Sendable, CaseIterable, Equatable {
     case auto, quick, deep, brainstorm, review, build
     public static func parse(_ raw: String) -> DispatchIntent? {
@@ -357,15 +318,14 @@ public struct CompiledTrack: Sendable, Equatable {
 }
 
 public struct CompiledPlan: Sendable, Equatable {
-    public var resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy,
+    public var resolvedIntent: DispatchIntent, profile: RoutingProfile,
         tracks: [CompiledTrack], escalatedToSlot: Bool, escalationReason: String?
     public init(
-        resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy, tracks: [CompiledTrack],
+        resolvedIntent: DispatchIntent, profile: RoutingProfile, tracks: [CompiledTrack],
         escalatedToSlot: Bool, escalationReason: String? = nil
     ) {
         self.resolvedIntent = resolvedIntent
         self.profile = profile
-        self.quotaPolicy = quotaPolicy
         self.tracks = tracks
         self.escalatedToSlot = escalatedToSlot
         self.escalationReason = escalationReason
@@ -453,17 +413,17 @@ public enum RouteCompiler {
         }.0
     }
 
-    public static let maxDesktopImageTracks = 6
+    public static let maxDesktopImageTracks = 12
 
     public static func compile(
         prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
-        quotaPolicy: QuotaPolicy = .desktopFirst, engine: String = "auto", explicitMode: GeminiMode? = nil,
+        explicitMode: GeminiMode? = nil,
         explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false,
         bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil,
         parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil,
         slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, hasBinaryFiles: Bool = false,
         estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil,
-        isGitRepoDir: Bool = false, apiCommand: String? = nil, explicitTasks: [String]? = nil,
+        isGitRepoDir: Bool = false, command: String? = nil, explicitTasks: [String]? = nil,
         explicitTrackInputs: [ExplicitTrackInput]? = nil, aspectRatio: String? = nil,
         imageInputFiles: [String]? = nil, availableModels: [String] = [],
         availableLevelsByModel: [String: [String]] = [:]
@@ -483,15 +443,21 @@ public enum RouteCompiler {
                 explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             }
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
-        let resolvedIntent =
-            requestedIntent == .auto
-            ? classifyIntent(
+        let lowerCmd = command?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedIntent: DispatchIntent
+        if requestedIntent != .auto {
+            resolvedIntent = requestedIntent
+        } else if lowerCmd == "image" {
+            resolvedIntent = .quick
+        } else if !hasDiff && (explicitFolder != nil || sourceRepo != nil) {
+            resolvedIntent = .build
+        } else {
+            resolvedIntent = classifyIntent(
                 prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff,
-                hasFiles: hasFiles) : requestedIntent
+                hasFiles: hasFiles)
+        }
         let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
         let useGit = repoDir != nil && isGitRepoDir
-        let lowerEngine = engine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let lowerApiCmd = apiCommand?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var strategy: RunStrategyKind = .ask
         var resolvedSourceRepo = sourceRepo
         var escalated = false
@@ -501,25 +467,15 @@ public enum RouteCompiler {
             !(imageInputFiles?.isEmpty ?? true)
             || (cleanedTrackInputs?.contains(where: { !($0.inputFiles?.isEmpty ?? true) }) ?? false)
 
-        if lowerApiCmd == "image" {
-            // Desktop-first routing: only explicit engine="api" goes to paid API media.
-            if lowerEngine == "api" {
-                strategy = .apiMedia
-            } else {
-                let requestedCount = max(1, cleanedTasks?.count ?? 1)
-                if requestedCount > maxDesktopImageTracks {
-                    throw CommandParseError.invalidInput(
-                        "Desktop image generation supports at most \(maxDesktopImageTracks) concurrent tracks " +
-                        "(got \(requestedCount)). Split into batches of <= \(maxDesktopImageTracks) or pass " +
-                        "engine: 'api'."
-                    )
-                }
-                strategy = .askImage
+        if lowerCmd == "image" {
+            let requestedCount = max(1, cleanedTasks?.count ?? 1)
+            if requestedCount > maxDesktopImageTracks {
+                throw CommandParseError.invalidInput(
+                    "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch " +
+                    "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO)."
+                )
             }
-        } else if lowerEngine == "api"
-            || (lowerApiCmd.map { ["analyze", "deep_research", "agent"].contains($0) } ?? false)
-        {
-            strategy = .apiMedia
+            strategy = .askImage
         } else if let sm = slotMode?.lowercased(), ["none", "git", "pack"].contains(sm) {
             strategy = sm == "none" ? .ask : (sm == "git" ? .slotGit : .slotPack)
             if strategy == .slotGit && resolvedSourceRepo == nil { resolvedSourceRepo = repoDir }
@@ -551,13 +507,13 @@ public enum RouteCompiler {
         }
 
         // Full-slot binary fallback fix: never degrade binary files into `.ask` (packSmallContext rejects binaries).
-        if hasBinaryFiles && lowerEngine != "api" && strategy == .ask {
+        if hasBinaryFiles && strategy == .ask {
             strategy = .slotPack
             escalated = true
             escalationReason = "binary input files routed to File Bus slot (zero-copy staging)"
         }
 
-        if hasReferenceImages && strategy != .askImage && strategy != .apiMedia
+        if hasReferenceImages && strategy != .askImage
             && (strategy.usesSlot || explicitFolder != nil || explicitMode == .task)
         {
             throw CommandParseError.invalidInput(
@@ -569,14 +525,12 @@ public enum RouteCompiler {
         let reqModel = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reqLevel = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
-        if strategy != .apiMedia {
-            if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
-                normAvail.isEmpty || !normAvail.contains(rm.lowercased())
-            {
-                throw PresetError.unknownModel(rm)
-            }
-            if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
+        if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
+            normAvail.isEmpty || !normAvail.contains(rm.lowercased())
+        {
+            throw PresetError.unknownModel(rm)
         }
+        if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
         let seeds = buildSeeds(
             prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil,
             intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel,
@@ -681,7 +635,7 @@ public enum RouteCompiler {
                 aspectRatio: resolvedRatio, inputFiles: resolvedInputs)
         }
         return CompiledPlan(
-            resolvedIntent: resolvedIntent, profile: profile, quotaPolicy: quotaPolicy, tracks: tracks,
+            resolvedIntent: resolvedIntent, profile: profile, tracks: tracks,
             escalatedToSlot: escalated, escalationReason: escalationReason)
     }
 

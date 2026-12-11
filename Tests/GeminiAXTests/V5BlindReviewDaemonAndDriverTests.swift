@@ -243,7 +243,10 @@ struct V5BlindReviewDaemonAndDriverTests {
             toolName: "continue",
             arguments: .object(["action": .string("wait"), "job_id": .string(jobId), "wait_seconds": .int(120)])
         ))
-        _ = UnixSocketIO.writeLineFrame(waitFrame, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+        UnixSocketIO.setNonBlocking(cfd)
+        _ = await UnixSocketIO.writeLineFrameAsync(
+            waitFrame, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000,
+            queue: DispatchQueue(label: "test.v5-blind-review.wait"))
         _ = Darwin.shutdown(cfd, SHUT_WR)
 
         for _ in 0..<80 {
@@ -714,7 +717,7 @@ struct V5BlindReviewDaemonAndDriverTests {
             for cfd in clientFDs {
                 let resp = try await Task.detached {
                     defer { _ = Darwin.close(cfd) }
-                    return DaemonClient.exchange(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 1_000)
+                    return await DaemonClient.exchangeAsync(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 1_000)
                 }.value.get()
                 #expect(resp.ok == true)
             }

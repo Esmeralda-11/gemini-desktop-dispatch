@@ -364,9 +364,7 @@ struct VirtualStageAndFocusTests {
 
         let rpc = DaemonRPCRequest(method: .stage, identity: .resolved(), stageDirective: directive)
         async let serverDone: Void = daemon.handleClientConnection(clientFD: serverFD)
-        let clientResult = await Task.detached(priority: .userInitiated) {
-            DaemonClient.exchange(rpc, overConnectedFD: clientFD, timeoutMilliseconds: 1_500)
-        }.value
+        let clientResult = await DaemonClient.exchangeAsync(rpc, overConnectedFD: clientFD, timeoutMilliseconds: 1_500)
         await serverDone
         let resp = try clientResult.get()
         return try #require(resp.stageOutcome)
@@ -620,7 +618,6 @@ struct VirtualStageAndFocusTests {
 
     @Test("FocusGuard pure-fallback keep-behind focus restorer: zero raise when focus unstolen, immediate restore on stolen focus, and original hidden-state restore")
     func focusGuardPureFallbackKeepBehindAndOriginalHiddenRestore() async {
-        FocusGuard.updateVirtualStageActiveCache(true)
         let extracted = FocusGuard.extractWindowFrame(from: ["X": 60, "Y": 80, "Width": 1280, "Height": 820] as [String: Any])
         #expect(extracted == CGRect(x: 60, y: 80, width: 1280, height: 820))
 
@@ -867,16 +864,6 @@ struct VirtualStageAndFocusTests {
         await driver.parkWindowOnStageIfEnabled()
         #expect(ipcStub.withLock { $0.sentActions } == [.status])
 
-        // Explicit GDD_STAGE_MODE=keep_behind -> skips .park even if unparked!
-        ipcStub.withLock {
-            $0.sentActions.removeAll()
-            $0.isGeminiParked = false
-            $0.env = ["GDD_STAGE_MODE": "keep_behind"]
-        }
-        await driver.parkWindowOnStageIfEnabled()
-        #expect(ipcStub.withLock { $0.sentActions } == [.status])
-        ipcStub.withLock { $0.env = [:] }
-
         // 3. recallWindowToMainDisplay while online -> delegates via .recall(reason:)!
         ipcStub.withLock { $0.sentActions.removeAll() }
         await driver.recallWindowToMainDisplay(reason: "needs_approval")
@@ -1119,7 +1106,7 @@ struct VirtualStageAndFocusTests {
         #expect(initSnap.windowState == .backgroundMain)
 
         harness.state.withLock { $0.isFrontmost = true }
-        let antiStealResp = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 1.0)
+        let antiStealResp = await manager.parkGeminiWindow(respectRecallHold: true)
         #expect(antiStealResp.ok == true)
         #expect(antiStealResp.status?.isGeminiParked == false)
         #expect(antiStealResp.status?.windowState == .foregroundMain)
@@ -1128,18 +1115,7 @@ struct VirtualStageAndFocusTests {
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
         harness.state.withLock { $0.isFrontmost = false }
-        let sideBySide70 = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.70)
-        #expect(sideBySide70.ok == true)
-        #expect(sideBySide70.status?.isGeminiParked == false)
-        #expect(sideBySide70.status?.windowState == .backgroundMain)
-
-        let sideBySide40 = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.40)
-        #expect(sideBySide40.ok == true)
-        #expect(sideBySide40.status?.isGeminiParked == false)
-        #expect(sideBySide40.status?.windowState == .backgroundMain)
-        #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
-
-        let parkedResp = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.15)
+        let parkedResp = await manager.parkGeminiWindow(respectRecallHold: true)
         #expect(parkedResp.ok == true)
         #expect(parkedResp.status?.isGeminiParked == true)
         #expect(parkedResp.status?.windowState == .cloakedOnStage)
@@ -1302,26 +1278,9 @@ struct VirtualStageAndFocusTests {
         }
     }
 
-    @Test("StageTopologyPlanner.computeVisibleAreaRatio computes 70% vs 15% exposure and VirtualStageManager + GeminiDriver preserve side-by-side & approval hold semantics")
-    func visibleAreaRatio70Vs15AndGeminiDriverParkLinkage() async throws {
-        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+    @Test("VirtualStageManager + GeminiDriver preserve park & approval hold semantics")
+    func geminiDriverParkAndApprovalHoldLinkage() async throws {
         let geminiRect = StageRect(x: 660, y: 100, width: 1000, height: 800)
-        let sideBySideIDE = StageRect(x: 0, y: 0, width: 960, height: 1080)
-        let coveringIDE = StageRect(x: 0, y: 0, width: 1510, height: 1080)
-
-        let ratio70 = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: geminiRect,
-            occludersAbove: [sideBySideIDE],
-            within: mainRect
-        )
-        #expect(abs(ratio70 - 0.70) < 0.0001)
-
-        let ratio15 = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: geminiRect,
-            occludersAbove: [coveringIDE],
-            within: mainRect
-        )
-        #expect(abs(ratio15 - 0.15) < 0.0001)
 
         let harness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
@@ -1337,16 +1296,10 @@ struct VirtualStageAndFocusTests {
         )
         _ = await manager.ensureStage()
 
-        _ = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: ratio70)
-        let snap70 = await manager.statusSnapshot()
-        #expect(snap70.isGeminiParked == false)
-        #expect(snap70.windowState == .backgroundMain)
-
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
             stageController: manager,
-            environmentProvider: { ["GDD_STAGE_MODE": "auto"] },
             stageMoveVerifyDelayNanoseconds: 0
         )
         await driver.parkWindowOnStageIfEnabled()
@@ -1910,7 +1863,6 @@ struct VirtualStageAndFocusTests {
             automationState: gate,
             displayController: harness,
             windowPositioner: harness,
-            environmentProvider: { sim.withLock { $0.env } },
             cursorLocationProvider: { sim.withLock { $0.cursor } },
             cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } },
             uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } },
@@ -2027,16 +1979,12 @@ struct VirtualStageAndFocusTests {
         harness.state.withLock { $0.displays = [mainDisplay] }
         _ = await manager.ensureStage()
 
-        #expect(StageEventMonitor.isCursorFenceEnabled(environment: [:]) == true)
-        #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "0"]) == true)
-        #expect(StageEventMonitor.isCursorFenceEnabled(environment: ["GDD_DISABLE_CURSOR_FENCE": "1"]) == false)
-
         let disabledMonitor = StageEventMonitor(
             manager: manager,
             automationState: gate,
             displayController: harness,
             windowPositioner: harness,
-            environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
+            cursorFenceEnabled: false,
             cursorLocationProvider: { StagePoint(x: 1930, y: 540) },
             cursorWarpHandler: { pt in sim.withLock { $0.warpedPoints.append(pt) } }
         )
@@ -2075,7 +2023,7 @@ struct VirtualStageAndFocusTests {
         let originalStage = try #require(parked.status?.stageDisplay)
         #expect(originalStage.id != physicalMain.id)
         #expect(parked.status?.isGeminiParked == true)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
+        #expect(parked.status?.activeMode == .virtualStage)
 
         // Simulate physical display disconnect (ToDesk remote single-display): macOS promotes originalStage to sole main at (0,0)
         harness.state.withLock { s in
@@ -2089,7 +2037,6 @@ struct VirtualStageAndFocusTests {
         #expect(preReconcile.activeMode == .keepBehind)
         #expect(preReconcile.stageDisplay == nil)
         #expect(preReconcile.isGeminiParked == false)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
 
         // Trigger topology reconcile: MUST NOT destroy originalStage; promotes it to primary & creates 2nd diagonal stage!
         let rec = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
@@ -2105,7 +2052,6 @@ struct VirtualStageAndFocusTests {
         #expect(newStage.isMain == false)
         #expect(post.activeMode == .virtualStage)
         #expect(post.isGeminiParked == true)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
         let migratedWin = try #require(harness.state.withLock { $0.windowFrame })
         #expect(StageTopologyPlanner.isWindowFullyContained(migratedWin, within: newStage.frame, inset: StageTopologyPlanner.safeWindowInset))
     }
@@ -2138,7 +2084,6 @@ struct VirtualStageAndFocusTests {
         #expect(snap.stageDisplay == nil)
         #expect(snap.isGeminiParked == false)
         #expect(snap.degradedReason == StageFallbackReason.stageBecameMainDisplay.rawValue)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
 
         // Subsequent ensureStage while sole promoted primary is alive MUST still not destroy originalStage if creation fails again:
         harness.state.withLock { $0.failNextCreateVirtualDisplay = true }
@@ -2146,7 +2091,6 @@ struct VirtualStageAndFocusTests {
         #expect(retry.ok == false)
         #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(originalStage.id))
         #expect(retry.status?.activeMode == .keepBehind)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
     }
 
     @Test("Remote single-display stage collision Scenario C: statusSnapshot and parkGeminiWindow never report .virtualStage or .cloakedOnStage when stageDisplay.id == mainDisplay.id")
@@ -2171,7 +2115,6 @@ struct VirtualStageAndFocusTests {
         #expect(snap.activeMode == .keepBehind)
         #expect(snap.stageDisplay == nil)
         #expect(snap.isGeminiParked == false)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
 
         let parkOut = await manager.parkGeminiWindow(respectRecallHold: false)
         #expect(parkOut.ok == false)
@@ -2180,7 +2123,6 @@ struct VirtualStageAndFocusTests {
         #expect(parkOut.status?.isGeminiParked == false)
         #expect(parkOut.status?.windowState != .cloakedOnStage)
         #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stageID))
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
     }
 
     @Test("M3 Round-1 ToDesk Single-Display Protection: manualStageOff preserves ownedPrimary & daemonRunning, reconfigure/overlap/usurpation rollbacks preserve ownedPrimary with headless placeholder, foreground/pinnedForHuman window stays on primary, physical reconnect retires isMain ownedPrimary + clears transient degradedReason, and serialNumbers never collide")
@@ -2581,7 +2523,7 @@ struct VirtualStageAndFocusTests {
         _ = await manager.reconcileTopologyAfterSystemEvent(reason: "system_wake")
         #expect(manager.currentFastSnapshot.isEnabled == true)
 
-        // 5. Persistent `gdd stage off` (`backend = .none`) recalls window, destroys stage, persists to `stage_prefs.json`,
+        // 5. Persistent `gdd stage off` (`backend = .none`) recalls window, destroys stage, persists to `config.json`,
         //    and NEVER auto-resurrects on `parkGeminiWindow(respectRecallHold: true)`, `GeminiDriver.parkWindowOnStageIfEnabled()`,
         //    or a brand-new `VirtualStageManager` + `GDDDaemon(autoEnsureOnStart: true)` restart!
         let offOut = await manager.handle(.configure(backend: StageBackendPreference.none, reason: "cli_stage_off"))
@@ -2605,7 +2547,7 @@ struct VirtualStageAndFocusTests {
         await driver.parkWindowOnStageIfEnabled()
         #expect(await manager.statusSnapshot().stageDisplay == nil)
 
-        // Simulate daemon restart reading persisted `stage_prefs.json` (`backend == .none`):
+        // Simulate daemon restart reading persisted `config.json` (`backend == .none`):
         let restartedManager = VirtualStageManager(
             displayController: harness,
             windowPositioner: harness,
@@ -3046,5 +2988,152 @@ struct VirtualStageAndFocusTests {
         #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
         _ = await manager.summonToMainDisplayPreservingRecallHold(source: "human_dock_reclick_fallback")
         #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
+    }
+
+    @Test("v5.4 Wave C: CursorWallController 8ms/2pt warp throttle preserves event.location clamp and hot-upgrades nseventFallback -> cgeventtap on axTrusted recovery")
+    func waveCCursorWallWarpThrottleAndHotUpgradeOnAXRecovery() async throws {
+        struct SimState: Sendable {
+            var nowNs: UInt64 = 1_000_000_000
+            var warps: [StagePoint] = []
+            var allowTapCreation: Bool = false
+            var axTrusted: Bool = false
+        }
+        let sim = OSAllocatedUnfairLock<SimState>(initialState: SimState())
+        let geom = CursorFenceGeometry(
+            stageFrame: StageRect(x: 1920, y: 120, width: 1440, height: 840),
+            mainFrame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            attachedEdge: .right,
+            hostFrame: StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        )
+        let ctrl = CursorWallController(
+            allowSessionEventTap: true,
+            tapCreator: { _, _ in
+                guard sim.withLock({ $0.allowTapCreation }) else { return nil }
+                var ctx = CFMachPortContext(version: 0, info: nil, retain: nil, release: nil, copyDescription: nil)
+                return CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, &ctx, nil)
+            },
+            tapEnabler: { _, _ in },
+            warpHandler: { pt in sim.withLock { $0.warps.append(pt) } },
+            uptimeNanosecondsProvider: { sim.withLock { $0.nowNs } }
+        )
+        ctrl.updateSnapshot(CursorWallFastSnapshot(geometry: geom, cursorWallEnabled: true, passthroughHotkey: .ctrlOpt))
+
+        // 1. Hot-path warp throttle (8ms / >= 2pt): event.location is ALWAYS rewritten, while warpHandler IPC is throttled.
+        let ev1 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1950, y: 400), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev1) == StagePoint(x: 1919, y: 400))
+        #expect(StagePoint(ev1.location) == StagePoint(x: 1919, y: 400))
+        #expect(sim.withLock { $0.warps.count } == 1)
+
+        // +3ms (< 8ms) with big Y move: event.location clamped, warp throttled.
+        sim.withLock { $0.nowNs += 3_000_000 }
+        let ev2 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 420), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev2) == StagePoint(x: 1919, y: 420))
+        #expect(StagePoint(ev2.location) == StagePoint(x: 1919, y: 420))
+        #expect(sim.withLock { $0.warps.count } == 1)
+
+        // +9ms (>= 8ms) but < 2pt delta (400 -> 401): event.location clamped, warp still suppressed.
+        sim.withLock { $0.nowNs += 6_000_000 }
+        let ev3 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 401), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev3) == StagePoint(x: 1919, y: 401))
+        #expect(StagePoint(ev3.location) == StagePoint(x: 1919, y: 401))
+        #expect(sim.withLock { $0.warps.count } == 1)
+
+        // +9ms total (>= 8ms) with >= 2pt delta (400 -> 405): warp executes!
+        let ev4 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 405), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev4) == StagePoint(x: 1919, y: 405))
+        #expect(sim.withLock { $0.warps.count } == 2)
+
+        // +35ms (>= 32ms resync safety net) even at 0pt delta: warp executes!
+        sim.withLock { $0.nowNs += 35_000_000 }
+        let ev5 = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1960, y: 405), mouseButton: .left))
+        #expect(ctrl.handleSimulatedEvent(type: .mouseMoved, event: ev5) == StagePoint(x: 1919, y: 405))
+        #expect(sim.withLock { $0.warps.count } == 3)
+
+        // 2. Automatic hot-upgrade from .nseventFallback -> .cgeventtap when Accessibility trust recovers!
+        await MainActor.run {
+            ctrl.start(installFallbackMonitorOnMainThread: true)
+        }
+        #expect(ctrl.diagnosticState.backend == .nseventFallback)
+        #expect(ctrl.tryUpgradeToEventTapIfNeeded() == false)
+        #expect(ctrl.diagnosticState.backend == .nseventFallback)
+
+        let harness = MockStageHarness(
+            displays: [makePrimaryMacBookDisplay()],
+            mainID: 1,
+            windowFrame: StageRect(x: 200, y: 120, width: 1100, height: 800)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            systemEnvironmentReader: { _, _ in
+                StageSystemEnvironment(
+                    dockOrientation: .bottom, hotCorners: HotCornerConfig(), axTrusted: sim.withLock { $0.axTrusted })
+            },
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0
+        )
+        let subId = UUID()
+        let wallCtrlRef = ctrl
+        manager.updateWallDiagnostics(ctrl.diagnosticState)
+        manager.registerWallBindings(
+            subscriberID: subId,
+            sink: { snap, reset in wallCtrlRef.updateSnapshot(snap, resetCircuitBreaker: reset) },
+            upgradeIfNeeded: {
+                if wallCtrlRef.tryUpgradeToEventTapIfNeeded() {
+                    manager.updateWallDiagnostics(wallCtrlRef.diagnosticState)
+                }
+            }
+        )
+        _ = await manager.ensureStage()
+        #expect(await manager.statusSnapshot().cursorWallBackend == CursorWallBackend.nseventFallback)
+
+        // Simulate user granting Accessibility trust -> next ensureStage() hot-upgrades immediately to .cgeventtap!
+        sim.withLock {
+            $0.allowTapCreation = true
+            $0.axTrusted = true
+        }
+        _ = await manager.ensureStage()
+        #expect(ctrl.diagnosticState.backend == .cgeventtap)
+        #expect(await manager.statusSnapshot().cursorWallBackend == CursorWallBackend.cgeventtap)
+        ctrl.stop()
+    }
+
+    @Test("CursorWallFastSnapshot.evaluatePoint enforces single-axis seams, diagonal nearest-display clamp, hot corners, and NaN/Infinity guards")
+    func cursorWallFastSnapshotSeamDiagonalHotCornersAndNaNGuards() {
+        let host = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        func makeSnap(stage: StageRect, main: StageRect = host, others: [StageRect] = [], edge: StageAttachedEdge? = nil, hostFrame: StageRect? = nil) -> CursorWallFastSnapshot {
+            CursorWallFastSnapshot(
+                geometry: CursorFenceGeometry(
+                    stageFrame: stage, mainFrame: main, otherPhysicalFrames: others,
+                    attachedEdge: edge, hostFrame: hostFrame),
+                cursorWallEnabled: true, passthroughHotkey: .ctrlOpt)
+        }
+        // Right, left, top single-axis seams preserve glide axis.
+        let rightSnap = makeSnap(stage: StageRect(x: 1920, y: 108, width: 1360, height: 864))
+        #expect(rightSnap.evaluatePoint(x: 1942, y: 315, flagsRaw: 0, userData: 0) == StagePoint(x: 1919, y: 315))
+        let leftSnap = makeSnap(stage: StageRect(x: -1360, y: 108, width: 1360, height: 864))
+        #expect(leftSnap.evaluatePoint(x: -30, y: 612, flagsRaw: 0, userData: 0) == StagePoint(x: 0, y: 612))
+        let topSnap = makeSnap(stage: StageRect(x: 280, y: -720, width: 1360, height: 720))
+        #expect(topSnap.evaluatePoint(x: 745, y: -24, flagsRaw: 0, userData: 0) == StagePoint(x: 745, y: 0))
+
+        // Diagonal corner & all 4 macOS hot corners preserved.
+        let diagSnap = makeSnap(stage: StageRect(x: 1920, y: 1080, width: 1440, height: 900))
+        #expect(diagSnap.evaluatePoint(x: 1955, y: 1120, flagsRaw: 0, userData: 0) == StagePoint(x: 1919, y: 1079))
+        for safePt in [StagePoint(x: 0, y: 0), StagePoint(x: 1919, y: 0), StagePoint(x: 0, y: 1079), StagePoint(x: 1919, y: 1079)] {
+            #expect(diagSnap.evaluatePoint(x: safePt.x, y: safePt.y, flagsRaw: 0, userData: 0) == nil)
+        }
+
+        // Dual physical monitors: never intercepts real secondary display, clamps diagonal stage to nearest physical monitor.
+        let rightMonitor = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let dualDiagSnap = makeSnap(stage: StageRect(x: 4480, y: 1440, width: 1600, height: 1024), others: [rightMonitor])
+        #expect(dualDiagSnap.evaluatePoint(x: 2600, y: 720, flagsRaw: 0, userData: 0) == nil)
+        #expect(dualDiagSnap.evaluatePoint(x: 4484, y: 1445, flagsRaw: 0, userData: 0) == StagePoint(x: 4479, y: 1439))
+
+        // NaN / Infinity / invalid frame guards return nil.
+        #expect(diagSnap.evaluatePoint(x: .nan, y: 1085, flagsRaw: 0, userData: 0) == nil)
+        #expect(diagSnap.evaluatePoint(x: 1925, y: .infinity, flagsRaw: 0, userData: 0) == nil)
+        let invalidSnap = makeSnap(stage: StageRect(x: .nan, y: 1080, width: 1440, height: 900))
+        #expect(invalidSnap.isEnabled == false)
+        #expect(invalidSnap.evaluatePoint(x: 1925, y: 1085, flagsRaw: 0, userData: 0) == nil)
     }
 }

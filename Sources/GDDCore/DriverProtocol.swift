@@ -160,7 +160,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.3.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.4.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {
@@ -235,6 +235,7 @@ public protocol GeminiDriving: Sendable {
     func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws
         -> ConversationRef?
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
+    func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T
     func currentAttachedFolderHint() async -> String?
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
@@ -268,6 +269,7 @@ public protocol GeminiDriving: Sendable {
     ) async throws -> ExtractedImageResult
     func listReadySidebarConversationIds() async throws -> Set<String>
     func readSidebarReadySnapshot() async -> SidebarReadySnapshot
+    func prepareForClipboardOperation() async throws
 }
 
 extension GeminiDriving {
@@ -364,6 +366,8 @@ extension GeminiDriving {
         let ready = (try? await listReadySidebarConversationIds()) ?? []
         return SidebarReadySnapshot(readyIds: ready, selectedId: nil)
     }
+
+    public func prepareForClipboardOperation() async throws {}
 }
 
 public enum FailureReasonSanitizer {

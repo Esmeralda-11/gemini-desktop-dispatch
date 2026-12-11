@@ -379,8 +379,7 @@ public enum Security {
             throw SecurityError.invalidPath("Failed to encode output as UTF-8.")
         }
         let fileURL = URL(fileURLWithPath: validatedPath)
-        try ensureExplicitOutputDirectory(fileURL.deletingLastPathComponent())
-        try GDDPaths.atomicWriteFileData(data, to: fileURL)
+        try GDDPaths.atomicWritePrivate(data, to: fileURL, preserveExistingParentPermissions: true)
         return validatedPath
     }
 
@@ -407,11 +406,11 @@ public enum GDDPaths {
         (stateDir ?? stateDirectoryURL).standardizedFileURL.appendingPathComponent(name)
     }
     public static var stateDirectoryURL: URL {
-        envDir(
-            ["GDD_STATE_DIR", "GEMINI_DESKTOP_DISPATCH_HOME"],
-            fallback: ".gemini/antigravity/plugin_data/gemini-desktop-dispatch")
+        envDir(["GDD_STATE_DIR"], fallback: ".gemini/antigravity/plugin_data/gemini-desktop-dispatch")
     }
-    public static var canonicalAppBundleURL: URL { envDir(["GDD_APP_BUNDLE_PATH"], fallback: "Applications/gdd.app") }
+    public static var canonicalAppBundleURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/gdd.app", isDirectory: true)
+    }
     public static var defaultSlotsRootURL: URL { envDir(["GDD_SLOTS_ROOT"], fallback: "gemini-slots") }
     public static var defaultDaemonLockFilePath: String { daemonLockPath(stateDir: nil) }
     public static var defaultDaemonSocketFilePath: String { daemonSocketPath(stateDir: nil) }
@@ -422,16 +421,10 @@ public enum GDDPaths {
 
     public static func daemonLockPath(stateDir: URL? = nil) -> String { item("gdd.lock", stateDir).path }
 
-    public static func hookStateFileURL(stateDir: URL? = nil) -> URL { item("hook_state.json", stateDir) }
-
-    public static func hookStateLockFileURL(stateDir: URL? = nil) -> URL { item(".hook_state.lock", stateDir) }
+    public static func configFileURL(stateDir: URL? = nil) -> URL { item("config.json", stateDir) }
 
     public static func stageWindowPrefsPath(stateDir: URL? = nil) -> String {
         item("stage_window_prefs.json", stateDir).path
-    }
-
-    public static func stagePrefsPath(stateDir: URL? = nil) -> String {
-        item("stage_prefs.json", stateDir).path
     }
 
     public static func privateShortSocketDirectoryPath() -> String {
@@ -481,10 +474,19 @@ public enum GDDPaths {
         _ = Darwin.chmod(url.path, 0o700)
     }
 
-    internal static func atomicWriteFileData(_ data: Data, to url: URL) throws {
+    private static func atomicWriteUsingBody(
+        to url: URL,
+        preserveExistingParentPermissions: Bool,
+        _ writeFD: (_ fd: Int32) throws -> Void
+    ) throws {
+        let parent = url.deletingLastPathComponent()
+        if preserveExistingParentPermissions {
+            try Security.ensureExplicitOutputDirectory(parent)
+        } else {
+            try ensurePrivateDirectory(parent)
+        }
         if Security.isSymlink(url.path) { throw SecurityError.symlinkRejected(url.path) }
-        let tmp = url.deletingLastPathComponent().appendingPathComponent(
-            ".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        let tmp = parent.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
         func fail(_ code: Int32, _ op: String) -> NSError {
             try? FileManager.default.removeItem(at: tmp)
             return NSError(
@@ -494,18 +496,18 @@ public enum GDDPaths {
         let fd = Darwin.open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw fail(errno != 0 ? errno : EIO, "open") }
         _ = Darwin.fchmod(fd, 0o600)
-        let wroteOK = data.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress, raw.count > 0 else { return true }
-            var offset = 0
-            while offset < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                if n > 0 { offset += n } else if errno != EINTR { return false }
-            }
-            return true
+        do {
+            try writeFD(fd)
+        } catch {
+            _ = Darwin.close(fd)
+            try? FileManager.default.removeItem(at: tmp)
+            throw error
         }
-        let writeErrno = errno
-        _ = Darwin.close(fd)
-        guard wroteOK else { throw fail(writeErrno != 0 ? writeErrno : EIO, "write") }
+        guard Darwin.close(fd) == 0 else { throw fail(errno != 0 ? errno : EIO, "close") }
+        if Security.isSymlink(parent.path) {
+            try? FileManager.default.removeItem(at: tmp)
+            throw SecurityError.symlinkRejected(parent.path)
+        }
         if Security.isSymlink(url.path) {
             try? FileManager.default.removeItem(at: tmp)
             throw SecurityError.symlinkRejected(url.path)
@@ -513,9 +515,99 @@ public enum GDDPaths {
         if Darwin.rename(tmp.path, url.path) != 0 { throw fail(errno, "rename") }
     }
 
-    public static func atomicWritePrivate(_ data: Data, to url: URL) throws {
-        try ensurePrivateDirectory(url.deletingLastPathComponent())
-        try atomicWriteFileData(data, to: url)
+    private static func writeAll(_ bytes: UnsafeRawBufferPointer, to fd: Int32, targetPath: String) throws {
+        guard let base = bytes.baseAddress, bytes.count > 0 else { return }
+        var offset = 0
+        while offset < bytes.count {
+            let n = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+            if n > 0 {
+                offset += n
+            } else if errno != EINTR {
+                let code = errno != 0 ? errno : EIO
+                throw NSError(
+                    domain: NSPOSIXErrorDomain, code: Int(code),
+                    userInfo: [NSLocalizedDescriptionKey: "Atomic write failed for \(targetPath): errno \(code)"])
+            }
+        }
+    }
+
+    /// Reads a regular non-symlink file via `O_RDONLY | O_CLOEXEC | O_NOFOLLOW` + `fstat(S_IFREG)`,
+    /// avoiding `lstat` -> `Data(contentsOf:)` TOCTOU windows. Returns `nil` on missing, symlink, or oversized file.
+    public static func readPrivateRegularFile(atPath path: String, maxBytes: Int = 2 * 1024 * 1024) -> Data? {
+        let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        if Security.isSymlink(parentPath) { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        if st.st_size < 0 || Int64(st.st_size) > Int64(maxBytes) { return nil }
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n > 0 {
+                if data.count + n > maxBytes { return nil }
+                data.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else if errno != EINTR {
+                return nil
+            }
+        }
+        return data
+    }
+
+    public static func atomicWritePrivate(
+        _ data: Data, to url: URL, preserveExistingParentPermissions: Bool = false
+    ) throws {
+        try atomicWriteUsingBody(to: url, preserveExistingParentPermissions: preserveExistingParentPermissions) { fd in
+            try data.withUnsafeBytes { raw in
+                try writeAll(raw, to: fd, targetPath: url.path)
+            }
+        }
+    }
+
+    /// Streams `sourceURL` into `targetURL` via `O_NOFOLLOW` + `0600` temp file + atomic `rename`,
+    /// eliminating symlink TOCTOU races and `FileManager.replaceItemAt` divergences.
+    public static func atomicCopyPrivate(
+        from sourceURL: URL, to targetURL: URL, preserveExistingParentPermissions: Bool = true
+    ) throws {
+        if Security.isSymlink(sourceURL.path) { throw SecurityError.symlinkRejected(sourceURL.path) }
+        let srcFD = Darwin.open(sourceURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard srcFD >= 0 else {
+            let code = errno != 0 ? errno : EIO
+            if code == ELOOP { throw SecurityError.symlinkRejected(sourceURL.path) }
+            throw NSError(
+                domain: NSPOSIXErrorDomain, code: Int(code),
+                userInfo: [NSLocalizedDescriptionKey: "Failed opening source '\(sourceURL.path)': errno \(code)"])
+        }
+        defer { _ = Darwin.close(srcFD) }
+        var srcStat = Darwin.stat()
+        guard Darwin.fstat(srcFD, &srcStat) == 0, (srcStat.st_mode & S_IFMT) == S_IFREG else {
+            throw SecurityError.invalidPath("Source path is not a regular file: \(sourceURL.path)")
+        }
+        try atomicWriteUsingBody(
+            to: targetURL, preserveExistingParentPermissions: preserveExistingParentPermissions
+        ) { dstFD in
+            var buffer = [UInt8](repeating: 0, count: 262_144)
+            while true {
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(srcFD, $0.baseAddress, $0.count) }
+                if count > 0 {
+                    try buffer.withUnsafeBytes { raw in
+                        try writeAll(UnsafeRawBufferPointer(rebasing: raw[0..<count]), to: dstFD, targetPath: targetURL.path)
+                    }
+                } else if count == 0 {
+                    break
+                } else if errno != EINTR {
+                    let code = errno != 0 ? errno : EIO
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain, code: Int(code),
+                        userInfo: [NSLocalizedDescriptionKey: "Atomic copy read failed for \(sourceURL.path): errno \(code)"])
+                }
+            }
+        }
     }
 }
 
@@ -600,6 +692,11 @@ public enum SubprocessRunner {
         return 128 + termSig
     }
 
+    private static func closePair(_ pair: (readFD: Int32, writeFD: Int32)) {
+        _ = Darwin.close(pair.readFD)
+        _ = Darwin.close(pair.writeFD)
+    }
+
     public static func run(
         executable: String, arguments: [String], currentDirectory: URL? = nil, environment: [String: String]? = nil,
         stdinData: Data? = nil, timeoutSeconds: TimeInterval = 60.0, maxStdoutBytes: Int = 16 * 1024 * 1024,
@@ -612,8 +709,7 @@ public enum SubprocessRunner {
         do {
             errPair = try makePipePair()
         } catch {
-            _ = Darwin.close(outPair.readFD)
-            _ = Darwin.close(outPair.writeFD)
+            closePair(outPair)
             throw error
         }
         let inPair: (readFD: Int32, writeFD: Int32)?
@@ -621,10 +717,8 @@ public enum SubprocessRunner {
             do {
                 inPair = try makePipePair()
             } catch {
-                _ = Darwin.close(outPair.readFD)
-                _ = Darwin.close(outPair.writeFD)
-                _ = Darwin.close(errPair.readFD)
-                _ = Darwin.close(errPair.writeFD)
+                closePair(outPair)
+                closePair(errPair)
                 throw error
             }
         } else {
@@ -633,14 +727,9 @@ public enum SubprocessRunner {
 
         let state = State()
         let closeAllPipes: @Sendable () -> Void = {
-            _ = Darwin.close(outPair.readFD)
-            _ = Darwin.close(outPair.writeFD)
-            _ = Darwin.close(errPair.readFD)
-            _ = Darwin.close(errPair.writeFD)
-            if let inPair {
-                _ = Darwin.close(inPair.readFD)
-                _ = Darwin.close(inPair.writeFD)
-            }
+            closePair(outPair)
+            closePair(errPair)
+            if let inPair { closePair(inPair) }
         }
 
         @Sendable func isProcessGroupAlive(_ pgid: pid_t) -> Bool {
@@ -749,10 +838,8 @@ public enum SubprocessRunner {
                 _ = Darwin.close(errPair.writeFD)
                 if let inPair { _ = Darwin.close(inPair.readFD) }
 
-                let outFlags = Darwin.fcntl(outPair.readFD, F_GETFL)
-                if outFlags >= 0 { _ = Darwin.fcntl(outPair.readFD, F_SETFL, outFlags | O_NONBLOCK) }
-                let errFlags = Darwin.fcntl(errPair.readFD, F_GETFL)
-                if errFlags >= 0 { _ = Darwin.fcntl(errPair.readFD, F_SETFL, errFlags | O_NONBLOCK) }
+                UnixSocketIO.setNonBlocking(outPair.readFD, isSocket: false)
+                UnixSocketIO.setNonBlocking(errPair.readFD, isSocket: false)
 
                 let inSrc: (any DispatchSourceWrite)?
                 if let data = stdinData, let inPair {
@@ -761,8 +848,7 @@ public enum SubprocessRunner {
                         inSrc = nil
                     } else {
                         let writeFD = inPair.writeFD
-                        let inFlags = Darwin.fcntl(writeFD, F_GETFL)
-                        if inFlags >= 0 { _ = Darwin.fcntl(writeFD, F_SETFL, inFlags | O_NONBLOCK) }
+                        UnixSocketIO.setNonBlocking(writeFD, isSocket: false)
                         let src = DispatchSource.makeWriteSource(fileDescriptor: writeFD, queue: ioQueue)
                         src.setEventHandler {
                             data.withUnsafeBytes { rawBuf in

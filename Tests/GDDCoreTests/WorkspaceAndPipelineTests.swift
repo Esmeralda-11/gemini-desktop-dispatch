@@ -216,7 +216,8 @@ struct WorkspaceAndPipelineTests {
             let valid = #"{"schema":"gdd-status/v1","run_nonce":"\#(acq.runNonce)","status":"done","summary":"All done"}"#
             try? valid.write(to: statusURL, atomically: true, encoding: .utf8)
         }
-        let beacon = await ws.waitForBeaconEvent(slotPath: acq.slotPath, expectedNonce: acq.runNonce, maxWait: 2.0)
+        await ws.waitForAnyBeaconEvent(slots: [(acq.slotPath, acq.runNonce)], maxWait: 2.0)
+        let beacon = ws.readValidBeacon(slotPath: acq.slotPath, expectedNonce: acq.runNonce)
         #expect(beacon?.status == "done")
         #expect(beacon?.summary == "All done")
 
@@ -257,13 +258,13 @@ struct WorkspaceAndPipelineTests {
         #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("workspace/feature.txt").path))
     }
 
-    @Test("MCP 3-tool schema is <7.5KB, reports v5.3.0, and hard-blocks forbidden shell/binary keys")
+    @Test("MCP 3-tool schema is <7.5KB, reports v5.4.0, and hard-blocks forbidden shell/binary keys")
     func compactSurfaceAndSecurityBlocks() async throws {
         let root = try makeTempDir("gdd-mcp")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        #expect(Tools.version == "5.3.0")
-        #expect(MCPServer.serverVersion == "5.3.0")
+        #expect(Tools.version == "5.4.0")
+        #expect(MCPServer.serverVersion == "5.4.0")
         #expect(Tools.definitions.map(\.name) == ["dispatch", "continue", "inspect"])
         let schemaData = try JSONEncoder().encode(Tools.definitions)
         #expect(schemaData.count < 7_500)
@@ -289,7 +290,7 @@ struct WorkspaceAndPipelineTests {
         // MCPServer JSON-RPC 2.0 round-trip
         let server = MCPServer(executor: executor)
         let initResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
-        #expect(initResp.contains(#""version":"5.3.0""#))
+        #expect(initResp.contains(#""version":"5.4.0""#))
         let listResp = try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         #expect(listResp.contains(#""dispatch""#))
         #expect(listResp.contains(#""continue""#))
@@ -302,7 +303,7 @@ struct WorkspaceAndPipelineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
 
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
@@ -394,7 +395,7 @@ struct WorkspaceAndPipelineTests {
         }
         let fwState = root.appendingPathComponent("state-fw", isDirectory: true)
         let fwSlots = root.appendingPathComponent("slots-fw", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: fwState)
+        _ = try GDDConfigStore.update(stateDir: fwState) { $0.profile = .power }
         let fwExec = try ToolExecutor(
             driver: fwDriver,
             pollIntervalNanoseconds: 10_000_000,
@@ -466,7 +467,7 @@ struct WorkspaceAndPipelineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
 
         let driver = MockGeminiDriver()
         let executor = try ToolExecutor(
@@ -517,7 +518,7 @@ struct WorkspaceAndPipelineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
 
         // 1. Tiered 2x auto-resume: fail #1 (same conv) -> fail #2 (conversationNotFound -> new conv relay) -> fail #3 (exhausted -> partial-final snapshot + release) -> manual continue(action:"resume")!
         let driver = MockGeminiDriver()
@@ -769,7 +770,7 @@ struct WorkspaceAndPipelineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
 
         // 1. Reproduce exact 2026-12-08 live bug: original conversation `c_...` disappears from sidebar
         //    (`DriverError.conversationNotFound`), triggering `relayReq` (`conversation: nil, mode: .task, folder: slotPath`).
@@ -946,7 +947,7 @@ struct WorkspaceAndPipelineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
 
         let forbiddenExact: Set<String> = [
             "", "warning", "error", "警告", "错误", "alert", "info", "failed", "失败", "!", "⚠️",

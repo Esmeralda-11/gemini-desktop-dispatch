@@ -12,7 +12,7 @@ enum DaemonCommand {
         switch DaemonCLIParser.parse(args: args) {
         case .helpRequested:
             print(
-                "Usage: gdd daemon [serve|status|ping|health|stop|stage-status|stage-on|stage-off|park|recall] [--state-dir PATH] [--socket PATH] [--lock PATH] [--auto-ensure] [--no-keeper] [--json]"
+                "Usage: gdd daemon [serve|status|ping|health|stop] [--state-dir PATH] [--socket PATH] [--lock PATH] [--auto-ensure] [--no-keeper] [--json]"
             )
             return (nil, 0)
         case .error(let msg, let json): return (nil, emitError(msg, outputJSON: json))
@@ -64,24 +64,6 @@ enum DaemonCommand {
                         ]).prettyPrintedJSONString() : "GDD Resident Daemon: offline (socket=\(socketPath))")
                 return 1
             }
-        case "stage-status", "stage-on", "stage-off", "park", "recall":
-            let dir: StageDirective =
-                action == "stage-on"
-                ? .ensure()
-                : (action == "stage-off"
-                    ? .stop : (action == "park" ? .park : (action == "recall" ? .recall(reason: "cli") : .status)))
-            do {
-                let out = try await DaemonClient(
-                    stateDir: stateDir, socketPath: socketPath, timeoutMilliseconds: 6_000,
-                    enableAutoBootstrap: action != "stage-status" && action != "stage-off"
-                ).stage(dir)
-                print(
-                    opts.outputJSON
-                        ? ((try? JSONValue.fromEncodable(out).prettyPrintedJSONString()) ?? #"{"ok":true}"#)
-                        : "Virtual Stage (\(action)): ok=\(out.ok), mode=\(out.status?.activeMode.rawValue ?? "unknown"), parked=\(out.status?.isGeminiParked ?? false)"
-                )
-                return out.ok ? 0 : 1
-            } catch { return emitError("Stage RPC failed: \(error.localizedDescription)", outputJSON: opts.outputJSON) }
         case "stop", "off", "shutdown":
             do {
                 let resp = try await DaemonClient(
@@ -106,21 +88,19 @@ enum DaemonCommand {
         let stateDir = opts.resolvedStateDirURL
         let sock = opts.socketPath.map { NSString(string: $0).expandingTildeInPath }
         let lock = opts.lockPath.map { NSString(string: $0).expandingTildeInPath }
-        let canonical =
+        let standardInstance =
             (sock == nil || sock == GDDPaths.daemonSocketPath(stateDir: stateDir))
             && (lock == nil || lock == GDDPaths.daemonLockPath(stateDir: stateDir))
-            && (stateDir == nil
-                || stateDir?.standardizedFileURL.path == GDDPaths.stateDirectoryURL.standardizedFileURL.path)
         return try GDDDaemon(
             stateDir: stateDir, socketPath: sock, lockPath: lock,
-            enableBackgroundKeeper: canonical && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
+            enableBackgroundKeeper: standardInstance && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
     }
 
-    private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {
+    internal static func emitError(_ message: String, code: String = "DAEMON_COMMAND_ERROR", outputJSON: Bool) -> Int32 {
         if outputJSON {
             print(
                 JSONValue.object([
-                    "ok": .bool(false), "error_code": .string("DAEMON_COMMAND_ERROR"), "error": .string(message),
+                    "ok": .bool(false), "error_code": .string(code), "error": .string(message),
                 ]).prettyPrintedJSONString())
         } else {
             StderrLog.write(message)
@@ -137,7 +117,7 @@ enum StageCommand {
             print(StageCLIParser.usageLine)
             return 0
         case .error(let msg, let json):
-            return emitError(msg, outputJSON: json)
+            return DaemonCommand.emitError(msg, code: "STAGE_COMMAND_ERROR", outputJSON: json)
         case .options(let parsed):
             opts = parsed
         }
@@ -174,7 +154,9 @@ enum StageCommand {
                     out, subcommand: opts.subcommand, prefsPath: prefsStore.fileURL.path, json: opts.outputJSON)
                 return (opts.subcommand == .off) ? 0 : (ok ? 0 : 1)
             default:
-                return emitError("Stage RPC failed: \(error.localizedDescription)", outputJSON: opts.outputJSON)
+                return DaemonCommand.emitError(
+                    "Stage RPC failed: \(error.localizedDescription)", code: "STAGE_COMMAND_ERROR",
+                    outputJSON: opts.outputJSON)
             }
         }
     }
@@ -187,34 +169,14 @@ enum StageCommand {
         let env = StageSystemEnvironmentResolver.liveRead(
             mainFrame: mainDisp?.frame, visibleMainFrame: winPos.visibleMainDisplayFrame())
         let prefs = prefsStore.loadPrefs()
-        let winPrefs = StageWindowPrefsStore(stateDir: stateDir).loadLastMainScreenFrame()
         return StageStatusSnapshot(
-            daemonRunning: false,
-            daemonPID: nil,
-            virtualDisplayAvailable: displayCtrl.isVirtualDisplayAvailable,
-            activeMode: .keepBehind,
-            isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
-            reusedExternalDisplay: false,
-            mainDisplay: mainDisp,
-            stageDisplay: nil,
-            geminiWindowFrame: winPos.readGeminiWindowFrame(),
-            isGeminiParked: false,
-            recallHoldReason: nil,
-            degradedReason: prefs.backend == .none ? "manual_stage_off" : nil,
-            onlineDisplayCount: displays.count,
-            windowState: .backgroundMain,
-            lastMainScreenFrame: winPrefs,
-            attachedEdge: nil,
-            hostDisplayID: nil,
-            cornerMargins: nil,
-            cursorWallBackend: .disabled,
-            cursorWallActive: false,
-            cursorWallTripped: false,
-            dockOrientation: env.dockOrientation,
-            hotCorners: env.hotCorners,
-            stagePrefs: prefs,
-            axTrusted: env.axTrusted
-        )
+            daemonRunning: false, virtualDisplayAvailable: displayCtrl.isVirtualDisplayAvailable,
+            activeMode: .keepBehind, isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
+            mainDisplay: mainDisp, geminiWindowFrame: winPos.readGeminiWindowFrame(),
+            degradedReason: prefs.backend == .none ? "manual_stage_off" : nil, onlineDisplayCount: displays.count,
+            windowState: .backgroundMain, lastMainScreenFrame: StageWindowPrefsStore(stateDir: stateDir).loadLastMainScreenFrame(),
+            cursorWallBackend: .disabled, cursorWallActive: false, cursorWallTripped: false,
+            dockOrientation: env.dockOrientation, hotCorners: env.hotCorners, stagePrefs: prefs, axTrusted: env.axTrusted)
     }
 
     private static func renderOutcome(
@@ -272,17 +234,5 @@ enum StageCommand {
         if let msg = out.message, !msg.isEmpty {
             print("  note: \(msg)")
         }
-    }
-
-    private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {
-        if outputJSON {
-            print(
-                JSONValue.object([
-                    "ok": .bool(false), "error_code": .string("STAGE_COMMAND_ERROR"), "error": .string(message),
-                ]).prettyPrintedJSONString())
-        } else {
-            StderrLog.write(message)
-        }
-        return 1
     }
 }

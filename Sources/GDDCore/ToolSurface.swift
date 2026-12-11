@@ -37,7 +37,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
 }
 
 public enum Tools {
-    public static let version = "5.3.0"
+    public static let version = "5.4.0"
     private static let strOrObjItems: JSONValue = .object([
         "anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])
     ])
@@ -70,7 +70,7 @@ public enum Tools {
     public static let definitions: [MCPToolDefinition] = [
         tool(
             "dispatch",
-            "Unified desktop-first dispatch across macOS Gemini.app (Ask/Task with anti-downgrade & anti-cross-talk guards, 6-slot File Bus git/pack builds, >16KB escalation, 2x auto-resume, and optional review_gate) or official Gemini API for multimedia.",
+            "Unified macOS Gemini.app desktop dispatch (Ask/Task/Image with anti-downgrade & anti-cross-talk guards, 6-slot File Bus git/pack builds, 1..12 FIFO queueing, >16KB escalation, 2x auto-resume, and optional review_gate).",
             [
                 "prompt": p("string", "Prompt text or @g/@g2 command."),
                 "tasks": p(
@@ -86,16 +86,12 @@ public enum Tools {
                 "folder": p("string", "Authorized Task folder."),
                 "source_repo": p("string", "Local git repo for isolated slot clone."),
                 "slot_mode": p("string", "Isolated slot mode.", values: ["git", "pack", "none"]),
-                "engine": p("string", "Engine (default auto).", values: ["auto", "desktop", "api"]),
-                "command": p(
-                    "string", "Media or image command (image defaults to desktop; set engine='api' for API).",
-                    values: ["generate", "analyze", "image", "deep_research", "agent"]),
+                "command": p("string", "Desktop image generation command.", values: ["image"]),
                 "aspect_ratio": p("string", "Image generation aspect ratio (e.g. 1:1, 16:9, 9:16, 4:3, 3:4)."),
                 "input_files": p(
-                    "array", "Reference image paths (max 6, <=20MB each) or API media files/URLs.",
+                    "array", "Reference image paths for desktop Ask/image (max 6, <=20MB each).",
                     items: "string"),
                 "output_dir": p("string", "Directory for batch image outputs and manifest.json."),
-                "system": p("string", "API system instruction."), "dry_run": p("boolean", "Preview API argv only."),
                 "verify": p(
                     "string", "Verification profile.", values: ["none", "auto", "build", "test", "html_check"]),
                 "review_gate": p("boolean", "Run Neon High blind review after verify."),
@@ -132,9 +128,9 @@ public enum Tools {
             ]),
         tool(
             "inspect",
-            "Fast SQLite WAL summary, Gemini.app doctor diagnostics, 6-slot pool actions, API status, and routing profile configuration (balanced | power | fast).",
+            "Fast SQLite WAL summary, Gemini.app doctor diagnostics, 6-slot pool actions, and routing profile configuration (balanced | power | fast).",
             [
-                "scope": p("string", "Inspection scope.", values: ["summary", "doctor", "slots", "api", "profile"]),
+                "scope": p("string", "Inspection scope.", values: ["summary", "doctor", "slots", "profile"]),
                 "include_models": p("boolean", "Include discovered models/levels."),
                 "list_folders": p("boolean", "Read authorized folders zero-UI."),
                 "set_profile": p("string", "Update routing profile.", values: ["balanced", "power", "fast"]),
@@ -142,193 +138,6 @@ public enum Tools {
                 "slot": p("string", "Slot ID or lease_id."),
             ]),
     ]
-}
-
-public struct ApiMediaClient: Sendable {
-    public static let defaultModel = "gemini-4-hydrogen", defaultImageModel = "gemini-nano-banana-2.1",
-        defaultDeepResearchAgent = "deep-research-preview-04-2026"
-    private static let allowedCommands: Set<String> = ["generate", "analyze", "image", "deep_research", "agent"],
-        youtubeHosts: Set<String> = [
-            "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com",
-        ]
-    private static let configFiles = [
-        "config.yaml", "config.yml", "config.json", "config.toml", "credentials.json", "auth.json",
-    ]
-    public let envOverride: [String: String]?, binaryOverride: String?, stateDirOverride: URL?
-    public init(binaryOverride: String? = nil, stateDirOverride: URL? = nil, envOverride: [String: String]? = nil) {
-        self.binaryOverride = binaryOverride
-        self.stateDirOverride = stateDirOverride
-        self.envOverride = envOverride
-    }
-
-    private func envMap() -> [String: String] { envOverride ?? ProcessInfo.processInfo.environment }
-
-    public func resolveTrustedBinary() -> String? {
-        let env = envMap()
-        let home = env["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
-        func isExec(_ path: String) -> Bool {
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue
-                && FileManager.default.isExecutableFile(atPath: path)
-        }
-        if let ov = binaryOverride, isExec(ov) { return ov }
-        if let eb = env["GEMINI_API_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !eb.isEmpty, isExec(eb) {
-            return eb
-        }
-        return ["\(home)/.local/bin/gemini-api", "/opt/homebrew/bin/gemini-api", "/usr/local/bin/gemini-api"].first(
-            where: isExec)
-    }
-
-    public func detectAuth() -> (authenticated: Bool, source: String) {
-        let env = envMap()
-        let dir = "\(env["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path)/.config/gemini-api"
-        for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_ACCESS_TOKEN"] {
-            if let v = env[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { return (true, "env:\(k)") }
-        }
-        for n in Self.configFiles {
-            if let d = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/\(n)")), !d.isEmpty,
-                let t = String(data: d, encoding: .utf8)?.lowercased(), t.contains("key") || t.contains("token")
-            {
-                return (true, "config:\(n)")
-            }
-        }
-        return (false, "unset")
-    }
-
-    public func statusJSON() -> JSONValue {
-        let bin = resolveTrustedBinary()
-        let auth = bin != nil ? detectAuth() : (authenticated: false, source: "missing_binary")
-        var obj: [String: JSONValue] = [
-            "ok": .bool(true), "installed": .bool(bin != nil), "bin_path": bin.map(JSONValue.string) ?? .null,
-            "authenticated": .bool(auth.authenticated), "auth_required": .bool(!auth.authenticated),
-            "auth_source": .string(auth.source), "default_model": .string(Self.defaultModel),
-            "quota_policy": .string("desktop_first"),
-        ]
-        if bin == nil {
-            obj["setup_hint"] = .string("Install gemini-api CLI into ~/.local/bin/gemini-api.")
-        } else if !auth.authenticated {
-            obj["setup_hint"] = .string(
-                "Set GEMINI_API_KEY (or run 'gemini-api configure' manually). Desktop Gemini.app remains primary under desktop_first."
-            )
-        }
-        return .object(obj)
-    }
-
-    public func run(
-        command rawCommand: String = "generate", prompt: String, model rawModel: String? = nil, system: String? = nil,
-        inputFiles: [String] = [], outputFile: String? = nil, dryRun: Bool = false, timeoutSec: Double = 180.0
-    ) async -> ToolCallOutcome {
-        let cmd = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Self.allowedCommands.contains(cmd) else {
-            return .error("Unsupported API command '\(cmd)'.", errorCode: "validation_error")
-        }
-        let validInputs: [String]
-        let validatedOut: String?
-        do {
-            validInputs = try inputFiles.compactMap { raw in
-                let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !s.isEmpty else { return nil }
-                if s.hasPrefix("http://") || s.hasPrefix("https://") {
-                    guard let host = URL(string: s)?.host?.lowercased(), Self.youtubeHosts.contains(host) else {
-                        throw SecurityError.invalidPath("Only YouTube URLs allowed in input_files.")
-                    }
-                    return s
-                }
-                return try Security.validateInputFile(s)
-            }
-            validatedOut = try outputFile.map(Security.validateOutputPath)
-        } catch { return .fromError(error) }
-        let normM = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let mapped =
-            (normM?.isEmpty == false)
-            ? ([
-                "hydrogen": "gemini-4-hydrogen", "fast": "gemini-4-hydrogen", "neon": "gemini-4-neon",
-                "deep": "gemini-4-neon", "carbon": "gemini-4-carbon", "code": "gemini-4-carbon",
-            ][normM!.lowercased()] ?? (normM!.lowercased() == "auto" ? nil : normM)) : nil
-        let isAgentCmd = cmd == "deep_research" || cmd == "agent"
-        let model =
-            mapped
-            ?? (cmd == "image"
-                ? Self.defaultImageModel : (isAgentCmd ? Self.defaultDeepResearchAgent : Self.defaultModel))
-        let bin = resolveTrustedBinary()
-        let inFlags = validInputs.flatMap { ["-i", $0] }
-        let (argv, stdinData): ([String], Data?) =
-            switch cmd {
-            case "image":
-                (
-                    ["image", "--no-interactive", "-o", "json", "-m", model] + inFlags
-                        + (validatedOut.map { ["--out", $0] } ?? []) + ["--stdin"], prompt.data(using: .utf8)
-                )
-            case "analyze":
-                (
-                    ["analyze", "--no-interactive", "-o", "json", "-m", model]
-                        + (system.map { ["--system", $0] } ?? []) + inFlags + (prompt.isEmpty ? [] : ["--", prompt]),
-                    nil
-                )
-            case "deep_research", "agent":
-                (
-                    ["agent", "run", "--no-interactive", "-o", "json", "--agent", model, "--background"] + inFlags + [
-                        "--", prompt,
-                    ], nil
-                )
-            default:
-                (
-                    ["generate", "--no-interactive", "--stream=false", "-o", "json", "-m", model]
-                        + (system.map { ["--system", $0] } ?? []) + inFlags + ["--stdin"], prompt.data(using: .utf8)
-                )
-            }
-        if dryRun {
-            return ToolCallOutcome(
-                payload: .object([
-                    "ok": .bool(true), "engine": .string("api"), "command": .string(cmd), "model": .string(model),
-                    "dry_run": .bool(true), "argv": .array(([bin ?? "gemini-api"] + argv).map(JSONValue.string)),
-                ]))
-        }
-        guard let executable = bin else {
-            return .error("Executable 'gemini-api' not found in trusted system paths.", errorCode: "binary_missing")
-        }
-        do {
-            let res = try await SubprocessRunner.run(
-                executable: executable, arguments: argv, environment: envOverride, stdinData: stdinData,
-                timeoutSeconds: min(600, max(10, timeoutSec)))
-            if res.timedOut { return .error("gemini-api timed out after \(Int(timeoutSec))s.", errorCode: "timeout") }
-            if res.exitCode != 0 {
-                return .error(
-                    String(
-                        Security.scrubSecrets(res.stderrString.isEmpty ? res.stdoutString : res.stderrString).prefix(
-                            400)), errorCode: res.exitCode == 3 ? "auth_required" : "exit_\(res.exitCode)")
-            }
-            let text = Security.scrubSecrets(extractText(from: res.stdoutString))
-            var savedPath: String? = (cmd == "image") ? validatedOut : nil
-            if cmd != "image", let validatedOut {
-                if WorkspaceEngine.isKnownBinaryExtension(validatedOut) {
-                    return .error(
-                        "Refusing to write plain-text API response to binary path '\(validatedOut)'.",
-                        errorCode: "validation_error")
-                }
-                savedPath = try Security.writeExplicitOutput(to: validatedOut, content: text)
-            }
-            return ToolCallOutcome(
-                payload: .object([
-                    "ok": .bool(true), "engine": .string("api"), "command": .string(cmd), "model": .string(model),
-                    "text": .string(text), "markdown": .string(text),
-                    "saved_to": savedPath.map(JSONValue.string) ?? .null,
-                ]))
-        } catch { return .error(Security.scrubSecrets(error.localizedDescription), errorCode: "exec_error") }
-    }
-
-    private func extractText(from raw: String) -> String {
-        guard let data = raw.data(using: .utf8),
-            let obj = (try? JSONDecoder().decode(JSONValue.self, from: data))?.objectValue
-        else { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
-        for k in ["text", "output", "output_text", "markdown", "response", "answer"] {
-            if let s = obj[k]?.stringValue, !s.isEmpty { return s }
-        }
-        return
-            (obj["outputs"]?.arrayValue?.compactMap {
-                $0.objectValue?["text"]?.stringValue ?? $0.objectValue?["content"]?.stringValue
-            }.joined()).flatMap { $0.isEmpty ? nil : $0 } ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 public struct ToolExecutor: Sendable {
@@ -340,7 +149,7 @@ public struct ToolExecutor: Sendable {
 
     public init(
         driver: any GeminiDriving, uiActor: UIActor = UIActor(), ledger: LedgerStore? = nil,
-        workspace: WorkspaceEngine? = nil, apiClient: ApiMediaClient = ApiMediaClient(),
+        workspace: WorkspaceEngine? = nil,
         automationState: StageAutomationState = .shared,
         pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000,
@@ -357,7 +166,7 @@ public struct ToolExecutor: Sendable {
                 runsRoot: (profileStateDir?.appendingPathComponent("runs", isDirectory: true))
                     ?? GDDPaths.defaultRunsDirectoryURL)
         self.pipeline = ExecutionPipeline(
-            driver: driver, uiActor: uiActor, ledger: resolvedLedger, workspace: resolvedWS, apiClient: apiClient,
+            driver: driver, uiActor: uiActor, ledger: resolvedLedger, workspace: resolvedWS,
             automationState: automationState,
             pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds,
             progressHeartbeatSeconds: progressHeartbeatSeconds,
@@ -442,17 +251,24 @@ public struct ToolExecutor: Sendable {
             let sourceRepo = try trim(args["source_repo"]).map(Security.validateMountFolderPath)
             let repoDir = try trim(args["repo"]).map(Security.validateMountFolderPath)
             let slotMode = trim(args["slot_mode"])?.lowercased()
-            let engine = (trim(args["engine"]) ?? "auto").lowercased()
             if let slotMode, !["git", "pack", "none"].contains(slotMode) {
                 return .error("Invalid slot_mode '\(slotMode)'.")
             }
-            guard ["auto", "desktop", "api"].contains(engine) else { return .error("Invalid engine '\(engine)'.") }
             let verifyProfile = try VerifyProfile.parse(args["verify"])
             let reviewGate = args["review_gate"]?.boolValue ?? false
             let detach = (args["detach"]?.boolValue ?? false) || (args["no_wait"]?.boolValue ?? false)
-            let apiCommand = trim(args["command"])
-            let isDesktopImageCmd = (apiCommand?.lowercased() == "image" && engine != "api")
-            let isApiMediaCmd = (engine == "api") || (apiCommand != nil && !isDesktopImageCmd)
+            if trim(args["engine"])?.lowercased() == "api" || args["dry_run"]?.boolValue == true {
+                return .error(
+                    "Paid API dispatch ('engine=api' / 'dry_run') was removed in v5.4.0; gdd dispatches exclusively to desktop Gemini.app.",
+                    errorCode: "validation_error")
+            }
+            let desktopCommand = trim(args["command"])?.lowercased()
+            if let desktopCommand, desktopCommand != "image" {
+                return .error(
+                    "Unsupported dispatch command '\(desktopCommand)'. Only desktop 'image' is supported.",
+                    errorCode: "validation_error")
+            }
+            let isDesktopImageCmd = (desktopCommand == "image")
             let outputFile = isDesktopImageCmd
                 ? try validateDesktopImageOutputPath(trim(args["output_file"]))
                 : try trim(args["output_file"]).map(Security.validateOutputPath)
@@ -464,7 +280,7 @@ public struct ToolExecutor: Sendable {
             }
             let outputDir = try rawOutputDir.map(Security.validateOutputDirectoryPath)
             let aspectRatio = trim(args["aspect_ratio"])
-            if aspectRatio != nil && !isDesktopImageCmd && !isApiMediaCmd {
+            if aspectRatio != nil && !isDesktopImageCmd {
                 return .error(
                     "Parameter 'aspect_ratio' is only supported for image generation (command: 'image').",
                     errorCode: "validation_error")
@@ -475,14 +291,12 @@ public struct ToolExecutor: Sendable {
             let topInputFiles: [String]
             if isDesktopImageCmd {
                 topInputFiles = try parseReferenceImageFiles(args["input_files"])
-            } else if isApiMediaCmd {
-                topInputFiles = (args["input_files"]?.arrayValue ?? []).compactMap(\.stringValue)
             } else if let rawIn = args["input_files"], rawIn != .null,
                 !(rawIn.arrayValue?.isEmpty ?? false)
             {
                 if isExplicitTaskOrSlot {
                     return .error(
-                        "Parameter 'input_files' is only supported for desktop Ask, image generation, or API media; "
+                        "Parameter 'input_files' is only supported for desktop Ask or image generation; "
                             + "use 'files' for Task/slot runs.",
                         errorCode: "validation_error")
                 }
@@ -524,18 +338,10 @@ public struct ToolExecutor: Sendable {
             var stringTasks: [String]?
             var explicitTrackInputs: [ExplicitTrackInput]?
             if let rawTasks = args["tasks"]?.arrayValue, !rawTasks.isEmpty {
-                if isApiMediaCmd {
-                    return .error(
-                        "Parameter 'tasks' is not supported for API media commands; pass a single 'prompt'.",
-                        errorCode: "validation_error")
-                }
                 guard rawTasks.count <= 12 else { return .error("Maximum 12 parallel tasks allowed.") }
                 explicitTrackInputs = try rawTasks.enumerated().map { idx, item in
+                    let autoOut = Self.defaultBatchImageOutputPath(outputDir: outputDir, ordinal: idx + 1)
                     if let s = trim(item) {
-                        let autoOut = outputDir.map {
-                            URL(fileURLWithPath: $0, isDirectory: true)
-                                .appendingPathComponent(String(format: "cand-%02d.png", idx + 1)).path
-                        }
                         return ExplicitTrackInput(prompt: s, outputFile: autoOut)
                     }
                     guard let o = item.objectValue, let p = trim(o["prompt"]) else {
@@ -545,13 +351,9 @@ public struct ToolExecutor: Sendable {
                     let rawTaskOut = trim(o["output_file"])
                     let taskOut = (isDesktopImageCmd
                         ? try validateDesktopImageOutputPath(rawTaskOut)
-                        : try rawTaskOut.map(Security.validateOutputPath))
-                        ?? outputDir.map {
-                            URL(fileURLWithPath: $0, isDirectory: true)
-                                .appendingPathComponent(String(format: "cand-%02d.png", idx + 1)).path
-                        }
+                        : try rawTaskOut.map(Security.validateOutputPath)) ?? autoOut
                     let taskRatio = trim(o["aspect_ratio"])
-                    if taskRatio != nil && !isDesktopImageCmd && !isApiMediaCmd {
+                    if taskRatio != nil && !isDesktopImageCmd {
                         throw CommandParseError.invalidInput(
                             "Per-task 'aspect_ratio' is only supported for image generation (command: 'image').")
                     }
@@ -595,9 +397,7 @@ public struct ToolExecutor: Sendable {
                 return .error("Tool 'dispatch' requires a non-empty 'prompt' or 'tasks' array (1-12 items).")
             }
 
-            let effectiveSingleOut = outputFile ?? outputDir.map {
-                URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("cand-01.png").path
-            }
+            let effectiveSingleOut = outputFile ?? Self.defaultBatchImageOutputPath(outputDir: outputDir, ordinal: 1)
             let hasBinaryFiles = files.contains { WorkspaceEngine.isBinaryFile(atPath: $0.path) }
             let est = WorkspaceEngine.estimateContext(files: files, repoDir: repoDir ?? sourceRepo)
             let authFolders = await pipeline.currentAuthorizedFolders()
@@ -610,7 +410,7 @@ public struct ToolExecutor: Sendable {
                 explicitScope ?? sessionId ?? (boundIdentity?.isGlobalAdminScope == true ? "global" : nil)
             let plan = try RouteCompiler.compile(
                 prompt: cleanedPrompt, requestedIntent: effIntent,
-                profile: ProfileStore.load(stateDir: profileStateDir), quotaPolicy: .desktopFirst, engine: engine,
+                profile: GDDConfigStore.load(stateDir: profileStateDir).profile,
                 explicitMode: explicitMode, explicitModel: effModel, explicitLevel: effLevel,
                 fromBracketOverride: fromBracket, bracketModel: bModel, bracketLevel: bLevel,
                 humanTurnIntent: pipeline.ledger.latestActiveTurnIntent(conversationId: intentConvId),
@@ -618,7 +418,7 @@ public struct ToolExecutor: Sendable {
                 slotMode: slotMode, hasDiff: effDiff != nil, hasFiles: !files.isEmpty,
                 hasBinaryFiles: hasBinaryFiles, estimatedContextBytes: est.bytes,
                 hasIdleSlot: idleSlots > 0, idleSlotCount: idleSlots, isGitRepoDir: est.isGitRepo,
-                apiCommand: apiCommand, explicitTasks: stringTasks,
+                command: desktopCommand, explicitTasks: stringTasks,
                 explicitTrackInputs: explicitTrackInputs,
                 aspectRatio: aspectRatio,
                 imageInputFiles: topInputFiles,
@@ -631,23 +431,13 @@ public struct ToolExecutor: Sendable {
                     "Desktop image generation is in quota cooldown (\(imgCoolReason)). Retry after cooldown expires.",
                     errorCode: "image_quota_cooldown")
             }
-            if plan.tracks.first?.strategy == .apiMedia {
-                let packed = try await WorkspaceEngine.packSmallContext(
-                    basePrompt: cleanedPrompt, files: files, repoDir: repoDir, diff: effDiff)
-                return await pipeline.apiClient.run(
-                    command: apiCommand ?? "generate", prompt: packed.prompt, model: effModel,
-                    system: args["system"]?.stringValue,
-                    inputFiles: topInputFiles,
-                    outputFile: outputFile, dryRun: args["dry_run"]?.boolValue ?? false)
-            }
             var tracksToLaunch = plan.tracks
             if let outputDir {
                 for i in tracksToLaunch.indices {
                     tracksToLaunch[i].batchOutputDir = outputDir
                     if tracksToLaunch[i].strategy == .askImage, tracksToLaunch[i].outputFile == nil {
-                        let ordinal = tracksToLaunch[i].trackIndex ?? (i + 1)
-                        tracksToLaunch[i].outputFile = URL(fileURLWithPath: outputDir, isDirectory: true)
-                            .appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
+                        tracksToLaunch[i].outputFile = Self.defaultBatchImageOutputPath(
+                            outputDir: outputDir, ordinal: tracksToLaunch[i].trackIndex ?? (i + 1))
                     }
                 }
             }
@@ -673,7 +463,12 @@ public struct ToolExecutor: Sendable {
                 return formatRunsOutcome(
                     launched, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId)
             }
-            let defWait = (plan.tracks.contains(where: \.strategy.usesSlot) || reviewGate) ? 1_800 : 100
+            let isMultiWaveImageBatch =
+                plan.tracks.contains(where: { $0.strategy == .askImage })
+                && plan.tracks.count > ExecutionPipeline.maxConcurrentDesktopImageRuns
+            let defWait =
+                (plan.tracks.contains(where: \.strategy.usesSlot) || reviewGate)
+                ? 1_800 : (isMultiWaveImageBatch ? 600 : 100)
             let waited = try await pipeline.awaitRuns(
                 runIds: launched.map(\.runId), waitMode: "all",
                 waitSeconds: min(
@@ -736,9 +531,7 @@ public struct ToolExecutor: Sendable {
                     : (action == "cancel"
                         ? runs.first(where: { [.running, .queued, .needsApproval].contains($0.status) })?.runId
                         : (runs.first(where: {
-                            !$0.isTemporary && !$0.conversationId.isEmpty
-                                && !$0.conversationId.hasPrefix("pending-")
-                                && !$0.conversationId.hasPrefix("ephemeral-")
+                            !$0.conversationId.isEmpty && !$0.conversationId.hasPrefix("pending-")
                         })?.runId ?? runs.first?.runId))
                 guard singleId != nil else {
                     return .error(
@@ -861,7 +654,7 @@ public struct ToolExecutor: Sendable {
         switch scope {
         case "summary":
             _ = pipeline.reapStaleRuns()
-            let profile = ProfileStore.load(stateDir: profileStateDir)
+            let profile = GDDConfigStore.load(stateDir: profileStateDir).profile
             let sum = pipeline.ledger.summary(limit: 20, sessionId: scopedSid)
             var obj: [String: JSONValue] = [
                 "ok": .bool(true), "version": .string(Tools.version), "scope": .string(scope),
@@ -882,7 +675,6 @@ public struct ToolExecutor: Sendable {
                 ]),
                 "slots": .object(slotSummaryDict(scopedSessionId: scopedSid)),
                 "tier_cooldowns": .object(pipeline.ledger.activeCooldowns().mapValues(JSONValue.string)),
-                "api": pipeline.apiClient.statusJSON(),
                 "recent_runs": .array(sum.recentRuns.prefix(10).map { runToJSON($0, summaryOnly: true) }),
             ]
             if let boundIdentity {
@@ -908,11 +700,13 @@ public struct ToolExecutor: Sendable {
             }
             let slotFolders = doc.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
             let sum = pipeline.ledger.summary(limit: 10, sessionId: scopedSid)
+            let cfgSnap = GDDConfigStore.loadSnapshot(stateDir: profileStateDir)
             return ToolCallOutcome(
                 payload: .object([
                     "ok": .bool(doc.ok), "version": .string(Tools.version), "scope": .string("doctor"),
                     "execution_mode": .string("daemon"),
-                    "profile": .string(ProfileStore.load(stateDir: profileStateDir).rawValue),
+                    "profile": .string(cfgSnap.config.profile.rawValue),
+                    "config": cfgSnap.toJSON(),
                     "app_installed": .bool(doc.appInstalled), "app_running": .bool(doc.appRunning),
                     "ax_trusted": .bool(doc.axTrusted), "focus_preserved": .bool(doc.focusPreserved),
                     "available_models": .array(doc.availableModels.map(JSONValue.string)),
@@ -966,15 +760,16 @@ public struct ToolExecutor: Sendable {
                 (out["ok"], out["version"], out["action"]) = (.bool(true), .string(Tools.version), .string("status"))
                 return ToolCallOutcome(payload: .object(out))
             } catch { return .fromError(error) }
-        case "api": return ToolCallOutcome(payload: pipeline.apiClient.statusJSON())
         case "profile":
             var updated = false
-            var cur = ProfileStore.load(stateDir: profileStateDir)
+            var cur = GDDConfigStore.load(stateDir: profileStateDir).profile
             if let rawNew = trim(args["set_profile"]) {
                 guard let p = RoutingProfile.parse(rawNew) else {
                     return .error("Invalid profile '\(rawNew)'. Expected: balanced, power, or fast.")
                 }
-                do { try ProfileStore.save(p, stateDir: profileStateDir) } catch { return .fromError(error) }
+                do { _ = try GDDConfigStore.update(stateDir: profileStateDir) { $0.profile = p } } catch {
+                    return .fromError(error)
+                }
                 cur = p
                 updated = true
             }
@@ -1015,16 +810,6 @@ public struct ToolExecutor: Sendable {
         return formatRunsOutcome(updated, routing: nil, outputFile: outputFile)
     }
 
-    private func buildImageArtifactJSON(_ r: RunRecord, index: Int) -> JSONValue {
-        ExecutionPipeline.buildImageArtifactJSON(r, index: index)
-    }
-
-    private func writeImageBatchManifestIfReady(
-        runs: [RunRecord], outputDir: String?
-    ) -> String? {
-        pipeline.writeImageBatchManifestIfReady(runs: runs, outputDir: outputDir)
-    }
-
     private func formatRunsOutcome(
         _ runs: [RunRecord], routing: JSONValue?, outputFile: String?,
         outputDir: String? = nil, sessionId: String? = nil
@@ -1044,9 +829,9 @@ public struct ToolExecutor: Sendable {
             var obj = runToDict(r, summaryOnly: false)
             if let sid = sessionId ?? r.sessionId { obj["session_id"] = .string(sid) }
             if isImageBatch {
-                let artifacts = [buildImageArtifactJSON(r, index: 0)]
+                let artifacts = [ExecutionPipeline.buildImageArtifactJSON(r, index: 0)]
                 obj["artifacts"] = .array(artifacts)
-                if let manifestPath = writeImageBatchManifestIfReady(
+                if let manifestPath = pipeline.writeImageBatchManifestIfReady(
                     runs: [r], outputDir: effectiveOutputDir)
                 {
                     obj["manifest_path"] = .string(manifestPath)
@@ -1095,13 +880,13 @@ public struct ToolExecutor: Sendable {
         ]
         if let sid = sessionId ?? runs.compactMap(\.sessionId).first { obj["session_id"] = .string(sid) }
         if isImageBatch {
-            let artifacts = runs.enumerated().map { buildImageArtifactJSON($1, index: $0) }
+            let artifacts = runs.enumerated().map { ExecutionPipeline.buildImageArtifactJSON($1, index: $0) }
             obj["artifacts"] = .array(artifacts)
             obj["succeeded_count"] = .int(succeededCount)
             obj["generated_count"] = .int(generatedCount)
             obj["refused_count"] = .int(refusedCount)
             if anyFailed && succeededCount > 0 { obj["partial_failure"] = .bool(true) }
-            if let manifestPath = writeImageBatchManifestIfReady(
+            if let manifestPath = pipeline.writeImageBatchManifestIfReady(
                 runs: runs, outputDir: effectiveOutputDir)
             {
                 obj["manifest_path"] = .string(manifestPath)
@@ -1117,7 +902,7 @@ public struct ToolExecutor: Sendable {
     private func routingJSON(plan: CompiledPlan, warnings: [String]) -> JSONValue {
         var obj: [String: JSONValue] = [
             "intent": .string(plan.resolvedIntent.rawValue), "profile": .string(plan.profile.rawValue),
-            "quota_policy": .string(plan.quotaPolicy.rawValue),
+            "quota_policy": .string("desktop_first"),
             "mode": .string(plan.tracks.first?.mode.rawValue ?? "ask"),
             "strategy": .string(plan.tracks.first?.strategy.rawValue ?? "ask"), "track_count": .int(plan.tracks.count),
             "roles": .array(plan.tracks.compactMap { $0.roleLabel.map(JSONValue.string) }),
@@ -1191,6 +976,13 @@ public struct ToolExecutor: Sendable {
             "branch": foreign ? .null : (s.branch.map(JSONValue.string) ?? .null),
             "run_id": foreign ? .null : (s.runId.map(JSONValue.string) ?? .null),
         ])
+    }
+
+    private static func defaultBatchImageOutputPath(outputDir: String?, ordinal: Int) -> String? {
+        outputDir.map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+                .appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
+        }
     }
 
     private func trim(_ val: JSONValue?) -> String? {

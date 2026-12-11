@@ -24,8 +24,8 @@ public enum UnixSocketIO {
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    public static func setNonBlocking(_ fd: Int32) {
-        configureNoSigPipe(fd)
+    public static func setNonBlocking(_ fd: Int32, isSocket: Bool = true) {
+        if isSocket { configureNoSigPipe(fd) }
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
     }
@@ -34,17 +34,6 @@ public enum UnixSocketIO {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
         return Darwin.getpeereid(fd, &peerUID, &peerGID) == 0 && peerUID == expectedUID
-    }
-
-    public static func waitForReady(fd: Int32, events: Int16, deadlineNs: UInt64) -> Bool {
-        while true {
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard now < deadlineNs else { return false }
-            var pfd = pollfd(fd: fd, events: events, revents: 0)
-            let rc = Darwin.poll(&pfd, 1, Int32(min(UInt64(Int32.max), max(1, (deadlineNs - now) / 1_000_000))))
-            if rc > 0 { return (pfd.revents & (events | Int16(POLLHUP | POLLERR))) != 0 }
-            if rc == 0 || errno != EINTR { return false }
-        }
     }
 
     /// Non-blocking `DispatchSource` read/write waiter that avoids calling synchronous `Darwin.poll`
@@ -129,27 +118,11 @@ public enum UnixSocketIO {
         return 0
     }
 
-    private static func writeLineFrameSyncOrAsyncPrefix(_ data: Data) -> Data {
-        data.last == 0x0A ? data : (data + Data([0x0A]))
-    }
-    @discardableResult
-    public static func writeLineFrame(_ data: Data, to fd: Int32, deadlineNs: UInt64) -> Bool {
-        let payload = writeLineFrameSyncOrAsyncPrefix(data)
-        var offset = 0
-        while offset < payload.count {
-            let rc = writeNextChunk(payload, offset: &offset, to: fd)
-            if rc == 0 { return true }
-            guard rc == EAGAIN, waitForReady(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs) else {
-                return false
-            }
-        }
-        return true
-    }
     @discardableResult
     public static func writeLineFrameAsync(_ data: Data, to fd: Int32, deadlineNs: UInt64, queue: DispatchQueue) async
         -> Bool
     {
-        let payload = writeLineFrameSyncOrAsyncPrefix(data)
+        let payload = data.last == 0x0A ? data : (data + Data([0x0A]))
         var offset = 0
         while offset < payload.count && !Task.isCancelled {
             let rc = writeNextChunk(payload, offset: &offset, to: fd)
@@ -187,17 +160,6 @@ public enum UnixSocketIO {
         return .malformedOrOversized
     }
 
-    public static func readLineFrame(from fd: Int32, maxBytes: Int, deadlineNs: UInt64) -> FrameReadOutcome {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            if let outcome = drainAvailableBytes(from: fd, into: &buffer, chunk: &chunk, maxBytes: maxBytes) {
-                return outcome
-            }
-            guard waitForReady(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs) else { return .timedOut }
-        }
-    }
-
     public static func readLineFrameAsync(
         from fd: Int32, maxBytes: Int, timeoutMilliseconds: Int32, queue: DispatchQueue
     ) async -> FrameReadOutcome {
@@ -228,12 +190,9 @@ public enum DaemonTransportError: Error, Sendable, Equatable, LocalizedError {
     case bootstrapFailed(String)
     case invalidResponse(String)
     public var isBootstrapEligible: Bool {
-        if case .socketAbsent = self {
-            return true
-        } else if case .connectionRefused = self {
-            return true
-        } else {
-            return false
+        switch self {
+        case .socketAbsent, .connectionRefused: return true
+        default: return false
         }
     }
     public var isTimeout: Bool { if case .timeout = self { return true } else { return false } }
@@ -255,8 +214,9 @@ public enum DaemonTransportError: Error, Sendable, Equatable, LocalizedError {
 
 /// Thin `AF_UNIX` RPC client for `gdd` CLI and MCP thin shells.
 ///
-/// Auto-bootstraps `~/Applications/gdd.app` via detached `open -n -g -j` when the socket is absent,
-/// and retries `DAEMON_DRAINING_FOR_UPGRADE` transparently only when zero side effects occurred.
+/// Auto-bootstraps `~/Applications/gdd.app` via LaunchServices (`/usr/bin/open -n -g -j --env ...`)
+/// to preserve signed `com.gdd.cli` TCC attribution, and retries `DAEMON_DRAINING_FOR_UPGRADE`
+/// transparently only when zero side effects occurred.
 public struct DaemonClient: Sendable {
     public static let maxPayloadBytes = 32 * 1024 * 1024, defaultLongWaitSeconds = 1_800
     public static let defaultBootstrapIntervalNanoseconds: UInt64 = 15_000_000
@@ -334,13 +294,69 @@ public struct DaemonClient: Sendable {
         return args
     }
 
-    public static func defaultBootstrapLaunch(stateDir: URL? = nil, socketPath: String? = nil) throws {
+    public static let bootstrapEnvWhitelist: Set<String> = [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+        "GDD_STATE_DIR", "GDD_SLOTS_ROOT", "GDD_CLIENT_KIND", "GDD_SESSION_ID",
+    ]
+
+    /// Builds a sanitized bootstrap environment carrying only base POSIX keys and the 4 process
+    /// bootstrap locators (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, `GDD_CLIENT_KIND`, `GDD_SESSION_ID`).
+    public static func bootstrapLaunchEnvironment(
+        from base: [String: String] = ProcessInfo.processInfo.environment,
+        stateDir: URL? = nil
+    ) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in base where bootstrapEnvWhitelist.contains(k) {
+            out[k] = v
+        }
+        if let stateDir {
+            out["GDD_STATE_DIR"] = stateDir.standardizedFileURL.path
+        }
+        if out["PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            out["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        }
+        return out
+    }
+
+    internal static func isRegularNonSymlinkExecutable(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return Darwin.access(path, X_OK) == 0
+    }
+
+    /// Keys forwarded via `/usr/bin/open --env KEY=VAL` when launching `~/Applications/gdd.app` through
+    /// LaunchServices so the daemon keeps TCC attribution bound to `com.gdd.cli` while preserving GDD locators.
+    public static let launchServicesForwardedEnvKeys: [String] = [
+        "GDD_CLIENT_KIND",
+        "GDD_SESSION_ID",
+        "GDD_SLOTS_ROOT",
+        "GDD_STATE_DIR",
+        "PATH",
+    ]
+
+    /// Resolves the bootstrap launch specification for `gdd daemon`.
+    ///
+    /// Canonical app bundle launches (`~/Applications/gdd.app`) MUST go through LaunchServices
+    /// (`/usr/bin/open -n -g -j`) so macOS TCC attributes Accessibility & Input Monitoring trust to
+    /// `com.gdd.cli` rather than inheriting an unprivileged caller such as Terminal.app.
+    /// Necessary locator variables (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, etc.) are preserved via
+    /// macOS 14+ `open --env KEY=VAL`. Bare non-bundle fallback binaries spawn directly via `posix_spawn`.
+    public static func resolveBootstrapLaunchSpec(
+        stateDir: URL? = nil,
+        socketPath: String? = nil,
+        appBundleURL: URL = GDDPaths.canonicalAppBundleURL,
+        currentExecutablePath: String? = DaemonUpgradeWatcher.resolveExecutablePath(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> (executablePath: String, arguments: [String]) {
         let daemonArgs = buildBootstrapDaemonArguments(stateDir: stateDir, socketPath: socketPath)
-        let appURL = GDDPaths.canonicalAppBundleURL
-        let hasApp = FileManager.default.isExecutableFile(
-            atPath: appURL.appendingPathComponent("Contents/MacOS/gdd").path)
-        let curExec = DaemonUpgradeWatcher.resolveExecutablePath().flatMap {
-            URL(fileURLWithPath: $0).lastPathComponent == "gdd" && FileManager.default.isExecutableFile(atPath: $0)
+        let appExec = appBundleURL.appendingPathComponent("Contents/MacOS/gdd").path
+        let hasApp =
+            !Security.isSymlink(appBundleURL.path)
+            && !Security.isSymlink(appBundleURL.appendingPathComponent("Contents").path)
+            && !Security.isSymlink(appBundleURL.appendingPathComponent("Contents/MacOS").path)
+            && isRegularNonSymlinkExecutable(appExec)
+        let curExec = currentExecutablePath.flatMap {
+            URL(fileURLWithPath: $0).lastPathComponent == "gdd" && isRegularNonSymlinkExecutable($0)
                 ? $0 : nil
         }
         let useApp =
@@ -349,16 +365,66 @@ public struct DaemonClient: Sendable {
                 && (socketPath == nil || socketPath == GDDPaths.defaultDaemonSocketFilePath
                     || socketPath.map(GDDPaths.isShortSocketFallbackPath) == true))
                 || curExec == nil)
-        guard useApp || curExec != nil else {
-            throw DaemonTransportError.bootstrapFailed("Unable to locate ~/Applications/gdd.app or current gdd binary.")
+        if useApp {
+            let envDict = bootstrapLaunchEnvironment(from: environment, stateDir: stateDir)
+            var openArgs = ["-n", "-g", "-j"]
+            for key in launchServicesForwardedEnvKeys {
+                if let value = envDict[key], !value.isEmpty, !value.contains("\0") {
+                    openArgs.append(contentsOf: ["--env", "\(key)=\(value)"])
+                }
+            }
+            openArgs.append(appBundleURL.path)
+            openArgs.append("--args")
+            openArgs.append(contentsOf: daemonArgs)
+            return ("/usr/bin/open", openArgs)
         }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: useApp ? "/usr/bin/open" : curExec!)
-        proc.arguments = useApp ? (["-n", "-g", "-j", appURL.path, "--args"] + daemonArgs) : daemonArgs
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
+        if let curExec { return (curExec, daemonArgs) }
+        throw DaemonTransportError.bootstrapFailed("Unable to locate ~/Applications/gdd.app or current gdd binary.")
+    }
+
+    public static func defaultBootstrapLaunch(stateDir: URL? = nil, socketPath: String? = nil) throws {
+        let spec = try resolveBootstrapLaunchSpec(stateDir: stateDir, socketPath: socketPath)
+        let envDict = bootstrapLaunchEnvironment(stateDir: stateDir)
+        let argvStrings = [spec.executablePath] + spec.arguments
+        let envStrings = envDict.map { "\($0.key)=\($0.value)" }
+        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        var cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for p in cArgv { if let p { free(p) } }
+            for p in cEnvp { if let p { free(p) } }
+        }
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw DaemonTransportError.bootstrapFailed("posix_spawnattr_init failed (errno=\(errno)).")
+        }
+        defer { _ = posix_spawnattr_destroy(&attr) }
+        // Detach daemon into its own session/process group so caller Ctrl+C / SIGHUP / host kill(-pgid)
+        // can never terminate the shared resident daemon.
+        _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            throw DaemonTransportError.bootstrapFailed("posix_spawn_file_actions_init failed (errno=\(errno)).")
+        }
+        defer { _ = posix_spawn_file_actions_destroy(&actions) }
+        _ = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        _ = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        _ = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        var childPID: pid_t = 0
+        let rc = spec.executablePath.withCString { execPtr in
+            posix_spawn(&childPID, execPtr, &actions, &attr, &cArgv, &cEnvp)
+        }
+        guard rc == 0 else {
+            throw DaemonTransportError.bootstrapFailed(
+                "Failed to spawn resident gdd daemon '\(spec.executablePath)' (errno=\(rc)).")
+        }
+        // Reap spawned child asynchronously so long-lived MCP shells never accumulate zombie (`Z`) processes.
+        if childPID > 0 {
+            let pidToReap = childPID
+            DispatchQueue.global(qos: .background).async {
+                var status: Int32 = 0
+                while Darwin.waitpid(pidToReap, &status, 0) < 0 && errno == EINTR {}
+            }
+        }
     }
 
     public func ping() async throws -> DaemonHealthSnapshot {
@@ -425,15 +491,15 @@ public struct DaemonClient: Sendable {
     public func gc(_ request: SidebarGCRequest, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
         let args = request.toJSON()
         func runOfflineDryRun() -> ToolCallOutcome {
-            let env = ProcessInfo.processInfo.environment
             let now = Date().timeIntervalSince1970
-            let config = SidebarGCConfig.fromEnvironment(env)
+            let cfg = GDDConfigStore.load(stateDir: stateDir)
+            let config = cfg.sidebarGC
             let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)
             let runs = roLedger?.listAllManagedSidebarRuns() ?? []
             let plan = SidebarGCPlanner.selectCandidates(
                 runs: runs, now: now, config: config, request: request,
                 isBackgroundAuto: false)
-            let snapshotConfig = RunSnapshotGCConfig.fromEnvironment(env)
+            let snapshotConfig = cfg.snapshotGC
             let diskRes: RunSnapshotGCResult?
             if snapshotConfig.enabled {
                 let runsDir = stateDir?.appendingPathComponent("runs", isDirectory: true)
@@ -482,29 +548,17 @@ public struct DaemonClient: Sendable {
             case .failure(.socketAbsent), .failure(.connectionRefused):
                 return runOfflineDryRun()
             case .failure(let err):
-                return .error(
-                    "Daemon error: \(err.localizedDescription)",
-                    errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
-                    recoverable: err.isTransientReconnectable)
+                return Self.transportErrorOutcome(err)
             }
         }
-        do {
-            let resp = try await call(req, timeoutOverrideMs: effMs)
-            if let payload = resp.toolPayload {
-                return ToolCallOutcome(payload: payload, isError: resp.toolIsError ?? !resp.ok)
-            }
-            return .error(
-                resp.errorMessage ?? "Empty gc payload.", errorCode: resp.errorCode ?? "daemon_rpc_failed",
-                recoverable: resp.errorCode == GDDEngine.drainingErrorCode)
-        } catch let err as DaemonTransportError {
-            return .error(
-                "Daemon error: \(err.localizedDescription)",
-                errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
-                recoverable: err.isTransientReconnectable)
-        } catch {
-            return .error(
-                "Daemon error: \(error.localizedDescription)", errorCode: "daemon_unavailable", recoverable: false)
-        }
+        return await callToolOutcome(req, timeoutOverrideMs: effMs, emptyMessage: "Empty gc payload.")
+    }
+
+    private static func transportErrorOutcome(_ err: DaemonTransportError) -> ToolCallOutcome {
+        .error(
+            "Daemon error: \(err.localizedDescription)",
+            errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
+            recoverable: err.isTransientReconnectable)
     }
 
     public func executeTool(name: String, arguments: JSONValue, timeoutOverrideMs: Int32? = nil) async
@@ -516,19 +570,22 @@ public struct DaemonClient: Sendable {
             timeoutOverrideMs
             ?? Self.resolveEffectiveTimeoutMilliseconds(
                 method: method, toolName: name, arguments: arguments, baseTimeoutMs: timeoutMilliseconds)
+        return await callToolOutcome(req, timeoutOverrideMs: effMs, emptyMessage: "Empty tool payload.")
+    }
+
+    private func callToolOutcome(
+        _ req: DaemonRPCRequest, timeoutOverrideMs: Int32, emptyMessage: String
+    ) async -> ToolCallOutcome {
         do {
-            let resp = try await call(req, timeoutOverrideMs: effMs)
+            let resp = try await call(req, timeoutOverrideMs: timeoutOverrideMs)
             if let payload = resp.toolPayload {
                 return ToolCallOutcome(payload: payload, isError: resp.toolIsError ?? !resp.ok)
             }
             return .error(
-                resp.errorMessage ?? "Empty tool payload.", errorCode: resp.errorCode ?? "daemon_rpc_failed",
+                resp.errorMessage ?? emptyMessage, errorCode: resp.errorCode ?? "daemon_rpc_failed",
                 recoverable: resp.errorCode == GDDEngine.drainingErrorCode)
         } catch let err as DaemonTransportError {
-            return .error(
-                "Daemon error: \(err.localizedDescription)",
-                errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
-                recoverable: err.isTransientReconnectable)
+            return Self.transportErrorOutcome(err)
         } catch {
             return .error(
                 "Daemon error: \(error.localizedDescription)", errorCode: "daemon_unavailable", recoverable: false)
@@ -664,18 +721,6 @@ public struct DaemonClient: Sendable {
             ? .success(fd) : fail(.securityViolation("Daemon socket peer UID mismatch on '\(socketPath)'."))
     }
 
-    private static func writeRequestFrame(_ request: DaemonRPCRequest, to fd: Int32, deadlineNs: UInt64)
-        -> DaemonTransportError?
-    {
-        guard let payload = try? JSONEncoder().encode(request) else { return .invalidResponse("Encode failed.") }
-        guard UnixSocketIO.writeLineFrame(payload, to: fd, deadlineNs: deadlineNs) else {
-            return DispatchTime.now().uptimeNanoseconds >= deadlineNs
-                ? .timeout("Write timeout.") : .transientDisconnect("Write failed.")
-        }
-        _ = Darwin.shutdown(fd, SHUT_WR)
-        return nil
-    }
-
     private static func decodeOutcome(_ outcome: UnixSocketIO.FrameReadOutcome) -> Result<
         DaemonRPCResponse, DaemonTransportError
     > {
@@ -692,13 +737,34 @@ public struct DaemonClient: Sendable {
         }
     }
 
+    public static func exchangeAsync(
+        _ request: DaemonRPCRequest, overConnectedFD fd: Int32, timeoutMilliseconds: Int32 = 5_000,
+        cancelBox: OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>? = nil
+    ) async -> Result<DaemonRPCResponse, DaemonTransportError> {
+        UnixSocketIO.setNonBlocking(fd)
+        guard let payload = try? JSONEncoder().encode(request) else {
+            return .failure(.invalidResponse("Encode failed."))
+        }
+        let effMs = max(50, timeoutMilliseconds)
+        let writeDl = DispatchTime.now().uptimeNanoseconds + UInt64(min(effMs, 5_000)) * 1_000_000
+        guard cancelBox?.withLock({ $0.cancelled }) != true,
+            await UnixSocketIO.writeLineFrameAsync(payload, to: fd, deadlineNs: writeDl, queue: eventQueue)
+        else {
+            return .failure(
+                cancelBox?.withLock({ $0.cancelled }) == true
+                    ? .transientDisconnect("Cancelled.")
+                    : (DispatchTime.now().uptimeNanoseconds >= writeDl
+                        ? .timeout("Write timeout.") : .transientDisconnect("Write failed.")))
+        }
+        _ = Darwin.shutdown(fd, SHUT_WR)
+        return decodeOutcome(
+            await UnixSocketIO.readLineFrameAsync(
+                from: fd, maxBytes: maxPayloadBytes, timeoutMilliseconds: effMs, queue: eventQueue))
+    }
+
     public static func sendOverFilesystemSocketAsync(
         _ request: DaemonRPCRequest, socketPath: String, timeoutMilliseconds: Int32
     ) async -> Result<DaemonRPCResponse, DaemonTransportError> {
-        var preSt = Darwin.stat()
-        if Darwin.lstat(socketPath, &preSt) != 0 && errno == ENOENT {
-            return .failure(.socketAbsent("Socket absent at '\(socketPath)'."))
-        }
         let box = OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>(initialState: (-1, false))
         return await withTaskCancellationHandler {
             let started = startConnect(socketPath, cancelBox: box)
@@ -723,62 +789,13 @@ public struct DaemonClient: Sendable {
                 box.withLock { $0.fd = -1 }
                 _ = Darwin.close(fd)
             }
-            guard let payload = try? JSONEncoder().encode(request) else {
-                return .failure(.invalidResponse("Encode failed."))
-            }
-            let effMs = max(50, timeoutMilliseconds)
-            let writeDl = DispatchTime.now().uptimeNanoseconds + UInt64(min(effMs, 5_000)) * 1_000_000
-            guard !box.withLock({ $0.cancelled }),
-                await UnixSocketIO.writeLineFrameAsync(payload, to: fd, deadlineNs: writeDl, queue: eventQueue)
-            else {
-                return .failure(
-                    box.withLock { $0.cancelled }
-                        ? .transientDisconnect("Cancelled.")
-                        : (DispatchTime.now().uptimeNanoseconds >= writeDl
-                            ? .timeout("Write timeout.") : .transientDisconnect("Write failed.")))
-            }
-            _ = Darwin.shutdown(fd, SHUT_WR)
-            return decodeOutcome(
-                await UnixSocketIO.readLineFrameAsync(
-                    from: fd, maxBytes: maxPayloadBytes, timeoutMilliseconds: effMs, queue: eventQueue))
+            return await exchangeAsync(
+                request, overConnectedFD: fd, timeoutMilliseconds: timeoutMilliseconds, cancelBox: box)
         } onCancel: {
             box.withLock { s in
                 s.cancelled = true
                 if s.fd >= 0 { _ = Darwin.shutdown(s.fd, SHUT_RDWR) }
             }
         }
-    }
-
-    public static func sendOverFilesystemSocket(
-        _ request: DaemonRPCRequest, socketPath: String, timeoutMilliseconds: Int32
-    ) -> Result<DaemonRPCResponse, DaemonTransportError> {
-        let dl = DispatchTime.now().uptimeNanoseconds + UInt64(min(max(50, timeoutMilliseconds), 1_500)) * 1_000_000
-        let connRes = startConnect(socketPath).flatMap { pair in
-            finishConnect(
-                fd: pair.fd, socketPath: socketPath, inProgress: pair.inProgress,
-                ready: !pair.inProgress
-                    || UnixSocketIO.waitForReady(fd: pair.fd, events: Int16(POLLOUT), deadlineNs: dl))
-        }
-        return connRes.flatMap { fd in
-            defer { _ = Darwin.close(fd) }
-            return exchange(request, overConnectedFD: fd, timeoutMilliseconds: timeoutMilliseconds)
-        }
-    }
-
-    public static func exchange(
-        _ request: DaemonRPCRequest, overConnectedFD fd: Int32, timeoutMilliseconds: Int32 = 5_000
-    ) -> Result<DaemonRPCResponse, DaemonTransportError> {
-        UnixSocketIO.setNonBlocking(fd)
-        let dl = DispatchTime.now().uptimeNanoseconds + UInt64(max(50, timeoutMilliseconds)) * 1_000_000
-        return writeRequestFrame(request, to: fd, deadlineNs: dl).map(Result.failure)
-            ?? decodeOutcome(UnixSocketIO.readLineFrame(from: fd, maxBytes: maxPayloadBytes, deadlineNs: dl))
-    }
-
-    public static func readLargeLineFrame(from fd: Int32, deadlineNs: UInt64) -> Data? {
-        if case .frame(let s) = UnixSocketIO.readLineFrame(from: fd, maxBytes: maxPayloadBytes, deadlineNs: deadlineNs)
-        {
-            return s
-        }
-        return nil
     }
 }

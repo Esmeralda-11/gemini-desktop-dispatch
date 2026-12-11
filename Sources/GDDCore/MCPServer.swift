@@ -200,6 +200,9 @@ public final class MCPServer: @unchecked Sendable {
         let readQueue = DispatchQueue(label: "gdd.mcp.stdin")
         let finishedTasks = OSAllocatedUnfairLock(initialState: 0)
         await withTaskGroup(of: Void.self) { group in
+            func writeOversizedError() {
+                writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
+            }
             func dispatchParsed(_ rawLine: String) {
                 switch classifyAndHandleSync(rawLine) {
                 case .ignore: break
@@ -237,7 +240,7 @@ public final class MCPServer: @unchecked Sendable {
                     if discardingOversizedLine {
                         buffer.removeAll(keepingCapacity: false)
                     } else if buffer.count > maxLineBytes {
-                        writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
+                        writeOversizedError()
                     } else if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
                         dispatchParsed(tail)
                     }
@@ -258,7 +261,7 @@ public final class MCPServer: @unchecked Sendable {
                     scanFrom = 0
                     if buffer.distance(from: buffer.startIndex, to: nl) > maxLineBytes {
                         buffer.removeSubrange(...nl)
-                        writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
+                        writeOversizedError()
                         continue
                     }
                     let rawLine = String(decoding: buffer[..<nl], as: UTF8.self)
@@ -268,7 +271,7 @@ public final class MCPServer: @unchecked Sendable {
                 if buffer.count > maxLineBytes {
                     buffer.removeAll(keepingCapacity: false)
                     discardingOversizedLine = true
-                    writeLine(rpcError(nil, RPCCode.invalidRequest, "Request line exceeds 32MB limit."), to: output)
+                    writeOversizedError()
                 }
             }
             if Task.isCancelled { group.cancelAll() }
@@ -282,11 +285,8 @@ public final class MCPServer: @unchecked Sendable {
             let rc = Darwin.poll(&pfd, 1, timeoutMs)
             if rc == 0 { return .idleTimeout }
             if rc < 0 {
-                if errno == EINTR {
-                    continue
-                } else {
-                    return .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
-                }
+                if errno == EINTR { continue }
+                return .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
             }
             if (pfd.revents & Int16(POLLNVAL)) != 0 {
                 return .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBADF)))

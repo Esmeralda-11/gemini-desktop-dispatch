@@ -263,7 +263,7 @@ struct V5BlindReview11GroupsTests {
         let customExpiry = Date().timeIntervalSince1970 + 900
         if var slotRec = ledger.loadAllSlots().first(where: { $0.slotId == packRun.slotId }) {
             slotRec.expiresAt = customExpiry
-            try ledger.saveSlot(slotRec)
+            try ledger.withSlotTransaction { $0[slotRec.slotId] = slotRec }
         }
         await driver.setTurnState(.done(markdown: "Chat-only answer that forgot STATUS.json and outputs/", steps: []), for: packRun.conversationId)
 
@@ -385,7 +385,7 @@ struct V5BlindReview11GroupsTests {
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
         let cfd = pair[0], sfd = pair[1]
         let pingReq = DaemonRPCRequest(method: .ping, identity: DaemonClientIdentity(clientKind: .cli, sessionId: "global"))
-        let timeoutRes = DaemonClient.exchange(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 60)
+        let timeoutRes = await DaemonClient.exchangeAsync(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 60)
         _ = Darwin.close(cfd)
         _ = Darwin.close(sfd)
         if case .failure(.timeout) = timeoutRes {} else {
@@ -443,25 +443,28 @@ struct V5BlindReview11GroupsTests {
         )
         #expect(floatWaitTimeout == 1_560_000)
 
-        // 8B. $O(N)$ `readLargeLineFrame`: multi-MB frame succeeds quickly, while truncated EOF without `0x0A` returns `nil`!
+        // 8B. $O(N)$ async `readLineFrameAsync`: multi-MB frame succeeds quickly, while truncated EOF without `0x0A` returns `.malformedOrOversized`!
         let largePayload = Data(repeating: 0x41, count: 2 * 1024 * 1024) // 2 MB
         var largePair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &largePair) == 0)
         let rFD = largePair[0], wFD = largePair[1]
         UnixSocketIO.setNonBlocking(rFD)
         UnixSocketIO.setNonBlocking(wFD)
+        let ioQ = DispatchQueue(label: "test.v5-blind-review.io")
         let writerTask = Task.detached {
             let dl = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-            _ = UnixSocketIO.writeLineFrame(largePayload, to: wFD, deadlineNs: dl)
+            _ = await UnixSocketIO.writeLineFrameAsync(largePayload, to: wFD, deadlineNs: dl, queue: ioQ)
             _ = Darwin.close(wFD)
         }
-        let readSlice = DaemonClient.readLargeLineFrame(
-            from: rFD,
-            deadlineNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-        )
+        let readOutcome = await UnixSocketIO.readLineFrameAsync(
+            from: rFD, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 5_000, queue: ioQ)
         _ = Darwin.close(rFD)
         await writerTask.value
-        #expect(readSlice?.count == largePayload.count)
+        if case .frame(let readSlice) = readOutcome {
+            #expect(readSlice.count == largePayload.count)
+        } else {
+            Issue.record("Expected .frame for 2MB payload, got \(readOutcome)")
+        }
 
         var truncPair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &truncPair) == 0)
@@ -469,13 +472,13 @@ struct V5BlindReview11GroupsTests {
         let partialBytes = Array(#"{"request_id":"partial-no-newline""#.utf8)
         _ = partialBytes.withUnsafeBytes { Darwin.write(twFD, $0.baseAddress!, $0.count) }
         _ = Darwin.close(twFD)
-        _ = Darwin.fcntl(trFD, F_SETFL, Darwin.fcntl(trFD, F_GETFL, 0) | O_NONBLOCK)
-        let truncatedOut = DaemonClient.readLargeLineFrame(
-            from: trFD,
-            deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        )
+        UnixSocketIO.setNonBlocking(trFD)
+        let truncatedOut = await UnixSocketIO.readLineFrameAsync(
+            from: trFD, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 1_000, queue: ioQ)
         _ = Darwin.close(trFD)
-        #expect(truncatedOut == nil)
+        if case .malformedOrOversized = truncatedOut {} else {
+            Issue.record("Expected .malformedOrOversized for truncated EOF without newline, got \(truncatedOut)")
+        }
     }
 
     // MARK: - Group 3 (Engine) & Group 7 (Stage Off & Zombie Stage Fallback)
@@ -892,18 +895,7 @@ struct V5BlindReview11GroupsTests {
         #expect(!FileManager.default.fileExists(atPath: dstSHM.path))
         withExtendedLifetime(writerStore) {}
 
-        // 1) Missing `-shm` while `-wal` has uncheckpointed frames: `openReadOnlyIfPresent` recreates `-shm` (`0600`)
-        //    instead of stranding hooks in exclusive `WAL_HEAPMEMORY_MODE`, and reads the uncheckpointed WAL row!
-        do {
-            let healedMissingShm = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: noShmDir))
-            #expect(healedMissingShm.isReadOnly == true)
-            #expect(FileManager.default.fileExists(atPath: dstSHM.path) == true)
-            #expect(healedMissingShm.getRun("job-wal-uncheckpointed")?.approvalPrompt == "Recovered from WAL after -shm loss!")
-        }
-
-        // 2) `SQLITE_CANTOPEN` (14) path when `pShmNode` is unmapped and `-shm` is unopenable (`0000` permissions)
-        //    on a fresh copy: raw `LedgerStore(readOnly: true)` throws `SQLITE_CANTOPEN` (14), AND `openReadOnlyIfPresent`
-        //    catches `SQLITE_CANTOPEN`, heals `-shm` back to `0600`, and returns a working read-only store!
+        // 1) Pure read-only open MUST NEVER escalate to SQLITE_OPEN_READWRITE or recreate `-shm` when unreadable/missing:
         let cantOpenDir = root.appendingPathComponent("wal-cantopen", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(cantOpenDir)
         let cantDB = cantOpenDir.appendingPathComponent("gdd.sqlite3")
@@ -915,21 +907,45 @@ struct V5BlindReview11GroupsTests {
         }
         FileManager.default.createFile(atPath: cantSHM.path, contents: Data())
         _ = Darwin.chmod(cantSHM.path, 0o000)
-        do {
-            _ = try LedgerStore(databaseURL: cantDB, readOnly: true, busyTimeoutMs: 50)
-            Issue.record("Expected raw readOnly open on 0000 -shm to throw SQLITE_CANTOPEN")
-        } catch let err as NSError {
-            #expect((Int32(err.code) & 0xFF) == SQLITE_CANTOPEN)
-        }
-        let healedRO = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: cantOpenDir))
-        #expect(healedRO.isReadOnly == true)
-        #expect(healedRO.getRun("job-wal-uncheckpointed")?.approvalPrompt == "Recovered from WAL after -shm loss!")
+        defer { _ = Darwin.chmod(cantSHM.path, 0o600) }
+        #expect(LedgerStore.openReadOnlyIfPresent(stateDir: cantOpenDir) == nil)
+        var shmStat = Darwin.stat()
+        #expect(Darwin.lstat(cantSHM.path, &shmStat) == 0)
+        #expect((shmStat.st_mode & 0o777) == 0o000)
 
-        // 6C. V5.0 M2 Pure Read-Only WAL: `Stop` and `CodexStop` perform ZERO SQLite writes (deduplicating via `hook_state.json`),
-        //     so even while a concurrent writer holds `BEGIN IMMEDIATE` on `dstDB`, `Stop` reads the WAL snapshot with zero contention,
-        //     emits `"continue"` once, and deduplicates subsequent `Stop` / `CodexStop` calls cleanly!
+        // 2) Single-source SQLite WAL HookEngine: under normal WAL operation, `Stop` intercepts once and deduplicates
+        //    via `session_sticky` in SQLite (with ZERO `hook_state.json` created).
+        let normalStop1 = HookEngine.handleEvent(
+            eventName: "Stop",
+            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
+            stateDir: srcStateDir
+        )
+        #expect(String(decoding: normalStop1, as: UTF8.self).contains(#""continue""#))
+        let normalStop2 = HookEngine.handleEvent(
+            eventName: "Stop",
+            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
+            stateDir: srcStateDir
+        )
+        #expect(String(decoding: normalStop2, as: UTF8.self).contains(#""stop""#))
+        #expect(!FileManager.default.fileExists(atPath: srcStateDir.appendingPathComponent("hook_state.json").path))
+
+        // 3) Under a concurrent long writer holding `BEGIN IMMEDIATE`, `Stop` and `CodexStop` respect the 50ms
+        //    busy timeout and fail open cleanly rather than blocking the host or creating sidecar lock files.
+        let busyDir = root.appendingPathComponent("wal-busy-lock", isDirectory: true)
+        let busyLedger = try LedgerStore.persistent(stateDir: busyDir)
+        try busyLedger.upsertRun(RunRecord(
+            runId: "job-wal-busy",
+            conversationId: "c_wal_busy",
+            sessionId: "sess-busy-lock",
+            mode: .task,
+            strategy: .slotPack,
+            status: .needsApproval,
+            approvalPrompt: "Needs approval",
+            approvalButtons: ["Allow"]
+        ))
         var rawHolder: OpaquePointer?
-        #expect(sqlite3_open_v2(dstDB.path, &rawHolder, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK)
+        let busyDB = busyDir.appendingPathComponent("gdd.sqlite3")
+        #expect(sqlite3_open_v2(busyDB.path, &rawHolder, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK)
         defer {
             if let rawHolder {
                 _ = sqlite3_exec(rawHolder, "ROLLBACK;", nil, nil, nil)
@@ -941,27 +957,19 @@ struct V5BlindReview11GroupsTests {
         let t0 = Date()
         let lockedStopOut = HookEngine.handleEvent(
             eventName: "Stop",
-            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
-            stateDir: noShmDir
+            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-busy-lock","continuationActive":false}"#.utf8),
+            stateDir: busyDir
         )
-        #expect(Date().timeIntervalSince(t0) < 0.05)
-        let lockedStopStr = String(decoding: lockedStopOut, as: UTF8.self)
-        #expect(lockedStopStr.contains(#""continue""#))
-
-        // Second `Stop` and `CodexStop` with same digest deduplicate immediately via `hook_state.json` even while write lock stays held!
-        let dedupStopOut = HookEngine.handleEvent(
-            eventName: "Stop",
-            stdinData: Data(#"{"hookEventName":"Stop","conversationId":"sess-shm-heal","continuationActive":false}"#.utf8),
-            stateDir: noShmDir
-        )
-        #expect(String(decoding: dedupStopOut, as: UTF8.self).contains(#""stop""#))
+        #expect(Date().timeIntervalSince(t0) < 0.5)
+        #expect(String(decoding: lockedStopOut, as: UTF8.self).contains(#""stop""#))
 
         let lockedCodexStopOut = HookEngine.handleEvent(
             eventName: "CodexStop",
-            stdinData: Data(#"{"session_id":"sess-shm-heal","stop_hook_active":false}"#.utf8),
-            stateDir: noShmDir
+            stdinData: Data(#"{"session_id":"sess-busy-lock","stop_hook_active":false}"#.utf8),
+            stateDir: busyDir
         )
         let lockedCodexStopStr = String(decoding: lockedCodexStopOut, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(lockedCodexStopStr == "{}")
+        #expect(!FileManager.default.fileExists(atPath: busyDir.appendingPathComponent("hook_state.json").path))
     }
 }

@@ -202,18 +202,26 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         )
 
         // 1. Test `GDDDaemon.handleClientConnection` over real kernel `AF_UNIX` `socketpair` for unified `DaemonRPCRequest(.stage)`.
-        func roundTrip(_ writeClient: (Int32) -> Void) async -> Data {
+        let ioQ = DispatchQueue(label: "test.v5m1.roundtrip")
+        func roundTrip(_ payload: Data) async -> Data {
             var pair: [Int32] = [-1, -1]
             _ = Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
             let cfd = pair[0], sfd = pair[1]
             let serverTask = Task {
                 await daemon.handleClientConnection(clientFD: sfd)
             }
-            UnixSocketIO.configureNoSigPipe(cfd)
-            writeClient(cfd)
+            UnixSocketIO.setNonBlocking(cfd)
+            _ = await UnixSocketIO.writeLineFrameAsync(
+                payload, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000, queue: ioQ)
             _ = Darwin.shutdown(cfd, SHUT_WR)
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            let out = DaemonClient.readLargeLineFrame(from: cfd, deadlineNs: deadline) ?? Data()
+            let out: Data
+            if case .frame(let data) = await UnixSocketIO.readLineFrameAsync(
+                from: cfd, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 2_000, queue: ioQ)
+            {
+                out = data
+            } else {
+                out = Data()
+            }
             _ = Darwin.close(cfd)
             await serverTask.value
             return out
@@ -224,9 +232,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-stage-1"),
             stageDirective: .ensure(windowSize: StageSize(width: 1280, height: 760))
         ))
-        let ensureRaw = await roundTrip { fd in
-            _ = UnixSocketIO.writeLineFrame(ensureRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
-        }
+        let ensureRaw = await roundTrip(ensureRPC)
         let ensureResp = try JSONDecoder().decode(DaemonRPCResponse.self, from: ensureRaw)
         #expect(ensureResp.ok == true)
         #expect(ensureResp.stageOutcome?.status?.activeMode == .virtualStage)
@@ -236,9 +242,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-stage-1"),
             stageDirective: .park(respectRecallHold: false)
         ))
-        let parkRaw = await roundTrip { fd in
-            _ = UnixSocketIO.writeLineFrame(parkRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
-        }
+        let parkRaw = await roundTrip(parkRPC)
         let parkResp = try JSONDecoder().decode(DaemonRPCResponse.self, from: parkRaw)
         #expect(parkResp.ok == true)
         #expect(parkResp.stageOutcome?.status?.isGeminiParked == true)
@@ -254,7 +258,6 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
                 automationState: StageAutomationState(),
                 displayController: harness,
                 windowPositioner: harness,
-                environmentProvider: { [:] },
                 cursorLocationProvider: { cursorPos.withLock { $0 } },
                 cursorWarpHandler: { pt in warpedPoints.withLock { $0.append(pt) } },
                 uptimeNanosecondsProvider: { clockNs.withLock { $0 += 20_000_000; return $0 } },
@@ -296,14 +299,14 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         cursorPos.withLock { $0 = StagePoint(x: 1940, y: 600) }
         #expect(monitor.evaluateCursorFence() == StagePoint(x: 1919, y: 600))
 
-        // `GDD_DISABLE_CURSOR_FENCE=1` completely bypasses fence registration.
+        // `cursorFenceEnabled: false` completely bypasses fence registration.
         let disabledMonitor = await MainActor.run {
             let mon = StageEventMonitor(
                 manager: daemon.manager,
                 automationState: StageAutomationState(),
                 displayController: harness,
                 windowPositioner: harness,
-                environmentProvider: { ["GDD_DISABLE_CURSOR_FENCE": "1"] },
+                cursorFenceEnabled: false,
                 cursorLocationProvider: { StagePoint(x: 1940, y: 1120) },
                 cursorWarpHandler: { _ in Issue.record("Disabled cursor fence must never warp") }
             )
@@ -394,18 +397,33 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             #expect(err.isRecoverableTransient == true)
         }
 
-        //    - Legacy `ephemeral-` ID -> fails fast with `conversationNotFound` (never blind reads DOM).
+        //    - Missing sidebar conversation ID -> fails cleanly with `conversationNotFound` (never blind reads DOM).
         do {
             try await GeminiDriver.verifyAndSelectSidebarConversation(
-                convID: "ephemeral-legacy-ask",
+                convID: "c_missing_sidebar_row",
+                pollIntervalNanoseconds: 0,
+                readConversations: { [] },
+                expandSidebar: {},
+                pressTargetButton: { false }
+            )
+            Issue.record("Expected conversationNotFound when target sidebar row is absent")
+        } catch DriverError.conversationNotFound(let msg) {
+            #expect(msg.contains("c_missing_sidebar_row"))
+        }
+
+        //    - Pressed row that never confirms selected -> fails with `transientWindowLost` (refusing blind DOM read).
+        do {
+            try await GeminiDriver.verifyAndSelectSidebarConversation(
+                convID: "c_unconfirmed_selection",
+                maxVerifyPolls: 2,
                 pollIntervalNanoseconds: 0,
                 readConversations: { [] },
                 expandSidebar: {},
                 pressTargetButton: { true }
             )
-            Issue.record("Expected conversationNotFound for legacy ephemeral- conversation ID")
-        } catch DriverError.conversationNotFound(let msg) {
-            #expect(msg.contains("ephemeral-legacy-ask"))
+            Issue.record("Expected transientWindowLost when sidebar row never confirms selected")
+        } catch let err as DriverError {
+            #expect(err.isRecoverableTransient == true)
         }
 
         //    - Switches cleanly from `c_other_ask` (even if right pane was temporarily non-persistent) to confirmed `c_slot_2`.

@@ -144,24 +144,24 @@ struct StageContractTests {
         let winSize = StageSize(width: 1286, height: 820)
 
         // 1. Crisp virtual display >= 1456x944 is reused automatically (even if CGVirtualDisplay API were unavailable!).
-        let reusePlan = StageTopologyPlanner.planTopology(
+        let reusePlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell, crispVirtual],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: false
-        )
+        ).action
         let expectedOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: crispVirtual.frame, windowSize: winSize)
         #expect(reusePlan == .reuseExistingStage(display: crispVirtual, parkOrigin: expectedOrigin))
 
         // 2. Physical second monitor alone (without Crisp) is NEVER hijacked as a hidden stage;
         // in v5.2.0 adaptive `.auto` mode, attaches to exposed right free edge of `mainScreen` leaving 118pt/119pt hard corners,
         // while explicit `.corner` preference preserves union diagonal vertex `(1728, 1440)`.
-        let dualPhysicalPlan = StageTopologyPlanner.planTopology(
+        let dualPhysicalPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             dualPhysicalPlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -169,13 +169,13 @@ struct StageContractTests {
                 stageOrigin: StagePoint(x: 1728, y: 118)
             )
         )
-        let explicitCornerDualPlan = StageTopologyPlanner.planTopology(
+        let explicitCornerDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(edgePreference: .corner)
-        )
+        ).action
         #expect(
             explicitCornerDualPlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -193,12 +193,12 @@ struct StageContractTests {
             vendorNumber: 0x10AC,
             name: "DELL U2723QE"
         )
-        let rightDualPlan = StageTopologyPlanner.planTopology(
+        let rightDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, rightPhysicalDell],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             rightDualPlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -222,12 +222,12 @@ struct StageContractTests {
             vendorNumber: 0xC215,
             name: "Crisp"
         )
-        let resizePlan = StageTopologyPlanner.planTopology(
+        let resizePlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, tinyCrisp],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             resizePlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -253,12 +253,12 @@ struct StageContractTests {
             vendorNumber: StageDisplayConstants.crispVendorID,
             name: nil
         )
-        let crispReusePlan = StageTopologyPlanner.planTopology(
+        let crispReusePlan = StageTopologyPlanner.resolvePlacement(
             displays: [liveCrispMain, liveCrispStage],
             windowSize: StageSize(width: 1286, height: 752),
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             crispReusePlan == .reuseExistingStage(
                 display: liveCrispStage,
@@ -300,20 +300,20 @@ struct StageContractTests {
         )
 
         // 5. Private API removed by future macOS -> clean fallback to keepBehind.
-        let degradedSingle = StageTopologyPlanner.planTopology(
+        let degradedSingle = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: false
-        )
+        ).action
         #expect(degradedSingle == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
 
-        let degradedHeadless = StageTopologyPlanner.planTopology(
+        let degradedHeadless = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: false
-        )
+        ).action
         #expect(degradedHeadless == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
     }
 
@@ -385,49 +385,6 @@ struct StageContractTests {
         // 4. Valid interior window remains completely untouched.
         let validInterior = StageRect(x: 180, y: 92, width: 1280, height: 800)
         #expect(StageTopologyPlanner.clampFrame(validInterior, toVisibleMain: desktopVisible) == validInterior)
-    }
-
-    @Test("StageTopologyPlanner.computeVisibleAreaRatio computes exact 2D grid exposure for 70% side-by-side, 15% covered, and multi-overlapping windows")
-    func visibleAreaRatioCoordinateCompressionAndMultiOverlap() {
-        let screenBounds = StageRect(x: 0, y: 0, width: 1920, height: 1080)
-        let target = StageRect(x: 100, y: 100, width: 1000, height: 800) // area = 800,000
-
-        // 1. Unoccluded inside bounds -> 1.0 (100%).
-        #expect(abs(StageTopologyPlanner.computeVisibleAreaRatio(target: target, occludersAbove: [], within: screenBounds) - 1.0) < 1e-9)
-
-        // 2. Side-by-side 70% exposed (30% covered on left: 300x800 occluded) -> 0.70 (>= 0.40 skip park!).
-        let thirtyPercentCover = StageRect(x: 0, y: 80, width: 400, height: 900)
-        let ratio70 = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: target,
-            occludersAbove: [thirtyPercentCover],
-            within: screenBounds
-        )
-        #expect(abs(ratio70 - 0.70) < 1e-9)
-
-        // 3. Heavily covered 15% exposed (85% covered: 850x800 occluded) -> 0.15 (< 0.40 allow park!).
-        let eightyFivePercentCover = StageRect(x: 100, y: 100, width: 850, height: 800)
-        let ratio15 = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: target,
-            occludersAbove: [eightyFivePercentCover],
-            within: screenBounds
-        )
-        #expect(abs(ratio15 - 0.15) < 1e-9)
-
-        // 4. Multiple overlapping occluders MUST NOT double-count their overlapping region!
-        let square = StageRect(x: 0, y: 0, width: 1000, height: 1000)
-        let occA = StageRect(x: 0, y: 0, width: 600, height: 600)
-        let occB = StageRect(x: 300, y: 300, width: 600, height: 600)
-        let occDuplicate = StageRect(x: 100, y: 100, width: 400, height: 400)
-        let multiRatio = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: square,
-            occludersAbove: [occA, occB, occDuplicate],
-            within: screenBounds
-        )
-        #expect(abs(multiRatio - 0.37) < 1e-9)
-
-        // 5. Target completely outside bounds (e.g. parked on secondary screen) -> 0.0.
-        let parkedTarget = StageRect(x: 2050, y: 1150, width: 1280, height: 800)
-        #expect(StageTopologyPlanner.computeVisibleAreaRatio(target: parkedTarget, occludersAbove: [], within: screenBounds) == 0.0)
     }
 
     @Test("StageTopologyPlanner.isPointInSummonHotzone recognizes bottom/left/right visible Docks, auto-hidden Dock 64pt bands, and top-right 360x140 banner")
@@ -528,7 +485,7 @@ struct StageContractTests {
 
         // StageDirective payloads & snapshot round-trip cleanly.
         for directive in [
-            StageDirective.park(respectRecallHold: true, visibleAreaRatio: 0.72),
+            StageDirective.park(respectRecallHold: true),
             StageDirective.releaseHold(reason: "needs_approval"),
             StageDirective.summon(source: "human_passthrough_dock"),
         ] {
@@ -646,111 +603,6 @@ struct StageContractTests {
                 onlineDisplayFrames: [mainRect]
             ) == true
         )
-    }
-
-    @Test("Cursor Electronic Fence clamps diagonal corner crossings back to (1919, 1079) while preserving all 4 macOS hot corners and real external displays")
-    func clampCursorOutOfVirtualStageHotCornersDualDisplaysAndNaNGuards() {
-        let mainFrame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
-        let stageFrame = StageRect(x: 1920, y: 1080, width: 1440, height: 900)
-
-        // 1. Diagonal corner crossing into virtual stage (1920, 1080) / (1925, 1085) / (1955, 1120) -> bounces to (1919, 1079)!
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 1920, y: 1080),
-                stageFrame: stageFrame,
-                mainFrame: mainFrame
-            ) == StagePoint(x: 1919, y: 1079)
-        )
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 1955, y: 1120),
-                stageFrame: stageFrame,
-                mainFrame: mainFrame
-            ) == StagePoint(x: 1919, y: 1079)
-        )
-
-        // 2. All 4 macOS hot corners (including bottom-right Mission Control (1919, 1079)), edges, and main interior -> nil!
-        for safePoint in [
-            StagePoint(x: 0, y: 0),             // Top-left hot corner
-            StagePoint(x: 1919, y: 0),          // Top-right hot corner
-            StagePoint(x: 0, y: 1079),          // Bottom-left hot corner
-            StagePoint(x: 1919, y: 1079),       // Bottom-right Mission Control hot corner
-            StagePoint(x: 1919.75, y: 1079.75), // Sub-pixel Retina corner still inside mainFrame
-            StagePoint(x: 1919, y: 500),        // Right edge
-            StagePoint(x: 960, y: 1079),        // Bottom edge
-            StagePoint(x: 960, y: 540),         // Center
-        ] {
-            #expect(
-                StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                    cursor: safePoint,
-                    stageFrame: stageFrame,
-                    mainFrame: mainFrame
-                ) == nil
-            )
-        }
-
-        // 3. Real external dual-monitor layouts (right monitor & transient hotplug overlap) NEVER intercept user's second screen!
-        let rightPhysicalDell = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
-        let dualStageFrame = StageRect(x: 4480, y: 1440, width: 1440, height: 900)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 2600, y: 720),
-                stageFrame: dualStageFrame,
-                mainFrame: mainFrame,
-                otherPhysicalFrames: [rightPhysicalDell]
-            ) == nil
-        )
-        // Even if a newly hotplugged physical monitor transiently overlaps stageFrame before reconcile relocates stage:
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 2000, y: 1150),
-                stageFrame: stageFrame,
-                mainFrame: mainFrame,
-                otherPhysicalFrames: [rightPhysicalDell]
-            ) == nil
-        )
-        // Crossing into the relocated virtual stage beyond both physical displays clamps to nearest physical monitor (rightPhysicalDell):
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 4500, y: 1460),
-                stageFrame: dualStageFrame,
-                mainFrame: mainFrame,
-                otherPhysicalFrames: [rightPhysicalDell]
-            ) == StagePoint(x: 4479, y: 1439)
-        )
-
-        // 4. Multi-direction corner stage placements (top-left, top-right, bottom-left) clamp to nearest mainFrame pixel.
-        let topLeftStage = StageRect(x: -1440, y: -900, width: 1440, height: 900)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: -12, y: -8),
-                stageFrame: topLeftStage,
-                mainFrame: mainFrame
-            ) == StagePoint(x: 0, y: 0)
-        )
-        let topRightStage = StageRect(x: 1920, y: -900, width: 1440, height: 900)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 1930, y: -15),
-                stageFrame: topRightStage,
-                mainFrame: mainFrame
-            ) == StagePoint(x: 1919, y: 0)
-        )
-        let bottomLeftStage = StageRect(x: -1440, y: 1080, width: 1440, height: 900)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: -20, y: 1095),
-                stageFrame: bottomLeftStage,
-                mainFrame: mainFrame
-            ) == StagePoint(x: 0, y: 1079)
-        )
-
-        // 5. Invalid NaN / Infinity / zero-dimension safety guards return nil.
-        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: .nan, y: 1085), stageFrame: stageFrame, mainFrame: mainFrame) == nil)
-        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: .infinity), stageFrame: stageFrame, mainFrame: mainFrame) == nil)
-        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: StageRect(x: 1920, y: 1080, width: 0, height: 900), mainFrame: mainFrame) == nil)
-        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: stageFrame, mainFrame: StageRect(x: 0, y: 0, width: -1920, height: 1080)) == nil)
-        #expect(StageTopologyPlanner.clampCursorOutOfVirtualStage(cursor: StagePoint(x: 1925, y: 1085), stageFrame: StageRect(x: .nan, y: 1080, width: 1440, height: 900), mainFrame: mainFrame) == nil)
     }
 
     // MARK: - v5.2.0 Adaptive Edge Topology, Dock/HotCorner Matrix, Multi-Display Solver, Single-Axis Clamping & CLI Tests
@@ -1025,76 +877,12 @@ struct StageContractTests {
         #expect(mirrorResolved.stageFrame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
     }
 
-    @Test("v5.2.0 single-axis seam-hugging cursor clamping across right, left, top, diagonalCorner, and multi-display pass-through")
-    func v520SingleAxisSeamClampingAndCrossPhysicalDisplayPassthrough() {
-        let host = StageRect(x: 0, y: 0, width: 1920, height: 1080)
-
-        // 1. Right seam (`x: 1920..<3280, y: 108..<972`): clamps ONLY `x` to `1919`, preserving `y` for zero-stickiness vertical glide.
-        let rightStage = StageRect(x: 1920, y: 108, width: 1360, height: 864)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 1942, y: 315),
-                stageFrame: rightStage,
-                mainFrame: host,
-                attachedEdge: .right,
-                hostFrame: host
-            ) == StagePoint(x: 1919, y: 315)
-        )
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 1988, y: 845),
-                stageFrame: rightStage,
-                mainFrame: host
-            ) == StagePoint(x: 1919, y: 845)
-        )
-
-        // 2. Left seam (`x: -1360..<0, y: 108..<972`): clamps ONLY `x` to `0`, preserving `y`.
-        let leftStage = StageRect(x: -1360, y: 108, width: 1360, height: 864)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: -30, y: 612),
-                stageFrame: leftStage,
-                mainFrame: host
-            ) == StagePoint(x: 0, y: 612)
-        )
-
-        // 3. Top seam (`x: 280..<1640, y: -720..<0`): clamps ONLY `y` to `0`, preserving `x`.
-        let topStage = StageRect(x: 280, y: -720, width: 1360, height: 720)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 745, y: -24),
-                stageFrame: topStage,
-                mainFrame: host
-            ) == StagePoint(x: 745, y: 0)
-        )
-
-        // 4. Multi-display cross-screen movement between two real physical displays is NEVER intercepted.
-        let rightMonitor = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
-        let outerRightStage = StageRect(x: 4480, y: 272, width: 1360, height: 896)
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 1920, y: 540),
-                stageFrame: outerRightStage,
-                mainFrame: host,
-                otherPhysicalFrames: [rightMonitor]
-            ) == nil
-        )
-        #expect(
-            StageTopologyPlanner.clampCursorOutOfVirtualStage(
-                cursor: StagePoint(x: 4510, y: 700),
-                stageFrame: outerRightStage,
-                mainFrame: host,
-                otherPhysicalFrames: [rightMonitor]
-            ) == StagePoint(x: 4479, y: 700)
-        )
-    }
-
-    @Test("v5.2.0 StageUserPrefsStore 0600 atomic IO, missing-file defaults, coexistence with stage_window_prefs.json, and StageStatusSnapshot backward compatibility")
+    @Test("v5.4 Wave B: Unified config.json (0600, mtime hot-reload, symlink rejection), CLIParser, and StageStatusSnapshot backward compatibility")
     func v520StageUserPrefsStoreAtomicPermissionsCoexistenceAndSnapshotCompat() throws {
         let tempDir = URL(fileURLWithPath: "/tmp/gdd-stage-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        #expect(GDDPaths.stagePrefsPath(stateDir: tempDir).hasSuffix("/stage_prefs.json"))
+        #expect(GDDPaths.configFileURL(stateDir: tempDir).path.hasSuffix("/config.json"))
 
         let userStore = StageUserPrefsStore(stateDir: tempDir)
         let winStore = StageWindowPrefsStore(stateDir: tempDir)
@@ -1106,8 +894,9 @@ struct StageContractTests {
         #expect(defaults.edge == .auto)
         #expect(defaults.cursorWall == true)
         #expect(defaults.passthroughHotkey == .ctrlOpt)
+        #expect(GDDConfigStore.loadSnapshot(stateDir: tempDir).source == .defaults)
 
-        // 2. Coexists cleanly with `stage_window_prefs.json` and enforces `0600` POSIX permissions.
+        // 2. Coexists cleanly with `stage_window_prefs.json` and enforces `0600` POSIX permissions on `config.json`.
         #expect(winStore.saveLastMainScreenFrame(StageRect(x: 120, y: 80, width: 1280, height: 800), updatedAtMs: 1_111) == true)
         let updated = userStore.update(nowMs: 2_222) { prefs in
             prefs.backend = StageBackendPreference.none
@@ -1118,25 +907,100 @@ struct StageContractTests {
         #expect(updated == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 2_222))
         #expect(userStore.loadSavedPrefs() == updated)
         #expect(winStore.loadLastMainScreenFrame() == StageRect(x: 120, y: 80, width: 1280, height: 800))
+        #expect(GDDConfigStore.loadSnapshot(stateDir: tempDir).source == .configFile)
 
         var st = Darwin.stat()
         #expect(Darwin.lstat(userStore.fileURL.path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o600)
 
-        // 3. Partial JSON on disk fills omitted keys with safe defaults.
-        try GDDPaths.atomicWritePrivate(Data(#"{"backend":"none"}"#.utf8), to: userStore.fileURL)
-        let partial = userStore.loadPrefs()
-        #expect(partial.backend == StageBackendPreference.none)
-        #expect(partial.edge == .auto)
-        #expect(partial.cursorWall == true)
-        #expect(partial.passthroughHotkey == .ctrlOpt)
+        // 3. Partial JSON on disk hot-reloads immediately and fills omitted keys with safe defaults.
+        try GDDPaths.atomicWritePrivate(Data(#"{"profile":"power","stage":{"backend":"none"},"keep_unread_dot":true}"#.utf8), to: userStore.fileURL)
+        let hotCfg = GDDConfigStore.load(stateDir: tempDir)
+        #expect(hotCfg.profile == .power)
+        #expect(hotCfg.keepUnreadDot == true)
+        #expect(hotCfg.stage.backend == StageBackendPreference.none)
+        #expect(hotCfg.stage.edge == .auto)
+        #expect(hotCfg.stage.cursorWall == true)
+        #expect(hotCfg.stage.passthroughHotkey == .ctrlOpt)
 
-        // 4. Symlinked `stage_prefs.json` is rejected on read.
+        // 4. Symlinked `config.json` is rejected on read.
         try FileManager.default.removeItem(at: userStore.fileURL)
         let targetFile = tempDir.appendingPathComponent("other.json")
-        try Data(#"{"backend":"none"}"#.utf8).write(to: targetFile)
+        try Data(#"{"stage":{"backend":"none"}}"#.utf8).write(to: targetFile)
         try FileManager.default.createSymbolicLink(at: userStore.fileURL, withDestinationURL: targetFile)
         #expect(userStore.loadSavedPrefs() == nil)
+        try FileManager.default.removeItem(at: userStore.fileURL)
+
+        let migDir = URL(fileURLWithPath: "/tmp/gdd-cfg-mig-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: migDir) }
+
+        // 4B. Unified CLIParser & DaemonClient LaunchServices app-bundle bootstrap:
+        let cliParsed = try CLIParser.parse(
+            ["--json", "--state-dir=/tmp/demo", "--limit", "5", "status"],
+            valued: ["--state-dir", "--limit"],
+            allowedFlags: ["--json"],
+            helpTokens: ["--help"]
+        )
+        #expect(cliParsed.has("--json"))
+        #expect(cliParsed.last("--state-dir") == "/tmp/demo")
+        #expect(cliParsed.last("--limit") == "5")
+        #expect(cliParsed.positional == ["status"])
+
+        let bootEnv = DaemonClient.bootstrapLaunchEnvironment(from: [
+            "PATH": "/usr/bin",
+            "GDD_STATE_DIR": "/tmp/custom-state",
+            "GDD_SLOTS_ROOT": "/tmp/custom-slots",
+            "GDD_CLIENT_KIND": "codex",
+            "GDD_SESSION_ID": "sess-99",
+            "AWS_SECRET_ACCESS_KEY": "should-strip",
+            "GDD_AUTO_GC": "0",
+        ])
+        #expect(bootEnv["GDD_STATE_DIR"] == "/tmp/custom-state")
+        #expect(bootEnv["GDD_SLOTS_ROOT"] == "/tmp/custom-slots")
+        #expect(bootEnv["GDD_CLIENT_KIND"] == "codex")
+        #expect(bootEnv["GDD_SESSION_ID"] == "sess-99")
+        #expect(bootEnv["AWS_SECRET_ACCESS_KEY"] == nil)
+        #expect(bootEnv["GDD_AUTO_GC"] == nil)
+
+        let fakeBundle = migDir.appendingPathComponent("gdd.app", isDirectory: true)
+        let fakeExec = fakeBundle.appendingPathComponent("Contents/MacOS/gdd")
+        try FileManager.default.createDirectory(at: fakeExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeExec)
+        _ = Darwin.chmod(fakeExec.path, 0o755)
+        // Canonical app bundle MUST launch via LaunchServices (`/usr/bin/open -n -g -j`) so macOS TCC
+        // binds Accessibility trust to `com.gdd.cli` rather than an unprivileged caller like Terminal.app,
+        // while forwarding GDD locator env vars via macOS 14+ `--env`.
+        let bootSpec = try DaemonClient.resolveBootstrapLaunchSpec(
+            appBundleURL: fakeBundle,
+            currentExecutablePath: nil,
+            environment: [
+                "PATH": "/usr/bin:/opt/homebrew/bin",
+                "GDD_SLOTS_ROOT": "/tmp/custom-slots",
+                "GDD_SESSION_ID": "sess-99",
+                "AWS_SECRET_ACCESS_KEY": "must-strip",
+            ]
+        )
+        #expect(bootSpec.executablePath == "/usr/bin/open")
+        #expect(bootSpec.arguments.prefix(3) == ["-n", "-g", "-j"])
+        #expect(bootSpec.arguments.contains("GDD_SLOTS_ROOT=/tmp/custom-slots"))
+        #expect(bootSpec.arguments.contains("GDD_SESSION_ID=sess-99"))
+        #expect(bootSpec.arguments.contains("PATH=/usr/bin:/opt/homebrew/bin"))
+        #expect(!bootSpec.arguments.contains { $0.contains("AWS_SECRET_ACCESS_KEY") })
+        #expect(bootSpec.arguments.suffix(3) == [fakeBundle.path, "--args", "daemon"])
+
+        // Bare non-bundle fallback (e.g. isolated test stateDir with local binary) spawns directly via posix_spawn.
+        let bareBin = migDir.appendingPathComponent("gdd")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: bareBin)
+        _ = Darwin.chmod(bareBin.path, 0o755)
+        let bareSpec = try DaemonClient.resolveBootstrapLaunchSpec(
+            stateDir: migDir,
+            appBundleURL: fakeBundle,
+            currentExecutablePath: bareBin.path,
+            environment: ["PATH": "/usr/bin"]
+        )
+        #expect(bareSpec.executablePath == bareBin.path)
+        #expect(bareSpec.arguments.first == "daemon")
+        #expect(bareSpec.arguments.contains("--state-dir"))
 
         // 5. Legacy v5.1 `StageStatusSnapshot` payload without v5.2 optional keys decodes cleanly.
         let legacySnapshotJSON = Data(#"""
@@ -1199,13 +1063,12 @@ struct StageContractTests {
             }
         }
 
-        // Legacy `gdd daemon [stage-status|stage-on|stage-off|park|recall]` remains 100% intact:
+        // Removed legacy `gdd daemon [stage-status|stage-on|stage-off|park|recall]` aliases are rejected with hint:
         for legacy in ["stage-status", "stage-on", "stage-off", "park", "recall"] {
-            if case .options(let parsed) = DaemonCLIParser.parse(args: [legacy, "--json"]) {
-                #expect(parsed.subcommand == legacy)
-                #expect(parsed.outputJSON == true)
+            if case .error(let msg, _) = DaemonCLIParser.parse(args: [legacy, "--json"]) {
+                #expect(msg.contains("gdd stage"))
             } else {
-                Issue.record("Legacy daemon command '\(legacy)' failed to parse")
+                Issue.record("Expected removed legacy daemon subcommand '\(legacy)' to fail parsing")
             }
         }
     }
@@ -1238,5 +1101,87 @@ struct StageContractTests {
         )
         #expect(resolvedTier2.attachedEdge == .top)
         #expect(resolvedTier2.stageFrame?.height == 720)
+    }
+
+    @Test("v5.4 blind-review regressions: StageUserPrefs snake_case, malformed config.json refusal, CLIParser --, RouteCompiler git review fan-out, and DaemonClient lstat/stateDir")
+    func v54BlindReviewConfigCLIParserRouteCompilerAndDaemonClient() throws {
+        let dir = URL(fileURLWithPath: "/tmp/gdd-v54-br-stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // 1. R-06: StageUserPrefs decodes & encodes canonical snake_case cleanly.
+        let snakeJSON = Data(#"{"backend":"none","edge":"left","cursor_wall":false,"passthrough_hotkey":"opt","updated_at_ms":42}"#.utf8)
+        let decodedSnake = try JSONDecoder().decode(StageUserPrefs.self, from: snakeJSON)
+        #expect(decodedSnake == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 42))
+        let encodedSnake = String(decoding: try JSONEncoder().encode(decodedSnake), as: UTF8.self)
+        #expect(encodedSnake.contains("\"cursor_wall\":false"))
+        #expect(encodedSnake.contains("\"passthrough_hotkey\":\"opt\""))
+
+        // 2. R-06: Malformed non-empty config.json returns .parseErrorFallback and refuses destructive update overwrite.
+        let cfgURL = GDDPaths.configFileURL(stateDir: dir)
+        let badRaw = "{ invalid json !!"
+        try GDDPaths.atomicWritePrivate(Data(badRaw.utf8), to: cfgURL)
+        let badSnap = GDDConfigStore.loadSnapshot(stateDir: dir)
+        #expect(badSnap.source == .parseErrorFallback)
+        #expect(throws: CommandParseError.self) {
+            _ = try GDDConfigStore.update(stateDir: dir) { $0.profile = .fast }
+        }
+        #expect(try String(contentsOf: cfgURL, encoding: .utf8) == badRaw)
+
+        // 3. R-06: toJSON() echoes preview_url and sidebar_gc.max_per_tick.
+        var fullCfg = GDDConfig()
+        fullCfg.previewURL = "http://127.0.0.1:18890"
+        fullCfg.sidebarGC.backgroundMaxDeletesPerTick = 3
+        let jsonObj = GDDConfigSnapshot(config: fullCfg, fileURL: cfgURL, source: .configFile).toJSON()
+        #expect(jsonObj["preview_url"]?.stringValue == "http://127.0.0.1:18890")
+        #expect(jsonObj["sidebar_gc"]?["max_per_tick"]?.intValue == 3)
+
+        // 4. R-12: CLIParser enforces `--` terminator and refuses swallowing known flags as option values.
+        #expect(throws: CommandParseError.self) {
+            _ = try CLIParser.parse(
+                ["--state-dir", "--json"],
+                valued: ["--state-dir"],
+                allowedFlags: ["--json"]
+            )
+        }
+        let afterTerm = try CLIParser.parse(
+            ["--json", "--", "--not-a-flag"],
+            valued: ["--state-dir"],
+            allowedFlags: ["--json"]
+        )
+        #expect(afterTerm.has("--json"))
+        #expect(afterTerm.positional == ["--not-a-flag"])
+
+        // 5. R-08: RouteCompiler keeps review fan-out + attachDiff when explicit slot_mode == "git" or mode == .task.
+        let revPlan = try RouteCompiler.compile(
+            prompt: "请对本次改动做全面代码审查并找出潜在 bug",
+            requestedIntent: .auto,
+            profile: .power,
+            explicitMode: .task,
+            repoDir: dir.path,
+            slotMode: "git",
+            isGitRepoDir: true
+        )
+        #expect(revPlan.resolvedIntent == .review)
+        #expect(revPlan.tracks.count >= 2)
+        #expect(revPlan.tracks.allSatisfy { $0.attachDiff })
+
+        // 6. R-04: DaemonClient.isRegularNonSymlinkExecutable rejects dirs & symlinks, and bootstrap env carries stateDir.
+        let subDir = dir.appendingPathComponent("dir-not-exec", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let realExec = dir.appendingPathComponent("real-gdd")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: realExec)
+        _ = Darwin.chmod(realExec.path, 0o755)
+        let symExec = dir.appendingPathComponent("sym-gdd")
+        try FileManager.default.createSymbolicLink(at: symExec, withDestinationURL: realExec)
+        #expect(DaemonClient.isRegularNonSymlinkExecutable(realExec.path) == true)
+        #expect(DaemonClient.isRegularNonSymlinkExecutable(subDir.path) == false)
+        #expect(DaemonClient.isRegularNonSymlinkExecutable(symExec.path) == false)
+
+        let explicitEnv = DaemonClient.bootstrapLaunchEnvironment(
+            from: ["PATH": "/usr/bin"],
+            stateDir: dir
+        )
+        #expect(explicitEnv["GDD_STATE_DIR"] == dir.path)
     }
 }

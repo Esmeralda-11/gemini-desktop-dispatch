@@ -29,32 +29,31 @@ struct GeminiAXTests {
 
     // MARK: - Existing Fixture & Selector Contracts
 
+    private func rightPaneOf(_ window: AXNode) -> AXNode {
+        guard let children = window.firstDescendant(where: { $0.role == "AXSplitGroup" })?.children,
+            let idx = children.firstIndex(where: { $0.role == "AXSplitter" }), idx + 1 < children.count
+        else { return window }
+        return children[idx + 1]
+    }
+
     @Test("Window skeleton fixture parses panes, sidebar, composer, and model selector")
     func windowSkeletonSelectors() throws {
         let window = try loadFixture("window_skeleton")
 
-        let split = try #require(GeminiSelectors.findSplitGroup(in: window))
-        #expect(split.role == "AXSplitGroup")
-
-        let rightPane = GeminiSelectors.findRightPane(in: window)
+        let rightPane = rightPaneOf(window)
         let scrollAreas = GeminiSelectors.findScrollAreas(in: rightPane)
         #expect(scrollAreas.count == 2)
 
-        let outline = try #require(GeminiSelectors.findSidebarOutline(in: window))
+        let outline = try #require(window.firstDescendant { $0.role == "AXOutline" })
         let conversations = GeminiSelectors.extractSidebarConversations(from: outline)
         #expect(conversations.count == 1)
         #expect(conversations[0].id == "[REDACTED_ID]")
         #expect(conversations[0].selected == true)
 
-        let toggle = try #require(GeminiSelectors.findToggleSidebarButton(in: window))
-        #expect(toggle.identifier == "sidebar_toggle")
-
-        let newChat = try #require(GeminiSelectors.findNewChatButton(in: window))
+        let newChat = try #require(window.firstDescendant(where: GeminiSelectors.isPrimaryNewChatNode))
         #expect(newChat.description == "New chat")
 
-        let msBtn = try #require(GeminiSelectors.findModelSelectorButton(in: rightPane))
-        #expect(msBtn.identifier == "tab_stop_model_selector")
-
+        let msBtn = try #require(rightPane.firstDescendant { $0.identifier == "tab_stop_model_selector" })
         let parsed = GeminiSelectors.parseModelSelectorDescription(msBtn.description ?? "")
         #expect(parsed.model == "hydrogen")
         #expect(parsed.level == "high")
@@ -71,10 +70,6 @@ struct GeminiAXTests {
         #expect(modelOptions.map(\.canonical) == ["auto", "hydrogen", "neon", "carbon"])
         #expect(modelOptions.first(where: { $0.canonical == "hydrogen" })?.selected == true)
         #expect(modelOptions.first(where: { $0.canonical == "neon" })?.selected == false)
-
-        let tlBtn = try #require(GeminiSelectors.findThinkingLevelButton(in: modelPopover))
-        #expect(tlBtn.description == "Thinking level")
-        #expect(tlBtn.value == "High")
 
         let tlPopover = try loadFixture("thinking_level_popover")
         let levelOptions = GeminiSelectors.extractThinkingLevelOptions(from: tlPopover)
@@ -101,7 +96,6 @@ struct GeminiAXTests {
             ]
         )
         #expect(GeminiSelectors.extractModelOptions(from: autoPopover).count == 4)
-        #expect(GeminiSelectors.findThinkingLevelButton(in: autoPopover) == nil)
         let autoParsed = GeminiSelectors.parseModelSelectorDescription("Auto, Choose model")
         #expect(autoParsed.model == "auto")
         #expect(autoParsed.level == nil)
@@ -454,11 +448,6 @@ struct GeminiAXTests {
             ]
         )
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: bannerTempPane) == true)
-
-        #expect(TurnObserver.backoffDuration(attempt: 0) == 0.2)
-        #expect(TurnObserver.backoffDuration(attempt: 1) == 0.4)
-        #expect(TurnObserver.backoffDuration(attempt: 2) == 0.8)
-        #expect(TurnObserver.backoffDuration(attempt: 3) == 1.6)
     }
 
     // MARK: - Zero-UI CoreFoundation BookmarkReader Tests
@@ -622,13 +611,13 @@ struct GeminiAXTests {
     }
 
     @Test(
-        "GeminiDriver doctor(includeModels:includeFolders:) v5.3.0 zero-popover passive report & unauthorized guard"
+        "GeminiDriver doctor(includeModels:includeFolders:) v5.4.0 zero-popover passive report & unauthorized guard"
     )
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
         ]
-        #expect(GeminiDriver.driverVersion == "5.3.0")
+        #expect(GeminiDriver.driverVersion == "5.4.0")
 
         // Default zero-popover doctor(includeModels: true): on cold cache, never actively pops open
         // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
@@ -639,7 +628,7 @@ struct GeminiAXTests {
         #expect(seeded.models == ["auto", "hydrogen", "carbon"])
         await passiveDriver.clearCachedCapabilities()
         let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(passiveReport.version == "5.3.0")
+        #expect(passiveReport.version == "5.4.0")
         #expect(passiveReport.focusPreserved == true)
         #expect(passiveReport.availableModels.contains("auto"))
         #expect(passiveReport.availableModels.contains("hydrogen"))
@@ -654,7 +643,7 @@ struct GeminiAXTests {
         }
 
         let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "5.3.0")
+        #expect(reportWithoutFolders.version == "5.4.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
@@ -727,8 +716,12 @@ struct GeminiAXTests {
             ]
         )
 
-        let items = GeminiSelectors.extractPopupMenuFolderItems(from: appTree)
-        // Must contain ONLY the 2 valid folder items from the popup AXMenu (excluding AXMenuBar, Add new folder, performAction).
+        let popupMenu = try #require(appTree.children?.first { $0.role == "AXMenu" })
+        let items = popupMenu.descendants {
+            $0.role == "AXMenuItem" && $0.identifier != "performAction" && $0.enabled != false
+                && (($0.value ?? "").hasPrefix("/") || ($0.value ?? "").hasPrefix("~"))
+        }
+        // Must contain ONLY the 2 valid folder items (excluding Add new folder & performAction).
         #expect(items.count == 2)
         #expect(GeminiSelectors.matchFolderMenuItem(items[0], normalizedTargetPath: normReal) == false)
         #expect(GeminiSelectors.matchFolderMenuItem(items[1], normalizedTargetPath: normReal) == true)
@@ -967,7 +960,7 @@ struct GeminiAXTests {
     func quickTurnProbeShortCircuitAndApprovalTriggers() throws {
         // 1. Real window_skeleton fixture has NO stop_button -> .needsFullRead.
         let window = try loadFixture("window_skeleton")
-        let baseRightPane = GeminiSelectors.findRightPane(in: window)
+        let baseRightPane = rightPaneOf(window)
         #expect(GeminiSelectors.quickTurnProbe(in: baseRightPane) == .needsFullRead)
 
         // 2. Real response_turn fixture (completed with copy-button, no stop_button) -> .needsFullRead.
@@ -1320,7 +1313,11 @@ struct GeminiAXTests {
             ]
         )
 
-        let extracted = GeminiSelectors.extractPopupMenuFolderItems(from: windowWithNestedFolderMenu)
+        let extracted =
+            windowWithNestedFolderMenu.children?.first { $0.role == "AXGroup" }?.descendants {
+                $0.role == "AXMenuItem" && $0.identifier != "performAction" && $0.enabled != false
+                    && (($0.value ?? "").hasPrefix("/") || ($0.value ?? "").hasPrefix("~"))
+            } ?? []
         #expect(extracted.count == 2)
         #expect(extracted.map(\.title) == ["slot-1", "slot-2"])
         #expect(GeminiSelectors.matchFolderMenuItem(extracted[0], normalizedTargetPath: normSlot1) == true)
@@ -1803,25 +1800,22 @@ struct GeminiAXTests {
             ]
         )
 
-        let outline = try #require(GeminiSelectors.findSidebarOutline(in: window))
+        let outline = try #require(window.firstDescendant { $0.role == "AXOutline" })
         let extracted = GeminiSelectors.extractSidebarConversations(from: outline)
         #expect(extracted.count == 38)
         #expect(extracted.first?.id == "conv-slot-001")
         #expect(extracted.last?.id == "conv-slot-038")
 
         // Locate conversation #35 (well beyond old 16-row truncation limit) and #22 (needs attention).
-        let conv35 = try #require(GeminiSelectors.findSidebarConversation(id: "conv-slot-035", in: window))
+        let conv35 = try #require(extracted.first { $0.id == "conv-slot-035" })
         #expect(conv35.selected == true)
         #expect(conv35.ready == true)
         #expect(conv35.needsAttention == false)
 
-        let conv22 = try #require(GeminiSelectors.findSidebarConversation(id: "conv-slot-022", in: window))
+        let conv22 = try #require(extracted.first { $0.id == "conv-slot-022" })
         #expect(conv22.selected == false)
         #expect(conv22.needsAttention == true)
-
-        let btn35 = try #require(GeminiSelectors.findSidebarConversationButton(id: "conv-slot-035", in: window))
-        #expect(btn35.identifier == "sidebar.conversation.conv-slot-035")
-        #expect(GeminiSelectors.findSidebarConversation(id: "conv-slot-999", in: window) == nil)
+        #expect(extracted.first { $0.id == "conv-slot-999" } == nil)
     }
 
     @Test("BookmarkReader masks non-slot personal authorized folders in error messages and hidden-mode read skips 950ms retry sleep")
@@ -1990,12 +1984,11 @@ struct GeminiAXTests {
 
         // Locked existing Ask conversation (from window_skeleton) is NOT ready for `.task` mode until New Chat clears it!
         let skeleton = try loadFixture("window_skeleton")
-        var lockedConvPane = GeminiSelectors.findRightPane(in: skeleton)
+        var lockedConvPane = rightPaneOf(skeleton)
         var lockedChildren = lockedConvPane.children ?? []
         lockedChildren.append(AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Old turn")]))
         lockedConvPane.children = lockedChildren
         #expect(GeminiSelectors.isBlankNewChatReady(in: lockedConvPane, for: .task) == false)
-        #expect(GeminiSelectors.hasActiveConversationRows(in: lockedConvPane) == true)
 
         // Collapsed header with only "Gemini" button carrying `help: "New chat (⇧⌘O)"` resolves cleanly via fallback.
         let collapsedHeader = AXNode(
@@ -2005,7 +1998,7 @@ struct GeminiAXTests {
                 AXNode(role: "AXButton", description: "Gemini", enabled: true, help: "New chat (⇧⌘O)"),
             ]
         )
-        #expect(GeminiSelectors.findNewChatButton(in: collapsedHeader)?.description == "Gemini")
+        #expect(collapsedHeader.firstDescendant(where: GeminiSelectors.isFallbackNewChatHelpNode)?.description == "Gemini")
 
         // Sidebar conversation literally titled "Task" inside AXOutline MUST NEVER be mistaken for mode toggle button!
         let outlineWithTaskTitle = AXNode(

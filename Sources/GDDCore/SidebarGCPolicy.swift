@@ -1,6 +1,6 @@
 import Foundation
 
-public struct SidebarGCConfig: Sendable, Equatable {
+public struct SidebarGCConfig: Codable, Sendable, Equatable {
     public static let defaultTaskTTLSeconds: TimeInterval = 1800
     public static let defaultAskTTLSeconds: TimeInterval = 1800
     public static let defaultImageTTLSeconds: TimeInterval = 86_400
@@ -42,37 +42,38 @@ public struct SidebarGCConfig: Sendable, Equatable {
         self.unreadClearIdleSeconds = max(0, unreadClearIdleSeconds)
     }
 
-    public static func fromEnvironment(_ env: [String: String]) -> SidebarGCConfig {
-        let rawEnabled = env["GDD_AUTO_GC"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let enabled = !["0", "false", "no", "off"].contains(rawEnabled ?? "")
-        func parseTTL(_ key: String, fallback: TimeInterval) -> TimeInterval {
-            guard let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                return fallback
-            }
-            if let sec = Double(raw), sec.isFinite, sec >= 0 { return sec }
-            if let dur = SidebarGCPlanner.parseDuration(raw) { return dur }
-            return fallback
-        }
-        let legacyZeroAsk = env["GDD_AUTO_DELETE_MANAGED_ASK"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-        let askFallback: TimeInterval = legacyZeroAsk ? 0 : defaultAskTTLSeconds
-        let minKeep = env["GDD_GC_IMAGE_MIN_KEEP"].flatMap {
-            Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
-        } ?? defaultImageMinKeepCount
-        let maxPerTick = env["GDD_GC_MAX_PER_TICK"].flatMap {
-            Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
-        } ?? defaultBackgroundMaxDeletesPerTick
-        return SidebarGCConfig(
-            enabled: enabled,
-            taskTTLSeconds: parseTTL("GDD_GC_TASK_TTL_SECONDS", fallback: defaultTaskTTLSeconds),
-            askTTLSeconds: parseTTL("GDD_GC_ASK_TTL_SECONDS", fallback: askFallback),
-            imageTTLSeconds: parseTTL("GDD_GC_IMAGE_TTL_SECONDS", fallback: defaultImageTTLSeconds),
-            imageMinKeepCount: max(0, minKeep),
-            backgroundMaxDeletesPerTick: min(max(1, maxPerTick), 10),
-            backgroundIdleSeconds: parseTTL("GDD_AUTO_GC_IDLE_SECONDS", fallback: defaultBackgroundIdleSeconds),
-            backgroundCooldownSeconds: parseTTL(
-                "GDD_AUTO_GC_COOLDOWN_SECONDS", fallback: defaultBackgroundCooldownSeconds),
-            unreadClearIdleSeconds: parseTTL(
-                "GDD_UNREAD_CLEAR_IDLE_SECONDS", fallback: defaultUnreadClearIdleSeconds)
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case taskTTLSeconds = "task_ttl_seconds"
+        case askTTLSeconds = "ask_ttl_seconds"
+        case imageTTLSeconds = "image_ttl_seconds"
+        case imageMinKeepCount = "image_min_keep"
+        case backgroundMaxDeletesPerTick = "max_per_tick"
+        case backgroundIdleSeconds = "idle_seconds"
+        case backgroundCooldownSeconds = "cooldown_seconds"
+        case unreadClearIdleSeconds = "unread_clear_idle_seconds"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true,
+            taskTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .taskTTLSeconds))
+                ?? Self.defaultTaskTTLSeconds,
+            askTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .askTTLSeconds))
+                ?? Self.defaultAskTTLSeconds,
+            imageTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .imageTTLSeconds))
+                ?? Self.defaultImageTTLSeconds,
+            imageMinKeepCount: (try? c.decodeIfPresent(Int.self, forKey: .imageMinKeepCount))
+                ?? Self.defaultImageMinKeepCount,
+            backgroundMaxDeletesPerTick: (try? c.decodeIfPresent(Int.self, forKey: .backgroundMaxDeletesPerTick))
+                ?? Self.defaultBackgroundMaxDeletesPerTick,
+            backgroundIdleSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .backgroundIdleSeconds))
+                ?? Self.defaultBackgroundIdleSeconds,
+            backgroundCooldownSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .backgroundCooldownSeconds))
+                ?? Self.defaultBackgroundCooldownSeconds,
+            unreadClearIdleSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .unreadClearIdleSeconds))
+                ?? Self.defaultUnreadClearIdleSeconds
         )
     }
 }
@@ -306,7 +307,7 @@ public enum SidebarGCPlanner {
             return SidebarGCPlan()
         }
         var grouped: [String: [RunRecord]] = [:]
-        for run in runs where !run.isTemporary {
+        for run in runs {
             let cid = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isManagedSidebarConversationId(cid) else { continue }
             grouped[cid, default: []].append(run)
@@ -367,26 +368,16 @@ public enum SidebarGCPlanner {
         var eligible: [SidebarGCCandidate] = []
         for item in readyConvs {
             if excludedConversationIds.contains(item.convId) { continue }
+            let category: String
             if item.isImage {
                 let liftImageShield = !isBackgroundAuto && request.includeImages
-                let ttl =
-                    liftImageShield
-                    ? (request.olderThanSeconds ?? config.imageTTLSeconds)
-                    : config.imageTTLSeconds
+                let ttl = liftImageShield ? (request.olderThanSeconds ?? config.imageTTLSeconds) : config.imageTTLSeconds
                 let protectedByKeepWindow = !liftImageShield && protectedImageIds.contains(item.convId)
                 if protectedByKeepWindow || item.ageSeconds < ttl {
                     plan.skippedProtectedImageCount += 1
                     continue
                 }
-                eligible.append(
-                    SidebarGCCandidate(
-                        conversationId: item.convId,
-                        runIds: item.runIds,
-                        category: "ask_image",
-                        lastActivityAt: item.lastActivityAt,
-                        ageSeconds: item.ageSeconds,
-                        title: item.title
-                    ))
+                category = "ask_image"
             } else {
                 let defaultTTL = item.isTask ? config.taskTTLSeconds : config.askTTLSeconds
                 let ttl = isBackgroundAuto ? defaultTTL : (request.olderThanSeconds ?? defaultTTL)
@@ -394,16 +385,12 @@ public enum SidebarGCPlanner {
                     plan.skippedWithinTTLCount += 1
                     continue
                 }
-                eligible.append(
-                    SidebarGCCandidate(
-                        conversationId: item.convId,
-                        runIds: item.runIds,
-                        category: item.isTask ? "task" : "ask",
-                        lastActivityAt: item.lastActivityAt,
-                        ageSeconds: item.ageSeconds,
-                        title: item.title
-                    ))
+                category = item.isTask ? "task" : "ask"
             }
+            eligible.append(
+                SidebarGCCandidate(
+                    conversationId: item.convId, runIds: item.runIds, category: category,
+                    lastActivityAt: item.lastActivityAt, ageSeconds: item.ageSeconds, title: item.title))
         }
         // Sort eligible candidates newest-eligible-first (DESC) to match Gemini.app's top-down sidebar order,
         // so both auto-GC and `gdd gc --limit N` immediately hit visible rows and pull deeper old rows up into view.
@@ -434,16 +421,7 @@ public enum SidebarGCCLIParser {
         public var socketPath: String?
 
         public var resolvedStateDirURL: URL? {
-            if let sd = stateDirPath {
-                return URL(fileURLWithPath: NSString(string: sd).expandingTildeInPath, isDirectory: true)
-            }
-            if let sock = socketPath {
-                let expanded = NSString(string: sock).expandingTildeInPath
-                if !expanded.hasPrefix("/tmp/") && !expanded.hasPrefix("/private/tmp/") {
-                    return URL(fileURLWithPath: expanded).deletingLastPathComponent()
-                }
-            }
-            return nil
+            GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath)
         }
 
         public init(
@@ -462,107 +440,48 @@ public enum SidebarGCCLIParser {
     }
 
     public static func parse(args: [String]) throws -> ParsedOptions {
-        var req = SidebarGCRequest()
-        var json = false
-        var help = false
-        var stateDirPath: String?
-        var socketPath: String?
-        var idx = 0
-        while idx < args.count {
-            let arg = args[idx]
-            switch arg {
-            case "-h", "--help":
-                help = true
-            case "--dry-run":
-                req.dryRun = true
-            case "--include-images":
-                req.includeImages = true
-            case "--json":
-                json = true
-            case "--older-than":
-                guard idx + 1 < args.count else {
-                    throw CommandParseError.invalidInput(
-                        "Option '--older-than' requires a duration (e.g. 30m, 2h, 24h, 0s).")
-                }
-                idx += 1
-                guard let sec = SidebarGCPlanner.parseDuration(args[idx]) else {
-                    throw CommandParseError.invalidInput(
-                        "Invalid duration '\(args[idx])' for '--older-than'. Use e.g. 0s, 30m, 2h, 24h, 7d.")
-                }
-                req.olderThanSeconds = sec
-            case "--limit":
-                guard idx + 1 < args.count else {
-                    throw CommandParseError.invalidInput(
-                        "Option '--limit' requires a positive integer (1..200).")
-                }
-                idx += 1
-                guard let n = Int(args[idx].trimmingCharacters(in: .whitespacesAndNewlines)),
-                    (1...200).contains(n)
-                else {
-                    throw CommandParseError.invalidInput(
-                        "Invalid '--limit' value '\(args[idx])'. Expected integer in 1..200.")
-                }
-                req.limit = n
-            case "--state-dir":
-                guard idx + 1 < args.count else {
-                    throw CommandParseError.invalidInput("Option '--state-dir' requires a directory path.")
-                }
-                idx += 1
-                let clean = args[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else {
-                    throw CommandParseError.invalidInput("Option '--state-dir' requires a non-empty directory path.")
-                }
-                stateDirPath = clean
-            case "--socket":
-                guard idx + 1 < args.count else {
-                    throw CommandParseError.invalidInput("Option '--socket' requires a socket path.")
-                }
-                idx += 1
-                let clean = args[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else {
-                    throw CommandParseError.invalidInput("Option '--socket' requires a non-empty socket path.")
-                }
-                socketPath = clean
-            default:
-                if arg.hasPrefix("--older-than=") {
-                    let raw = String(arg.dropFirst("--older-than=".count))
-                    guard let sec = SidebarGCPlanner.parseDuration(raw) else {
-                        throw CommandParseError.invalidInput(
-                            "Invalid duration '\(raw)' for '--older-than'. Use e.g. 0s, 30m, 2h, 24h, 7d.")
-                    }
-                    req.olderThanSeconds = sec
-                } else if arg.hasPrefix("--limit=") {
-                    let raw = String(arg.dropFirst("--limit=".count))
-                    guard let n = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-                        (1...200).contains(n)
-                    else {
-                        throw CommandParseError.invalidInput(
-                            "Invalid '--limit' value '\(raw)'. Expected integer in 1..200.")
-                    }
-                    req.limit = n
-                } else if arg.hasPrefix("--state-dir=") {
-                    let raw = String(arg.dropFirst("--state-dir=".count))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !raw.isEmpty else {
-                        throw CommandParseError.invalidInput(
-                            "Option '--state-dir' requires a non-empty directory path.")
-                    }
-                    stateDirPath = raw
-                } else if arg.hasPrefix("--socket=") {
-                    let raw = String(arg.dropFirst("--socket=".count))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !raw.isEmpty else {
-                        throw CommandParseError.invalidInput(
-                            "Option '--socket' requires a non-empty socket path.")
-                    }
-                    socketPath = raw
-                } else {
-                    throw CommandParseError.invalidInput("Unknown option or argument '\(arg)' for `gdd gc`.")
-                }
+        let parsed = try CLIParser.parse(
+            args,
+            valued: ["--older-than", "--limit", "--state-dir", "--socket"],
+            allowedFlags: ["--dry-run", "--include-images", "--json"],
+            helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd gc`"
+        )
+        if parsed.helpRequested {
+            return ParsedOptions(request: SidebarGCRequest(), json: parsed.has("--json"), help: true)
+        }
+        if let extra = parsed.positional.first {
+            throw CommandParseError.invalidInput("Unknown option or argument '\(extra)' for `gdd gc`.")
+        }
+        var req = SidebarGCRequest(
+            dryRun: parsed.has("--dry-run"),
+            includeImages: parsed.has("--include-images")
+        )
+        if let rawOlder = parsed.last("--older-than") {
+            guard let sec = SidebarGCPlanner.parseDuration(rawOlder) else {
+                throw CommandParseError.invalidInput(
+                    "Invalid duration '\(rawOlder)' for '--older-than'. Use e.g. 0s, 30m, 2h, 24h, 7d.")
             }
-            idx += 1
+            req.olderThanSeconds = sec
+        }
+        if let rawLimit = parsed.last("--limit") {
+            guard let n = Int(rawLimit.trimmingCharacters(in: .whitespacesAndNewlines)), (1...200).contains(n) else {
+                throw CommandParseError.invalidInput(
+                    "Invalid '--limit' value '\(rawLimit)'. Expected integer in 1..200.")
+            }
+            req.limit = n
+        }
+        func requireNonEmptyPath(_ flag: String, label: String) throws -> String? {
+            guard let raw = parsed.last(flag) else { return nil }
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else {
+                throw CommandParseError.invalidInput("Option '\(flag)' requires a non-empty \(label) path.")
+            }
+            return clean
         }
         return ParsedOptions(
-            request: req, json: json, help: help, stateDirPath: stateDirPath, socketPath: socketPath)
+            request: req, json: parsed.has("--json"), help: false,
+            stateDirPath: try requireNonEmptyPath("--state-dir", label: "directory"),
+            socketPath: try requireNonEmptyPath("--socket", label: "socket"))
     }
 }

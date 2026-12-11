@@ -12,10 +12,38 @@ private actor PlanEMockDriver: GeminiDriving {
     var turnStatesByConvId: [String: [TurnState]] = [:]
     var readySidebarIds: Set<String> = []
     var listReadyCalls: Int = 0
+    var readCalls: Int = 0
     var submitErrorAtIndex: [Int: Error] = [:]
+    var submitErrorOnce: Error?
     var beforeCardCountForFollowup: Int = 1
     var onSubmit: (@Sendable (SubmitRequest) -> Void)?
+    var extractErrorOnceByConvId: [String: Error] = [:]
+    var prepareClipboardCalls: Int = 0
+    var onPrepareClipboard: (@Sendable () async throws -> Void)?
     private var nextId = 0
+
+    func setSubmitErrorOnce(_ error: Error?) {
+        submitErrorOnce = error
+    }
+
+    func getReadCalls() -> Int { readCalls }
+
+    func setExtractErrorOnce(for convId: String, error: Error) {
+        extractErrorOnceByConvId[convId] = error
+    }
+
+    func setOnPrepareClipboard(_ hook: (@Sendable () async throws -> Void)?) {
+        onPrepareClipboard = hook
+    }
+
+    func getPrepareClipboardCalls() -> Int { prepareClipboardCalls }
+
+    func prepareForClipboardOperation() async throws {
+        prepareClipboardCalls += 1
+        if let hook = onPrepareClipboard {
+            try await hook()
+        }
+    }
 
     func setResponses(for convId: String, states: [TurnState]) {
         turnStatesByConvId[convId] = states
@@ -57,6 +85,10 @@ private actor PlanEMockDriver: GeminiDriving {
     }
 
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        if let err = submitErrorOnce {
+            submitErrorOnce = nil
+            throw err
+        }
         let currentIdx = nextId
         nextId += 1
         if let err = submitErrorAtIndex[currentIdx] {
@@ -77,6 +109,7 @@ private actor PlanEMockDriver: GeminiDriving {
     }
 
     func read(_ conversation: ConversationRef) async throws -> TurnState {
+        readCalls += 1
         if var seq = turnStatesByConvId[conversation.id], !seq.isEmpty {
             let next = seq.removeFirst()
             if !seq.isEmpty {
@@ -102,6 +135,9 @@ private actor PlanEMockDriver: GeminiDriving {
         outputPath: String,
         minShortEdge: Int
     ) async throws -> ExtractedImageResult {
+        if let err = extractErrorOnceByConvId.removeValue(forKey: conv.id) {
+            throw err
+        }
         extractedCalls.append((conv.id, beforeCardCount, outputPath))
         let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
         let url = URL(fileURLWithPath: outputPath)
@@ -161,14 +197,13 @@ struct PlanEImagePipelineTests {
 
     // MARK: - RouteCompiler Plan E Tests
 
-    @Test("RouteCompiler routes image to desktop ask_image, enforces 6-track cap, and guards binary full-slot")
+    @Test("RouteCompiler routes image to desktop ask_image, enforces 12-track cap, and guards binary full-slot")
     func routeCompilerImageAndBinaryRules() throws {
-        // 1. Default engine="auto" with apiCommand="image" routes to .askImage (zero paid API fallback).
+        // 1. Desktop command="image" routes to .askImage (pure desktop pool).
         let desktopImg = try RouteCompiler.compile(
             prompt: "Draw a cozy watercolor cat",
             profile: .power,
-            engine: "auto",
-            apiCommand: "image",
+            command: "image",
             aspectRatio: "16:9",
             imageInputFiles: ["/tmp/ref.png"]
         )
@@ -179,48 +214,46 @@ struct PlanEImagePipelineTests {
         #expect(desktopImg.tracks[0].aspectRatio == "16:9")
         #expect(desktopImg.tracks[0].inputFiles == ["/tmp/ref.png"])
 
-        // 2. Explicit engine="api" routes to .apiMedia.
-        let apiImg = try RouteCompiler.compile(
-            prompt: "Draw a cozy watercolor cat",
+        // 2. Desktop image pool supports 1..12 tracks (first 6 run concurrently, 7..12 queue FIFO); >12 rejected.
+        let twelveTasks = (1...12).map { ExplicitTrackInput(prompt: "Cat \($0)") }
+        let twelvePlan = try RouteCompiler.compile(
+            prompt: "",
             profile: .power,
-            engine: "api",
-            apiCommand: "image"
+            command: "image",
+            explicitTrackInputs: twelveTasks
         )
-        #expect(apiImg.tracks[0].strategy == .apiMedia)
+        #expect(twelvePlan.tracks.count == 12)
+        #expect(twelvePlan.tracks.allSatisfy { $0.strategy == .askImage })
 
-        // 3. Hard cap of 6 concurrent desktop image tracks.
-        let sevenTasks = (1...7).map { ExplicitTrackInput(prompt: "Cat \($0)") }
+        let thirteenTasks = (1...13).map { ExplicitTrackInput(prompt: "Cat \($0)") }
         var capError: String?
         do {
             _ = try RouteCompiler.compile(
                 prompt: "",
                 profile: .power,
-                engine: "desktop",
-                apiCommand: "image",
-                explicitTrackInputs: sevenTasks
+                command: "image",
+                explicitTrackInputs: thirteenTasks
             )
         } catch {
             capError = error.localizedDescription
         }
-        #expect(capError?.contains("at most 6 concurrent tracks") == true)
+        #expect(capError?.contains("at most 12 tracks per batch") == true)
 
-        // 4. Brainstorm / review lens fan-out is disabled on .askImage.
+        // 3. Brainstorm / review lens fan-out is disabled on .askImage.
         let brainstormImg = try RouteCompiler.compile(
             prompt: "Brainstorm three poster styles",
             requestedIntent: .brainstorm,
             profile: .power,
-            engine: "auto",
-            apiCommand: "image"
+            command: "image"
         )
         #expect(brainstormImg.tracks.count == 1)
         #expect(brainstormImg.tracks[0].strategy == .askImage)
 
-        // 5. Binary files with 0 idle slots still force .slotPack (never degrade to .ask!).
+        // 4. Binary files with 0 idle slots still force .slotPack (never degrade to .ask!).
         let binaryFullSlot = try RouteCompiler.compile(
             prompt: "Inspect these screenshots",
             requestedIntent: .deep,
             profile: .power,
-            engine: "auto",
             hasBinaryFiles: true,
             hasIdleSlot: false,
             idleSlotCount: 0
@@ -302,6 +335,7 @@ struct PlanEImagePipelineTests {
             mode: .ask,
             strategy: .askImage,
             status: .done,
+            deliveryState: .delivered,
             imageGenerated: true,
             imageWidth: 1408,
             imageHeight: 1024,
@@ -311,7 +345,7 @@ struct PlanEImagePipelineTests {
             beforeImageCardCount: 0
         )
         try ledger.upsertRun(imgRun)
-        #expect(ledger.isManagedAutoDeletableAskConversation("c_img_keep") == false)
+        #expect(ledger.isManagedConversationSafeForGC("c_img_keep") == true)
 
         let loaded = try #require(ledger.getRun("job-img-keep"))
         #expect(loaded.strategy == .askImage)
@@ -1281,19 +1315,14 @@ struct PlanEImagePipelineTests {
         )
         #expect(badReplyOutDir.isError == true)
 
-        let badApiTasks = await exec.execute(
+        let unsupportedCmd = await exec.execute(
             name: "dispatch",
             arguments: .object([
                 "command": .string("analyze"),
-                "tasks": .array([
-                    .object([
-                        "prompt": .string("Analyze clip"),
-                        "input_files": .array([.string("https://youtu.be/dQw4w9WgXcQ")]),
-                    ]),
-                ]),
+                "prompt": .string("Analyze clip"),
             ])
         )
-        #expect(badApiTasks.isError == true)
+        #expect(unsupportedCmd.isError == true)
     }
 
     @Test("v5.3.0 P0/P1: Plain-text image followup keeps Generate Image chip & derives sibling _edit1 path; image quota cooldown does not poison carbon tier")
@@ -1396,13 +1425,19 @@ struct PlanEImagePipelineTests {
         let root = try makeTempDir("gdd-v530-br")
         defer { try? FileManager.default.removeItem(at: root) }
         let driver = PlanEMockDriver()
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        try GDDConfigStore.update(stateDir: stateDir) { $0.snapshotGC.enabled = false }
         let exec = try ToolExecutor(
             driver: driver,
             pollIntervalNanoseconds: 5_000_000,
-            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
-            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
-            environmentProvider: { ["GDD_SNAPSHOT_GC": "0"] }
+            profileStateDir: stateDir,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
         )
+
+        // Doctor echoes unified config snapshot & source.
+        let docRes = await exec.execute(name: "inspect", arguments: .object(["scope": .string("doctor")]))
+        #expect(docRes.payload["config"]?["source"]?.stringValue == "config.json")
+        #expect(docRes.payload["config"]?["snapshot_gc"]?["enabled"]?.boolValue == false)
 
         // 1. Existing 0755 output_dir stays 0755 when writing image + manifest.json (manifest.json itself is 0600).
         let sharedDir = root.appendingPathComponent("shared-out", isDirectory: true)
@@ -1533,5 +1568,232 @@ struct PlanEImagePipelineTests {
         #expect(
             ExecutionPipeline.hasRecentSlotDiskActivity(
                 slotPath: fakeSlot.path, withinSeconds: 600, now: staleNow, maxScannedEntries: 256) == true)
+    }
+
+    @Test("v5.4 Wave C: unified 1..12 desktop image FIFO queue, sub-second detach pre-enqueue, out-of-lock clipboard idle, and transient clipboard protection")
+    func waveCUnified12TrackFIFOImageQueueAndOutOfLockClipboardPrepare() async throws {
+        let root = try makeTempDir("gdd-wavec-fifo12")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outDir = root.appendingPathComponent("batch-8", isDirectory: true)
+        let refPng = root.appendingPathComponent("ref.png")
+        try writeFakePNG(at: refPng, marker: 0x61)
+
+        let driver = PlanEMockDriver()
+        for i in 1...8 {
+            await driver.setResponses(for: "conv-img-\(i)", states: [.running(elapsed: 1.0)])
+        }
+
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. Multi-track detach: true pre-enqueues all 8 tracks immediately without blocking on driver.submit!
+        let enqueuedWakeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        exec.pipeline.setOnQueueEnqueued { enqueuedWakeCount.withLock { $0 += 1 } }
+        let tasksPayload: [JSONValue] = (1...8).map { idx in
+            .object(["prompt": .string("Draw cat variant \(idx)"), "role": .string("v\(idx)")])
+        }
+        let launch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "output_dir": .string(outDir.path),
+                "detach": .bool(true),
+                "tasks": .array(tasksPayload),
+            ])
+        )
+        #expect(launch.isError == false)
+        let rawJobIds = try #require(launch.payload["job_ids"]?.arrayValue)
+        let jobIds = rawJobIds.compactMap(\.stringValue)
+        #expect(jobIds.count == 8)
+        #expect(await driver.getSubmittedRequests().isEmpty)
+        #expect(enqueuedWakeCount.withLock { $0 } == 1)
+        #expect(jobIds.allSatisfy { exec.pipeline.ledger.getRun($0)?.status == .queued })
+
+        // 2. First drain starts strictly the first 6 tracks FIFO; tracks 7 & 8 stay .queued until capacity frees!
+        let firstWave = await exec.pipeline.drainQueueIfPossible()
+        #expect(firstWave.map(\.runId) == Array(jobIds.prefix(6)))
+        #expect(exec.pipeline.ledger.listActiveRuns(strategy: .askImage).count == 6)
+        #expect(exec.pipeline.ledger.getRun(jobIds[6])?.status == .queued)
+        #expect(exec.pipeline.ledger.getRun(jobIds[7])?.status == .queued)
+
+        // 3. Completing tracks 1 & 2 via tickBackgroundKeeper harvests 1..2 AND automatically dequeues 7 & 8 FIFO!
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setResponses(for: "conv-img-2", states: [.done(markdown: "", steps: [], imageCardCount: 1)])
+        await driver.setReadySidebarIds(["conv-img-1", "conv-img-2"])
+        let tick = await exec.pipeline.tickBackgroundKeeper()
+        #expect(Set(tick.harvestedIds) == Set([jobIds[0], jobIds[1]]))
+        #expect(tick.dequeuedIds == [jobIds[6], jobIds[7]])
+        #expect(exec.pipeline.ledger.getRun(jobIds[6])?.status == .running)
+        #expect(exec.pipeline.ledger.getRun(jobIds[7])?.status == .running)
+
+        // 4. Protected user clipboard on extractLatestImage throws transientWindowLost -> run stays .running and succeeds next poll!
+        await driver.setExtractErrorOnce(
+            for: "conv-img-3",
+            error: DriverError.transientWindowLost("User clipboard holds a large or promised item (>16MB)")
+        )
+        for i in 3...8 {
+            await driver.setResponses(
+                for: "conv-img-\(i)",
+                states: [
+                    .done(markdown: "", steps: [], imageCardCount: 1),
+                    .done(markdown: "", steps: [], imageCardCount: 1),
+                ])
+        }
+        await driver.setReadySidebarIds(Set((1...8).map { "conv-img-\($0)" }))
+        let waited = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("wait"),
+                "job_ids": .array(jobIds.map(JSONValue.string)),
+            ])
+        )
+        #expect(waited.isError == false)
+        let arts = try #require(waited.payload["artifacts"]?.arrayValue)
+        #expect(arts.count == 8)
+        #expect(arts.map { $0["candidate_id"]?.stringValue } == (1...8).map { String(format: "cand-%02d", $0) })
+
+        // 5. prepareForClipboardOperation executes OUTSIDE UIActor.withSerialUI so unrelated UI calls are never starved!
+        let uiWasFreeDuringPrepare = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let uiActorRef = exec.pipeline.uiActor
+        await driver.setOnPrepareClipboard {
+            let acquiredWhilePreparing = (try? await uiActorRef.withSerialUI { true }) ?? false
+            uiWasFreeDuringPrepare.withLock { $0 = acquiredWhilePreparing }
+        }
+        let prepBefore = await driver.getPrepareClipboardCalls()
+        await driver.setResponses(for: "conv-img-9", states: [.done(markdown: "Layout looks balanced", steps: [])])
+        let refDispatch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Analyze this image"),
+                "input_files": .array([.string(refPng.path)]),
+            ])
+        )
+        #expect(refDispatch.isError == false)
+        #expect(await driver.getPrepareClipboardCalls() > prepBefore)
+        #expect(uiWasFreeDuringPrepare.withLock { $0 } == true)
+    }
+
+    @Test("v5.4 blind-review regressions: detached ask batch polling, atomic claim cap, transient paste retry, and poll #0 STATUS.json harvest")
+    func v54BlindReviewDetachedAskAtomicClaimTransientPasteAndImmediateBeacon() async throws {
+        let root = try makeTempDir("gdd-v54-br-core")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. R-02: Detached multi-track `.ask` batch polls via BackgroundKeeper & writes combined batchOutputFile.
+        let batchOut = root.appendingPathComponent("ask-batch.md")
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "Track 1 answer", steps: [])])
+        await driver.setResponses(for: "conv-img-2", states: [.done(markdown: "Track 2 answer", steps: [])])
+        let askLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "mode": .string("ask"),
+                "slot_mode": .string("none"),
+                "detach": .bool(true),
+                "output_file": .string(batchOut.path),
+                "tasks": .array([
+                    .object(["prompt": .string("Analyze A"), "role": .string("track-a")]),
+                    .object(["prompt": .string("Analyze B"), "role": .string("track-b")]),
+                ]),
+            ])
+        )
+        #expect(askLaunch.isError == false)
+        let askIds = try #require(askLaunch.payload["job_ids"]?.arrayValue).compactMap(\.stringValue)
+        #expect(askIds.count == 2)
+        // Drain starts both queued tracks; BackgroundKeeper polls them via readSidebarReadySnapshot and writes output.
+        let startedAsk = await exec.pipeline.drainQueueIfPossible()
+        #expect(startedAsk.count == 2)
+        await driver.setReadySidebarIds(["conv-img-1", "conv-img-2"])
+        let askTick = await exec.pipeline.tickBackgroundKeeper()
+        #expect(Set(askTick.harvestedIds) == Set(askIds))
+        #expect(exec.pipeline.ledger.getRun(askIds[0])?.status == .done)
+        #expect(exec.pipeline.ledger.getRun(askIds[1])?.status == .done)
+        #expect(FileManager.default.fileExists(atPath: batchOut.path))
+        let combinedMd = try String(contentsOf: batchOut, encoding: .utf8)
+        #expect(combinedMd.contains("Track 1 answer"))
+        #expect(combinedMd.contains("Track 2 answer"))
+
+        // 2. R-01/R-10: Transient DriverError on queued non-slot paste retries later (keeps .queued & slotId == nil),
+        //    and atomic tryClaimQueuedNonSlotRun enforces maxConcurrent == 6 including "claiming" rows.
+        let transientLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "detach": .bool(true),
+                "tasks": .array([.string("Retry paste A"), .string("Retry paste B")]),
+            ])
+        )
+        let transIds = try #require(transientLaunch.payload["job_ids"]?.arrayValue).compactMap(\.stringValue)
+        await driver.setSubmitErrorOnce(
+            DriverError.transientWindowLost("User clipboard holds a large or promised item"))
+        let afterTransientDrain = await exec.pipeline.drainQueueIfPossible()
+        #expect(afterTransientDrain.isEmpty)
+        let keptQueued = try #require(exec.pipeline.ledger.getRun(transIds[0]))
+        #expect(keptQueued.status == .queued)
+        #expect(keptQueued.slotId == nil)
+
+        // Seed 6 claiming/running ask_image rows and verify atomic claim refuses a 7th.
+        let claimLedger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("claim-state", isDirectory: true))
+        for i in 1...6 {
+            try claimLedger.upsertRun(RunRecord(
+                runId: "job-img-cap-\(i)",
+                mode: .ask,
+                strategy: .askImage,
+                model: "neon",
+                status: i <= 5 ? .running : .queued,
+                slotId: i == 6 ? "claiming" : nil
+            ))
+        }
+        let capSpecJSON = String(
+            decoding: try JSONEncoder().encode(QueuedTaskSpec(prompt: "Cap test 7")), as: UTF8.self)
+        try claimLedger.upsertRun(RunRecord(
+            runId: "job-img-cap-7", mode: .ask, strategy: .askImage, model: "neon",
+            status: .queued, queuedSpecJSON: capSpecJSON))
+        #expect(claimLedger.activeAndClaimingCount(strategy: .askImage) == 6)
+        #expect(claimLedger.tryClaimQueuedNonSlotRun(
+            runId: "job-img-cap-7", strategy: .askImage, maxConcurrent: 6) == nil)
+        // Freeing one slot allows the 7th to be claimed atomically with slotId == "claiming".
+        _ = try claimLedger.mutateRun("job-img-cap-1") { $0.status = .done }
+        let claimed7 = claimLedger.tryClaimQueuedNonSlotRun(
+            runId: "job-img-cap-7", strategy: .askImage, maxConcurrent: 6)
+        #expect(claimed7?.prompt == "Cap test 7")
+        #expect(claimLedger.getRun("job-img-cap-7")?.slotId == "claiming")
+
+        // 3. R-11: Slot run with pre-written STATUS.json is harvested on poll #0 in awaitRuns with ZERO AX read() calls.
+        let slotLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Fast beacon build"),
+                "slot_mode": .string("pack"),
+                "detach": .bool(true),
+            ])
+        )
+        let slotId = try #require(slotLaunch.payload["job_id"]?.stringValue)
+        let slotRec = try #require(exec.pipeline.ledger.getRun(slotId))
+        let slotFolder = try #require(slotRec.folder)
+        let doneBeacon = """
+        {"schema":"gdd-slot-pack/v1","run_nonce":"\(slotRec.runNonce)","status":"done","summary":"Instant done","outputs":[]}
+        """
+        try doneBeacon.write(
+            to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
+            atomically: true, encoding: .utf8)
+        let readsBeforeWait = await driver.getReadCalls()
+        let waitSlot = await exec.execute(
+            name: "continue",
+            arguments: .object(["action": .string("wait"), "job_id": .string(slotId)])
+        )
+        #expect(waitSlot.isError == false)
+        #expect(waitSlot.payload["status"]?.stringValue == "done")
+        #expect(await driver.getReadCalls() == readsBeforeWait)
     }
 }

@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import GDDCore
@@ -15,7 +16,10 @@ struct PlanEClipboardAndSelectorTests {
             var items: [PasteboardItemSnapshot] = []
             var imageData: Data?
             var restoreCalls: Int = 0
+            var clearCalls: Int = 0
+            var writeCalls: Int = 0
             var lastRestored: PasteboardSnapshot?
+            var forceHadSkippedLargeOrPromised: Bool = false
         }
 
         let state: OSAllocatedUnfairLock<State>
@@ -34,12 +38,20 @@ struct PlanEClipboardAndSelectorTests {
                 var kept: [PasteboardItemSnapshot] = []
                 var total = 0
                 var truncated = false
+                var hadSkipped = s.forceHadSkippedLargeOrPromised
                 for item in s.items {
                     var pairs: [(String, Data)] = []
                     for (rawType, data) in item.typesAndData {
-                        if SystemPasteboardAccess.shouldSkipType(rawType) { continue }
+                        if SystemPasteboardAccess.isBenignDynamicType(rawType) {
+                            continue
+                        }
+                        if SystemPasteboardAccess.isPromisedType(rawType) {
+                            hadSkipped = true
+                            continue
+                        }
                         if total + data.count > maxTotalBytes {
                             truncated = true
+                            hadSkipped = true
                             continue
                         }
                         total += data.count
@@ -49,7 +61,8 @@ struct PlanEClipboardAndSelectorTests {
                         kept.append(PasteboardItemSnapshot(typesAndData: pairs))
                     }
                 }
-                return PasteboardSnapshot(items: kept, totalBytes: total, truncated: truncated)
+                return PasteboardSnapshot(
+                    items: kept, totalBytes: total, truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
             }
         }
 
@@ -57,6 +70,7 @@ struct PlanEClipboardAndSelectorTests {
         func clearContents() -> Int {
             state.withLock { s in
                 s.count += 1
+                s.clearCalls += 1
                 s.items = []
                 s.imageData = nil
                 return s.count
@@ -67,6 +81,7 @@ struct PlanEClipboardAndSelectorTests {
         func writePNGData(_ data: Data) -> Int {
             state.withLock { s in
                 s.count += 1
+                s.writeCalls += 1
                 s.items = [PasteboardItemSnapshot(typesAndData: [("public.png", data)])]
                 s.imageData = data
                 return s.count
@@ -136,12 +151,12 @@ struct PlanEClipboardAndSelectorTests {
 
     @Test("SystemPasteboardAccess skips promised and dyn types while keeping standard formats")
     func pasteboardTypeFiltering() {
-        #expect(SystemPasteboardAccess.shouldSkipType("dyn.ah62d4rv4gu8y") == true)
-        #expect(SystemPasteboardAccess.shouldSkipType("com.apple.pasteboard.promised-file-url") == true)
-        #expect(SystemPasteboardAccess.shouldSkipType("NSFilesPromisePboardType") == true)
-        #expect(SystemPasteboardAccess.shouldSkipType("public.png") == false)
-        #expect(SystemPasteboardAccess.shouldSkipType("public.tiff") == false)
-        #expect(SystemPasteboardAccess.shouldSkipType("public.utf8-plain-text") == false)
+        #expect(SystemPasteboardAccess.isBenignDynamicType("dyn.ah62d4rv4gu8y") == true)
+        #expect(SystemPasteboardAccess.isPromisedType("com.apple.pasteboard.promised-file-url") == true)
+        #expect(SystemPasteboardAccess.isPromisedType("NSFilesPromisePboardType") == true)
+        #expect(SystemPasteboardAccess.isBenignDynamicType("public.png") == false)
+        #expect(SystemPasteboardAccess.isPromisedType("public.tiff") == false)
+        #expect(SystemPasteboardAccess.isPromisedType("public.utf8-plain-text") == false)
     }
 
     @Test("ClipboardGuard upload restores untouched clipboard and aborts restore on user changeCount conflict")
@@ -165,14 +180,33 @@ struct PlanEClipboardAndSelectorTests {
             sleepFn: { _ in }
         )
 
-        // 1. Untouched clipboard during paste -> restores filtered snapshot (respecting 1KB cap).
+        // 1. Mixed clipboard with oversized blob (> maxSnapshotBytes) + plain-text fallback MUST abort without
+        //    clearing/overwriting the user's clipboard (P0-1 blind-review protection!).
+        do {
+            _ = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {}
+            Issue.record("Expected clipboardProtectedByLargeOrPromisedItem for mixed oversized clipboard")
+        } catch let err as ClipboardGuardError {
+            #expect(err == .clipboardProtectedByLargeOrPromisedItem)
+        }
+        #expect(mock.state.withLock { $0.clearCalls } == 0)
+        #expect(mock.state.withLock { $0.writeCalls } == 0)
+        #expect(mock.state.withLock { $0.items } == initialItems)
+
+        // 1b. Normal clipboard containing benign `dyn.*` + plain text (within cap) uploads cleanly and restores text.
+        let normalItems = [
+            PasteboardItemSnapshot(typesAndData: [
+                ("dyn.deferred.item", Data("skip".utf8)),
+                ("public.utf8-plain-text", userText),
+            ])
+        ]
+        mock.state.withLock { $0.items = normalItems }
         let restored1 = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {
             #expect(mock.readImageData() == Data([0x89, 0x50, 0x4E, 0x47]))
         }
         #expect(restored1 == true)
         let stateAfter1 = mock.state.withLock { $0 }
         #expect(stateAfter1.restoreCalls == 1)
-        #expect(stateAfter1.lastRestored?.truncated == true)
+        #expect(stateAfter1.lastRestored?.truncated == false)
         #expect(stateAfter1.lastRestored?.items.first?.typesAndData.map(\.type) == ["public.utf8-plain-text"])
 
         // 2. User copies new content while paste runs -> changeCount mismatch MUST abort restore!
@@ -541,7 +575,7 @@ struct PlanEClipboardAndSelectorTests {
         )
         #expect(GeminiSelectors.hasActiveGenerateImageChip(in: welcomeWithRatioCard) == false)
         #expect(welcomeWithRatioCard.firstDescendant(where: GeminiSelectors.isAspectRatioButton) == nil)
-        #expect(GeminiSelectors.findSendButton(in: welcomeWithRatioCard) != nil)
+        #expect(GeminiSelectors.normalizeControlLabel("提交，键盘快捷键为 ⌘↩") == "提交")
 
         let activeComposer = AXNode(
             role: "AXGroup",
@@ -797,5 +831,146 @@ struct PlanEClipboardAndSelectorTests {
             ]
         )
         #expect(GeminiSelectors.countComposerImageAttachments(in: realPastedComposer) == 2)
+    }
+
+    @Test("v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window mounts cleanly, and TurnObserver reuses 1 resident thread")
+    func waveCClipboardProtectionTrailingWindowAndResidentTurnObserver() async throws {
+        // 1. Oversized / promised clipboard item aborts before clearContents() or writePNGData().
+        let promisedMock = MockPasteboardAccess(initialItems: [])
+        promisedMock.state.withLock { $0.forceHadSkippedLargeOrPromised = true }
+        let idleWaitCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let guardActor = ClipboardGuard(
+            pasteboard: promisedMock,
+            idleThresholdSeconds: 0.5,
+            maxIdleBackoffSeconds: 1.0,
+            harvestBreathingGapSeconds: 0,
+            idleTimeProvider: {
+                let n = idleWaitCalls.withLock { v -> Int in
+                    v += 1
+                    return v
+                }
+                return n >= 2 ? 1.0 : 0.1
+            },
+            sleepFn: { _ in }
+        )
+        try await guardActor.waitForUserIdleBeforeUI()
+        #expect(idleWaitCalls.withLock { $0 } >= 2)
+        do {
+            _ = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47]), skipIdleWait: true) {}
+            Issue.record("Expected clipboardProtectedByLargeOrPromisedItem")
+        } catch let err as ClipboardGuardError {
+            #expect(err == .clipboardProtectedByLargeOrPromisedItem)
+        }
+        #expect(promisedMock.state.withLock { $0.clearCalls } == 0)
+        #expect(promisedMock.state.withLock { $0.writeCalls } == 0)
+
+        // 2. Trailing-8 AX window wrapper carries shallow total row count in `.value` so FollowupMountGate
+        //    accurately detects turn growth even on 40-row conversations, and shared trailing slicer aligns indices.
+        let beforeWindow = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "40",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "Turn 19 answer"),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+            ]
+        )
+        let gate = try #require(GeminiSelectors.makeFollowupMountGate(from: beforeWindow))
+        #expect(gate.minRowCount == 41)
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: beforeWindow, gate: gate) == false)
+
+        let afterWindow = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "42",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "Turn 19 answer"),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 20 follow up")]),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Turn 20 streaming...")]),
+            ]
+        )
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: afterWindow, gate: gate) == true)
+        let slicedRange = GeminiSelectors.sliceTrailingAssistantRowIndices(
+            in: afterWindow.children ?? [], expectedPromptPrefix: "Turn 20")
+        #expect(slicedRange == 3..<4)
+
+        // 3. TurnObserver reuses a single resident CFRunLoop thread across multiple sequential waits and handles cancellation.
+        let selfPid = Darwin.getpid()
+        let appEl = AXUIElementCreateApplication(selfPid)
+        _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 0.03)
+        _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 0.03)
+        let cancellable = Task {
+            _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 2.0)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        cancellable.cancel()
+        await cancellable.value
+        #expect(TurnObserver.sharedThreadSpawnCountForTesting <= 1)
+    }
+
+    @Test("v5.4 blind-review R-03 & R-07: repeated heading followup mounts via lastUserRowIndex and any GeminiDriving dispatches withBatchFocusScope dynamically")
+    func v54BlindReviewLastUserRowIndexAndDynamicBatchFocusScope() async throws {
+        // 1. R-07: Repeated identical heading ("continue") with unchanged total row count (e.g. disclaimer collapse)
+        //    still mounts promptly because `help: "lastUserRowIndex=N"` advances from 7 -> 8!
+        let beforeRepeat = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "10",
+            help: "lastUserRowIndex=7",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "continue")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "Previous turn output"),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+            ]
+        )
+        let repeatGate = try #require(GeminiSelectors.makeFollowupMountGate(from: beforeRepeat))
+        #expect(repeatGate.previousLastUserRowIndex == 7)
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: beforeRepeat, gate: repeatGate) == false)
+
+        let afterRepeat = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "10",
+            help: "lastUserRowIndex=8",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "continue")]),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Next turn streaming...")]),
+            ]
+        )
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: afterRepeat, gate: repeatGate) == true)
+
+        // 2. R-03: Protocol requirement `withBatchFocusScope` dispatches dynamically through `any GeminiDriving`.
+        actor BatchFocusSpyDriver: GeminiDriving {
+            var scopeCount = 0
+            func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+                DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true, focusPreserved: true)
+            }
+            func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+                SubmitResult(
+                    conversation: ConversationRef(id: "c_spy"),
+                    appliedModel: request.model, appliedLevel: request.level, appliedMode: request.mode)
+            }
+            func read(_ conversation: ConversationRef) async throws -> TurnState {
+                .done(markdown: "ok", steps: [])
+            }
+            func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+                scopeCount += 1
+                return try await body()
+            }
+        }
+        let spy = BatchFocusSpyDriver()
+        let existential: any GeminiDriving = spy
+        let val = try await existential.withBatchFocusScope { 42 }
+        #expect(val == 42)
+        #expect(await spy.scopeCount == 1)
     }
 }

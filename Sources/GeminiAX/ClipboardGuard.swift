@@ -14,6 +14,7 @@ public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
     case emptyClipboardAfterCopy
     case thumbnailTooSmall(width: Int, height: Int, minShortEdge: Int)
     case outputWriteFailed(String)
+    case clipboardProtectedByLargeOrPromisedItem
 
     public var errorDescription: String? {
         switch self {
@@ -27,6 +28,8 @@ public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
             return "Copied image (\(w)x\(h)) is smaller than minimum short edge \(minEdge)px."
         case .outputWriteFailed(let reason):
             return "Failed to atomically write image output: \(reason)"
+        case .clipboardProtectedByLargeOrPromisedItem:
+            return "Clipboard currently holds an oversized or promised item that cannot be safely backed up; deferring to avoid overwriting user data."
         }
     }
 }
@@ -83,12 +86,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     public init() {}
 
-    public static func shouldSkipType(_ rawType: String) -> Bool {
+    public static func isBenignDynamicType(_ rawType: String) -> Bool {
+        rawType.lowercased().hasPrefix("dyn.")
+    }
+
+    public static func isPromisedType(_ rawType: String) -> Bool {
         let lower = rawType.lowercased()
-        if lower.hasPrefix("dyn.") { return true }
-        if lower.contains("promised") { return true }
-        if lower.contains("promise") && lower.contains("file") { return true }
-        return false
+        return lower.contains("promised") || (lower.contains("promise") && lower.contains("file"))
     }
 
     public var changeCount: Int {
@@ -110,7 +114,10 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                 var pairs: [(String, Data)] = []
                 for pbType in item.types {
                     let raw = pbType.rawValue
-                    if Self.shouldSkipType(raw) {
+                    if Self.isBenignDynamicType(raw) {
+                        continue
+                    }
+                    if Self.isPromisedType(raw) {
                         hadSkipped = true
                         continue
                     }
@@ -162,7 +169,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     @discardableResult
     public func restore(_ snapshot: PasteboardSnapshot) -> Bool {
-        if snapshot.items.isEmpty && snapshot.hadSkippedLargeOrPromised {
+        if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
             Self.logger.warning(
                 "Clipboard snapshot skipped oversized or promised items; skipping destructive clear during restore."
             )
@@ -295,40 +302,60 @@ public actor ClipboardGuard {
         return try await body()
     }
 
+    /// Waits for user keyboard/mouse inactivity outside `UIActor`'s serial UI critical section
+    /// so pasting multi-image references or harvesting images never stalls global UI operations.
+    public nonisolated func waitForUserIdleBeforeUI() async throws {
+        guard idleThresholdSeconds > 0, maxIdleBackoffSeconds > 0 else { return }
+        var waited: TimeInterval = 0
+        while waited < maxIdleBackoffSeconds {
+            try Task.checkCancellation()
+            if idleTimeProvider() >= idleThresholdSeconds { return }
+            let step = min(0.25, maxIdleBackoffSeconds - waited)
+            try await sleepFn(step)
+            waited += step
+        }
+    }
+
     /// Stage 1: Compress reference image outside the lock, then briefly take the
     /// clipboard mutex to paste and restore only if the user did not copy something new.
     @discardableResult
     public nonisolated func withUploadClipboard(
         imagePath: String,
         maxLongEdge: Int = ClipboardGuard.defaultMaxReferenceLongEdge,
+        skipIdleWait: Bool = false,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
         try Task.checkCancellation()
         let pngData = try Self.prepareReferencePNG(atPath: imagePath, maxLongEdge: maxLongEdge)
-        return try await withUploadPNGData(pngData, performPaste: performPaste)
+        return try await withUploadPNGData(pngData, skipIdleWait: skipIdleWait, performPaste: performPaste)
+    }
+
+    private func snapshotProtectedClipboard() throws -> PasteboardSnapshot {
+        let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+        if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
+            throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
+        }
+        return snapshot
     }
 
     @discardableResult
     public func withUploadPNGData(
         _ pngData: Data,
+        skipIdleWait: Bool = false,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
-        try await withClipboardLock {
-            try await waitForUserIdleIfNeeded()
-            let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+        if !skipIdleWait { try await waitForUserIdleBeforeUI() }
+        return try await withClipboardLock {
+            let snapshot = try snapshotProtectedClipboard()
             let expectedCount = pasteboard.writePNGData(pngData)
             var restored = false
             do {
                 try await performPaste()
             } catch {
-                if pasteboard.changeCount == expectedCount {
-                    _ = pasteboard.restore(snapshot)
-                }
+                if pasteboard.changeCount == expectedCount { _ = pasteboard.restore(snapshot) }
                 throw error
             }
-            if pasteboard.changeCount == expectedCount {
-                restored = pasteboard.restore(snapshot)
-            }
+            if pasteboard.changeCount == expectedCount { restored = pasteboard.restore(snapshot) }
             return restored
         }
     }
@@ -338,10 +365,12 @@ public actor ClipboardGuard {
     public nonisolated func extractImageToFile(
         outputPath: String,
         minShortEdge: Int = 1024,
+        skipIdleWait: Bool = false,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (result: ExtractedImageResult, clipboardRestored: Bool) {
         try Task.checkCancellation()
-        let (rawImageData, restored) = try await captureClipboardImage(performCopy: performCopy)
+        let (rawImageData, restored) = try await captureClipboardImage(
+            skipIdleWait: skipIdleWait, performCopy: performCopy)
         let saved = try Self.transcodeAndSaveImage(
             rawData: rawImageData,
             outputPath: outputPath,
@@ -351,13 +380,20 @@ public actor ClipboardGuard {
     }
 
     private func captureClipboardImage(
+        skipIdleWait: Bool,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (data: Data, restored: Bool) {
-        try await withClipboardLock {
+        if !skipIdleWait { try await waitForUserIdleBeforeUI() }
+        return try await withClipboardLock {
             try await waitForHarvestBreathingGapIfNeeded()
-            try await waitForUserIdleIfNeeded()
-            let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+            let snapshot = try snapshotProtectedClipboard()
             let preCopyCount = pasteboard.clearContents()
+            func restoreAfterFailedCopy() {
+                if pasteboard.changeCount == preCopyCount || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5) {
+                    _ = pasteboard.restore(snapshot)
+                }
+                lastHarvestCompletedAt = Date()
+            }
             var copiedData: Data?
             var expectedCount = preCopyCount
             do {
@@ -375,42 +411,16 @@ public actor ClipboardGuard {
                     try await sleepFn(copyPollIntervalSeconds)
                 }
             } catch {
-                if pasteboard.changeCount == preCopyCount
-                    || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5)
-                {
-                    _ = pasteboard.restore(snapshot)
-                }
-                lastHarvestCompletedAt = Date()
+                restoreAfterFailedCopy()
                 throw error
             }
-            var restored = false
             if let data = copiedData {
-                if pasteboard.changeCount == expectedCount {
-                    restored = pasteboard.restore(snapshot)
-                }
+                let restored = (pasteboard.changeCount == expectedCount) ? pasteboard.restore(snapshot) : false
                 lastHarvestCompletedAt = Date()
                 return (data, restored)
             }
-            if pasteboard.changeCount == preCopyCount
-                || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5)
-            {
-                _ = pasteboard.restore(snapshot)
-            }
-            lastHarvestCompletedAt = Date()
+            restoreAfterFailedCopy()
             throw ClipboardGuardError.emptyClipboardAfterCopy
-        }
-    }
-
-    private func waitForUserIdleIfNeeded() async throws {
-        guard idleThresholdSeconds > 0, maxIdleBackoffSeconds > 0 else { return }
-        var waited: TimeInterval = 0
-        while waited < maxIdleBackoffSeconds {
-            try Task.checkCancellation()
-            let idle = idleTimeProvider()
-            if idle >= idleThresholdSeconds { return }
-            let step = min(0.25, maxIdleBackoffSeconds - waited)
-            try await sleepFn(step)
-            waited += step
         }
     }
 
@@ -492,7 +502,13 @@ public actor ClipboardGuard {
                 default: (UTType.png, nil)
                 }
             let encoded = try encodeImage(cgImage, utType: utType, quality: quality)
-            try atomicWriteImage(encoded, to: targetURL)
+            do {
+                try GDDPaths.atomicWritePrivate(encoded, to: targetURL, preserveExistingParentPermissions: true)
+            } catch let secErr as SecurityError {
+                throw secErr
+            } catch {
+                throw ClipboardGuardError.outputWriteFailed(error.localizedDescription)
+            }
             let digest = SHA256.hash(data: encoded)
             let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
             return ExtractedImageResult(
@@ -519,36 +535,5 @@ public actor ClipboardGuard {
             throw ClipboardGuardError.encodingFailed("CGImageDestinationFinalize failed for '\(utType.identifier)'.")
         }
         return buffer as Data
-    }
-
-    private static func atomicWriteImage(_ data: Data, to targetURL: URL) throws {
-        let fm = FileManager.default
-        let dir = targetURL.deletingLastPathComponent()
-        if Security.isSymlink(dir.path) {
-            throw SecurityError.symlinkRejected(dir.path)
-        }
-        let tmpURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: tmpURL) }
-        do {
-            try fm.createDirectory(
-                at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if Security.isSymlink(dir.path) {
-                throw SecurityError.symlinkRejected(dir.path)
-            }
-            try data.write(to: tmpURL)
-            _ = Darwin.chmod(tmpURL.path, 0o600)
-            if Security.isSymlink(targetURL.path) {
-                throw SecurityError.symlinkRejected(targetURL.path)
-            }
-            if fm.fileExists(atPath: targetURL.path) {
-                _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
-            } else {
-                try fm.moveItem(at: tmpURL, to: targetURL)
-            }
-        } catch let secErr as SecurityError {
-            throw secErr
-        } catch {
-            throw ClipboardGuardError.outputWriteFailed(error.localizedDescription)
-        }
     }
 }

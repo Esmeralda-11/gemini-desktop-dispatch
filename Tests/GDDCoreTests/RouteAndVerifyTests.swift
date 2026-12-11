@@ -178,27 +178,17 @@ struct RouteAndVerifyTests {
         #expect(bypassAttempt.tracks[0].level == "high")
     }
 
-    @Test("Desktop-first quota policy keeps pure-text Ask on Gemini.app and routes explicit API / media to ApiMediaClient")
+    @Test("Desktop-first quota policy keeps pure-text Ask brainstorm tracks on Gemini.app")
     func desktopFirstQuotaPolicy() throws {
         let plan = try RouteCompiler.compile(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
-            profile: .power,
-            quotaPolicy: .desktopFirst,
-            engine: "auto"
+            profile: .power
         )
         #expect(plan.tracks.count == 3)
         #expect(plan.tracks.allSatisfy { $0.strategy == .ask })
         #expect(plan.tracks.map(\.model) == ["carbon", "neon", "carbon"])
         #expect(plan.tracks.allSatisfy { $0.level == "high" })
-
-        // Explicit engine="api" routes to API media strategy.
-        let apiPlan = try RouteCompiler.compile(
-            prompt: "Generate image banner",
-            profile: .power,
-            engine: "api"
-        )
-        #expect(apiPlan.tracks[0].strategy == .apiMedia)
     }
 
     @Test("VerifyGate enforces closed-set profiles, rejects arbitrary shell_command/detect_py, and validates HTML")
@@ -287,14 +277,15 @@ struct RouteAndVerifyTests {
         #expect(VerifyGate.detectSafeCommand(in: swiftDir, buildOnly: true) == ["swift", "build", "--disable-sandbox"])
     }
 
-    @Test("M3 Round-1 Pack 2: Tools.definitions strict schema (<7500B), unknown model/level PresetError, bracket priority & @g[high]/@g[carbon] anti-downgrade, ApiMediaClient agent argv, and multi-monitor cursor clamp")
+    @Test("M3 Round-1 Pack 2: Tools.definitions strict schema (<7500B), unknown model/level PresetError, bracket priority & @g[high]/@g[carbon] anti-downgrade, and multi-monitor cursor clamp")
     func m3Pack2SchemaPresetBracketAgentAndStageClampRegressions() async throws {
-        // 1. [Carbon P0-1] Strict MCP JSON Schema validation (`items`, `anyOf`, API media params, `wait_seconds` max 1800, < 7,500 bytes):
+        // 1. [Carbon P0-1] Strict MCP JSON Schema validation (`items`, `anyOf`, desktop image params, `wait_seconds` max 1800, < 7,500 bytes):
         let encodedDefs = try JSONEncoder().encode(Tools.definitions)
         #expect(encodedDefs.count < 7_500)
         let defsByName = Dictionary(uniqueKeysWithValues: Tools.definitions.map { ($0.name, $0.inputSchema["properties"]?.objectValue ?? [:]) })
         let dispatchProps = try #require(defsByName["dispatch"])
         let continueProps = try #require(defsByName["continue"])
+        let inspectProps = try #require(defsByName["inspect"])
 
         for arrayProp in [dispatchProps["tasks"], dispatchProps["files"], continueProps["files"]] {
             let itemsAnyOf = try #require(arrayProp?["items"]?["anyOf"]?.arrayValue)
@@ -304,10 +295,12 @@ struct RouteAndVerifyTests {
             let diffAnyOf = try #require(diffProp?["anyOf"]?.arrayValue)
             #expect(diffAnyOf.compactMap { $0["type"]?.stringValue } == ["string", "boolean"])
         }
-        #expect(dispatchProps["command"]?["enum"]?.arrayValue?.compactMap(\.stringValue) == ["generate", "analyze", "image", "deep_research", "agent"])
+        #expect(dispatchProps["command"]?["enum"]?.arrayValue?.compactMap(\.stringValue) == ["image"])
         #expect(dispatchProps["input_files"]?["items"]?["type"]?.stringValue == "string")
-        #expect(dispatchProps["system"]?["type"]?.stringValue == "string")
-        #expect(dispatchProps["dry_run"]?["type"]?.stringValue == "boolean")
+        #expect(dispatchProps["engine"] == nil)
+        #expect(dispatchProps["system"] == nil)
+        #expect(dispatchProps["dry_run"] == nil)
+        #expect(inspectProps["scope"]?["enum"]?.arrayValue?.compactMap(\.stringValue) == ["summary", "doctor", "slots", "profile"])
         #expect(dispatchProps["keep_history"] == nil)
         #expect(dispatchProps["wait_seconds"]?["maximum"]?.intValue == 1_800)
         #expect(continueProps["wait_seconds"]?["maximum"]?.intValue == 1_800)
@@ -319,11 +312,9 @@ struct RouteAndVerifyTests {
         #expect(throws: PresetError.unknownLevel("ultra")) {
             _ = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitLevel: "ultra")
         }
-        // Discovered desktop model in non-empty `availableModels` and custom model on `.apiMedia` remain permitted:
+        // Discovered desktop model in non-empty `availableModels` remains permitted:
         let customDesktop = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitModel: "experimental-pro", availableModels: ["experimental-pro", "carbon"])
         #expect(customDesktop.tracks[0].model == "experimental-pro")
-        let customApi = try RouteCompiler.compile(prompt: "Generate poster", engine: "api", explicitModel: "imagen-custom-v9", apiCommand: "image")
-        #expect(customApi.tracks[0].strategy == .apiMedia)
 
         // 3. [Carbon P1-3] `@g[high]` and `@g[carbon]` NEVER grant downgrade permission to outer `hydrogen` / `low` args:
         let highBracketNoModelDowngrade = try RouteCompiler.compile(
@@ -354,28 +345,9 @@ struct RouteAndVerifyTests {
         #expect(carbonBracketNoLevelDowngrade.tracks[0].model == "carbon")
         #expect(carbonBracketNoLevelDowngrade.tracks[0].level == "high")
 
-        // 4. [Carbon P1-5] `ApiMediaClient.run` handles `"agent"` identically to `"deep_research"` with `defaultDeepResearchAgent`:
-        let api = ApiMediaClient()
-        let agentDry = await api.run(command: "agent", prompt: "Survey Swift 6 actors", dryRun: true)
-        #expect(agentDry.isError == false)
-        #expect(agentDry.payload["model"]?.stringValue == ApiMediaClient.defaultDeepResearchAgent)
-        let argv = (agentDry.payload["argv"]?.arrayValue ?? []).compactMap(\.stringValue)
-        #expect(Array(argv.dropFirst()) == [
-            "agent", "run", "--no-interactive", "-o", "json",
-            "--agent", ApiMediaClient.defaultDeepResearchAgent,
-            "--background", "--", "Survey Swift 6 actors",
-        ])
-
-        // 5. [Pack2 P2] `StageTopologyPlanner.clampCursorOutOfVirtualStage` clamps to nearest secondary monitor instead of warping to main:
-        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
-        let secondaryRect = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
-        let stageRect = StageRect(x: 4480, y: 1440, width: 1600, height: 1024)
-        let clamped = StageTopologyPlanner.clampCursorOutOfVirtualStage(
-            cursor: StagePoint(x: 4484, y: 1445),
-            stageFrame: stageRect,
-            mainFrame: mainRect,
-            otherPhysicalFrames: [secondaryRect]
-        )
-        #expect(clamped == StagePoint(x: 4479, y: 1439))
+        // 4. [Carbon P1-1] Legacy `"strategy": "api"` rows decode gracefully to `.ask`:
+        let legacyJSON = Data(#"{"runId":"job-legacy-api-1","conversationId":"","mode":"ask","strategy":"api","model":"carbon","status":"done","deliveryState":"delivered","createdAt":1,"updatedAt":1,"elapsedSeconds":1}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: legacyJSON)
+        #expect(decodedLegacy.strategy == .ask)
     }
 }
