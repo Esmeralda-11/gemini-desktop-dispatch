@@ -51,7 +51,6 @@ public final class GDDDaemon: Sendable {
         self.socketPath = socketPath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.daemonLockPath(stateDir: stateDir)
         self.automationState = automationState
-        _ = GDDConfigStore.migrateLegacyFilesIfNeeded(stateDir: stateDir)
         let stagePrefsStore = StageUserPrefsStore(stateDir: stateDir)
         let mgr =
             manager

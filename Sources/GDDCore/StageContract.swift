@@ -335,67 +335,35 @@ public struct StageUserPrefs: Codable, Sendable, Equatable {
         case updatedAtMs = "updated_at_ms"
     }
 
-    private enum LegacyCodingKeys: String, CodingKey {
-        case cursorWall, passthroughHotkey, updatedAtMs
-    }
-
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         self.backend = (try? c.decodeIfPresent(StageBackendPreference.self, forKey: .backend)) ?? .auto
         self.edge = (try? c.decodeIfPresent(StageEdgePreference.self, forKey: .edge)) ?? .auto
-        self.cursorWall =
-            (try? c.decodeIfPresent(Bool.self, forKey: .cursorWall))
-            ?? (try? legacy.decodeIfPresent(Bool.self, forKey: .cursorWall))
-            ?? true
+        self.cursorWall = (try? c.decodeIfPresent(Bool.self, forKey: .cursorWall)) ?? true
         self.passthroughHotkey =
-            (try? c.decodeIfPresent(StagePassthroughHotkey.self, forKey: .passthroughHotkey))
-            ?? (try? legacy.decodeIfPresent(StagePassthroughHotkey.self, forKey: .passthroughHotkey))
-            ?? .ctrlOpt
-        self.updatedAtMs =
-            (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs))
-            ?? (try? legacy.decodeIfPresent(Int64.self, forKey: .updatedAtMs))
-            ?? 0
+            (try? c.decodeIfPresent(StagePassthroughHotkey.self, forKey: .passthroughHotkey)) ?? .ctrlOpt
+        self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
     }
 }
 
 public struct StageUserPrefsStore: Sendable {
     public let stateDir: URL?
     public let fileURL: URL
-    private let usesUnifiedConfig: Bool
 
-    public init(stateDir: URL? = nil, filePath: String? = nil) {
+    public init(stateDir: URL? = nil) {
         self.stateDir = stateDir
-        if let filePath {
-            self.fileURL = URL(fileURLWithPath: filePath)
-            self.usesUnifiedConfig = false
-        } else {
-            self.fileURL = GDDConfigStore.configFileURL(stateDir: stateDir)
-            self.usesUnifiedConfig = true
-        }
+        self.fileURL = GDDConfigStore.configFileURL(stateDir: stateDir)
     }
 
     public func loadSavedPrefs() -> StageUserPrefs? {
-        if usesUnifiedConfig {
-            guard GDDConfigStore.hasSavedStagePrefs(stateDir: stateDir) else { return nil }
-            return GDDConfigStore.load(stateDir: stateDir).stage
-        }
-        guard !Security.isSymlink(fileURL.path), let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? JSONDecoder().decode(StageUserPrefs.self, from: data)
+        guard GDDConfigStore.hasSavedStagePrefs(stateDir: stateDir) else { return nil }
+        return GDDConfigStore.load(stateDir: stateDir).stage
     }
 
-    public func loadPrefs() -> StageUserPrefs {
-        loadSavedPrefs() ?? StageUserPrefs(updatedAtMs: 0)
-    }
+    public func loadPrefs() -> StageUserPrefs { loadSavedPrefs() ?? StageUserPrefs(updatedAtMs: 0) }
 
     @discardableResult public func savePrefs(_ prefs: StageUserPrefs) -> Bool {
-        if usesUnifiedConfig {
-            return (try? GDDConfigStore.update(stateDir: stateDir, nowMs: prefs.updatedAtMs) { $0.stage = prefs }) != nil
-        }
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? enc.encode(prefs) else { return false }
-        return (try? GDDPaths.atomicWritePrivate(data, to: fileURL)) != nil
+        (try? GDDConfigStore.update(stateDir: stateDir, nowMs: prefs.updatedAtMs) { $0.stage = prefs }) != nil
     }
 
     @discardableResult public func update(

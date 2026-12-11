@@ -1089,7 +1089,7 @@ struct StageContractTests {
         )
     }
 
-    @Test("v5.4 Wave B: Unified config.json (0600, mtime hot-reload, legacy profile.json + stage_prefs.json migration, symlink rejection), CLIParser, and StageStatusSnapshot backward compatibility")
+    @Test("v5.4 Wave B: Unified config.json (0600, mtime hot-reload, symlink rejection), CLIParser, and StageStatusSnapshot backward compatibility")
     func v520StageUserPrefsStoreAtomicPermissionsCoexistenceAndSnapshotCompat() throws {
         let tempDir = URL(fileURLWithPath: "/tmp/gdd-stage-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1143,30 +1143,10 @@ struct StageContractTests {
         #expect(userStore.loadSavedPrefs() == nil)
         try FileManager.default.removeItem(at: userStore.fileURL)
 
-        // 4B. Seamless legacy `profile.json` + `stage_prefs.json` read & one-time migration into `config.json`:
         let migDir = URL(fileURLWithPath: "/tmp/gdd-cfg-mig-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: migDir) }
-        try GDDPaths.atomicWritePrivate(
-            Data(#"{"profile":"fast","updated_at":"2026-12-10T00:00:00Z"}"#.utf8),
-            to: migDir.appendingPathComponent("profile.json"))
-        try GDDPaths.atomicWritePrivate(
-            Data(#"{"backend":"none","edge":"top","cursorWall":false,"passthroughHotkey":"opt","updatedAtMs":77}"#.utf8),
-            to: migDir.appendingPathComponent("stage_prefs.json"))
-        let preMig = GDDConfigStore.loadSnapshot(stateDir: migDir)
-        #expect(preMig.source == .migratedLegacy)
-        #expect(preMig.config.profile == .fast)
-        #expect(preMig.config.stage.backend == StageBackendPreference.none)
-        #expect(preMig.config.stage.edge == .top)
-        #expect(GDDConfigStore.migrateLegacyFilesIfNeeded(stateDir: migDir) == true)
-        #expect(FileManager.default.fileExists(atPath: GDDPaths.configFileURL(stateDir: migDir).path))
-        #expect(!FileManager.default.fileExists(atPath: migDir.appendingPathComponent("profile.json").path))
-        #expect(!FileManager.default.fileExists(atPath: migDir.appendingPathComponent("stage_prefs.json").path))
-        let postMig = GDDConfigStore.loadSnapshot(stateDir: migDir)
-        #expect(postMig.source == .configFile)
-        #expect(postMig.config.profile == .fast)
-        #expect(postMig.config.stage.edge == .top)
 
-        // 4C. Unified CLIParser & DaemonClient direct app-binary bootstrap (no `/usr/bin/open` env stripping):
+        // 4B. Unified CLIParser & DaemonClient LaunchServices app-bundle bootstrap:
         let cliParsed = try CLIParser.parse(
             ["--json", "--state-dir=/tmp/demo", "--limit", "5", "status"],
             valued: ["--state-dir", "--limit"],
@@ -1335,19 +1315,16 @@ struct StageContractTests {
         #expect(resolvedTier2.stageFrame?.height == 720)
     }
 
-    @Test("v5.4 blind-review regressions: StageUserPrefs dual keys, malformed config.json refusal, CLIParser --, RouteCompiler git review fan-out, and DaemonClient lstat/stateDir")
+    @Test("v5.4 blind-review regressions: StageUserPrefs snake_case, malformed config.json refusal, CLIParser --, RouteCompiler git review fan-out, and DaemonClient lstat/stateDir")
     func v54BlindReviewConfigCLIParserRouteCompilerAndDaemonClient() throws {
         let dir = URL(fileURLWithPath: "/tmp/gdd-v54-br-stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        // 1. R-06: StageUserPrefs decodes both snake_case and legacy camelCase and encodes canonical snake_case.
+        // 1. R-06: StageUserPrefs decodes & encodes canonical snake_case cleanly.
         let snakeJSON = Data(#"{"backend":"none","edge":"left","cursor_wall":false,"passthrough_hotkey":"opt","updated_at_ms":42}"#.utf8)
         let decodedSnake = try JSONDecoder().decode(StageUserPrefs.self, from: snakeJSON)
         #expect(decodedSnake == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 42))
-        let camelJSON = Data(#"{"backend":"auto","edge":"top","cursorWall":false,"passthroughHotkey":"none","updatedAtMs":99}"#.utf8)
-        let decodedCamel = try JSONDecoder().decode(StageUserPrefs.self, from: camelJSON)
-        #expect(decodedCamel == StageUserPrefs(backend: .auto, edge: .top, cursorWall: false, passthroughHotkey: StagePassthroughHotkey.none, updatedAtMs: 99))
         let encodedSnake = String(decoding: try JSONEncoder().encode(decodedSnake), as: UTF8.self)
         #expect(encodedSnake.contains("\"cursor_wall\":false"))
         #expect(encodedSnake.contains("\"passthrough_hotkey\":\"opt\""))

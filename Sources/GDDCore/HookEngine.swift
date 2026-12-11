@@ -45,7 +45,7 @@ public enum HookEngine {
                 (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             )
             guard invNum == 0 || invNum == 4, !userInput.isEmpty else { return emptyJSON }
-            let ro = openReadOnlyMigratingLegacyIfNeeded(stateDir: stateDir, busyTimeoutMs: 50)
+            let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
             return (invNum == 4 && ro == nil)
                 ? emptyJSON
                 : handlePreInvocation(inputObj, invNum: invNum, userInput: userInput, ledger: ro, stateDir: stateDir)
@@ -55,16 +55,11 @@ public enum HookEngine {
             let reason = (inputObj["terminationReason"]?.stringValue ?? "").uppercased()
             guard inputObj["continuationActive"]?.boolValue != true,
                 !["USER_CANCELED", "ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS"].contains(reason),
-                let ro = openReadOnlyMigratingLegacyIfNeeded(stateDir: stateDir, busyTimeoutMs: 50)
+                let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
             else { return decisionJSON("stop") }
             return handleStop(inputObj, ledger: ro, stateDir: stateDir, slotsRoot: slotsRoot)
         default: return emptyJSON
         }
-    }
-
-    public static func inspectReadOnlySummary(stateDir: URL? = nil, sessionId: String? = nil) -> QuickAttentionSummary {
-        LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)?.quickAttentionSummary(
-            sessionId: sessionId) ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
     }
 
     internal static func classifyUserPrompt(_ userInput: String) -> (
@@ -96,17 +91,6 @@ public enum HookEngine {
             !trimmed.isEmpty && !isQuickExempt && !isFinalize
             && (directHit || compositeHit || (trimmed.count > 220 && (actionHit || delivHit || directHit)))
         return (hasAtG, lower.contains("/swarm"), lower.contains("/grill-me"), isFinalize, isQuickExempt, isHeavy)
-    }
-
-    private static func openReadOnlyMigratingLegacyIfNeeded(
-        stateDir: URL?, busyTimeoutMs: Int32 = 50
-    ) -> LedgerStore? {
-        let dir = (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL
-        let legacyState = dir.appendingPathComponent("hook_state.json")
-        if FileManager.default.fileExists(atPath: legacyState.path), !Security.isSymlink(legacyState.path) {
-            _ = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: busyTimeoutMs)
-        }
-        return LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: busyTimeoutMs)
     }
 
     private static func loadSticky(convId: String, ledger: LedgerStore?, now: Double) -> SessionStickyRecord {
@@ -323,7 +307,7 @@ public enum HookEngine {
     private static func dispatchCodexStop(_ input: [String: JSONValue], stateDir: URL?, slotsRoot: URL?) -> Data {
         guard input["stop_hook_active"]?.boolValue != true else { return emptyJSON }
         let sid = (input["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sid.isEmpty, let ro = openReadOnlyMigratingLegacyIfNeeded(stateDir: stateDir, busyTimeoutMs: 50) else {
+        guard !sid.isEmpty, let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
             return emptyJSON
         }
         let (now, ws) = (

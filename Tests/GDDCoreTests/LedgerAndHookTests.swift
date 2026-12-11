@@ -651,16 +651,15 @@ struct LedgerAndHookTests {
         #expect(verifier.loadAllSlots().map(\.slotId) == ["slot-1"])
     }
 
-    @Test("v5.4 Wave A: LedgerStore rejects symlinked DB/stateDir and silently migrates & removes legacy hook_state.json without overwriting newer SQLite rows")
-    func ledgerRejectsSymlinksAndMigratesLegacyHookStateJsonOnce() throws {
-        let root = try makeTempDir("gdd-v54-hook-migrate")
+    @Test("v5.4 Wave A: LedgerStore rejects symlinked DB/stateDir without touching target files")
+    func ledgerRejectsSymlinksAndProtectsVictimFiles() throws {
+        let root = try makeTempDir("gdd-v54-sym-guard")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(stateDir)
         let victimFile = root.appendingPathComponent("victim.sqlite3")
         try "untouched-victim".write(to: victimFile, atomically: true, encoding: .utf8)
 
-        // 1. Symlink at `gdd.sqlite3` is rejected on persistent write open and leaves victim untouched.
         let dbURL = stateDir.appendingPathComponent("gdd.sqlite3")
         try FileManager.default.createSymbolicLink(at: dbURL, withDestinationURL: victimFile)
         #expect(throws: SecurityError.symlinkRejected(dbURL.path)) {
@@ -668,51 +667,6 @@ struct LedgerAndHookTests {
         }
         #expect(LedgerStore.openForHookWrite(stateDir: stateDir) == nil)
         #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
-        try FileManager.default.removeItem(at: dbURL)
-
-        // 2. Seed SQLite with a newer sticky session, plus a legacy `hook_state.json` containing one older
-        //    conflicting sticky (must NOT overwrite newer SQLite!) and one fresh sticky + turn intent (must migrate!).
-        let now = Date().timeIntervalSince1970
-        do {
-            let initial = try LedgerStore.persistent(stateDir: stateDir)
-            try initial.upsertStickySession(SessionStickyRecord(
-                conversationId: "sess-newer", stickyActive: true, lastDigest: "fresh-sqlite-digest",
-                lastStopDigest: "fresh-stop", updatedAt: now + 50))
-        }
-        let legacyPayload: [String: JSONValue] = [
-            "turnIntents": .object([
-                "sess-migrated": .object([
-                    "conversationId": .string("sess-migrated"), "allowDowngrade": .bool(true),
-                    "explicitModel": .string("hydrogen"), "explicitLevel": .string("low"),
-                    "updatedAt": .double(now), "expiresAt": .double(now + 600),
-                ])
-            ]),
-            "stickySessions": .object([
-                "sess-newer": .object([
-                    "conversationId": .string("sess-newer"), "stickyActive": .bool(true),
-                    "lastDigest": .string("stale-json-digest"), "lastStopDigest": .string("stale-stop"),
-                    "updatedAt": .double(now - 20),
-                ]),
-                "sess-migrated": .object([
-                    "conversationId": .string("sess-migrated"), "stickyActive": .bool(true),
-                    "lastDigest": .string("migrated-digest"), "updatedAt": .double(now),
-                ]),
-            ]),
-        ]
-        let legacyURL = stateDir.appendingPathComponent("hook_state.json")
-        let legacyLockURL = stateDir.appendingPathComponent(".hook_state.lock")
-        try JSONEncoder().encode(JSONValue.object(legacyPayload)).write(to: legacyURL)
-        try Data().write(to: legacyLockURL)
-
-        let migrated = try LedgerStore.persistent(stateDir: stateDir)
-        #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
-        #expect(!FileManager.default.fileExists(atPath: legacyLockURL.path))
-        #expect(migrated.latestActiveTurnIntent(conversationId: "sess-migrated", now: now)?.allowDowngrade == true)
-        #expect(migrated.getStickySession("sess-migrated")?.lastDigest == "migrated-digest")
-        // Newer SQLite row must never be shadowed by older hook_state.json values!
-        let newerSticky = try #require(migrated.getStickySession("sess-newer"))
-        #expect(newerSticky.lastDigest == "fresh-sqlite-digest")
-        #expect(newerSticky.lastStopDigest == "fresh-stop")
     }
 
     @Test("Pack 1 HookEngine & LedgerStore: empty/default convId Stop fail-open, UserPromptSubmit conversationId fallback, multi-window turnIntent refresh, Codex multi-candidate Stop barrier, and persistence scrubbing")
@@ -886,54 +840,11 @@ struct LedgerAndHookTests {
         #expect(rwLedger.getRun("job-old-cleaned") == nil)
     }
 
-    @Test("v5.4 blind-review R-05: HookEngine migrates legacy hook_state.json before Stop/PreInvocation reads and LedgerStore blocks symlinked -wal/-shm in RO & RW modes")
-    func v54BlindReviewHookMigrationBeforeReadAndWalSymlinkGuard() throws {
+    @Test("v5.4 blind-review R-05: LedgerStore blocks symlinked -wal/-shm in RO & RW modes")
+    func v54BlindReviewWalSymlinkGuardInReadWriteAndReadOnlyModes() throws {
         let dir = try makeTempDir("gdd-v54-br-r05")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let stateDir = dir.appendingPathComponent("state", isDirectory: true)
-        try GDDPaths.ensurePrivateDirectory(stateDir)
-        let now = Date().timeIntervalSince1970
 
-        // 1. Seed SQLite with an existing pendingDelivery run and a legacy hook_state.json holding stickyActive + lastStopDigest.
-        do {
-            let db = try LedgerStore.persistent(stateDir: stateDir)
-            try db.upsertRun(RunRecord(
-                runId: "job-legacy-stop",
-                sessionId: "sess-leg-1",
-                mode: .task,
-                strategy: .slotPack,
-                model: "carbon",
-                status: .done,
-                deliveryState: .pendingDelivery,
-                createdAt: now - 30,
-                updatedAt: now - 10
-            ))
-        }
-        let legacyURL = stateDir.appendingPathComponent("hook_state.json")
-        let legacyObj: [String: JSONValue] = [
-            "stickySessions": .object([
-                "sess-leg-1": .object([
-                    "conversationId": .string("sess-leg-1"),
-                    "stickyActive": .bool(true),
-                    "lastDigest": .string("preserved-pre-digest"),
-                    "lastStopDigest": .string("preserved-stop-digest"),
-                    "updatedAt": .double(now),
-                ])
-            ])
-        ]
-        try JSONEncoder().encode(JSONValue.object(legacyObj)).write(to: legacyURL)
-
-        // Calling PreInvocation (invocationNum == 0) MUST migrate legacy hook_state.json BEFORE reading so
-        // stickyActive & lastStopDigest survive intact instead of being clobbered with empty defaults!
-        let preData = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-leg-1","invocationNum":0,"lastUserInput":"继续排查模块改动"}"#.utf8)
-        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preData, stateDir: stateDir)
-        #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
-        let verifyLedger = try LedgerStore.persistent(stateDir: stateDir)
-        let sticky = try #require(verifyLedger.getStickySession("sess-leg-1"))
-        #expect(sticky.stickyActive == true)
-        #expect(sticky.lastStopDigest == "preserved-stop-digest")
-
-        // 2. Symlinked -wal or -shm MUST be rejected in BOTH read-write and read-only LedgerStore opens.
         let symDir = dir.appendingPathComponent("sym-wal-state", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(symDir)
         let dbURL = symDir.appendingPathComponent("gdd.sqlite3")

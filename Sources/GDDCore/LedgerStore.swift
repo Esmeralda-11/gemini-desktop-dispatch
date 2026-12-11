@@ -367,22 +367,6 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
     }
 }
 
-private struct LegacyHookStatePayload: Decodable {
-    var turnIntents: [String: TurnIntentRecord]
-    var stickySessions: [String: SessionStickyRecord]
-
-    enum CodingKeys: String, CodingKey {
-        case turnIntents, stickySessions
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.turnIntents = (try? c.decodeIfPresent([String: TurnIntentRecord].self, forKey: .turnIntents)) ?? [:]
-        self.stickySessions =
-            (try? c.decodeIfPresent([String: SessionStickyRecord].self, forKey: .stickySessions)) ?? [:]
-    }
-}
-
 public struct LedgerSummary: Sendable, Equatable {
     public var totalRuns, queuedRuns, runningRuns, needsApprovalRuns, pendingDeliveryRuns: Int, recentRuns,
         approvalRuns: [RunRecord]
@@ -522,7 +506,6 @@ public final class LedgerStore: @unchecked Sendable {
         } else {
             Self.tightenFileModeIfNeeded(path: databaseURL.path, targetMode: 0o600)
             try configureAndMigrate(handle)
-            migrateLegacyHookStateIfPresent(handle)
             tightenSidecarPermissions()
         }
     }
@@ -673,68 +656,6 @@ public final class LedgerStore: @unchecked Sendable {
         return try? LedgerStore(databaseURL: url, readOnly: true, busyTimeoutMs: busyTimeoutMs)
     }
 
-    /// One-time silent migration of legacy pre-v5.4 `hook_state.json` into SQLite WAL tables,
-    /// followed by removal of `hook_state.json` and `.hook_state.lock` (strictly rejecting symlinks).
-    private func migrateLegacyHookStateIfPresent(_ handle: OpaquePointer) {
-        let legacyURL = siblingStateDir.appendingPathComponent("hook_state.json")
-        let legacyLockURL = siblingStateDir.appendingPathComponent(".hook_state.lock")
-        let fm = FileManager.default
-        let hasStateFile = fm.fileExists(atPath: legacyURL.path)
-        let hasLockFile = fm.fileExists(atPath: legacyLockURL.path)
-        guard hasStateFile || hasLockFile else { return }
-        if hasStateFile,
-            let data = GDDPaths.readPrivateRegularFile(atPath: legacyURL.path), !data.isEmpty,
-            let decoded = try? JSONDecoder().decode(LegacyHookStatePayload.self, from: data)
-        {
-            let now = Date().timeIntervalSince1970
-            let freshIntents = decoded.turnIntents.values.filter { $0.expiresAt >= (now - 3600) }
-            let freshStickies = decoded.stickySessions.values.filter { $0.updatedAt >= (now - 7 * 86_400) }
-            if !freshIntents.isEmpty || !freshStickies.isEmpty {
-                do {
-                    try execUnlocked(handle, "BEGIN IMMEDIATE")
-                    for intent in freshIntents {
-                        try stepDoneUnlocked(
-                            handle,
-                            "INSERT INTO turn_intents(conversation_id, allow_downgrade, explicit_model, explicit_level, updated_at, expires_at) "
-                                + "VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET "
-                                + "allow_downgrade=excluded.allow_downgrade, explicit_model=excluded.explicit_model, "
-                                + "explicit_level=excluded.explicit_level, updated_at=excluded.updated_at, "
-                                + "expires_at=excluded.expires_at WHERE excluded.updated_at > turn_intents.updated_at",
-                            [
-                                intent.conversationId, intent.allowDowngrade, intent.explicitModel,
-                                intent.explicitLevel, intent.updatedAt, intent.expiresAt,
-                            ])
-                    }
-                    for sticky in freshStickies {
-                        try stepDoneUnlocked(
-                            handle,
-                            "INSERT INTO session_sticky(conversation_id, sticky_active, last_run_id, last_slot_id, last_digest, last_global_digest, last_stop_digest, phase, mid_turn_key, updated_at) "
-                                + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET "
-                                + "sticky_active=excluded.sticky_active, last_run_id=excluded.last_run_id, "
-                                + "last_slot_id=excluded.last_slot_id, last_digest=excluded.last_digest, "
-                                + "last_global_digest=excluded.last_global_digest, "
-                                + "last_stop_digest=excluded.last_stop_digest, phase=excluded.phase, "
-                                + "mid_turn_key=excluded.mid_turn_key, updated_at=excluded.updated_at "
-                                + "WHERE excluded.updated_at > session_sticky.updated_at",
-                            [
-                                sticky.conversationId, sticky.stickyActive, sticky.lastRunId, sticky.lastSlotId,
-                                sticky.lastDigest, sticky.lastGlobalDigest, sticky.lastStopDigest, sticky.phase,
-                                sticky.midTurnKey, sticky.updatedAt,
-                            ])
-                    }
-                    try execUnlocked(handle, "COMMIT")
-                } catch {
-                    try? execUnlocked(handle, "ROLLBACK")
-                    return
-                }
-            }
-        }
-        if hasStateFile, !Security.isSymlink(legacyURL.path) { _ = Darwin.unlink(legacyURL.path) }
-        if hasLockFile, !Security.isSymlink(legacyLockURL.path) { _ = Darwin.unlink(legacyLockURL.path) }
-    }
-
-    public func setBusyTimeoutMs(_ ms: Int32) { lock.withLock { if let db { sqlite3_busy_timeout(db, ms) } } }
-
     private func configureAndMigrate(_ handle: OpaquePointer) throws {
         for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL"] {
             try execUnlocked(handle, p)
@@ -753,37 +674,14 @@ public final class LedgerStore: @unchecked Sendable {
                     "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC)",
                     "CREATE INDEX IF NOT EXISTS idx_runs_conv ON runs(conversation_id, updated_at DESC)",
                     "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)",
                     "CREATE TABLE IF NOT EXISTS slot_leases (slot_id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_id TEXT, run_id TEXT, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS turn_intents (conversation_id TEXT PRIMARY KEY, allow_downgrade INTEGER NOT NULL DEFAULT 0, explicit_model TEXT, explicit_level TEXT, updated_at REAL NOT NULL, expires_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)",
                 ] { try execUnlocked(handle, ddl) }
-                for sql in [
-                    "ALTER TABLE runs ADD COLUMN batch_id TEXT",
-                    "ALTER TABLE runs ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'running'",
-                ] { try? execUnlocked(handle, sql) }
-                let cols = Set(queryUnlocked(handle, "PRAGMA table_info(runs)") { $0.text(1) })
-                let notifiedExpr =
-                    cols.contains("notified_stop")
-                    ? "(notified_stop != 0 OR COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)"
-                    : "(COALESCE(json_extract(payload_json, '$.notifiedStop'), 0) != 0)"
-                let harvestedBase =
-                    "(COALESCE(json_extract(payload_json, '$.harvested'), 0) != 0 OR (json_extract(payload_json, '$.harvested') IS NULL AND (json_extract(payload_json, '$.harvestJSON') IS NOT NULL OR json_extract(payload_json, '$.savedTo') IS NOT NULL)))"
-                let harvestedExpr = cols.contains("harvested") ? "(harvested != 0 OR \(harvestedBase))" : harvestedBase
-                let caseExpr =
-                    "CASE WHEN NOT json_valid(payload_json) THEN 'delivered' WHEN json_extract(payload_json, '$.deliveryState') IN ('pending_delivery', 'delivered') THEN json_extract(payload_json, '$.deliveryState') WHEN \(notifiedExpr) THEN 'delivered' WHEN COALESCE(json_extract(payload_json, '$.backgroundCompleted'), 0) != 0 THEN 'pending_delivery' WHEN strategy IN ('slot_git', 'slot_pack', 'slot_readonly') AND NOT \(harvestedExpr) THEN 'pending_delivery' WHEN json_valid(payload_json) AND COALESCE(json_extract(payload_json, '$.detach'), 0) != 0 AND json_extract(payload_json, '$.notifiedStop') = 0 AND json_extract(payload_json, '$.backgroundCompleted') IS NULL THEN 'pending_delivery' ELSE 'delivered' END"
-                try execUnlocked(
-                    handle,
-                    "UPDATE runs SET delivery_state = (\(caseExpr)), payload_json = CASE WHEN json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL THEN json_set(payload_json, '$.deliveryState', (\(caseExpr))) ELSE payload_json END WHERE status = 'done' AND (delivery_state NOT IN ('pending_delivery', 'delivered') OR (json_valid(payload_json) AND json_extract(payload_json, '$.deliveryState') IS NULL))"
-                )
-                for sql in [
-                    "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)",
-                    "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)",
-                    "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)",
-                    "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT",
-                    "ALTER TABLE session_sticky ADD COLUMN phase TEXT",
-                    "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT",
-                ] { try? execUnlocked(handle, sql) }
                 try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
             }
             try execUnlocked(handle, "COMMIT")

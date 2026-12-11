@@ -8,7 +8,6 @@ private func configPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 /// Source classification reported by `GDDConfigStore` and echoed in `gdd doctor`.
 public enum GDDConfigSource: String, Codable, Sendable, Equatable {
     case configFile = "config.json"
-    case migratedLegacy = "migrated_legacy"
     case defaults = "defaults"
     case parseErrorFallback = "parse_error_fallback"
 }
@@ -129,8 +128,7 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
     }
 }
 
-/// Hot-reloading `mtime`-cached reader/writer for `<stateDir>/config.json` with one-time legacy migration
-/// from `profile.json` and `stage_prefs.json`.
+/// Hot-reloading `mtime`-cached reader/writer for unified `0600` `<stateDir>/config.json`.
 public enum GDDConfigStore {
     private struct FileFingerprint: Equatable, Sendable {
         var dev: dev_t
@@ -178,14 +176,6 @@ public enum GDDConfigStore {
         GDDPaths.configFileURL(stateDir: stateDir)
     }
 
-    private static func legacyProfileURL(stateDir: URL?) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL.appendingPathComponent("profile.json")
-    }
-
-    private static func legacyStagePrefsURL(stateDir: URL?) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL.appendingPathComponent("stage_prefs.json")
-    }
-
     private static func readFingerprint(path: String) -> FileFingerprint? {
         var st = Darwin.stat()
         guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
@@ -198,32 +188,7 @@ public enum GDDConfigStore {
         )
     }
 
-    private static func decodeLegacyProfile(at url: URL) -> RoutingProfile? {
-        guard let data = GDDPaths.readPrivateRegularFile(atPath: url.path), !data.isEmpty else {
-            return nil
-        }
-        struct LegacyProfileObj: Decodable { var profile: RoutingProfile }
-        if let obj = try? JSONDecoder().decode(LegacyProfileObj.self, from: data) { return obj.profile }
-        if let raw = try? JSONDecoder().decode(String.self, from: data), let p = RoutingProfile.parse(raw) {
-            return p
-        }
-        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let raw = dict["profile"] as? String, let p = RoutingProfile.parse(raw)
-        {
-            return p
-        }
-        return nil
-    }
-
-    private static func decodeLegacyStagePrefs(at url: URL) -> StageUserPrefs? {
-        guard let data = GDDPaths.readPrivateRegularFile(atPath: url.path), !data.isEmpty else {
-            return nil
-        }
-        return try? JSONDecoder().decode(StageUserPrefs.self, from: data)
-    }
-
     /// Loads the effective configuration snapshot using an `lstat`-verified `mtime` cache for zero-restart hot reload.
-    /// When `config.json` is absent, transparently merges legacy `profile.json` and `stage_prefs.json` read-only.
     public static func loadSnapshot(stateDir: URL? = nil) -> GDDConfigSnapshot {
         let url = configFileURL(stateDir: stateDir)
         let path = url.path
@@ -263,14 +228,6 @@ public enum GDDConfigStore {
             }
         }
         cacheLock.withLock { _ = $0.removeValue(forKey: path) }
-        let legProfile = decodeLegacyProfile(at: legacyProfileURL(stateDir: stateDir))
-        let legStage = decodeLegacyStagePrefs(at: legacyStagePrefsURL(stateDir: stateDir))
-        if legProfile != nil || legStage != nil {
-            var merged = GDDConfig()
-            if let legProfile { merged.profile = legProfile }
-            if let legStage { merged.stage = legStage }
-            return GDDConfigSnapshot(config: merged, fileURL: url, source: .migratedLegacy)
-        }
         return GDDConfigSnapshot(config: GDDConfig(), fileURL: url, source: .defaults)
     }
 
@@ -278,14 +235,9 @@ public enum GDDConfigStore {
         loadSnapshot(stateDir: stateDir).config
     }
 
-    /// Returns `true` if `config.json` or a legacy `stage_prefs.json` exists for `stateDir`.
     public static func hasSavedStagePrefs(stateDir: URL? = nil) -> Bool {
         let cfgURL = configFileURL(stateDir: stateDir)
-        if !Security.isSymlink(cfgURL.path), FileManager.default.fileExists(atPath: cfgURL.path) {
-            return true
-        }
-        let legStage = legacyStagePrefsURL(stateDir: stateDir)
-        return !Security.isSymlink(legStage.path) && FileManager.default.fileExists(atPath: legStage.path)
+        return !Security.isSymlink(cfgURL.path) && FileManager.default.fileExists(atPath: cfgURL.path)
     }
 
     public static func save(_ config: GDDConfig, stateDir: URL? = nil) throws {
@@ -295,7 +247,6 @@ public enum GDDConfigStore {
         let data = try enc.encode(config)
         try GDDPaths.atomicWritePrivate(data, to: url)
         cacheLock.withLock { _ = $0.removeValue(forKey: url.path) }
-        cleanupLegacyFiles(stateDir: stateDir)
     }
 
     @discardableResult
@@ -317,34 +268,5 @@ public enum GDDConfigStore {
             try save(cur, stateDir: stateDir)
             return cur
         }
-    }
-
-    /// One-time daemon startup migration: promotes legacy `profile.json` / `stage_prefs.json`
-    /// into unified `0600` `config.json` and removes the superseded legacy files.
-    @discardableResult
-    public static func migrateLegacyFilesIfNeeded(stateDir: URL? = nil) -> Bool {
-        (try? withConfigWriteLock(stateDir: stateDir) {
-            let snap = loadSnapshot(stateDir: stateDir)
-            guard snap.source == .migratedLegacy else { return false }
-            var toWrite = snap.config
-            if toWrite.updatedAtMs == 0 {
-                toWrite.updatedAtMs = StageAutomationState.currentEpochMs()
-            }
-            try save(toWrite, stateDir: stateDir)
-            return true
-        }) ?? false
-    }
-
-    private static func cleanupLegacyFiles(stateDir: URL?) {
-        let fm = FileManager.default
-        for url in [legacyProfileURL(stateDir: stateDir), legacyStagePrefsURL(stateDir: stateDir)] {
-            if fm.fileExists(atPath: url.path), !Security.isSymlink(url.path) {
-                try? fm.removeItem(at: url)
-            }
-        }
-    }
-
-    internal static func clearCacheForTesting() {
-        cacheLock.withLock { $0.removeAll() }
     }
 }
