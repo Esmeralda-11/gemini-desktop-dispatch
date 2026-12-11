@@ -111,6 +111,7 @@ private actor V5MockDriver: GeminiDriving {
 
     func isGeminiWindowFrontmost() async -> Bool { frontmost }
     func isUserActivelyUsingGeminiForeground() async -> Bool { frontmost }
+    func systemHIDIdleSeconds() async -> Double? { 600.0 }
     func shouldDeferBackgroundSidebarCleanup() async -> Bool {
         shouldDeferCalls += 1
         return deferCleanup

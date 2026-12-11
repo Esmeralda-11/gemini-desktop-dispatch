@@ -343,6 +343,18 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(refusedResult == false)
         harness.state.withLock { $0.refuseAllWindowMutations = false }
 
+        // 10B-2. Lazy re-park: after human Dock summon (`summonToMainDisplay`) and switching away
+        //        (`noteGeminiDeactivated`), window sits in `.backgroundMain` (not parked). Passive
+        //        `clampWindowForPopupMenuIfNeeded` MUST NOT yank it back onto the virtual stage!
+        _ = await manager.summonToMainDisplay(source: "dock_click")
+        await manager.noteGeminiDeactivated()
+        let mainBeforePassiveClamp = try #require(harness.readGeminiWindowFrame())
+        #expect(StageTopologyPlanner.isWindowFullyContained(mainBeforePassiveClamp, within: mainDisp.frame, inset: 0.0))
+        #expect(await driver.isWindowUnparkedOnMainWithStageEnabled() == true)
+        _ = await driver.clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 0)
+        let mainAfterPassiveClamp = try #require(harness.readGeminiWindowFrame())
+        #expect(StageTopologyPlanner.isWindowFullyContained(mainAfterPassiveClamp, within: mainDisp.frame, inset: 0.0))
+
         // 10C. When virtual stage is disabled (`.keepBehind`), main-screen fallback uses `visibleMainDisplayFrame`
         //      with 24px safe inset so a window hanging into the bottom Dock (`y=340, h=720 -> maxY=1060 > 1005`) is clamped!
         _ = await manager.handle(.stop)

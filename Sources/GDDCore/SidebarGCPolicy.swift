@@ -5,7 +5,10 @@ public struct SidebarGCConfig: Sendable, Equatable {
     public static let defaultAskTTLSeconds: TimeInterval = 1800
     public static let defaultImageTTLSeconds: TimeInterval = 86_400
     public static let defaultImageMinKeepCount = 15
-    public static let defaultBackgroundMaxDeletesPerTick = 3
+    public static let defaultBackgroundMaxDeletesPerTick = 1
+    public static let defaultBackgroundIdleSeconds: TimeInterval = 300
+    public static let defaultBackgroundCooldownSeconds: TimeInterval = 60
+    public static let defaultUnreadClearIdleSeconds: TimeInterval = 10
 
     public var enabled: Bool
     public var taskTTLSeconds: TimeInterval
@@ -13,6 +16,9 @@ public struct SidebarGCConfig: Sendable, Equatable {
     public var imageTTLSeconds: TimeInterval
     public var imageMinKeepCount: Int
     public var backgroundMaxDeletesPerTick: Int
+    public var backgroundIdleSeconds: TimeInterval
+    public var backgroundCooldownSeconds: TimeInterval
+    public var unreadClearIdleSeconds: TimeInterval
 
     public init(
         enabled: Bool = true,
@@ -20,7 +26,10 @@ public struct SidebarGCConfig: Sendable, Equatable {
         askTTLSeconds: TimeInterval = SidebarGCConfig.defaultAskTTLSeconds,
         imageTTLSeconds: TimeInterval = SidebarGCConfig.defaultImageTTLSeconds,
         imageMinKeepCount: Int = SidebarGCConfig.defaultImageMinKeepCount,
-        backgroundMaxDeletesPerTick: Int = SidebarGCConfig.defaultBackgroundMaxDeletesPerTick
+        backgroundMaxDeletesPerTick: Int = SidebarGCConfig.defaultBackgroundMaxDeletesPerTick,
+        backgroundIdleSeconds: TimeInterval = SidebarGCConfig.defaultBackgroundIdleSeconds,
+        backgroundCooldownSeconds: TimeInterval = SidebarGCConfig.defaultBackgroundCooldownSeconds,
+        unreadClearIdleSeconds: TimeInterval = SidebarGCConfig.defaultUnreadClearIdleSeconds
     ) {
         self.enabled = enabled
         self.taskTTLSeconds = max(0, taskTTLSeconds)
@@ -28,6 +37,9 @@ public struct SidebarGCConfig: Sendable, Equatable {
         self.imageTTLSeconds = max(0, imageTTLSeconds)
         self.imageMinKeepCount = max(0, imageMinKeepCount)
         self.backgroundMaxDeletesPerTick = min(max(1, backgroundMaxDeletesPerTick), 10)
+        self.backgroundIdleSeconds = max(0, backgroundIdleSeconds)
+        self.backgroundCooldownSeconds = max(0, backgroundCooldownSeconds)
+        self.unreadClearIdleSeconds = max(0, unreadClearIdleSeconds)
     }
 
     public static func fromEnvironment(_ env: [String: String]) -> SidebarGCConfig {
@@ -55,7 +67,12 @@ public struct SidebarGCConfig: Sendable, Equatable {
             askTTLSeconds: parseTTL("GDD_GC_ASK_TTL_SECONDS", fallback: askFallback),
             imageTTLSeconds: parseTTL("GDD_GC_IMAGE_TTL_SECONDS", fallback: defaultImageTTLSeconds),
             imageMinKeepCount: max(0, minKeep),
-            backgroundMaxDeletesPerTick: min(max(1, maxPerTick), 10)
+            backgroundMaxDeletesPerTick: min(max(1, maxPerTick), 10),
+            backgroundIdleSeconds: parseTTL("GDD_AUTO_GC_IDLE_SECONDS", fallback: defaultBackgroundIdleSeconds),
+            backgroundCooldownSeconds: parseTTL(
+                "GDD_AUTO_GC_COOLDOWN_SECONDS", fallback: defaultBackgroundCooldownSeconds),
+            unreadClearIdleSeconds: parseTTL(
+                "GDD_UNREAD_CLEAR_IDLE_SECONDS", fallback: defaultUnreadClearIdleSeconds)
         )
     }
 }
@@ -184,6 +201,7 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
     public var skippedWithinTTLCount: Int
     public var alreadyCleanedCount: Int
     public var personalChatsUntouched: Bool
+    public var diskSnapshots: RunSnapshotGCResult?
 
     public init(
         dryRun: Bool,
@@ -198,7 +216,8 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
         skippedProtectedImageCount: Int = 0,
         skippedWithinTTLCount: Int = 0,
         alreadyCleanedCount: Int = 0,
-        personalChatsUntouched: Bool = true
+        personalChatsUntouched: Bool = true,
+        diskSnapshots: RunSnapshotGCResult? = nil
     ) {
         self.dryRun = dryRun
         self.candidates = candidates
@@ -213,10 +232,11 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
         self.skippedWithinTTLCount = skippedWithinTTLCount
         self.alreadyCleanedCount = alreadyCleanedCount
         self.personalChatsUntouched = personalChatsUntouched
+        self.diskSnapshots = diskSnapshots
     }
 
     public func toJSON() -> JSONValue {
-        .object([
+        var obj: [String: JSONValue] = [
             "ok": .bool(true),
             "version": .string(Tools.version),
             "dry_run": .bool(dryRun),
@@ -239,7 +259,9 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
                 "already_cleaned": .int(alreadyCleanedCount),
             ]),
             "personal_chats_untouched": .bool(personalChatsUntouched),
-        ])
+        ]
+        if let diskSnapshots { obj["disk_snapshots"] = diskSnapshots.toJSON() }
+        return .object(obj)
     }
 }
 

@@ -108,7 +108,10 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
 - **顶层虚拟舞台管理命令 `gdd stage`（同时 100% 兼容旧版守护进程子命令 `gdd daemon [stage-status|stage-on|stage-off|park|recall]`）**：
   - 状态与诊断命令 `gdd stage status [--json]` / `gdd stage doctor [--json]`：展示辅助功能授权状态、自适应虚拟屏在线坐标与挂载边、四角纯物理硬墙留白、程序坞方向与四触发角状态、光标空气墙后端（会话拦截后端 `cgeventtap` / 全局监听降级后端 `nsevent_fallback` / 已停用 `disabled`）及熔断状态、私有持久化配置文件 `stage_prefs.json`。
   - 持久化控制命令：启用舞台 `gdd stage on`、彻底持久化关闭舞台 `gdd stage off`（写入后端偏好 `backend = none`，后续自动停靠与重启守护进程均不再自动拉起）、原地无闪烁换边 `gdd stage edge <auto|right|left|top|corner>`、开关光标空气墙 `gdd stage wall <on|off>`、设置穿透热键 `gdd stage hotkey <ctrl+opt|opt|none>`、手动停靠 `gdd stage park` 与召回主屏 `gdd stage recall`。
-- **顶层侧边栏一键回收命令 `gdd gc`**：共享同一套分层回收策略引擎（仅清理账本登记的 `c_...` 托管会话，绝不触碰个人对话）：`gdd gc [--dry-run] [--older-than <30m|2h|24h|0s>] [--include-images] [--limit <1..200>] [--json]`。默认保护生图会话（≥24h 且至少最近 15 条），`--dry-run` 零界面预览，超出侧边栏可视窗口的旧会话如实归入 `not_visible_in_sidebar` 绝不伪造删除成功。
+- **全自动零打扰回收与应急命令 `gdd gc`**：
+  - **磁盘快照自动回收（纯文件、零界面、每 10 分钟）**：永久保留 `outputs/` 与 `changes.patch` 及运行中/待审批任务，自动清理已完结重型副本（≥24 小时）、失败断点快照（≥72 小时）并守住总上限 4 GB。
+  - **侧栏会话自动回收（零水位线、空闲低速流控）**：严格仅处理账本登记的 `c_...` 托管会话（绝不触碰个人对话）；普通任务/问答 ≥30 分钟、生图 ≥24 小时且保护最新 15 条；消蓝点须键鼠空闲 ≥10 秒，删对话须键鼠空闲 ≥5 分钟、每轮仅 1 条、轮间冷却 60 秒，点击程序坞秒级抢占退场且切走后不抢回副屏。
+  - 极客应急命令：`gdd gc [--dry-run] [--older-than <30m|2h|24h|0s>] [--include-images] [--limit <1..200>] [--json]`（同时预览/回收侧栏会话与磁盘重型快照）。
 
 ---
 

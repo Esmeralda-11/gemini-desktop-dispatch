@@ -966,7 +966,7 @@ public actor VirtualStageManager: StageControlling {
 
     private let displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning,
         prefsStore: StageWindowPrefsStore?, stagePrefsStore: StageUserPrefsStore?,
-        systemEnvironmentReader: StageSystemEnvironmentReader, daemonPID: Int32?
+        systemEnvironmentReader: StageSystemEnvironmentReader, automationState: StageAutomationState, daemonPID: Int32?
     private let moveVerifyDelayNanoseconds, topologySettleDelayNanoseconds: UInt64, maxMainDisplayCorrections,
         maxWindowMoveAttempts: Int
     private nonisolated let cursorFenceSync = OSAllocatedUnfairLock<CursorFenceSyncState>(
@@ -987,6 +987,7 @@ public actor VirtualStageManager: StageControlling {
         prefsStore: StageWindowPrefsStore? = nil,
         stagePrefsStore: StageUserPrefsStore? = nil,
         systemEnvironmentReader: StageSystemEnvironmentReader? = nil,
+        automationState: StageAutomationState = .shared,
         moveVerifyDelayNanoseconds: UInt64 = 30_000_000,
         topologySettleDelayNanoseconds: UInt64 = 30_000_000,
         maxMainDisplayCorrections: Int = 2,
@@ -997,6 +998,7 @@ public actor VirtualStageManager: StageControlling {
         self.windowPositioner = windowPositioner
         self.prefsStore = prefsStore
         self.stagePrefsStore = stagePrefsStore
+        self.automationState = automationState
         let loadedPrefs = stagePrefsStore?.loadPrefs() ?? StageUserPrefs(updatedAtMs: 0)
         self.stagePrefs = loadedPrefs
         self.systemEnvironmentReader =
@@ -2240,6 +2242,7 @@ public actor VirtualStageManager: StageControlling {
     }
 
     private func bringWindowToMain(summonSource: String?, reason: String?) async -> StageOutcome {
+        automationState.preemptBackgroundCleanup()
         let isSummon = (summonSource != nil)
         let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let tag = summonSource ?? reason ?? "manual"

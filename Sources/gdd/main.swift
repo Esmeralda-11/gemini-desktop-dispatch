@@ -436,9 +436,10 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
                 """
                 Usage: gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>]
                               [--state-dir <path>] [--socket <path>] [--json]
-                  Recycles expired gdd-managed Gemini.app sidebar conversations strictly from the SQLite ledger.
-                  User personal chats are never touched.
-                  Defaults: task/ask >= 30m, ask_image >= 24h AND outside latest 15.
+                  Recycles expired gdd-managed Gemini.app sidebar conversations and heavy disk snapshots.
+                  User personal chats and lightweight run deliverables (outputs/, changes.patch) are never touched.
+                  Sidebar defaults: task/ask >= 30m, ask_image >= 24h AND outside latest 15 (auto: 5m idle, 1/60s).
+                  Disk defaults: completed snapshots >= 24h, failed partial >= 72h, total cap 4 GB (auto: every 10m).
                   Durations: e.g. 0s, 30m, 2h, 24h, 7d.
                 """)
             return 0
@@ -491,6 +492,19 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
                         + "not_visible_in_sidebar=\(notVisCount), failed_or_yielded=\(failCount) "
                         + "| candidates=\(candCount)/\(totalElig) | protected(images=\(pImg), "
                         + "active=\(pAct), pending=\(pPend)) | personal_chats_untouched=true")
+            }
+            if let disk = out.payload["disk_snapshots"]?.objectValue {
+                let dCand = disk["candidate_count"]?.intValue ?? 0
+                let dDel = disk["deleted_count"]?.intValue ?? 0
+                let dRec = UInt64(max(0, disk["reclaimed_bytes"]?.intValue ?? 0))
+                let dRem = UInt64(max(0, disk["remaining_bytes"]?.intValue ?? 0))
+                let dAct = disk["protected_active_count"]?.intValue ?? 0
+                let label = dry ? "reclaimable" : "reclaimed"
+                let countStr = dry ? "candidates=\(dCand)" : "deleted=\(dDel)/\(dCand)"
+                print(
+                    "GDD Disk Snapshot GC: \(countStr), \(label)=\(RunSnapshotGC.formatByteCount(dRec)), "
+                        + "remaining=\(RunSnapshotGC.formatByteCount(dRem)), active_protected=\(dAct) "
+                        + "| outputs_and_patches_preserved=true")
             }
         }
         return out.isError ? 1 : 0

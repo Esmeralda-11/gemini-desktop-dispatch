@@ -239,6 +239,8 @@ public protocol GeminiDriving: Sendable {
     func isGeminiWindowFrontmost() async -> Bool
     func hasRecallHold() async -> Bool
     func shouldDeferBackgroundSidebarCleanup() async -> Bool
+    func systemHIDIdleSeconds() async -> Double?
+    func isWindowUnparkedOnMainWithStageEnabled() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
     func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
@@ -246,8 +248,14 @@ public protocol GeminiDriving: Sendable {
     func readSidebarConversationDescription(_ convId: String) async -> String?
     func listUnreadSidebarConversationIds() async -> [String]
     func markSidebarConversationAsRead(_ convId: String) async -> Bool
+    func markSidebarConversationAsRead(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> Bool
     func deleteManagedConversation(_ convId: String) async -> Bool
     func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome
+    func deleteManagedConversationDetailed(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome
     func extractLatestImage(
         _ conv: ConversationRef,
         beforeCardCount: Int,
@@ -286,6 +294,10 @@ extension GeminiDriving {
 
     public func shouldDeferBackgroundSidebarCleanup() async -> Bool { false }
 
+    public func systemHIDIdleSeconds() async -> Double? { nil }
+
+    public func isWindowUnparkedOnMainWithStageEnabled() async -> Bool { false }
+
     public func recallWindowToMainDisplay(reason: String) async {}
 
     public func releaseRecallHold(reason: String?) async {}
@@ -300,10 +312,24 @@ extension GeminiDriving {
 
     public func markSidebarConversationAsRead(_ convId: String) async -> Bool { false }
 
+    public func markSidebarConversationAsRead(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> Bool {
+        if let shouldAbort, await shouldAbort() { return false }
+        return await markSidebarConversationAsRead(convId)
+    }
+
     public func deleteManagedConversation(_ convId: String) async -> Bool { false }
 
     public func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome {
         await deleteManagedConversation(convId) ? .deleted : .yieldedOrFailed
+    }
+
+    public func deleteManagedConversationDetailed(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome {
+        if let shouldAbort, await shouldAbort() { return .yieldedOrFailed }
+        return await deleteManagedConversationDetailed(convId)
     }
 
     public func extractLatestImage(

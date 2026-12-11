@@ -408,8 +408,12 @@ public struct DaemonClient: Sendable {
             return (!noWait && obj["action"]?.stringValue?.lowercased() != "cancel")
                 ? longMs : Int32(max(Int(baseTimeoutMs), 30_000))
         case .gc:
-            return (obj["dry_run"]?.boolValue == true)
-                ? Int32(max(Int(baseTimeoutMs), 15_000)) : Int32(max(Int(baseTimeoutMs), 180_000))
+            if obj["dry_run"]?.boolValue == true {
+                return Int32(max(Int(baseTimeoutMs), 30_000))
+            }
+            let limit = max(1, obj["limit"]?.intValue ?? 100)
+            let dynamicMs = min(2_100_000, max(180_000, limit * 8_000 + 30_000))
+            return Int32(max(Int(baseTimeoutMs), dynamicMs))
         default: return Int32(max(50, Int(baseTimeoutMs)))
         }
     }
@@ -421,11 +425,24 @@ public struct DaemonClient: Sendable {
     public func gc(_ request: SidebarGCRequest, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
         let args = request.toJSON()
         func runOfflineDryRun() -> ToolCallOutcome {
-            let config = SidebarGCConfig.fromEnvironment(ProcessInfo.processInfo.environment)
-            let runs = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)?.listAllManagedSidebarRuns() ?? []
+            let env = ProcessInfo.processInfo.environment
+            let now = Date().timeIntervalSince1970
+            let config = SidebarGCConfig.fromEnvironment(env)
+            let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)
+            let runs = roLedger?.listAllManagedSidebarRuns() ?? []
             let plan = SidebarGCPlanner.selectCandidates(
-                runs: runs, now: Date().timeIntervalSince1970, config: config, request: request,
+                runs: runs, now: now, config: config, request: request,
                 isBackgroundAuto: false)
+            let runsDir = stateDir?.appendingPathComponent("runs", isDirectory: true)
+                ?? GDDPaths.defaultRunsDirectoryURL
+            let allRuns = roLedger?.listRuns(limit: 10_000) ?? []
+            let runsById = Dictionary(uniqueKeysWithValues: allRuns.map { ($0.runId, $0) })
+            let activeLeased = Set((roLedger?.loadAllSlots() ?? []).compactMap {
+                $0.status != "idle" ? $0.runId : nil
+            })
+            let diskRes = RunSnapshotGC.execute(
+                runsRoot: runsDir, runsById: runsById, activeLeasedRunIds: activeLeased,
+                now: now, config: RunSnapshotGCConfig.fromEnvironment(env), dryRun: true)
             let res = SidebarGCResult(
                 dryRun: true,
                 candidates: plan.candidates,
@@ -435,7 +452,8 @@ public struct DaemonClient: Sendable {
                 skippedProtectedImageCount: plan.skippedProtectedImageCount,
                 skippedWithinTTLCount: plan.skippedWithinTTLCount,
                 alreadyCleanedCount: plan.alreadyCleanedCount,
-                personalChatsUntouched: true
+                personalChatsUntouched: true,
+                diskSnapshots: diskRes
             )
             return ToolCallOutcome(payload: res.toJSON(), isError: false)
         }
@@ -447,7 +465,7 @@ public struct DaemonClient: Sendable {
         if request.dryRun && transportOverride == nil {
             guard FileManager.default.fileExists(atPath: socketPath) else { return runOfflineDryRun() }
             let probe = await Self.sendOverFilesystemSocketAsync(
-                req, socketPath: socketPath, timeoutMilliseconds: min(effMs, 5_000))
+                req, socketPath: socketPath, timeoutMilliseconds: min(effMs, 15_000))
             switch probe {
             case .success(let resp):
                 if let payload = resp.toolPayload {

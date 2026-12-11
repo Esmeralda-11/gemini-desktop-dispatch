@@ -57,7 +57,13 @@ public enum AutomationGateState: String, Codable, Sendable, Equatable {
 public final class StageAutomationState: Sendable {
     public static let shared = StageAutomationState(), defaultTailDebounceMs: Int64 = 350
 
-    private struct Inner: Sendable { var activeDepth = 0, lastReleasedMs: Int64?, latestHumanSummonMs: Int64? }
+    private struct Inner: Sendable {
+        var activeDepth = 0
+        var lastReleasedMs: Int64?
+        var latestHumanSummonMs: Int64?
+        var backgroundPreemptGeneration: UInt64 = 0
+        var backgroundCancelHandlers: [UUID: @Sendable () -> Void] = [:]
+    }
     private let lock = OSAllocatedUnfairLock<Inner>(initialState: Inner())
     public init() {}
 
@@ -69,9 +75,8 @@ public final class StageAutomationState: Sendable {
 
     public func end(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
         lock.withLock {
-            $0 = Inner(
-                activeDepth: max(0, $0.activeDepth - 1), lastReleasedMs: nowMs,
-                latestHumanSummonMs: $0.latestHumanSummonMs)
+            $0.activeDepth = max(0, $0.activeDepth - 1)
+            $0.lastReleasedMs = nowMs
         }
     }
 
@@ -94,8 +99,39 @@ public final class StageAutomationState: Sendable {
         }
     }
 
+    public func currentBackgroundPreemptGeneration() -> UInt64 {
+        lock.withLock { $0.backgroundPreemptGeneration }
+    }
+
+    public func registerBackgroundCleanupCancelHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        lock.withLock { $0.backgroundCancelHandlers[id] = handler }
+        return id
+    }
+
+    public func unregisterBackgroundCleanupCancelHandler(_ id: UUID) {
+        _ = lock.withLock { $0.backgroundCancelHandlers.removeValue(forKey: id) }
+    }
+
+    public func preemptBackgroundCleanup() {
+        let handlers: [@Sendable () -> Void] = lock.withLock { s in
+            s.backgroundPreemptGeneration &+= 1
+            let active = Array(s.backgroundCancelHandlers.values)
+            s.backgroundCancelHandlers.removeAll()
+            return active
+        }
+        for cancel in handlers { cancel() }
+    }
+
     public func recordHumanSummon(atMs: Int64 = StageAutomationState.currentEpochMs()) {
-        lock.withLock { $0.latestHumanSummonMs = atMs }
+        let handlers: [@Sendable () -> Void] = lock.withLock { s in
+            s.latestHumanSummonMs = atMs
+            s.backgroundPreemptGeneration &+= 1
+            let active = Array(s.backgroundCancelHandlers.values)
+            s.backgroundCancelHandlers.removeAll()
+            return active
+        }
+        for cancel in handlers { cancel() }
     }
 
     public func latestHumanSummonMs() -> Int64? { lock.withLock { $0.latestHumanSummonMs } }

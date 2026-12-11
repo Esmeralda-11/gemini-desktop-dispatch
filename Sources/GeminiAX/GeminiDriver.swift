@@ -120,11 +120,21 @@ public struct GeminiDriver: GeminiDriving {
     private static let newChatSidebarRowLimit = 12
     private static let nonControlRoles: Set<String> = [kAXOutlineRole, "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
 
-    internal static func liveHIDIdleSeconds() -> Double {
-        trackedHIDEventTypes.reduce(Double.greatestFiniteMagnitude) { best, ev in
-            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: ev)
-            return (age.isFinite && age >= 0.0 && age < best) ? age : best
+    internal static func liveHIDIdleSecondsOrNil() -> Double? {
+        var best = Double.greatestFiniteMagnitude
+        if let anyType = CGEventType(rawValue: UInt32.max) {
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyType)
+            if age.isFinite && age >= 0.0 && age < best { best = age }
         }
+        for ev in trackedHIDEventTypes {
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: ev)
+            if age.isFinite && age >= 0.0 && age < best { best = age }
+        }
+        return best < Double.greatestFiniteMagnitude ? best : nil
+    }
+
+    internal static func liveHIDIdleSeconds() -> Double {
+        liveHIDIdleSecondsOrNil() ?? Double.greatestFiniteMagnitude
     }
 
     internal static func isPressAccepted(_ err: AXError) -> Bool { err == .success || err == .cannotComplete }
@@ -426,6 +436,19 @@ public struct GeminiDriver: GeminiDriving {
         (await stageController?.handle(.status))?.status?.recallHoldReason != nil
     }
 
+    public func systemHIDIdleSeconds() async -> Double? { Self.liveHIDIdleSecondsOrNil() }
+
+    public func isWindowUnparkedOnMainWithStageEnabled() async -> Bool {
+        guard let snap = (await stageController?.handle(.status))?.status else { return false }
+        return snap.activeMode == .virtualStage && !snap.isGeminiParked && snap.windowState != .cloakedOnStage
+    }
+
+    private func shouldAbortSidebarCleanup(_ shouldAbort: (@Sendable () async -> Bool)?) async -> Bool {
+        if Task.isCancelled || windowPositioner.isGeminiFrontmost() { return true }
+        if let shouldAbort, await shouldAbort() { return true }
+        return false
+    }
+
     internal func recordSubmissionForTesting(
         conversationId: String, promptPrefix: String? = nil, folder: String? = nil,
         pid: pid_t? = nil, beforeSidebarIDs: Set<String> = []
@@ -581,19 +604,25 @@ public struct GeminiDriver: GeminiDriving {
         convId: String,
         op: String,
         menuTitles: Set<String>,
+        shouldAbort: (@Sendable () async -> Bool)? = nil,
         afterPress: (_ appEl: AXUIElement, _ window: AXUIElement, _ btn: AXUIElement, _ pid: pid_t) async -> Bool
     ) async -> Bool {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return false }
+        if await shouldAbortSidebarCleanup(shouldAbort) { return false }
         return await withBackgroundSidebarWindow(op: op) { window, pid in
+            if await shouldAbortSidebarCleanup(shouldAbort) { return false }
             let appEl = ax.appElement(for: pid)
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
-            guard let btn = findSidebarConversationButton(clean, in: window) else { return false }
+            guard !(await shouldAbortSidebarCleanup(shouldAbort)),
+                let btn = findSidebarConversationButton(clean, in: window)
+            else { return false }
             let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
             let menuItem = try? await Self.awaitCondition(
                 timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
             ) { () -> AXUIElement? in
-                ax.findPopupMenuItems(
+                if await shouldAbortSidebarCleanup(shouldAbort) { throw CancellationError() }
+                return ax.findPopupMenuItems(
                     in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
                 ).first {
                     menuTitles.contains(
@@ -602,12 +631,20 @@ public struct GeminiDriver: GeminiDriving {
                             .lowercased())
                 }?.element
             }
-            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
-            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
-                if !menuToken.isFinished { try? await Task.sleep(nanoseconds: 120_000_000) }
+            if await shouldAbortSidebarCleanup(shouldAbort) {
                 ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: !menuToken.isFinished)
+                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
+                return false
+            }
+            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
+            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
+                if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+                ax.dismissMenuSafely(
+                    appEl: appEl, window: window, anchor: btn, pid: pid,
+                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
                 return false
             }
             return await afterPress(appEl, window, btn, pid)
@@ -615,8 +652,15 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     public func markSidebarConversationAsRead(_ conversationId: String) async -> Bool {
+        await markSidebarConversationAsRead(conversationId, shouldAbort: nil)
+    }
+
+    public func markSidebarConversationAsRead(
+        _ conversationId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> Bool {
         await withSidebarContextMenuAction(
-            convId: conversationId, op: "mark_sidebar_read", menuTitles: Self.markAsReadMenuTitles
+            convId: conversationId, op: "mark_sidebar_read", menuTitles: Self.markAsReadMenuTitles,
+            shouldAbort: shouldAbort
         ) { appEl, window, btn, pid in
             _ = try? await Self.awaitCondition(
                 timeout: 0.25, pollNanoseconds: 35_000_000, evaluateFirst: false
@@ -638,15 +682,24 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     public func deleteManagedConversation(_ conversationId: String) async -> Bool {
-        await deleteManagedConversationDetailed(conversationId) == .deleted
+        await deleteManagedConversationDetailed(conversationId, shouldAbort: nil) == .deleted
     }
 
     public func deleteManagedConversationDetailed(_ conversationId: String) async -> SidebarDeletionOutcome {
+        await deleteManagedConversationDetailed(conversationId, shouldAbort: nil)
+    }
+
+    public func deleteManagedConversationDetailed(
+        _ conversationId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome {
         let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return .yieldedOrFailed }
+        if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
         return await withBackgroundSidebarWindow(op: "delete_managed_conv") { window, pid -> SidebarDeletionOutcome in
+            if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
             let appEl = ax.appElement(for: pid)
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
+            if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
             guard let btn = findSidebarConversationButton(clean, in: window) else {
                 guard let outline = findSidebarOutlineElement(in: window) else { return .yieldedOrFailed }
                 let totalRows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute).count
@@ -656,7 +709,8 @@ public struct GeminiDriver: GeminiDriving {
             let menuItem = try? await Self.awaitCondition(
                 timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
             ) { () -> AXUIElement? in
-                ax.findPopupMenuItems(
+                if await shouldAbortSidebarCleanup(shouldAbort) { throw CancellationError() }
+                return ax.findPopupMenuItems(
                     in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
                 ).first {
                     Self.deleteConversationMenuTitles.contains(
@@ -665,12 +719,20 @@ public struct GeminiDriver: GeminiDriving {
                             .lowercased())
                 }?.element
             }
-            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
-            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
-                if !menuToken.isFinished { try? await Task.sleep(nanoseconds: 120_000_000) }
+            if await shouldAbortSidebarCleanup(shouldAbort) {
                 ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: !menuToken.isFinished)
+                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
+                return .yieldedOrFailed
+            }
+            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
+            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
+                if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+                ax.dismissMenuSafely(
+                    appEl: appEl, window: window, anchor: btn, pid: pid,
+                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
                 return .yieldedOrFailed
             }
             let confirmLabels: Set<String> = [
@@ -679,6 +741,7 @@ public struct GeminiDriver: GeminiDriving {
             let outcome = try? await Self.awaitCondition(
                 timeout: 2.8, pollNanoseconds: 60_000_000, evaluateFirst: false
             ) { () -> Bool? in
+                if await shouldAbortSidebarCleanup(shouldAbort) { throw CancellationError() }
                 let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
                 for modal in modals {
                     if let confirmBtn = ax.findFirstElement(
@@ -691,6 +754,7 @@ public struct GeminiDriver: GeminiDriving {
                                         .lowercased())
                         })
                     {
+                        if await shouldAbortSidebarCleanup(shouldAbort) { throw CancellationError() }
                         ax.setMessagingTimeout(confirmBtn, seconds: 1.0)
                         if Self.isPressAccepted(ax.press(confirmBtn)) { return true }
                     }
@@ -725,7 +789,9 @@ public struct GeminiDriver: GeminiDriving {
                     _ = ax.press(cancelBtn)
                 }
             }
-            ax.dismissMenuSafely(appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: true)
+            ax.dismissMenuSafely(
+                appEl: appEl, window: window, anchor: btn, pid: pid,
+                alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost())
             return .yieldedOrFailed
         } ?? .yieldedOrFailed
     }
@@ -1768,7 +1834,10 @@ public struct GeminiDriver: GeminiDriving {
         var lockedStage: DisplayInfo?
         if let stageController {
             let snap = await stageController.statusSnapshot(daemonRunning: true)
-            if snap.activeMode == .virtualStage, snap.recallHoldReason == nil, !windowPositioner.isGeminiFrontmost(),
+            if snap.activeMode == .virtualStage,
+                (snap.isGeminiParked || snap.windowState == .cloakedOnStage),
+                snap.recallHoldReason == nil,
+                !windowPositioner.isGeminiFrontmost(),
                 let sDisp = snap.stageDisplay
             {
                 lockedStage = displays.first(where: { $0.id == sDisp.id })
