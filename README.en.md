@@ -6,6 +6,8 @@
 
 Offload deep analysis, multi-angle reviews, full-repo audits, isolated code changes, and batch image generation from **Antigravity, Codex, Claude Desktop, or Cursor** straight to your own `Gemini.app`—with **zero extra API bills** and **zero window stealing**.
 
+https://github.com/user-attachments/assets/886a368e-2fc5-4efa-b8d3-26e308f60925
+
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
    │  MCP tools (dispatch / continue / inspect)  +  fast hooks (~7–14 ms)

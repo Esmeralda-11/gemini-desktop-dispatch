@@ -6,6 +6,8 @@
 
 在 Antigravity、Codex、Claude Desktop 或 Cursor 里干活时，把长文深析、多视角比稿、全仓代码盲审、隔离改代码和批量生图直接交给本机 `Gemini.app` 在后台并行跑完——**不花额外 API 费用，也不抢你的窗口和鼠标**。
 
+https://github.com/user-attachments/assets/886a368e-2fc5-4efa-b8d3-26e308f60925
+
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
    │  MCP 工具 (dispatch / continue / inspect)  +  轻量钩子 (~7–14 ms)
