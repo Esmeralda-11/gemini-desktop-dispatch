@@ -865,4 +865,45 @@ struct LedgerAndHookTests {
             _ = try LedgerStore(databaseURL: dbURL, readOnly: true)
         }
     }
+
+    @Test("v5.4 Stop hook aggregate digest prevents A/B infinite ping-pong when >=2 pending_delivery runs coexist")
+    func stopHookMultiCandidateAntiPingPongRegression() throws {
+        let dir = try makeTempDir("gdd-stop-antipingpong")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+        let now = Date().timeIntervalSince1970
+        for (idx, rid) in ["job-pp-a", "job-pp-b"].enumerated() {
+            try ledger.upsertRun(
+                RunRecord(
+                    runId: rid, conversationId: "c_pp_\(idx)", sessionId: "conv-pp-1", mode: .ask,
+                    strategy: .askImage, status: .done, deliveryState: .pendingDelivery,
+                    createdAt: now - Double(10 - idx), updatedAt: now - Double(10 - idx)))
+        }
+        let agPayload = Data(#"{"hookEventName":"Stop","conversationId":"conv-pp-1"}"#.utf8)
+        let ag1 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: agPayload, stateDir: dir))
+        let ag2 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: agPayload, stateDir: dir))
+        let ag3 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: agPayload, stateDir: dir))
+        #expect(ag1["decision"]?.stringValue == "continue")
+        #expect(ag2["decision"]?.stringValue == "stop")
+        #expect(ag3["decision"]?.stringValue == "stop")
+
+        // Codex stop hook must also aggregate multi-candidate digests without alternating A <-> B:
+        for (idx, rid) in ["job-cx-a", "job-cx-b"].enumerated() {
+            try ledger.upsertRun(
+                RunRecord(
+                    runId: rid, conversationId: "c_cx_\(idx)", sessionId: "codex-pp-1", mode: .ask,
+                    strategy: .askImage, status: .done, deliveryState: .pendingDelivery,
+                    createdAt: now - Double(10 - idx), updatedAt: now - Double(10 - idx)))
+        }
+        let cxPayload = Data(#"{"hook_event_name":"Stop","session_id":"codex-pp-1","stop_hook_active":false}"#.utf8)
+        let cx1 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxPayload, stateDir: dir))
+        let cx2 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxPayload, stateDir: dir))
+        #expect(cx1["decision"]?.stringValue == "block")
+        #expect(cx2["decision"] == nil)
+    }
 }

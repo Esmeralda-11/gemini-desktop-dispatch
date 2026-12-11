@@ -284,6 +284,12 @@ public enum HookEngine {
         return (v, false)
     }
 
+    private static func aggregateStopDigest(prefix: String = "", candidates: [RunRecord]) -> String {
+        let joined = candidates.map { "\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)" }
+            .sorted().joined(separator: ",")
+        return prefix.isEmpty ? joined : "\(prefix):\(joined)"
+    }
+
     private static func claimStopDigest(
         _ convId: String, digest: String, ledger: LedgerStore, stateDir: URL?, now: Double
     ) -> Bool {
@@ -326,11 +332,11 @@ public enum HookEngine {
                 attentionCandidates.append(hit.record)
             }
         }
-        if let first = attentionCandidates.first(where: {
+        if let first = attentionCandidates.first,
             claimStopDigest(
-                sid, digest: "codex:\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)", ledger: ro,
+                sid, digest: aggregateStopDigest(prefix: "codex", candidates: attentionCandidates), ledger: ro,
                 stateDir: stateDir, now: now)
-        }) {
+        {
             let reason =
                 first.status == .needsApproval
                 ? stopApprovalReason(first)
@@ -392,12 +398,10 @@ public enum HookEngine {
                     peekSlotBeaconRecord(for: $0, ws: ws)?.record
                 })
         }
-        guard
-            let first = candidates.first(where: {
-                claimStopDigest(
-                    convId, digest: "\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)", ledger: ledger,
-                    stateDir: stateDir, now: now)
-            })
+        guard let first = candidates.first,
+            claimStopDigest(
+                convId, digest: aggregateStopDigest(candidates: candidates), ledger: ledger, stateDir: stateDir,
+                now: now)
         else { return decisionJSON("stop") }
         return decisionJSON(
             "continue",
