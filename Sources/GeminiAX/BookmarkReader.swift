@@ -1,15 +1,31 @@
 @preconcurrency import CoreFoundation
 import Foundation
 import GDDCore
+import os
 
 /// Zero-UI macOS bookmark reader for `com.google.GeminiMacOS` authorized Task-mode folders.
 public enum BookmarkReader {
     public static let geminiBundleIdentifier = "com.google.GeminiMacOS"
     private static let bookmarkKeySuffix = "_connected_folders_bookmarks"
     private static let bookmarkMagic: [UInt8] = [0x62, 0x6F, 0x6F, 0x6B]
+    private static let liveCacheTTLSeconds: TimeInterval = 3.0
+    private struct LiveFolderCache: Sendable {
+        var fetchedAt: TimeInterval = 0
+        var plistMtime: TimeInterval?
+        var entries: [AuthorizedFolderEntry] = []
+        var valid = false
+    }
+    private static let liveCache = OSAllocatedUnfairLock<LiveFolderCache>(initialState: LiveFolderCache())
 
     public enum AliasSource: String, Sendable, Equatable {
         case accountConfig, chatStoreMtime, authMtime, plistKeys, defaultFallback
+    }
+
+    private static func defaultPreferencesPlistMtime() -> TimeInterval? {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Preferences/\(geminiBundleIdentifier).plist")
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
+            .timeIntervalSince1970
     }
 
     public static func readAuthorizedFolders(
@@ -20,28 +36,52 @@ public enum BookmarkReader {
                 at: plistURL, fallbackAlias: nil, appSupportDir: appSupportDir, cachesDir: cachesDir,
                 requireExistingDirectory: requireExistingDirectory)
         }
+        let useLiveCache = (appSupportDir == nil && cachesDir == nil && requireExistingDirectory)
+        let now = Date().timeIntervalSince1970
+        let curMtime = useLiveCache ? defaultPreferencesPlistMtime() : nil
+        if useLiveCache,
+            let cached = liveCache.withLock({ c -> [AuthorizedFolderEntry]? in
+                guard c.valid, (now - c.fetchedAt) < liveCacheTTLSeconds, c.plistMtime == curMtime else { return nil }
+                return c.entries
+            })
+        {
+            return cached
+        }
         let (alias, source) = detectActiveUserAlias(plistDict: nil, appSupportDir: appSupportDir, cachesDir: cachesDir)
         let bundleID = geminiBundleIdentifier as CFString
         CFPreferencesAppSynchronize(bundleID)
+        let resolved: [AuthorizedFolderEntry]
         if let dict = CFPreferencesCopyAppValue("\(alias)\(bookmarkKeySuffix)" as CFString, bundleID) as? [String: Any]
         {
-            return decodeBookmarkDictionary(dict, requireExistingDirectory: requireExistingDirectory)
-        }
-        if let keys =
+            resolved = decodeBookmarkDictionary(dict, requireExistingDirectory: requireExistingDirectory)
+        } else if let keys =
             (CFPreferencesCopyKeyList(bundleID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String])?.filter(
                 { extractBookmarkKeyAlias($0) != nil }), !keys.isEmpty
         {
-            guard source == .defaultFallback,
+            if source == .defaultFallback,
                 let best = bestRankedBookmarkEntry(
                     keys: keys, lookup: { CFPreferencesCopyAppValue($0 as CFString, bundleID) as? [String: Any] })
-            else { return [] }
-            return decodeBookmarkDictionary(best.dict, requireExistingDirectory: requireExistingDirectory)
+            {
+                resolved = decodeBookmarkDictionary(best.dict, requireExistingDirectory: requireExistingDirectory)
+            } else {
+                resolved = []
+            }
+        } else {
+            let defaultPlist = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+                "Library/Preferences/\(geminiBundleIdentifier).plist")
+            resolved = resolveFromPlist(
+                at: defaultPlist, fallbackAlias: source == .defaultFallback ? nil : alias, appSupportDir: appSupportDir,
+                cachesDir: cachesDir, requireExistingDirectory: requireExistingDirectory)
         }
-        let defaultPlist = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-            "Library/Preferences/\(geminiBundleIdentifier).plist")
-        return resolveFromPlist(
-            at: defaultPlist, fallbackAlias: source == .defaultFallback ? nil : alias, appSupportDir: appSupportDir,
-            cachesDir: cachesDir, requireExistingDirectory: requireExistingDirectory)
+        if useLiveCache {
+            liveCache.withLock {
+                $0.fetchedAt = now
+                $0.plistMtime = curMtime
+                $0.entries = resolved
+                $0.valid = true
+            }
+        }
+        return resolved
     }
 
     public static func parseAccountConfigActiveAlias(_ raw: Data) -> String? {

@@ -883,8 +883,8 @@ struct PlanEImagePipelineTests {
         #expect(!FileManager.default.fileExists(atPath: missingPng.path))
         #expect(waited.payload["error"]?.stringValue?.contains("output_file_binary_missing") == true)
 
-        // 6. Plain-text followup on ask_image does not force imageGen reconfiguration;
-        //    and unknown-ledger image followup persists strategy == .askImage.
+        // 6. Plain-text followup on ask_image keeps Generate Image enabled by default (clearImageGenTool=false),
+        //    still gracefully handles text-only responses, and unknown-ledger image followup persists strategy == .askImage.
         let imgLaunch = await exec.execute(
             name: "dispatch",
             arguments: .object(["command": .string("image"), "prompt": .string("Cat")])
@@ -904,7 +904,8 @@ struct PlanEImagePipelineTests {
         )
         #expect(plainReply.isError == false)
         let lastReqs = await driver.getSubmittedRequests()
-        #expect(lastReqs.last?.imageGen == nil)
+        #expect(lastReqs.last?.imageGen != nil)
+        #expect(lastReqs.last?.clearImageGenTool == false)
 
         let orphanImgReply = try await exec.pipeline.followup(
             runId: nil, conversationId: "conv-orphan-99", prompt: "Draw sunset",
@@ -1293,5 +1294,100 @@ struct PlanEImagePipelineTests {
             ])
         )
         #expect(badApiTasks.isError == true)
+    }
+
+    @Test("v5.3.0 P0/P1: Plain-text image followup keeps Generate Image chip & derives sibling _edit1 path; image quota cooldown does not poison carbon tier")
+    func imagePlainTextFollowupPreservesChipAndQuotaCooldownIsolation() async throws {
+        let root = try makeTempDir("gdd-v530-img-p0")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. Round 1 image generation into explicit output_dir.
+        let batchDir = root.appendingPathComponent("batch", isDirectory: true)
+        let r1 = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw orange cat wearing blue hat"),
+                "aspect_ratio": .string("16:9"),
+                "output_dir": .string(batchDir.path),
+            ])
+        )
+        #expect(r1.isError == false)
+        let jobId = try #require(r1.payload["job_id"]?.stringValue)
+        let r1Saved = try #require(r1.payload["saved_to"]?.stringValue)
+        let r1Bytes = try Data(contentsOf: URL(fileURLWithPath: r1Saved))
+        let convId = try #require(exec.pipeline.ledger.getRun(jobId)?.conversationId)
+
+        // 2. Round 2 plain-text edit reply WITHOUT output_file/aspect_ratio/input_files MUST keep imageGen enabled!
+        await driver.setResponses(
+            for: convId,
+            states: [.done(markdown: "", steps: [], imageCardCount: 2)]
+        )
+        let r2 = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("Change the hat to red and add warm sunset"),
+            ])
+        )
+        #expect(r2.isError == false)
+        let reqs = await driver.getSubmittedRequests()
+        let editReq = try #require(reqs.last)
+        #expect(editReq.clearImageGenTool == false)
+        #expect(editReq.imageGen != nil)
+        #expect(editReq.imageGen?.aspectRatio == "16:9")
+
+        // Round 2 saves to sibling _edit1.png inside batchDir without overwriting round 1, and preserves batchOutputDir.
+        let r2Saved = try #require(r2.payload["saved_to"]?.stringValue)
+        #expect(r2Saved != r1Saved)
+        #expect(r2Saved.contains("_edit1.png"))
+        #expect(URL(fileURLWithPath: r2Saved).deletingLastPathComponent().path == URL(fileURLWithPath: r1Saved).deletingLastPathComponent().path)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: r1Saved)) == r1Bytes)
+        #expect(exec.pipeline.ledger.getRun(jobId)?.batchOutputDir != nil)
+
+        // 3. Image quota rate-limit cools "ask_image" only and never poisons "carbon" text/code tier.
+        //    (r1 used nextId=0, r2 followup incremented nextId=1, so this new dispatch gets conv-img-3.)
+        await driver.setResponses(
+            for: "conv-img-3",
+            states: [.failed(reason: "You have reached your image generation quota limit. Please try again later.")]
+        )
+        let quotaRes = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw sunset"),
+            ])
+        )
+        #expect(quotaRes.payload["status"]?.stringValue == "failed")
+        let cooldowns = exec.pipeline.ledger.activeCooldowns()
+        #expect(cooldowns["ask_image"] != nil)
+        #expect(cooldowns["carbon"] == nil)
+        #expect(cooldowns["neon"] == nil)
+        #expect(cooldowns["hydrogen"] == nil)
+
+        // 4. Multi-track plain Ask wait uses zero-switch readSidebarReadySnapshot gating.
+        let beforeSnapCalls = await driver.listReadyCalls
+        await driver.setResponses(for: "conv-img-4", states: [.done(markdown: "Track A done", steps: [])])
+        await driver.setResponses(for: "conv-img-5", states: [.done(markdown: "Track B done", steps: [])])
+        await driver.setReadySidebarIds(["conv-img-4", "conv-img-5"])
+        let multiAsk = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "tasks": .array([.string("Analyze option A"), .string("Analyze option B")]),
+                "mode": .string("ask"),
+                "slot_mode": .string("none"),
+            ])
+        )
+        #expect(multiAsk.isError == false)
+        let afterSnapCalls = await driver.listReadyCalls
+        #expect(afterSnapCalls > beforeSnapCalls)
     }
 }

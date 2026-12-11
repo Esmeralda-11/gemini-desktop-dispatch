@@ -307,6 +307,10 @@ public struct GeminiDriver: GeminiDriving {
             authorizedFolders: includeFolders ? folderProvider() : [], notes: notes)
     }
 
+    public func readAuthorizedFolders() async -> [AuthorizedFolderEntry] {
+        folderProvider()
+    }
+
     public func submit(_ req: SubmitRequest) async throws -> SubmitResult {
         if req.approvalButton == nil && req.conversation == nil && req.mode == .task,
             let rawFolder = req.folder?.trimmingCharacters(in: .whitespacesAndNewlines), !rawFolder.isEmpty
@@ -520,15 +524,18 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    private func findSidebarConversationButton(_ convId: String, in window: AXUIElement) -> AXUIElement? {
+    private func findSidebarConversationButton(
+        _ convId: String, in window: AXUIElement, rowLimit: Int = GeminiDriver.sidebarOutlineRowLimit
+    ) -> AXUIElement? {
         let ident = "sidebar.conversation.\(convId)"
+        let limit = max(Self.sidebarOutlineRowLimit, rowLimit)
         if let outline = findSidebarOutlineElement(in: window) {
             return ax.findFirstElement(
-                in: outline, maxDepth: 5, outlineRowLimit: Self.sidebarOutlineRowLimit, skipMessageListRows: true,
+                in: outline, maxDepth: 5, outlineRowLimit: limit, skipMessageListRows: true,
                 matching: { $0.role == "AXButton" && $0.identifier == ident })
         }
         return ax.findFirstElement(
-            in: window, maxDepth: 8, outlineRowLimit: Self.sidebarOutlineRowLimit, skipMessageListRows: true,
+            in: window, maxDepth: 8, outlineRowLimit: limit, skipMessageListRows: true,
             matching: { $0.role == "AXButton" && $0.identifier == ident })
     }
 
@@ -710,18 +717,26 @@ public struct GeminiDriver: GeminiDriving {
     public func deleteManagedConversationDetailed(
         _ conversationId: String, shouldAbort: (@Sendable () async -> Bool)?
     ) async -> SidebarDeletionOutcome {
+        await deleteManagedConversationDetailed(
+            conversationId, rowLimit: Self.sidebarOutlineRowLimit, shouldAbort: shouldAbort)
+    }
+
+    public func deleteManagedConversationDetailed(
+        _ conversationId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome {
         let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return .yieldedOrFailed }
         if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
+        let effectiveRowLimit = max(Self.sidebarOutlineRowLimit, min(rowLimit ?? Self.sidebarOutlineRowLimit, 300))
         return await withBackgroundSidebarWindow(op: "delete_managed_conv") { window, pid -> SidebarDeletionOutcome in
             if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
             let appEl = ax.appElement(for: pid)
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
             if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
-            guard let btn = findSidebarConversationButton(clean, in: window) else {
+            guard let btn = findSidebarConversationButton(clean, in: window, rowLimit: effectiveRowLimit) else {
                 guard let outline = findSidebarOutlineElement(in: window) else { return .yieldedOrFailed }
                 let totalRows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute).count
-                return totalRows <= Self.sidebarOutlineRowLimit ? .absentFromFullSidebar : .notVisibleInSidebar
+                return totalRows <= effectiveRowLimit ? .absentFromFullSidebar : .notVisibleInSidebar
             }
             let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
             let menuItem = try? await Self.awaitCondition(
@@ -781,7 +796,8 @@ public struct GeminiDriver: GeminiDriving {
                         if Self.isPressAccepted(ax.press(confirmBtn)) { return true }
                     }
                 }
-                if modals.isEmpty && findSidebarConversationButton(clean, in: window) == nil {
+                if modals.isEmpty && findSidebarConversationButton(clean, in: window, rowLimit: effectiveRowLimit) == nil
+                {
                     return true
                 }
                 return nil
@@ -1208,7 +1224,7 @@ public struct GeminiDriver: GeminiDriving {
             req.prompt, in: window, pid: pid, expectedAttachmentCount: refImages.count)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
         let polled =
-            try await Self.awaitCondition(timeout: 12.0, pollNanoseconds: 200_000_000) {
+            try await Self.awaitCondition(timeout: 3.0, pollNanoseconds: 200_000_000) {
                 () -> SidebarConversation? in
                 let current = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
                 return current.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })

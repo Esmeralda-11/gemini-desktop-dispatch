@@ -68,8 +68,9 @@ public enum VerifyGate {
         return (raw?.isEmpty == false) ? raw : nil
     }
     private static let manifestFileNames: Set<String> = [
-        "package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "build.rs",
-        "rust-toolchain", "rust-toolchain.toml",
+        "package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "setup.cfg",
+        "build.rs", "rust-toolchain", "rust-toolchain.toml", "pnpm-workspace.yaml", ".npmrc",
+        "conftest.py", "pytest.ini", "tox.ini",
     ]
     private static let fileURLAttrRegex = try! NSRegularExpression(
         pattern: #"(?:href|src|action|data)\s*=\s*['"]?\s*file://|url\(\s*['"]?\s*file://"#, options: [.caseInsensitive]
@@ -77,9 +78,16 @@ public enum VerifyGate {
     private static let htmlCommentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?-->"#)
     internal static func isProtectedManifestPath(_ rawPath: String) -> Bool {
         let lower = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
-        return manifestFileNames.contains(URL(fileURLWithPath: lower).lastPathComponent) || lower == ".cargo/config"
-            || lower == ".cargo/config.toml" || lower.hasSuffix("/.cargo/config")
-            || lower.hasSuffix("/.cargo/config.toml")
+        let base = URL(fileURLWithPath: lower).lastPathComponent
+        if manifestFileNames.contains(base) { return true }
+        if base.hasPrefix("package@") && base.hasSuffix(".swift") { return true }
+        if base.hasSuffix("makefile") || base.hasSuffix(".podspec") || base.hasPrefix(".yarnrc") { return true }
+        if lower == ".cargo/config" || lower == ".cargo/config.toml"
+            || lower.hasSuffix("/.cargo/config") || lower.hasSuffix("/.cargo/config.toml")
+        {
+            return true
+        }
+        return lower.hasPrefix("plugins/") || lower.contains("/plugins/")
     }
 
     public static func run(
@@ -418,9 +426,9 @@ public struct HarvestReport: Codable, Sendable, Equatable {
 public struct WorkspaceEngine: Sendable {
     public static let defaultSlotCount = 6, defaultTTLSeconds: Double = 1800, smallPackBudgetChars = 90_000
     private static let standardSlotIds: Set<String> = Set((1...defaultSlotCount).map { "slot-\($0)" })
-    private static let ignoredDirs: Set<String> = [
+    public static let ignoredDirs: Set<String> = [
         ".git", "node_modules", ".build", ".swiftpm", "dist", "build", "target", ".venv", "venv", "__pycache__",
-        ".next", "DerivedData", "Pods",
+        ".next", "DerivedData", "Pods", ".gradle",
     ]
     private static let ignoredExts: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "zip", "tar", "gz", "bin", "dylib", "so", "wasm", "mp4",
@@ -1192,26 +1200,32 @@ public struct WorkspaceEngine: Sendable {
                 }
                 let patchRes = try await Self.runGitAsync(cwd: ws, args: ["diff", "--binary", "\(base)..\(head)"])
                 let patchText = String(decoding: patchRes.stdout, as: UTF8.self)
-                if Security.scrubSecrets(patchText) != patchText {
-                    warnings.append(
-                        "Outbound patch 'changes.patch' appears to contain secret/credential material; please review manually before applying."
-                    )
-                }
+                let scrubbedPatchText = Security.scrubSecrets(patchText)
+                let patchHasSecrets = (scrubbedPatchText != patchText)
                 let pURL = runArtifactDir.appendingPathComponent("changes.patch")
-                try GDDPaths.atomicWritePrivate(patchRes.stdout, to: pURL)
-                patchPath = pURL.path
-                let refSpec =
-                    br.hasPrefix("gemini/slot-")
-                    ? "+refs/heads/\(br):refs/heads/\(br)" : "refs/heads/\(br):refs/heads/\(br)"
-                let fetch = try await Self.runGitAsync(
-                    cwd: URL(fileURLWithPath: srcRepo), args: ["fetch", ws.path, refSpec])
-                if fetch.exitCode != 0 {
-                    warnings.append("git fetch branch warning: \(fetch.stderrString.prefix(160))")
+                if patchHasSecrets {
+                    warnings.append(
+                        "Outbound patch 'changes.patch' contained secret/credential material; redacted patch saved and git fetch into source repo blocked for manual review."
+                    )
+                    try GDDPaths.atomicWritePrivate(Data(scrubbedPatchText.utf8), to: pURL)
+                    patchPath = pURL.path
+                    cleanMergeable = false
+                } else {
+                    try GDDPaths.atomicWritePrivate(patchRes.stdout, to: pURL)
+                    patchPath = pURL.path
+                    let refSpec =
+                        br.hasPrefix("gemini/slot-")
+                        ? "+refs/heads/\(br):refs/heads/\(br)" : "refs/heads/\(br):refs/heads/\(br)"
+                    let fetch = try await Self.runGitAsync(
+                        cwd: URL(fileURLWithPath: srcRepo), args: ["fetch", ws.path, refSpec])
+                    if fetch.exitCode != 0 {
+                        warnings.append("git fetch branch warning: \(fetch.stderrString.prefix(160))")
+                    }
+                    cleanMergeable =
+                        (try await Self.runGitAsync(
+                            cwd: URL(fileURLWithPath: srcRepo), args: ["apply", "--3way", "--check", pURL.path])
+                        ).exitCode == 0
                 }
-                cleanMergeable =
-                    (try await Self.runGitAsync(
-                        cwd: URL(fileURLWithPath: srcRepo), args: ["apply", "--3way", "--check", pURL.path])).exitCode
-                    == 0
             }
         }
         mutateSlot(slotId) { $0.status = "harvested" }

@@ -274,4 +274,62 @@ struct SecurityTests {
         // Closing JSON quote must remain intact.
         #expect(scrubbedSamples.contains(#""note":"[REDACTED]""#))
     }
+
+    @Test("v5.3.0 P0: validateOutputPath blocks app bundles, host hooks, toolchain dirs, and DB state files while allowing runs/outputs; SubprocessRunner kills entire process group")
+    func outputPathHardeningAndSubprocessProcessGroupKill() async throws {
+        let stateDir = GDDPaths.stateDirectoryURL.path
+        for forbidden in [
+            "~/Applications/gdd.app/Contents/MacOS/gdd",
+            "/Applications/Fake.app/Contents/MacOS/fake",
+            "~/.local/bin/gemini-api",
+            "~/.npm/malicious.js",
+            "~/.gemini/config/plugins/gemini-desktop-dispatch/hooks.json",
+            "~/.codex/hooks.json",
+            "~/.codex/config.toml",
+            "~/.cursor/mcp.json",
+            "~/Library/Application Support/Claude/claude_desktop_config.json",
+            "\(stateDir)/gdd.sqlite3",
+            "\(stateDir)/stage_prefs.json",
+            "/tmp/custom.app/Contents/Info.plist",
+        ] {
+            #expect(throws: SecurityError.self) {
+                _ = try Security.validateOutputPath(forbidden)
+            }
+        }
+        #expect(throws: SecurityError.self) {
+            _ = try Security.validateOutputDirectoryPath("~/Applications/gdd.app/Contents/MacOS")
+        }
+        #expect(throws: SecurityError.self) {
+            _ = try Security.validateOutputDirectoryPath("~/.local/bin")
+        }
+
+        // Default internal run output path under <stateDir>/runs/<id>/outputs/ remains allowed.
+        let allowedRunOut = "\(stateDir)/runs/job-test-allow/outputs/job-test-allow.png"
+        let validAllowed = try Security.validateOutputPath(allowedRunOut)
+        #expect(validAllowed.hasSuffix("/runs/job-test-allow/outputs/job-test-allow.png"))
+
+        // SubprocessRunner spawns in isolated process group and kills spawned grandchild on timeout.
+        let pidFile = "/tmp/gdd-pgkill-\(UUID().uuidString.prefix(8)).pid"
+        defer { try? FileManager.default.removeItem(atPath: pidFile) }
+        let res = try await SubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "/bin/sleep 30 & echo $! > \(pidFile); wait"],
+            timeoutSeconds: 0.6
+        )
+        #expect(res.timedOut == true)
+        if let rawPid = try? String(contentsOfFile: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let grandchildPid = Int32(rawPid), grandchildPid > 0
+        {
+            var alive = true
+            for _ in 0..<25 {
+                if Darwin.kill(grandchildPid, 0) != 0 && errno == ESRCH {
+                    alive = false
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            #expect(alive == false)
+        }
+    }
 }

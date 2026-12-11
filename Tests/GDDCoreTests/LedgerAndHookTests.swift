@@ -516,9 +516,53 @@ struct LedgerAndHookTests {
         #expect(saved.queuedSpecJSON?.contains("sk-proj-1234567890") == false)
         #expect(saved.queuedSpecJSON?.contains("[REDACTED]") == true)
 
-        // First upsertRun triggers lazy pruneExpiredUnlocked -> stale orphan dir removed, live run dir preserved!
+        // upsertRun stays pure O(1) without touching disk inside the DB mutex lock.
+        #expect(FileManager.default.fileExists(atPath: staleRunDir.path))
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path))
+
+        // Uncleaned managed sidebar conversation older than 7d retains its whitelist identity (up to 30d),
+        // while cleaned >7d runs and orphan >7d directories are pruned by periodic out-of-lock cleanup.
+        let tenDaysAgoEpoch = Date().timeIntervalSince1970 - (10 * 86_400)
+        try ledger.upsertRun(RunRecord(
+            runId: "job-uncleaned-deep-sidebar",
+            conversationId: "c_deep_uncleaned_1",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgoEpoch,
+            updatedAt: tenDaysAgoEpoch,
+            sidebarCleanedAt: nil
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-cleaned-old-sidebar",
+            conversationId: "c_old_cleaned_1",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgoEpoch,
+            updatedAt: tenDaysAgoEpoch,
+            sidebarCleanedAt: tenDaysAgoEpoch + 60
+        ))
+        _ = ledger.pruneExpiredRunDirectories(runsRoot: runsDir)
         #expect(!FileManager.default.fileExists(atPath: staleRunDir.path))
         #expect(FileManager.default.fileExists(atPath: liveRunDir.path))
+        #expect(ledger.getRun("job-uncleaned-deep-sidebar") != nil)
+        #expect(ledger.getRun("job-cleaned-old-sidebar") == nil)
+
+        // Indexed column-only known conversation query & active image query scale beyond 100 rows.
+        for i in 0..<110 {
+            try ledger.upsertRun(RunRecord(
+                runId: "job-scale-\(i)",
+                conversationId: "c_scale_\(i)",
+                strategy: i == 0 ? .askImage : .ask,
+                status: i == 0 ? .running : .done,
+                deliveryState: i == 0 ? .running : .delivered
+            ))
+        }
+        let allKnown = ledger.allKnownManagedConversationIds()
+        #expect(allKnown.count >= 111)
+        #expect(allKnown.contains("c_scale_0"))
+        #expect(allKnown.contains("c_scale_109"))
+        let activeImages = ledger.listActiveImageRuns()
+        #expect(activeImages.map(\.runId) == ["job-scale-0"])
     }
 
     @Test("LedgerStore scrubs title/steps/verifyJSON/reviewJSON/harvestJSON, enforces 0700/0600 on existing DB & WAL sidecars, and deletes removed slot keys")

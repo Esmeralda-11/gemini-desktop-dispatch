@@ -1167,7 +1167,7 @@ struct WorkspaceAndPipelineTests {
         #expect(explicitWait.isError == false)
         #expect(explicitWait.payload["markdown"]?.stringValue == "SUPER_PRIVATE_CROSS_SESSION_CONVERSATION_BODY")
 
-        // 3. WorkspaceEngine.harvest warns when `changes.patch` contains secret sample text without corrupting patch applicability.
+        // 3. WorkspaceEngine.harvest fails closed when `changes.patch` contains secrets: redacts patch on disk and blocks git fetch.
         let sourceRepo = root.appendingPathComponent("repo-patch-scan", isDirectory: true)
         try await initSampleGitRepo(at: sourceRepo)
         let acq = try await ws.acquireSlot(
@@ -1197,8 +1197,40 @@ struct WorkspaceAndPipelineTests {
             expectedNonce: acq.runNonce
         )
         #expect(harvestReport.changedFiles == ["Client.swift"])
-        #expect(harvestReport.cleanMergeable == true)
+        #expect(harvestReport.cleanMergeable == false)
         #expect(harvestReport.warnings.contains { $0.contains("changes.patch") && ($0.contains("secret") || $0.contains("credential")) })
+        let patchOnDisk = try String(contentsOfFile: try #require(harvestReport.patchPath), encoding: .utf8)
+        #expect(!patchOnDisk.contains("hardcoded_test_secret_123456"))
+        #expect(patchOnDisk.contains("[REDACTED]"))
+        let branchCheck = try await SubprocessRunner.run(
+            executable: "/usr/bin/git",
+            arguments: ["rev-parse", "--verify", "refs/heads/\(try #require(acq.branch))"],
+            currentDirectory: sourceRepo
+        )
+        #expect(branchCheck.exitCode != 0)
+
+        // 4. VerifyGate blocks Swift version-specific manifests, GNUmakefile, yarnrc, and SwiftPM Plugins/**.
+        for protected in [
+            "Package@swift-6.0.swift",
+            "sub/Package@swift-5.10.swift",
+            "GNUmakefile",
+            ".yarnrc.yml",
+            "Plugins/CodeGen/plugin.swift",
+            "tests/conftest.py",
+            "MyLib.podspec",
+        ] {
+            #expect(VerifyGate.isProtectedManifestPath(protected) == true)
+        }
+        #expect(VerifyGate.isProtectedManifestPath("Sources/App/Main.swift") == false)
+
+        // 5. hasRecentSlotDiskActivity ignores heavy build/venv dirs (.venv, target, Pods) and bounds scan entries.
+        let diskSlot = root.appendingPathComponent("slot-disk-scan", isDirectory: true)
+        let venvDir = diskSlot.appendingPathComponent("workspace/.venv/lib", isDirectory: true)
+        try FileManager.default.createDirectory(at: venvDir, withIntermediateDirectories: true)
+        try "ignored".write(to: venvDir.appendingPathComponent("fresh.py"), atomically: true, encoding: .utf8)
+        let oldDate = Date(timeIntervalSinceNow: -3600)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: diskSlot.appendingPathComponent("workspace").path)
+        #expect(ExecutionPipeline.hasRecentSlotDiskActivity(slotPath: diskSlot.path, withinSeconds: 60) == false)
     }
 
     @Test("P2-4: shouldAutoDrainProvider returning false skips drainQueueIfPossible on slot harvest, failure release, cancel, and keeper tick")

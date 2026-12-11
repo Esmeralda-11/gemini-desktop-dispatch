@@ -229,6 +229,7 @@ public enum UnreadSidebarInspector {
 
 public protocol GeminiDriving: Sendable {
     func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport
+    func readAuthorizedFolders() async -> [AuthorizedFolderEntry]
     func submit(_ req: SubmitRequest) async throws -> SubmitResult
     func read(_ conv: ConversationRef) async throws -> TurnState
     func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws
@@ -256,6 +257,9 @@ public protocol GeminiDriving: Sendable {
     func deleteManagedConversationDetailed(
         _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
     ) async -> SidebarDeletionOutcome
+    func deleteManagedConversationDetailed(
+        _ convId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome
     func extractLatestImage(
         _ conv: ConversationRef,
         beforeCardCount: Int,
@@ -269,6 +273,10 @@ public protocol GeminiDriving: Sendable {
 extension GeminiDriving {
     public func doctor(includeModels: Bool) async -> DoctorReport {
         await doctor(includeModels: includeModels, includeFolders: false)
+    }
+
+    public func readAuthorizedFolders() async -> [AuthorizedFolderEntry] {
+        await doctor(includeModels: false, includeFolders: true).authorizedFolders
     }
 
     public func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>)
@@ -330,6 +338,13 @@ extension GeminiDriving {
     ) async -> SidebarDeletionOutcome {
         if let shouldAbort, await shouldAbort() { return .yieldedOrFailed }
         return await deleteManagedConversationDetailed(convId)
+    }
+
+    public func deleteManagedConversationDetailed(
+        _ convId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome {
+        _ = rowLimit
+        return await deleteManagedConversationDetailed(convId, shouldAbort: shouldAbort)
     }
 
     public func extractLatestImage(

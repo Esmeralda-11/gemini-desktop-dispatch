@@ -301,7 +301,7 @@ public struct ExecutionPipeline: Sendable {
     }
 
     public func currentAuthorizedFolders() async -> [AuthorizedFolderEntry] {
-        await driver.doctor(includeModels: false, includeFolders: true).authorizedFolders
+        await driver.readAuthorizedFolders()
     }
 
     private static func slotMode(for strategy: RunStrategyKind) -> String {
@@ -621,6 +621,14 @@ public struct ExecutionPipeline: Sendable {
                             return ledgerRef.loadAllSlots().contains { $0.status != "idle" && $0.runId == rid }
                         },
                         isCancelled: { cancelledFlag.withLock { $0 } })
+                    if !dryRun && !cancelledFlag.withLock({ $0 }) {
+                        let protected = activeLeased.union(inFlightHarvest).union(uiRef.inFlightHarvestRunIds())
+                        _ = ledgerRef.pruneExpiredRunDirectories(
+                            runsRoot: runsRoot,
+                            now: tickNow,
+                            protectedRunIds: protected,
+                            isCancelled: { cancelledFlag.withLock { $0 } })
+                    }
                     cont.resume(returning: res)
                 }
             }
@@ -698,7 +706,7 @@ public struct ExecutionPipeline: Sendable {
                         continue
                     }
                     let step = await self.driver.deleteManagedConversationDetailed(
-                        cid, shouldAbort: isBackgroundAuto ? shouldYieldBG : nil)
+                        cid, rowLimit: isBackgroundAuto ? 80 : 300, shouldAbort: isBackgroundAuto ? shouldYieldBG : nil)
                     let doneAt = now ?? self.nowProvider()
                     if isBackgroundAuto && step != .yieldedOrFailed {
                         await self.uiActor.recordBackgroundSidebarGCAttempt(at: doneAt)
@@ -768,11 +776,12 @@ public struct ExecutionPipeline: Sendable {
     }
 
     public static func hasRecentSlotDiskActivity(
-        slotPath: String, withinSeconds: TimeInterval = 600, now: Double = Date().timeIntervalSince1970
+        slotPath: String, withinSeconds: TimeInterval = 600, now: Double = Date().timeIntervalSince1970,
+        maxScannedEntries: Int = 256
     ) -> Bool {
         let cutoff = now - max(1, withinSeconds)
         let root = URL(fileURLWithPath: slotPath, isDirectory: true)
-        let skip: Set<String> = [".git", ".build", ".swiftpm", "node_modules"]
+        let skip = WorkspaceEngine.ignoredDirs
         func statNonSymlink(_ path: String) -> (fmt: mode_t, mtime: Double)? {
             var st = Darwin.stat()
             guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return nil }
@@ -786,17 +795,20 @@ public struct ExecutionPipeline: Sendable {
             return true
         }
 
+        var scannedEntries = 0
         func scan(_ dir: URL, _ depth: Int) -> Bool {
-            guard depth <= 10,
+            guard depth <= 10, scannedEntries < maxScannedEntries,
                 let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
             else { return false }
-            return items.contains { item in
-                !skip.contains(item.lastPathComponent)
-                    && (statNonSymlink(item.path).map {
-                        (($0.fmt == S_IFREG || $0.fmt == S_IFDIR) && $0.mtime >= cutoff)
-                            || ($0.fmt == S_IFDIR && scan(item, depth + 1))
-                    } ?? false)
+            for item in items {
+                if scannedEntries >= maxScannedEntries { return false }
+                if skip.contains(item.lastPathComponent) { continue }
+                scannedEntries += 1
+                guard let info = statNonSymlink(item.path) else { continue }
+                if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
+                if info.fmt == S_IFDIR && scan(item, depth + 1) { return true }
             }
+            return false
         }
         return scan(root.appendingPathComponent("outputs", isDirectory: true), 1)
             || scan(root.appendingPathComponent("workspace", isDirectory: true), 1)
@@ -957,9 +969,7 @@ public struct ExecutionPipeline: Sendable {
         }
         var hasActiveImageRun = false
         if !Task.isCancelled {
-            let activeImgRuns = ledger.listRuns(limit: 100, activeOnly: true).filter {
-                $0.strategy == .askImage && $0.status == .running
-            }
+            let activeImgRuns = ledger.listActiveImageRuns()
             hasActiveImageRun = !activeImgRuns.isEmpty
             if !activeImgRuns.isEmpty {
                 let snap = (try? await uiActor.withSerialUI {
@@ -1021,6 +1031,46 @@ public struct ExecutionPipeline: Sendable {
             _ = try? workspace.releaseSlot(acq.leaseId, force: true)
             throw error
         }
+    }
+
+    internal static func deriveFollowupImageOutputPath(
+        previousOutputFile: String?, batchOutputDir: String?
+    ) -> String? {
+        let fm = FileManager.default
+        if let prev = previousOutputFile?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !prev.isEmpty, Security.isSupportedDesktopImageOutputExtension(prev)
+        {
+            let prevURL = URL(fileURLWithPath: prev)
+            let dirURL = prevURL.deletingLastPathComponent()
+            let ext = prevURL.pathExtension.isEmpty ? "png" : prevURL.pathExtension
+            let rawStem = prevURL.deletingPathExtension().lastPathComponent
+            let baseStem: String
+            if let range = rawStem.range(of: #"_edit\d+$"#, options: .regularExpression) {
+                baseStem = String(rawStem[..<range.lowerBound])
+            } else {
+                baseStem = rawStem
+            }
+            for idx in 1...999 {
+                let candidate = dirURL.appendingPathComponent("\(baseStem)_edit\(idx).\(ext)").path
+                if !fm.fileExists(atPath: candidate),
+                    let valid = try? Security.validateOutputPath(candidate)
+                {
+                    return valid
+                }
+            }
+        }
+        if let dir = batchOutputDir?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+            let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
+            for idx in 1...999 {
+                let candidate = dirURL.appendingPathComponent("edit-\(idx).png").path
+                if !fm.fileExists(atPath: candidate),
+                    let valid = try? Security.validateOutputPath(candidate)
+                {
+                    return valid
+                }
+            }
+        }
+        return nil
     }
 
     private static func validateOptionalOutputFile(_ raw: String?) throws -> String? {
@@ -1146,12 +1196,12 @@ public struct ExecutionPipeline: Sendable {
         do {
             let validTarget = try Security.validateOutputPath(targetPath)
             let targetURL = URL(fileURLWithPath: validTarget)
-            try FileManager.default.createDirectory(
-                at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try GDDPaths.ensurePrivateDirectory(targetURL.deletingLastPathComponent())
             let tmpURL = targetURL.deletingLastPathComponent()
                 .appendingPathComponent(".gdd-bin-\(UUID().uuidString.lowercased()).tmp")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             try WorkspaceEngine.copyCoWSync(from: sourcePath, to: tmpURL.path)
+            _ = Darwin.chmod(tmpURL.path, 0o600)
             if Security.isSymlink(targetURL.path) || Security.isSymlink(targetURL.deletingLastPathComponent().path) {
                 throw SecurityError.symlinkRejected(targetURL.path)
             }
@@ -1288,10 +1338,6 @@ public struct ExecutionPipeline: Sendable {
                         let imgOpts = ImageGenerationOptions(
                             aspectRatio: track.aspectRatio,
                             inputFiles: trackImgs)
-                        let existingConvs = ledger.listRuns(limit: 100, activeOnly: false).map(\.conversationId)
-                        let knownConvs = Set((launched.map(\.conversationId) + existingConvs).filter {
-                            !$0.isEmpty && !$0.hasPrefix("pending-")
-                        })
                         let resolvedTrackIdx = track.trackIndex ?? (idx + 1)
                         do {
                             let rec: RunRecord = try await uiActor.withSerialUI {
@@ -1299,24 +1345,7 @@ public struct ExecutionPipeline: Sendable {
                                     SubmitRequest(
                                         prompt: track.prompt, mode: .ask, model: track.model,
                                         level: track.level, folder: nil, imageGen: imgOpts))
-                                var finalConvId = sub.conversation.id
-                                if tracks.count > 1 && finalConvId.hasPrefix("pending-") {
-                                    let bindDeadline = Date().addingTimeInterval(6.0)
-                                    while !Task.isCancelled && Date() < bindDeadline
-                                        && finalConvId.hasPrefix("pending-")
-                                    {
-                                        try? await Task.sleep(nanoseconds: 300_000_000)
-                                        if Task.isCancelled { break }
-                                        if let resolved = try? await driver.resolvePendingConversation(
-                                            ConversationRef(id: finalConvId),
-                                            knownExistingConversationIds: knownConvs),
-                                            !resolved.id.isEmpty && !resolved.id.hasPrefix("pending-")
-                                        {
-                                            finalConvId = resolved.id
-                                            break
-                                        }
-                                    }
-                                }
+                                let finalConvId = sub.conversation.id
                                 return try upsertAndReturn(
                                     RunRecord(
                                         runId: runId, conversationId: finalConvId, sessionId: sessionId,
@@ -1600,16 +1629,16 @@ public struct ExecutionPipeline: Sendable {
             states[id] = rec
         }
         let baseSec = max(0.01, Double(pollIntervalNanoseconds) / 1_000_000_000.0)
-        let imageFallbackInterval: TimeInterval = pollIntervalNanoseconds < 100_000_000 ? 0.05 : 8.0
+        let sidebarFallbackInterval: TimeInterval = pollIntervalNanoseconds < 100_000_000 ? 0.05 : 8.0
         while true {
             try Task.checkCancellation()
             await autoDrainIfAllowed()
             try Task.checkCancellation()
-            let hasMultiImageRunning = runIds.count > 1 && runIds.contains {
+            let hasMultiSidebarAskRunning = runIds.count > 1 && runIds.contains {
                 guard let r = states[$0] else { return false }
-                return r.strategy == .askImage && !r.status.isTerminal && r.status != .queued
+                return (r.strategy == .ask || r.strategy == .askImage) && !r.status.isTerminal && r.status != .queued
             }
-            let sidebarSnap: SidebarReadySnapshot = hasMultiImageRunning
+            let sidebarSnap: SidebarReadySnapshot = hasMultiSidebarAskRunning
                 ? ((try? await uiActor.withSerialUI {
                     await driver.readSidebarReadySnapshot()
                 }) ?? SidebarReadySnapshot())
@@ -1630,13 +1659,14 @@ public struct ExecutionPipeline: Sendable {
                     let shouldCheckAX: Bool
                     if current.strategy.usesSlot {
                         shouldCheckAX = polls > 0 && (polls + idx) % 6 == 0
-                    } else if hasMultiImageRunning && current.strategy == .askImage
+                    } else if hasMultiSidebarAskRunning
+                        && (current.strategy == .ask || current.strategy == .askImage)
                         && !current.conversationId.isEmpty && !current.conversationId.hasPrefix("pending-")
                     {
                         let isReady = sidebarSnap.readyIds.contains(current.conversationId)
                             || sidebarSnap.selectedId == current.conversationId
                         let sinceLast = Date().timeIntervalSince(lastImagePollAt[id] ?? waitStartedAt)
-                        shouldCheckAX = isReady || sinceLast >= imageFallbackInterval
+                        shouldCheckAX = isReady || sinceLast >= sidebarFallbackInterval
                         if shouldCheckAX { lastImagePollAt[id] = Date() }
                     } else {
                         shouldCheckAX = true
@@ -1841,10 +1871,9 @@ public struct ExecutionPipeline: Sendable {
                 }
                 var active = current
                 if active.conversationId.hasPrefix("pending-") {
-                    let knownIds = Set(
-                        (ledger.listRuns(limit: 100, activeOnly: false).filter { $0.runId != active.runId }.map(
-                            \.conversationId)
-                            + workspace.slotStatus().filter { $0.runId != active.runId }.compactMap(\.convId)).filter {
+                    let knownIds: Set<String> = ledger.allKnownManagedConversationIds(excludingRunId: active.runId)
+                        .union(
+                            workspace.slotStatus().filter { $0.runId != active.runId }.compactMap(\.convId).filter {
                                 !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-")
                             })
                     let pendingRef = active.conversationRef
@@ -1950,7 +1979,8 @@ public struct ExecutionPipeline: Sendable {
                             return try await failSlotOnQuotaCooldown(
                                 active, reason: reason, wallElapsed: wallElapsed, autoDrain: autoDrain)
                         }
-                        ledger.setTierCooldown(tier: active.model, durationSeconds: 900, reason: reason)
+                        let cooldownTier = (active.strategy == .askImage) ? "ask_image" : active.model
+                        ledger.setTierCooldown(tier: cooldownTier, durationSeconds: 900, reason: reason)
                         return try await failNonSlotRun(active, reason: reason, wallElapsed: wallElapsed)
                     }
                     return active.strategy.usesSlot
@@ -2936,11 +2966,10 @@ public struct ExecutionPipeline: Sendable {
         } ?? false
         let hasExplicitNonImageOut = validatedOut != nil && !isExplicitImageOut
         let shouldConfigureImageGen = (aspectRatio != nil)
-            || (existing?.strategy == .askImage && !hasExplicitNonImageOut
-                && (isExplicitImageOut || !inputFiles.isEmpty))
+            || (existing?.strategy == .askImage && !hasExplicitNonImageOut)
             || (existing == nil && isStrictImageOut)
         let isImageFollowup = (existing?.strategy == .askImage) || shouldConfigureImageGen
-        let clearImageGenTool = (existing?.strategy == .askImage && !shouldConfigureImageGen)
+        let clearImageGenTool = (existing?.strategy == .askImage && hasExplicitNonImageOut)
         let imgOpts: ImageGenerationOptions? = shouldConfigureImageGen
             ? ImageGenerationOptions(
                 aspectRatio: aspectRatio ?? existing?.aspectRatio,
@@ -3025,8 +3054,8 @@ public struct ExecutionPipeline: Sendable {
                             $0.outputFile = validatedOut
                             $0.savedTo = nil
                         } else if cleanApproveBtn == nil && ex.strategy == .askImage {
-                            $0.outputFile = nil
-                            $0.batchOutputDir = nil
+                            $0.outputFile = Self.deriveFollowupImageOutputPath(
+                                previousOutputFile: $0.outputFile, batchOutputDir: $0.batchOutputDir)
                             $0.savedTo = nil
                         }
                         if isImageFollowup {

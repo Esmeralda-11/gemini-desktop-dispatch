@@ -562,7 +562,7 @@ public final class LedgerStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 5
     public let databaseURL: URL, isReadOnly: Bool
     private let lock = NSLock()
-    private var db: OpaquePointer?, didPruneExpired = false, walPermissionsTightened = false,
+    private var db: OpaquePointer?, walPermissionsTightened = false,
         shmPermissionsTightened = false
     private var siblingStateDir: URL { databaseURL.deletingLastPathComponent() }
 
@@ -882,37 +882,85 @@ public final class LedgerStore: @unchecked Sendable {
         let safe = Self.sanitizedForPersistence(record)
         try withDB { handle in
             try writeRunUnlocked(handle, safe)
-            if !didPruneExpired {
-                didPruneExpired = true
-                pruneExpiredUnlocked(handle, now: safe.updatedAt)
-            }
             tightenSidecarPermissions()
         }
     }
 
-    private func pruneExpiredUnlocked(_ handle: OpaquePointer, now: Double) {
+    /// Periodically prunes expired ledger rows without touching the filesystem inside the DB mutex.
+    /// Managed sidebar conversations that have not yet been cleaned from Gemini.app's sidebar retain
+    /// their whitelist identity for up to 30 days so deep-sidebar rows never become uncollectable orphans.
+    @discardableResult
+    public func pruneExpiredDatabaseRecords(now: Double = Date().timeIntervalSince1970) -> (
+        prunedRunIds: [String], liveRunIds: Set<String>
+    ) {
         let sevenDaysAgo = now - (7 * 86_400)
-        for (sql, cutoff) in [
-            ("DELETE FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?", sevenDaysAgo),
-            ("DELETE FROM turn_intents WHERE expires_at < ?", now - 3600),
-            ("DELETE FROM tier_cooldowns WHERE until_epoch < ?", now),
-            ("DELETE FROM session_sticky WHERE updated_at < ?", sevenDaysAgo),
-        ] { try? stepDoneUnlocked(handle, sql, [cutoff]) }
-        let runsDir = siblingStateDir.appendingPathComponent("runs", isDirectory: true)
-        guard !Security.isSymlink(runsDir.path),
+        let thirtyDaysAgo = now - (30 * 86_400)
+        return (try? withDB { handle in
+            let expiredCandidates: [RunRecord] = queryJSONUnlocked(
+                handle,
+                "SELECT payload_json FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?",
+                [sevenDaysAgo]
+            )
+            var prunedIds: [String] = []
+            for rec in expiredCandidates {
+                let isManagedSidebar = !rec.isTemporary
+                    && SidebarGCPlanner.isManagedSidebarConversationId(rec.conversationId)
+                let stillNeedsSidebarGC = isManagedSidebar && rec.sidebarCleanedAt == nil
+                if stillNeedsSidebarGC && rec.updatedAt >= thirtyDaysAgo { continue }
+                if (try? stepDoneUnlocked(handle, "DELETE FROM runs WHERE run_id = ?", [rec.runId])) != nil {
+                    prunedIds.append(rec.runId)
+                }
+            }
+            for (sql, cutoff) in [
+                ("DELETE FROM turn_intents WHERE expires_at < ?", now - 3600),
+                ("DELETE FROM tier_cooldowns WHERE until_epoch < ?", now),
+                ("DELETE FROM session_sticky WHERE updated_at < ?", sevenDaysAgo),
+            ] { try? stepDoneUnlocked(handle, sql, [cutoff]) }
+            _ = sqlite3_exec(handle, "PRAGMA wal_checkpoint(PASSIVE)", nil, nil, nil)
+            let liveIds = Set(queryUnlocked(handle, "SELECT run_id FROM runs") { $0.text(0) })
+            return (prunedIds, liveIds)
+        }) ?? ([], [])
+    }
+
+    /// Prunes expired DB records and then removes orphan/expired `runs/<id>/` directories completely
+    /// outside the SQLite mutex lock so background cleanup never stalls foreground reads or writes.
+    @discardableResult
+    public func pruneExpiredRunDirectories(
+        runsRoot: URL? = nil,
+        now: Double = Date().timeIntervalSince1970,
+        protectedRunIds: Set<String> = [],
+        isCancelled: @Sendable () -> Bool = { false }
+    ) -> Int {
+        guard !isCancelled() else { return 0 }
+        let sevenDaysAgo = now - (7 * 86_400)
+        let (_, liveIds) = pruneExpiredDatabaseRecords(now: now)
+        let runsDir = runsRoot ?? siblingStateDir.appendingPathComponent("runs", isDirectory: true)
+        guard !isCancelled(), !Security.isSymlink(runsDir.path),
             let entries = try? FileManager.default.contentsOfDirectory(
                 at: runsDir, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
                 options: [.skipsHiddenFiles]), !entries.isEmpty
-        else { return }
-        let liveIds = Set(queryUnlocked(handle, "SELECT run_id FROM runs") { $0.text(0) })
-        for entry in entries where !Security.isSymlink(entry.path) && !liveIds.contains(entry.lastPathComponent) {
+        else { return 0 }
+        let canonRoot = Security.canonicalizePath(runsDir.path)
+        let prefix = canonRoot.hasSuffix("/") ? canonRoot : (canonRoot + "/")
+        var removedCount = 0
+        for entry in entries {
+            if isCancelled() { break }
+            let runId = entry.lastPathComponent
+            guard !liveIds.contains(runId), !protectedRunIds.contains(runId), !Security.isSymlink(entry.path) else {
+                continue
+            }
+            let canonEntry = Security.canonicalizePath(entry.path)
+            guard canonEntry.hasPrefix(prefix), canonEntry != canonRoot else { continue }
             let vals = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
             if vals?.isDirectory == true, let mtime = vals?.contentModificationDate?.timeIntervalSince1970,
                 mtime < sevenDaysAgo
             {
-                try? FileManager.default.removeItem(at: entry)
+                if (try? FileManager.default.removeItem(at: entry)) != nil {
+                    removedCount += 1
+                }
             }
         }
+        return removedCount
     }
     @discardableResult
     public func mutateRun(_ runId: String, _ transform: (inout RunRecord) -> Void) throws -> RunRecord? {
@@ -984,6 +1032,31 @@ public final class LedgerStore: @unchecked Sendable {
             "SELECT payload_json FROM runs WHERE conversation_id GLOB 'c_*' "
                 + "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
             [max(1, limit)])
+    }
+
+    /// Fast indexed column-only query for all known `c_*` conversation IDs without decoding `payload_json`.
+    public func allKnownManagedConversationIds(excludingRunId: String? = nil) -> Set<String> {
+        let rows: [String] =
+            (try? withDB { handle in
+                if let exclude = excludingRunId, !exclude.isEmpty {
+                    return queryUnlocked(
+                        handle,
+                        "SELECT DISTINCT conversation_id FROM runs WHERE conversation_id GLOB 'c_*' AND run_id != ?",
+                        [exclude]
+                    ) { $0.text(0) }
+                }
+                return queryUnlocked(
+                    handle,
+                    "SELECT DISTINCT conversation_id FROM runs WHERE conversation_id GLOB 'c_*'"
+                ) { $0.text(0) }
+            }) ?? []
+        return Set(rows)
+    }
+
+    public func listActiveImageRuns() -> [RunRecord] {
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask_image' "
+                + "ORDER BY updated_at DESC, rowid DESC")
     }
 
     @discardableResult
