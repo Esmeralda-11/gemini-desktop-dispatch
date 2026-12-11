@@ -838,4 +838,63 @@ struct LedgerAndHookTests {
             try HookStateStore.withExclusiveLock(stateDir: symStateDir) {}
         }
     }
+
+    @Test("v5.3.0 blind-review F-03/F-12: pruneExpiredRunDirectories fails closed on DB error and transactional prune preserves uncleaned managed c_*")
+    func pruneExpiredRunDirectoriesFailsClosedAndTransactionalPrune() async throws {
+        let dir = try makeTempDir("gdd-prune-failclosed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("gdd.sqlite3")
+        let runsRoot = dir.appendingPathComponent("runs", isDirectory: true)
+        try FileManager.default.createDirectory(at: runsRoot, withIntermediateDirectories: true)
+
+        let rwLedger = try LedgerStore(databaseURL: dbURL)
+        let now = Date().timeIntervalSince1970
+        let tenDaysAgo = now - (10 * 86_400)
+        try rwLedger.upsertRun(RunRecord(
+            runId: "job-old-managed",
+            conversationId: "c_1122334455667788",
+            mode: .ask,
+            strategy: .ask,
+            model: "carbon",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgo,
+            updatedAt: tenDaysAgo
+        ))
+        try rwLedger.upsertRun(RunRecord(
+            runId: "job-old-cleaned",
+            conversationId: "c_9988776655443322",
+            mode: .ask,
+            strategy: .ask,
+            model: "carbon",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgo,
+            updatedAt: tenDaysAgo,
+            sidebarCleanedAt: tenDaysAgo + 60
+        ))
+
+        let liveRunDir = runsRoot.appendingPathComponent("job-old-managed", isDirectory: true)
+        let cleanedRunDir = runsRoot.appendingPathComponent("job-old-cleaned", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveRunDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cleanedRunDir, withIntermediateDirectories: true)
+        let oldDate = Date(timeIntervalSince1970: tenDaysAgo)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: liveRunDir.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: cleanedRunDir.path)
+
+        // 1. Read-only handle causes pruneExpiredDatabaseRecords to fail -> MUST return nil and delete ZERO run dirs!
+        let roLedger = try LedgerStore(databaseURL: dbURL, readOnly: true)
+        #expect(roLedger.pruneExpiredDatabaseRecords(now: now) == nil)
+        #expect(roLedger.pruneExpiredRunDirectories(runsRoot: runsRoot, now: now) == 0)
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path) == true)
+        #expect(FileManager.default.fileExists(atPath: cleanedRunDir.path) == true)
+
+        // 2. Writable handle deletes ONLY the cleaned >7d row/dir while keeping uncleaned managed c_* (<30d).
+        let removed = rwLedger.pruneExpiredRunDirectories(runsRoot: runsRoot, now: now)
+        #expect(removed == 1)
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path) == true)
+        #expect(FileManager.default.fileExists(atPath: cleanedRunDir.path) == false)
+        #expect(rwLedger.getRun("job-old-managed") != nil)
+        #expect(rwLedger.getRun("job-old-cleaned") == nil)
+    }
 }

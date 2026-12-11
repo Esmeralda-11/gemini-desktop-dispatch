@@ -332,4 +332,112 @@ struct SecurityTests {
             #expect(alive == false)
         }
     }
+
+    @Test("v5.3.0 blind-review regressions: grandchild SIGKILL after parent exit, 256KB stdin + early cancel FD stability, 0755 parent dir preserved, extended host hooks & narrowed plugins guard")
+    func blindReviewSubprocessSandboxAndManifestRegressions() async throws {
+        // 1. Extended forbidden output targets (host hooks + cross-job run metadata), while runs/<id>/outputs/ stays allowed.
+        let stateDir = GDDPaths.stateDirectoryURL.path
+        for forbidden in [
+            "~/.gemini/settings.json",
+            "~/.claude/settings.json",
+            "~/.claude.json",
+            "~/.cursor/hooks.json",
+            "~/.codex/skills/injected.md",
+            "/tmp/project/.vscode/tasks.json",
+            "/tmp/project/.vscode/mcp.json",
+            "\(stateDir)/runs/job-other/verify.json",
+            "\(stateDir)/runs/job-other/STATUS.json",
+        ] {
+            #expect(throws: SecurityError.self) {
+                _ = try Security.validateOutputPath(forbidden)
+            }
+        }
+        #expect(VerifyGate.isProtectedManifestPath("src/plugins/auth.ts") == false)
+        #expect(VerifyGate.isProtectedManifestPath("Sources/App/Plugins/Theme.swift") == false)
+        #expect(VerifyGate.isProtectedManifestPath("Plugins/CodeGen/plugin.swift") == true)
+        #expect(VerifyGate.isProtectedManifestPath(".gemini/config/plugins/gdd/hooks.json") == true)
+
+        // 2. Existing 0755 user output directory MUST keep 0755 mode when writing output file (file itself is 0600).
+        let tmpDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-sec-perm-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        _ = Darwin.chmod(tmpDir.path, 0o755)
+        let outPath = tmpDir.appendingPathComponent("report.md").path
+        _ = try Security.writeExplicitOutput(to: outPath, content: "hello\n")
+        var dirSt = Darwin.stat()
+        #expect(Darwin.lstat(tmpDir.path, &dirSt) == 0)
+        #expect((dirSt.st_mode & 0o777) == 0o755)
+        var fileSt = Darwin.stat()
+        #expect(Darwin.lstat(outPath, &fileSt) == 0)
+        #expect((fileSt.st_mode & 0o777) == 0o600)
+
+        // 3. Parent exits immediately while grandchild holds stdout open and ignores SIGTERM -> SIGKILL reaps grandchild!
+        let gcPidFile = "/tmp/gdd-gc-term-\(UUID().uuidString.prefix(8)).pid"
+        defer { try? FileManager.default.removeItem(atPath: gcPidFile) }
+        let gcRes = try await SubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "(/bin/sh -c 'trap \"\" TERM; /bin/sleep 30') & echo $! > \(gcPidFile); exit 0"],
+            timeoutSeconds: 0.6
+        )
+        #expect(gcRes.timedOut == true)
+        if let rawPid = try? String(contentsOfFile: gcPidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let gcPid = Int32(rawPid), gcPid > 0
+        {
+            var alive = true
+            for _ in 0..<35 {
+                if Darwin.kill(gcPid, 0) != 0 && errno == ESRCH {
+                    alive = false
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            #expect(alive == false)
+        }
+
+        // 4. Non-blocking 256 KB stdin into a non-reading child times out cleanly + early cancel loop leaks zero FDs.
+        func openFDCount() -> Int {
+            (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+        }
+        let baselineFD = openFDCount()
+        let bigStdin = Data(repeating: 0x41, count: 256 * 1024)
+        let stdinTimeout = try await SubprocessRunner.run(
+            executable: "/bin/sleep",
+            arguments: ["10"],
+            stdinData: bigStdin,
+            timeoutSeconds: 0.5
+        )
+        #expect(stdinTimeout.timedOut == true)
+        for _ in 0..<8 {
+            let t = Task {
+                try await SubprocessRunner.run(
+                    executable: "/bin/sleep", arguments: ["5"], stdinData: bigStdin, timeoutSeconds: 5.0)
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+            t.cancel()
+            _ = try? await t.value
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let afterFD = openFDCount()
+        #expect(afterFD <= baselineFD + 6)
+
+        // 5. Concurrent spawn/exit stress: 24 parallel short-lived processes (empty-IO + output) never hang.
+        try await withThrowingTaskGroup(of: SubprocessResult.self) { group in
+            for i in 0..<24 {
+                group.addTask {
+                    if i % 2 == 0 {
+                        return try await SubprocessRunner.run(
+                            executable: "/usr/bin/true", arguments: [], timeoutSeconds: 4.0)
+                    }
+                    return try await SubprocessRunner.run(
+                        executable: "/bin/echo", arguments: ["ok-\(i)"], timeoutSeconds: 4.0)
+                }
+            }
+            for try await res in group {
+                #expect(res.timedOut == false)
+                #expect(res.exitCode == 0)
+            }
+        }
+    }
 }

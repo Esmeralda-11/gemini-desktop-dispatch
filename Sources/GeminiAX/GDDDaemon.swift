@@ -71,7 +71,8 @@ public final class GDDDaemon: Sendable {
                 driver: driver
                     ?? GeminiDriver(
                         stageController: mgr, stagePrefsStore: stagePrefsStore, automationState: automationState),
-                ledger: ledger, workspace: ws, stageController: mgr, uiActor: UIActor(), upgradeWatcher: upgradeWatcher,
+                ledger: ledger, workspace: ws, stageController: mgr, uiActor: UIActor(),
+                automationState: automationState, upgradeWatcher: upgradeWatcher,
                 profileStateDir: stateDir, slotsRoot: slotsRoot, daemonPID: Darwin.getpid())
         }
         self.enableBackgroundKeeper = enableBackgroundKeeper

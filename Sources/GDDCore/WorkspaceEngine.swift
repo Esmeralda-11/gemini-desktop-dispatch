@@ -87,7 +87,8 @@ public enum VerifyGate {
         {
             return true
         }
-        return lower.hasPrefix("plugins/") || lower.contains("/plugins/")
+        return lower.hasPrefix("plugins/") || lower.hasPrefix(".gemini/config/plugins/")
+            || lower.contains("/.gemini/config/plugins/")
     }
 
     public static func run(

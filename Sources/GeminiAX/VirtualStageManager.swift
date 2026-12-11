@@ -1526,6 +1526,14 @@ public actor VirtualStageManager: StageControlling {
     }
 
     @discardableResult
+    public func summonToMainDisplayPreservingRecallHold(source: String) async -> StageOutcome {
+        if let existingHold = recallHoldReason {
+            return await recallGeminiWindow(reason: existingHold)
+        }
+        return await summonToMainDisplay(source: source)
+    }
+
+    @discardableResult
     public func summonIfFrontmostAndParkedWhileIdle(
         source: String = "foreground_parked_fallback"
     ) async -> StageOutcome? {
@@ -2594,6 +2602,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         dockReclickSettleNanoseconds: UInt64,
         idleFallbackDelayNanoseconds: UInt64,
         systemSummonSurfaceResolver: @Sendable (StagePoint) -> Bool,
+        dockReclickTargetResolver: @Sendable (StagePoint) -> Bool,
         allowLiveSessionEventTap: Bool,
         cleanupState = OSAllocatedUnfairLock<CleanupState>(initialState: CleanupState())
 
@@ -2612,6 +2621,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         dockReclickSettleNanoseconds: UInt64 = StageEventMonitor.defaultDockReclickSettleNanoseconds,
         idleFallbackDelayNanoseconds: UInt64 = StageEventMonitor.defaultIdleFallbackDelayNanoseconds,
         systemSummonSurfaceResolver: (@Sendable (StagePoint) -> Bool)? = nil,
+        dockReclickTargetResolver: (@Sendable (StagePoint) -> Bool)? = nil,
         allowLiveSessionEventTap: Bool? = nil
     ) {
         self.manager = manager
@@ -2629,6 +2639,10 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         self.idleFallbackDelayNanoseconds = idleFallbackDelayNanoseconds
         self.systemSummonSurfaceResolver =
             systemSummonSurfaceResolver ?? { Self.isCursorOverDockOrNotificationWindow(at: $0) }
+        self.dockReclickTargetResolver =
+            dockReclickTargetResolver
+            ?? systemSummonSurfaceResolver
+            ?? { Self.isCursorOverGeminiDockItem(at: $0) }
         self.allowLiveSessionEventTap = allowLiveSessionEventTap ?? (displayController is LiveSystemDisplayController)
     }
 
@@ -2756,6 +2770,13 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                 MainActor.assumeIsolated { self?.handleWorkspaceAppEvent(name, pid: pid) }
             }
         }
+        wsTokens.append(
+            ws.addObserver(forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main) {
+                [weak self] notif in
+                let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier != AXClient.geminiBundleIdentifier else { return }
+                MainActor.assumeIsolated { self?.setTask(.dockReclick) }
+            })
         wsTokens.append(
             ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.manager.setSleepPaused(true) }
@@ -2930,7 +2951,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     }
 
     /// Fallback summon when Gemini.app is already frontmost (so macOS suppresses `didActivateApplicationNotification`)
-    /// and the user clicks the Dock or Notification Center again while Gemini's window is still parked on the stage.
+    /// and the user clicks Gemini's Dock icon again while Gemini's window is still parked on the stage.
     internal func handleGlobalLeftMouseUp(
         cursorLocationOverride: StagePoint? = nil, settleDelayOverrideNanoseconds: UInt64? = nil
     ) {
@@ -2940,7 +2961,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         guard let mainFrame = (displays.first(where: \.isMain) ?? displays.first)?.frame else { return }
         let visibleMain = windowPositioner.visibleMainDisplayFrame() ?? mainFrame
         guard StageTopologyPlanner.isPointInSummonHotzone(cursor, mainFrame: mainFrame, mainVisibleFrame: visibleMain),
-            systemSummonSurfaceResolver(cursor)
+            dockReclickTargetResolver(cursor)
         else { return }
         let settleNs = settleDelayOverrideNanoseconds ?? dockReclickSettleNanoseconds
         setTask(
@@ -2954,8 +2975,57 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                         snapshot: snap, fallbackFrame: windowPositioner.readGeminiWindowFrame())
                 else { return }
                 automationState.recordHumanSummon()
-                _ = await manager.summonToMainDisplay(source: "human_dock_reclick_fallback")
+                _ = await manager.summonToMainDisplayPreservingRecallHold(source: "human_dock_reclick_fallback")
             })
+    }
+
+    internal nonisolated static func isGeminiDockItemAttributes(
+        role: String?, subrole: String?, title: String?, urlPath: String?
+    ) -> Bool {
+        guard role == "AXDockItem", subrole == "AXApplicationDockItem" else { return false }
+        if let urlPath {
+            let lowerURL = urlPath.lowercased()
+            if lowerURL.hasSuffix("/gemini.app") || lowerURL.hasSuffix("/gemini.app/")
+                || lowerURL.contains("/gemini.app/")
+            {
+                return true
+            }
+        }
+        if let title {
+            let clean = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clean == "gemini" || clean.hasPrefix("gemini ") { return true }
+        }
+        return false
+    }
+
+    internal nonisolated static func isCursorOverGeminiDockItem(
+        at point: StagePoint,
+        windowList: [[String: Any]]? = nil,
+        bundleIdentifierForPID: (pid_t) -> String? = { pid in
+            pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
+        }
+    ) -> Bool {
+        guard isCursorOverSystemSurface(
+            at: point, allowedBundleIdentifiers: ["com.apple.dock"], windowList: windowList,
+            bundleIdentifierForPID: bundleIdentifierForPID)
+        else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success,
+            let hit = element
+        else { return false }
+        func readString(_ attr: String) -> String? {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(hit, attr as CFString, &raw) == .success else { return nil }
+            if let s = raw as? String { return s }
+            if let u = raw as? URL { return u.path }
+            return nil
+        }
+        return isGeminiDockItemAttributes(
+            role: readString(kAXRoleAttribute),
+            subrole: readString(kAXSubroleAttribute),
+            title: readString(kAXTitleAttribute),
+            urlPath: readString(kAXURLAttribute))
     }
 
     internal func scheduleIdleForegroundFallback(delayOverrideNanoseconds: UInt64? = nil) {
@@ -2971,6 +3041,19 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
 
     internal nonisolated static func isCursorOverDockOrNotificationWindow(
         at point: StagePoint,
+        windowList: [[String: Any]]? = nil,
+        bundleIdentifierForPID: (pid_t) -> String? = { pid in
+            pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
+        }
+    ) -> Bool {
+        isCursorOverSystemSurface(
+            at: point, allowedBundleIdentifiers: systemSummonSurfaceBundleIdentifiers, windowList: windowList,
+            bundleIdentifierForPID: bundleIdentifierForPID)
+    }
+
+    private nonisolated static func isCursorOverSystemSurface(
+        at point: StagePoint,
+        allowedBundleIdentifiers: Set<String>,
         windowList: [[String: Any]]? = nil,
         bundleIdentifierForPID: (pid_t) -> String? = { pid in
             pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
@@ -2997,7 +3080,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                     pidBundleCache[pid] = resolved
                     bundleID = resolved
                 }
-                if let bundleID, systemSummonSurfaceBundleIdentifiers.contains(bundleID) {
+                if let bundleID, allowedBundleIdentifiers.contains(bundleID) {
                     return true
                 }
             }

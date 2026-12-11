@@ -72,6 +72,10 @@ public struct GeminiDriver: GeminiDriving {
                 })
         }
 
+        func hasUnresolvedPendingConversation() -> Bool {
+            metadata.keys.contains { $0.hasPrefix("pending-") }
+        }
+
         func cachedWindow(for pid: pid_t) -> AXElementHandle? {
             cachedWindowEntry?.pid == pid ? cachedWindowEntry?.handle : nil
         }
@@ -605,7 +609,7 @@ public struct GeminiDriver: GeminiDriving {
             }
             let convs = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
             return SidebarReadySnapshot(
-                readyIds: Set(convs.filter(\.ready).map(\.id)),
+                readyIds: Set(convs.filter { $0.ready || $0.needsAttention }.map(\.id)),
                 selectedId: convs.first(where: \.selected)?.id)
         }
     }
@@ -807,9 +811,13 @@ public struct GeminiDriver: GeminiDriving {
                     timeout: 2.5, pollNanoseconds: 80_000_000, evaluateFirst: true
                 ) { () -> Bool? in
                     if Task.isCancelled || windowPositioner.isGeminiFrontmost() { throw CancellationError() }
-                    return findSidebarConversationButton(clean, in: window) == nil ? true : nil
+                    let modalsGone = ax.findOpenModalContainers(appEl: appEl, window: window).isEmpty
+                    let rowGone = findSidebarConversationButton(clean, in: window, rowLimit: effectiveRowLimit) == nil
+                    return (modalsGone && rowGone) ? true : nil
                 }
-                if findSidebarConversationButton(clean, in: window) == nil {
+                if ax.findOpenModalContainers(appEl: appEl, window: window).isEmpty,
+                    findSidebarConversationButton(clean, in: window, rowLimit: effectiveRowLimit) == nil
+                {
                     return .deleted
                 }
             }
@@ -1223,17 +1231,22 @@ public struct GeminiDriver: GeminiDriving {
         try await enterPromptAndSend(
             req.prompt, in: window, pid: pid, expectedAttachmentCount: refImages.count)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
+        let hasOtherPending = await state.hasUnresolvedPendingConversation()
         let polled =
             try await Self.awaitCondition(timeout: 3.0, pollNanoseconds: 200_000_000) {
                 () -> SidebarConversation? in
                 let current = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-                return current.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })
-                    ?? current.first(where: { !beforeSidebarIDs.contains($0.id) })
+                if let selected = current.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) }) {
+                    return selected
+                }
+                return hasOtherPending ? nil : current.first(where: { !beforeSidebarIDs.contains($0.id) })
             }
             ?? {
                 let fallback = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
-                return fallback.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) })
-                    ?? fallback.first(where: { !beforeSidebarIDs.contains($0.id) })
+                if let selected = fallback.first(where: { $0.selected && !beforeSidebarIDs.contains($0.id) }) {
+                    return selected
+                }
+                return hasOtherPending ? nil : fallback.first(where: { !beforeSidebarIDs.contains($0.id) })
             }()
         let convRef =
             polled.map { ConversationRef(id: $0.id, title: $0.title) }
@@ -1794,10 +1807,21 @@ public struct GeminiDriver: GeminiDriving {
         async throws -> String?
     {
         let trimmedFolder = folder?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorizedFolders = folderProvider()
-        let targetEntry: AuthorizedFolderEntry? =
-            (trimmedFolder?.isEmpty == false)
-            ? try BookmarkReader.validateAuthorizedFolder(trimmedFolder!, authorizedFolders: authorizedFolders) : nil
+        var authorizedFolders = folderProvider()
+        let targetEntry: AuthorizedFolderEntry?
+        if let trimmedFolder, !trimmedFolder.isEmpty {
+            do {
+                targetEntry = try BookmarkReader.validateAuthorizedFolder(
+                    trimmedFolder, authorizedFolders: authorizedFolders)
+            } catch DriverError.unauthorizedFolder {
+                BookmarkReader.invalidateLiveCache()
+                authorizedFolders = folderProvider()
+                targetEntry = try BookmarkReader.validateAuthorizedFolder(
+                    trimmedFolder, authorizedFolders: authorizedFolders)
+            }
+        } else {
+            targetEntry = nil
+        }
         let rightPane = ax.findRightPaneElement(in: window) ?? window
         let currentAttached = GeminiSelectors.detectAttachedFolderName(
             in: try await ax.snapshotTree(rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true))
@@ -1832,18 +1856,23 @@ public struct GeminiDriver: GeminiDriving {
             throw DriverError.unavailable("Gemini task-mode folder attach button not found.")
         }
         let normalizedTarget = BookmarkReader.normalizePath(targetEntry.path)
-        try await openMenuAndPressMatchedItem(
-            initialButton: activeFolderBtn,
-            refreshButton: findFolderBtn,
-            requirePathValue: true,
-            itemMatches: { GeminiSelectors.matchFolderMenuItem($0, normalizedTargetPath: normalizedTarget) },
-            notFoundError: DriverError.unauthorizedFolder(
-                "Folder '\(targetEntry.path)' was not found in Gemini.app's Folder attach menu."),
-            pressFailedMessage: {
-                "Failed to select folder '\(targetEntry.path)' in Gemini.app menu (AXError \($0.rawValue))."
-            },
-            settleNanoseconds: 15_000_000,
-            in: window, appEl: appEl, pid: pid)
+        do {
+            try await openMenuAndPressMatchedItem(
+                initialButton: activeFolderBtn,
+                refreshButton: findFolderBtn,
+                requirePathValue: true,
+                itemMatches: { GeminiSelectors.matchFolderMenuItem($0, normalizedTargetPath: normalizedTarget) },
+                notFoundError: DriverError.unauthorizedFolder(
+                    "Folder '\(targetEntry.path)' was not found in Gemini.app's Folder attach menu."),
+                pressFailedMessage: {
+                    "Failed to select folder '\(targetEntry.path)' in Gemini.app menu (AXError \($0.rawValue))."
+                },
+                settleNanoseconds: 15_000_000,
+                in: window, appEl: appEl, pid: pid)
+        } catch let err as DriverError {
+            if case .unauthorizedFolder = err { BookmarkReader.invalidateLiveCache() }
+            throw err
+        }
         let chipAppeared = try await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 75_000_000) { () -> Bool? in
             guard
                 let snap = try? await ax.snapshotTree(

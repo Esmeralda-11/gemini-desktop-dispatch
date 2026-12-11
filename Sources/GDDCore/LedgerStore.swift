@@ -794,7 +794,12 @@ public final class LedgerStore: @unchecked Sendable {
         for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL"] {
             try execUnlocked(handle, p)
         }
-        if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion { return }
+        if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion {
+            try? execUnlocked(
+                handle,
+                "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)")
+            return
+        }
         try execUnlocked(handle, "BEGIN IMMEDIATE")
         do {
             if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) < Self.currentSchemaVersion {
@@ -829,6 +834,7 @@ public final class LedgerStore: @unchecked Sendable {
                 for sql in [
                     "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)",
                     "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)",
                     "ALTER TABLE session_sticky ADD COLUMN last_global_digest TEXT",
                     "ALTER TABLE session_sticky ADD COLUMN phase TEXT",
                     "ALTER TABLE session_sticky ADD COLUMN mid_turn_key TEXT",
@@ -889,13 +895,14 @@ public final class LedgerStore: @unchecked Sendable {
     /// Periodically prunes expired ledger rows without touching the filesystem inside the DB mutex.
     /// Managed sidebar conversations that have not yet been cleaned from Gemini.app's sidebar retain
     /// their whitelist identity for up to 30 days so deep-sidebar rows never become uncollectable orphans.
+    /// Returns `nil` when the database cannot be queried or mutated so callers fail closed.
     @discardableResult
     public func pruneExpiredDatabaseRecords(now: Double = Date().timeIntervalSince1970) -> (
         prunedRunIds: [String], liveRunIds: Set<String>
-    ) {
+    )? {
         let sevenDaysAgo = now - (7 * 86_400)
         let thirtyDaysAgo = now - (30 * 86_400)
-        return (try? withDB { handle in
+        let outcome: (prunedRunIds: [String], liveRunIds: Set<String>)? = try? withTransaction { handle in
             let expiredCandidates: [RunRecord] = queryJSONUnlocked(
                 handle,
                 "SELECT payload_json FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?",
@@ -907,23 +914,28 @@ public final class LedgerStore: @unchecked Sendable {
                     && SidebarGCPlanner.isManagedSidebarConversationId(rec.conversationId)
                 let stillNeedsSidebarGC = isManagedSidebar && rec.sidebarCleanedAt == nil
                 if stillNeedsSidebarGC && rec.updatedAt >= thirtyDaysAgo { continue }
-                if (try? stepDoneUnlocked(handle, "DELETE FROM runs WHERE run_id = ?", [rec.runId])) != nil {
-                    prunedIds.append(rec.runId)
-                }
+                try stepDoneUnlocked(handle, "DELETE FROM runs WHERE run_id = ?", [rec.runId])
+                prunedIds.append(rec.runId)
             }
             for (sql, cutoff) in [
                 ("DELETE FROM turn_intents WHERE expires_at < ?", now - 3600),
                 ("DELETE FROM tier_cooldowns WHERE until_epoch < ?", now),
                 ("DELETE FROM session_sticky WHERE updated_at < ?", sevenDaysAgo),
-            ] { try? stepDoneUnlocked(handle, sql, [cutoff]) }
-            _ = sqlite3_exec(handle, "PRAGMA wal_checkpoint(PASSIVE)", nil, nil, nil)
+            ] { try stepDoneUnlocked(handle, sql, [cutoff]) }
             let liveIds = Set(queryUnlocked(handle, "SELECT run_id FROM runs") { $0.text(0) })
             return (prunedIds, liveIds)
-        }) ?? ([], [])
+        }
+        if outcome != nil {
+            _ = try? withDB { handle in
+                _ = sqlite3_exec(handle, "PRAGMA wal_checkpoint(PASSIVE)", nil, nil, nil)
+            }
+        }
+        return outcome
     }
 
     /// Prunes expired DB records and then removes orphan/expired `runs/<id>/` directories completely
     /// outside the SQLite mutex lock so background cleanup never stalls foreground reads or writes.
+    /// Fails closed (deletes nothing) whenever `pruneExpiredDatabaseRecords` cannot verify live run IDs.
     @discardableResult
     public func pruneExpiredRunDirectories(
         runsRoot: URL? = nil,
@@ -933,7 +945,7 @@ public final class LedgerStore: @unchecked Sendable {
     ) -> Int {
         guard !isCancelled() else { return 0 }
         let sevenDaysAgo = now - (7 * 86_400)
-        let (_, liveIds) = pruneExpiredDatabaseRecords(now: now)
+        guard let (_, liveIds) = pruneExpiredDatabaseRecords(now: now) else { return 0 }
         let runsDir = runsRoot ?? siblingStateDir.appendingPathComponent("runs", isDirectory: true)
         guard !isCancelled(), !Security.isSymlink(runsDir.path),
             let entries = try? FileManager.default.contentsOfDirectory(

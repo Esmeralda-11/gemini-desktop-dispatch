@@ -8,24 +8,37 @@ public enum BookmarkReader {
     public static let geminiBundleIdentifier = "com.google.GeminiMacOS"
     private static let bookmarkKeySuffix = "_connected_folders_bookmarks"
     private static let bookmarkMagic: [UInt8] = [0x62, 0x6F, 0x6F, 0x6B]
-    private static let liveCacheTTLSeconds: TimeInterval = 3.0
+    private static let liveCacheTTLNanoseconds: UInt64 = 3_000_000_000
     private struct LiveFolderCache: Sendable {
-        var fetchedAt: TimeInterval = 0
+        var fetchedAtUptimeNs: UInt64 = 0
         var plistMtime: TimeInterval?
+        var accountConfigMtime: TimeInterval?
         var entries: [AuthorizedFolderEntry] = []
         var valid = false
     }
     private static let liveCache = OSAllocatedUnfairLock<LiveFolderCache>(initialState: LiveFolderCache())
 
+    public static func invalidateLiveCache() {
+        liveCache.withLock {
+            $0.valid = false
+            $0.entries = []
+        }
+    }
+
     public enum AliasSource: String, Sendable, Equatable {
         case accountConfig, chatStoreMtime, authMtime, plistKeys, defaultFallback
     }
 
-    private static func defaultPreferencesPlistMtime() -> TimeInterval? {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-            "Library/Preferences/\(geminiBundleIdentifier).plist")
-        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
-            .timeIntervalSince1970
+    private static func defaultLiveCacheMtimes() -> (plist: TimeInterval?, accountConfig: TimeInterval?) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let plistURL = home.appendingPathComponent("Library/Preferences/\(geminiBundleIdentifier).plist")
+        let acctURL = home.appendingPathComponent(
+            "Library/Application Support/\(geminiBundleIdentifier)/account_config")
+        let plistMtime = (try? plistURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970
+        let acctMtime = (try? acctURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970
+        return (plistMtime, acctMtime)
     }
 
     public static func readAuthorizedFolders(
@@ -37,11 +50,16 @@ public enum BookmarkReader {
                 requireExistingDirectory: requireExistingDirectory)
         }
         let useLiveCache = (appSupportDir == nil && cachesDir == nil && requireExistingDirectory)
-        let now = Date().timeIntervalSince1970
-        let curMtime = useLiveCache ? defaultPreferencesPlistMtime() : nil
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let curMtimes: (plist: TimeInterval?, accountConfig: TimeInterval?) =
+            useLiveCache ? defaultLiveCacheMtimes() : (nil, nil)
         if useLiveCache,
             let cached = liveCache.withLock({ c -> [AuthorizedFolderEntry]? in
-                guard c.valid, (now - c.fetchedAt) < liveCacheTTLSeconds, c.plistMtime == curMtime else { return nil }
+                guard c.valid, nowNs >= c.fetchedAtUptimeNs,
+                    (nowNs - c.fetchedAtUptimeNs) < liveCacheTTLNanoseconds,
+                    c.plistMtime == curMtimes.plist,
+                    c.accountConfigMtime == curMtimes.accountConfig
+                else { return nil }
                 return c.entries
             })
         {
@@ -75,8 +93,9 @@ public enum BookmarkReader {
         }
         if useLiveCache {
             liveCache.withLock {
-                $0.fetchedAt = now
-                $0.plistMtime = curMtime
+                $0.fetchedAtUptimeNs = nowNs
+                $0.plistMtime = curMtimes.plist
+                $0.accountConfigMtime = curMtimes.accountConfig
                 $0.entries = resolved
                 $0.valid = true
             }

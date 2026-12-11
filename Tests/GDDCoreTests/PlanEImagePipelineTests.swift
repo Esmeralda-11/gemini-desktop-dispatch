@@ -1390,4 +1390,148 @@ struct PlanEImagePipelineTests {
         let afterSnapCalls = await driver.listReadyCalls
         #expect(afterSnapCalls > beforeSnapCalls)
     }
+
+    @Test("v5.3.0 blind-review regressions: ask_image cooldown blocks image only, 0755 dir preserved, extensionless followup, .md clears image chip, keeper 30s stale poll, GDD_SNAPSHOT_GC=0 DB prune, and BFS slot activity")
+    func blindReviewImageCooldownPermissionsStrategyAndBFSRegressions() async throws {
+        let root = try makeTempDir("gdd-v530-br")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            environmentProvider: { ["GDD_SNAPSHOT_GC": "0"] }
+        )
+
+        // 1. Existing 0755 output_dir stays 0755 when writing image + manifest.json (manifest.json itself is 0600).
+        let sharedDir = root.appendingPathComponent("shared-out", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(sharedDir.path, 0o755)
+        let r1 = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "prompt": .string("Draw blue cat"),
+                "output_dir": .string(sharedDir.path),
+            ])
+        )
+        #expect(r1.isError == false)
+        var dirSt = Darwin.stat()
+        #expect(Darwin.lstat(sharedDir.path, &dirSt) == 0)
+        #expect((dirSt.st_mode & 0o777) == 0o755)
+        let manifestPath = sharedDir.appendingPathComponent("manifest.json").path
+        var manifestSt = Darwin.stat()
+        #expect(Darwin.lstat(manifestPath, &manifestSt) == 0)
+        #expect((manifestSt.st_mode & 0o777) == 0o600)
+
+        // 2. Extensionless previousOutputFile derives _edit1.png; explicit .md followup switches strategy back to .ask.
+        let derivedNoExt = ExecutionPipeline.deriveFollowupImageOutputPath(
+            previousOutputFile: sharedDir.appendingPathComponent("poster").path,
+            batchOutputDir: nil
+        )
+        #expect(derivedNoExt?.hasSuffix("/poster_edit1.png") == true)
+
+        let jobId = try #require(r1.payload["job_id"]?.stringValue)
+        let convId = try #require(exec.pipeline.ledger.getRun(jobId)?.conversationId)
+        let notesMd = sharedDir.appendingPathComponent("notes.md")
+        await driver.setResponses(for: convId, states: [.done(markdown: "Palette notes", steps: [], imageCardCount: 0)])
+        let mdFollow = await exec.execute(
+            name: "continue",
+            arguments: .object([
+                "action": .string("reply"),
+                "job_id": .string(jobId),
+                "prompt": .string("Summarize colors"),
+                "output_file": .string(notesMd.path),
+            ])
+        )
+        #expect(mdFollow.isError == false)
+        #expect(try String(contentsOf: notesMd, encoding: .utf8) == "Palette notes")
+        let mdSubmitReqs = await driver.getSubmittedRequests()
+        #expect(mdSubmitReqs.last?.clearImageGenTool == true)
+        #expect(mdSubmitReqs.last?.imageGen == nil)
+
+        // 3. ask_image cooldown blocks new image dispatch with errorCode "image_quota_cooldown", NOT carbon text ask.
+        exec.pipeline.ledger.setTierCooldown(tier: "ask_image", durationSeconds: 300, reason: "daily image limit")
+        let blockedImg = await exec.execute(
+            name: "dispatch",
+            arguments: .object(["command": .string("image"), "prompt": .string("Another cat")])
+        )
+        #expect(blockedImg.isError == true)
+        #expect(blockedImg.payload["error_code"]?.stringValue == "image_quota_cooldown")
+
+        await driver.setResponses(for: "conv-img-3", states: [.done(markdown: "Carbon text OK", steps: [])])
+        let textOk = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Plain text question"),
+                "mode": .string("ask"),
+                "model": .string("carbon"),
+                "slot_mode": .string("none"),
+            ])
+        )
+        #expect(textOk.isError == false)
+
+        // 4. tickBackgroundKeeper 30s stale fallback polls a detached ask_image run even when not ready/selected.
+        let staleNow = Date().timeIntervalSince1970
+        let staleRun = RunRecord(
+            runId: "job-img-stale-1",
+            conversationId: "conv-img-stale",
+            mode: .ask,
+            strategy: .askImage,
+            model: "neon",
+            status: .running,
+            deliveryState: .running,
+            detach: true,
+            createdAt: staleNow - 60,
+            updatedAt: staleNow - 60,
+            lastProgressAt: staleNow - 45,
+            beforeImageCardCount: 0
+        )
+        try exec.pipeline.ledger.upsertRun(staleRun)
+        await driver.setReadySidebarIds([])
+        await driver.setResponses(
+            for: "conv-img-stale",
+            states: [.failed(reason: "Policy rejected image")]
+        )
+        let keeperRep = await exec.pipeline.tickBackgroundKeeper(now: staleNow)
+        #expect(keeperRep.failedIds.contains("job-img-stale-1"))
+        #expect(exec.pipeline.ledger.getRun("job-img-stale-1")?.status == .failed)
+
+        // 5. GDD_SNAPSHOT_GC=0 still runs DB expired record pruning inside runDiskSnapshotGC.
+        let ancient = staleNow - (10 * 86_400)
+        try exec.pipeline.ledger.upsertRun(RunRecord(
+            runId: "job-ancient-db",
+            conversationId: "c_abcdef0123456789",
+            mode: .ask,
+            strategy: .ask,
+            model: "carbon",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: ancient,
+            updatedAt: ancient,
+            sidebarCleanedAt: ancient + 10
+        ))
+        _ = await exec.pipeline.runDiskSnapshotGC(now: staleNow, dryRun: false)
+        #expect(exec.pipeline.ledger.getRun("job-ancient-db") == nil)
+
+        // 6. hasRecentSlotDiskActivity BFS detects recent sibling source edit despite >300 stale docs files.
+        let fakeSlot = root.appendingPathComponent("slot-bfs", isDirectory: true)
+        let staleDocs = fakeSlot.appendingPathComponent("workspace/aaa_docs", isDirectory: true)
+        let freshSrc = fakeSlot.appendingPathComponent("workspace/zzz_src", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleDocs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: freshSrc, withIntermediateDirectories: true)
+        let oldDate = Date(timeIntervalSince1970: staleNow - 3600)
+        for i in 0..<300 {
+            let f = staleDocs.appendingPathComponent(String(format: "doc-%03d.md", i))
+            try Data("old".utf8).write(to: f)
+            try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: f.path)
+        }
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleDocs.path)
+        let freshFile = freshSrc.appendingPathComponent("main.swift")
+        try Data("let x = 1\n".utf8).write(to: freshFile)
+        #expect(
+            ExecutionPipeline.hasRecentSlotDiskActivity(
+                slotPath: fakeSlot.path, withinSeconds: 600, now: staleNow, maxScannedEntries: 256) == true)
+    }
 }

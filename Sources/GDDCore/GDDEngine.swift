@@ -439,7 +439,8 @@ public final class GDDEngine: Sendable {
     public convenience init(
         driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
         stageController: (any StageControlling)? = nil, uiActor: UIActor = UIActor(),
-        apiClient: ApiMediaClient = ApiMediaClient(), upgradeWatcher: DaemonUpgradeWatcher? = nil,
+        apiClient: ApiMediaClient = ApiMediaClient(), automationState: StageAutomationState = .shared,
+        upgradeWatcher: DaemonUpgradeWatcher? = nil,
         pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         unreadVerifyDelayNanoseconds: UInt64 = 150_000_000, profileStateDir: URL? = nil, slotsRoot: URL? = nil,
         daemonPID: Int32 = Darwin.getpid(),
@@ -447,6 +448,7 @@ public final class GDDEngine: Sendable {
     ) throws {
         let exec = try ToolExecutor(
             driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace, apiClient: apiClient,
+            automationState: automationState,
             pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds,
             unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, profileStateDir: profileStateDir,
             slotsRoot: slotsRoot, environmentProvider: environmentProvider)

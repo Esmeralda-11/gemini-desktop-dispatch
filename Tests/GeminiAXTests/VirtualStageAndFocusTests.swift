@@ -3007,5 +3007,44 @@ struct VirtualStageAndFocusTests {
         #expect(recalled?.ok == true)
         #expect(await manager.statusSnapshot().isGeminiParked == false)
         #expect(await manager.statusSnapshot().windowState == .foregroundMain)
+
+        // 5. P1-2 blind-review guard: Gemini Dock item attribute classifier rejects folder stacks / Trash / other apps,
+        //    NotificationCenter banners do not satisfy Dock-reclick check, and re-click preserves recallHoldReason.
+        #expect(
+            StageEventMonitor.isGeminiDockItemAttributes(
+                role: "AXDockItem", subrole: "AXApplicationDockItem", title: "Gemini",
+                urlPath: "/Applications/Gemini.app/") == true)
+        #expect(
+            StageEventMonitor.isGeminiDockItemAttributes(
+                role: "AXDockItem", subrole: "AXFolderDockItem", title: "Downloads",
+                urlPath: "/Users/test/Downloads") == false)
+        #expect(
+            StageEventMonitor.isGeminiDockItemAttributes(
+                role: "AXDockItem", subrole: "AXTrashDockItem", title: "Trash", urlPath: nil) == false)
+        #expect(
+            StageEventMonitor.isGeminiDockItemAttributes(
+                role: "AXDockItem", subrole: "AXApplicationDockItem", title: "Safari",
+                urlPath: "/Applications/Safari.app/") == false)
+        #expect(
+            StageEventMonitor.isCursorOverGeminiDockItem(
+                at: StagePoint(x: 1850, y: 120),
+                windowList: [
+                    [
+                        kCGWindowAlpha as String: NSNumber(value: 1.0),
+                        kCGWindowBounds as String: CGRect(x: 1550, y: 40, width: 350, height: 120)
+                            .dictionaryRepresentation,
+                        kCGWindowOwnerPID as String: NSNumber(value: 2002),
+                        kCGWindowLayer as String: NSNumber(value: 25),
+                    ]
+                ],
+                bundleIdentifierForPID: { $0 == 2002 ? "com.apple.notificationcenterui" : nil }) == false)
+
+        // Re-click while an active recallHoldReason ("needs_approval") is held MUST preserve recallHoldReason!
+        harness.state.withLock { $0.isFrontmost = false }
+        _ = await manager.parkGeminiWindow()
+        _ = await manager.recallGeminiWindow(reason: "needs_approval")
+        #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
+        _ = await manager.summonToMainDisplayPreservingRecallHold(source: "human_dock_reclick_fallback")
+        #expect(await manager.statusSnapshot().recallHoldReason == "needs_approval")
     }
 }

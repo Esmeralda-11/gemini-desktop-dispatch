@@ -593,7 +593,12 @@ public struct ExecutionPipeline: Sendable {
     public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async -> RunSnapshotGCResult? {
         let tickNow = now ?? nowProvider()
         let config = RunSnapshotGCConfig.fromEnvironment(environmentProvider())
-        guard config.enabled else { return nil }
+        guard config.enabled else {
+            if !dryRun && !Task.isCancelled {
+                _ = ledger.pruneExpiredDatabaseRecords(now: tickNow)
+            }
+            return nil
+        }
         var runsById: [String: RunRecord] = [:]
         for r in ledger.listRuns(limit: 10_000) { runsById[r.runId] = r }
         for r in ledger.listRuns(limit: 10_000, activeOnly: true) { runsById[r.runId] = r }
@@ -795,23 +800,32 @@ public struct ExecutionPipeline: Sendable {
             return true
         }
 
-        var scannedEntries = 0
-        func scan(_ dir: URL, _ depth: Int) -> Bool {
-            guard depth <= 10, scannedEntries < maxScannedEntries,
-                let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            else { return false }
-            for item in items {
-                if scannedEntries >= maxScannedEntries { return false }
-                if skip.contains(item.lastPathComponent) { continue }
-                scannedEntries += 1
-                guard let info = statNonSymlink(item.path) else { continue }
-                if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
-                if info.fmt == S_IFDIR && scan(item, depth + 1) { return true }
+        func scanBFS(_ startDir: URL, budget: Int) -> Bool {
+            var queue: [(url: URL, depth: Int)] = [(startDir, 1)]
+            var head = 0
+            var scannedEntries = 0
+            while head < queue.count && scannedEntries < budget {
+                let (dir, depth) = queue[head]
+                head += 1
+                guard depth <= 10,
+                    let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                else { continue }
+                for item in items {
+                    if scannedEntries >= budget { return false }
+                    if skip.contains(item.lastPathComponent) { continue }
+                    scannedEntries += 1
+                    guard let info = statNonSymlink(item.path) else { continue }
+                    if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
+                    if info.fmt == S_IFDIR && depth < 10 {
+                        queue.append((item, depth + 1))
+                    }
+                }
             }
             return false
         }
-        return scan(root.appendingPathComponent("outputs", isDirectory: true), 1)
-            || scan(root.appendingPathComponent("workspace", isDirectory: true), 1)
+        let outputsBudget = max(32, min(64, maxScannedEntries))
+        return scanBFS(root.appendingPathComponent("outputs", isDirectory: true), budget: outputsBudget)
+            || scanBFS(root.appendingPathComponent("workspace", isDirectory: true), budget: maxScannedEntries)
     }
 
     private func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
@@ -980,13 +994,19 @@ public struct ExecutionPipeline: Sendable {
                     guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
                     let convId = run.conversationId
                     let isPending = convId.isEmpty || convId.hasPrefix("pending-")
+                    let staleSeconds = now - (run.lastProgressAt ?? run.updatedAt)
+                    let isStaleFallback = staleSeconds >= 30.0
                     let shouldPoll = isPending
                         || snap.readyIds.contains(convId)
                         || snap.selectedId == convId
+                        || isStaleFallback
                     guard shouldPoll else { continue }
                     if let u = try? await pollSingleRunOnce(
                         run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
                     {
+                        if isStaleFallback && u.status == .running {
+                            _ = try? ledger.mutateRun(run.runId) { $0.lastProgressAt = now }
+                        }
                         if u.status.isTerminal {
                             _ = writeImageBatchManifestIfReady(runs: [u], outputDir: u.batchOutputDir)
                         }
@@ -1037,25 +1057,25 @@ public struct ExecutionPipeline: Sendable {
         previousOutputFile: String?, batchOutputDir: String?
     ) -> String? {
         let fm = FileManager.default
-        if let prev = previousOutputFile?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !prev.isEmpty, Security.isSupportedDesktopImageOutputExtension(prev)
-        {
+        if let prev = previousOutputFile?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty {
             let prevURL = URL(fileURLWithPath: prev)
-            let dirURL = prevURL.deletingLastPathComponent()
-            let ext = prevURL.pathExtension.isEmpty ? "png" : prevURL.pathExtension
-            let rawStem = prevURL.deletingPathExtension().lastPathComponent
-            let baseStem: String
-            if let range = rawStem.range(of: #"_edit\d+$"#, options: .regularExpression) {
-                baseStem = String(rawStem[..<range.lowerBound])
-            } else {
-                baseStem = rawStem
-            }
-            for idx in 1...999 {
-                let candidate = dirURL.appendingPathComponent("\(baseStem)_edit\(idx).\(ext)").path
-                if !fm.fileExists(atPath: candidate),
-                    let valid = try? Security.validateOutputPath(candidate)
-                {
-                    return valid
+            if prevURL.pathExtension.isEmpty || Security.isSupportedDesktopImageOutputExtension(prev) {
+                let dirURL = prevURL.deletingLastPathComponent()
+                let ext = prevURL.pathExtension.isEmpty ? "png" : prevURL.pathExtension
+                let rawStem = prevURL.deletingPathExtension().lastPathComponent
+                let baseStem: String
+                if let range = rawStem.range(of: #"_edit\d+$"#, options: .regularExpression) {
+                    baseStem = String(rawStem[..<range.lowerBound])
+                } else {
+                    baseStem = rawStem
+                }
+                for idx in 1...999 {
+                    let candidate = dirURL.appendingPathComponent("\(baseStem)_edit\(idx).\(ext)").path
+                    if !fm.fileExists(atPath: candidate),
+                        let valid = try? Security.validateOutputPath(candidate)
+                    {
+                        return valid
+                    }
                 }
             }
         }
@@ -1119,7 +1139,7 @@ public struct ExecutionPipeline: Sendable {
         }
         guard !manifestRuns.isEmpty, manifestRuns.allSatisfy(\.status.isTerminal) else { return nil }
         let dirURL = URL(fileURLWithPath: validDir, isDirectory: true)
-        guard (try? GDDPaths.ensurePrivateDirectory(dirURL)) != nil else { return nil }
+        guard (try? Security.ensureExplicitOutputDirectory(dirURL)) != nil else { return nil }
         let manifestPath = dirURL.appendingPathComponent("manifest.json").path
         let artifacts = manifestRuns.enumerated().map { Self.buildImageArtifactJSON($1, index: $0) }
         let iso = ISO8601DateFormatter().string(from: Date())
@@ -1196,7 +1216,7 @@ public struct ExecutionPipeline: Sendable {
         do {
             let validTarget = try Security.validateOutputPath(targetPath)
             let targetURL = URL(fileURLWithPath: validTarget)
-            try GDDPaths.ensurePrivateDirectory(targetURL.deletingLastPathComponent())
+            try Security.ensureExplicitOutputDirectory(targetURL.deletingLastPathComponent())
             let tmpURL = targetURL.deletingLastPathComponent()
                 .appendingPathComponent(".gdd-bin-\(UUID().uuidString.lowercased()).tmp")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
@@ -1214,6 +1234,43 @@ public struct ExecutionPipeline: Sendable {
         } catch {
             return (existingSavedTo, "output_file_write_failed: \(Security.scrubSecrets(error.localizedDescription))")
         }
+    }
+
+    private func convergePendingConversationBeforeNextTrack(_ initial: RunRecord) async -> RunRecord {
+        var rec = initial
+        guard rec.conversationId.hasPrefix("pending-") else { return rec }
+        let budget = min(4.0, pendingConversationTimeoutSeconds)
+        let deadline = Date().addingTimeInterval(budget)
+        let tickNs = max(10_000_000, min(250_000_000, pollIntervalNanoseconds))
+        while rec.conversationId.hasPrefix("pending-"), Date() < deadline, !Task.isCancelled {
+            let knownIds = ledger.allKnownManagedConversationIds(excludingRunId: rec.runId)
+                .union(
+                    workspace.slotStatus().filter { $0.runId != rec.runId }.compactMap(\.convId).filter {
+                        !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-")
+                    })
+            let pendingRef = rec.conversationRef
+            if let resolved = try? await uiActor.withSerialUI({
+                try await driver.resolvePendingConversation(pendingRef, knownExistingConversationIds: knownIds)
+            }), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
+                if let sid = rec.slotId { workspace.bindConversation(slotId: sid, convId: resolved.id) }
+                if let updated = try? ledger.mutateRun(
+                    rec.runId,
+                    {
+                        $0.conversationId = resolved.id
+                        if let t = resolved.title, $0.title == nil || $0.title?.isEmpty == true {
+                            $0.title = t
+                        }
+                    })
+                {
+                    rec = updated
+                } else {
+                    rec.conversationId = resolved.id
+                }
+                break
+            }
+            try? await Task.sleep(nanoseconds: tickNs)
+        }
+        return rec
     }
 
     public func launchPlan(
@@ -1289,25 +1346,28 @@ public struct ExecutionPipeline: Sendable {
                             let req = SubmitRequest(
                                 prompt: Self.buildSlotIgnitionPrompt(nonce: nonce), mode: .task, model: track.model,
                                 level: nil, folder: acq.slotPath)
-                            launched.append(
-                                try await submitBoundSlotRequest(req, workspace: acq) { sub in
-                                    try upsertAndReturn(
-                                        RunRecord(
-                                            runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
-                                            batchId: batchId, batchOutputFile: batchOut,
-                                            title: track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))",
-                                            roleLabel: track.roleLabel, mode: .task, strategy: track.strategy,
-                                            model: sub.appliedModel, level: nil, status: .running,
-                                            deliveryState: .running, stage: reviewGate ? "build" : "primary",
-                                            reworkCount: 0, maxRework: 1, reviewGate: reviewGate, detach: detach,
-                                            keepHistory: true, isTemporary: false, slotId: acq.slotId,
-                                            leaseId: acq.leaseId, branch: acq.branch, baseCommit: acq.baseCommit,
-                                            folder: acq.slotPath, sourceRepo: acq.sourceRepo, workDir: acq.workDir,
-                                            outputFile: singleOut, runNonce: nonce,
-                                            note: Self.joinNotes(track.note, sub.note),
-                                            requestedVerifyProfile: reqVerifyRaw, verifyJSON: verifyReqJSON,
-                                            createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
-                                })
+                            var rec = try await submitBoundSlotRequest(req, workspace: acq) { sub in
+                                try upsertAndReturn(
+                                    RunRecord(
+                                        runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
+                                        batchId: batchId, batchOutputFile: batchOut,
+                                        title: track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))",
+                                        roleLabel: track.roleLabel, mode: .task, strategy: track.strategy,
+                                        model: sub.appliedModel, level: nil, status: .running,
+                                        deliveryState: .running, stage: reviewGate ? "build" : "primary",
+                                        reworkCount: 0, maxRework: 1, reviewGate: reviewGate, detach: detach,
+                                        keepHistory: true, isTemporary: false, slotId: acq.slotId,
+                                        leaseId: acq.leaseId, branch: acq.branch, baseCommit: acq.baseCommit,
+                                        folder: acq.slotPath, sourceRepo: acq.sourceRepo, workDir: acq.workDir,
+                                        outputFile: singleOut, runNonce: nonce,
+                                        note: Self.joinNotes(track.note, sub.note),
+                                        requestedVerifyProfile: reqVerifyRaw, verifyJSON: verifyReqJSON,
+                                        createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
+                            }
+                            if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
+                                rec = await convergePendingConversationBeforeNextTrack(rec)
+                            }
+                            launched.append(rec)
                         } else {
                             let spec = QueuedTaskSpec(
                                 prompt: Security.scrubSecrets(track.prompt), files: files, repoDir: repoDir,
@@ -1340,7 +1400,7 @@ public struct ExecutionPipeline: Sendable {
                             inputFiles: trackImgs)
                         let resolvedTrackIdx = track.trackIndex ?? (idx + 1)
                         do {
-                            let rec: RunRecord = try await uiActor.withSerialUI {
+                            var rec: RunRecord = try await uiActor.withSerialUI {
                                 let sub = try await driver.submit(
                                     SubmitRequest(
                                         prompt: track.prompt, mode: .ask, model: track.model,
@@ -1361,6 +1421,9 @@ public struct ExecutionPipeline: Sendable {
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt,
                                         aspectRatio: track.aspectRatio,
                                         beforeImageCardCount: sub.beforeImageCardCount ?? 0))
+                            }
+                            if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
+                                rec = await convergePendingConversationBeforeNextTrack(rec)
                             }
                             launched.append(rec)
                         } catch {
@@ -1393,26 +1456,29 @@ public struct ExecutionPipeline: Sendable {
                         let packed = try await WorkspaceEngine.packSmallContext(
                             basePrompt: track.prompt, files: files, repoDir: repoDir, diff: effectiveDiff)
                         if let w = packed.warning { warnings.append(w) }
-                        launched.append(
-                            try await uiActor.withSerialUI {
-                                let sub = try await driver.submit(
-                                    SubmitRequest(
-                                        prompt: packed.prompt, mode: track.mode, model: track.model,
-                                        level: track.mode == .task ? nil : track.level, folder: track.folder,
-                                        referenceImages: trackImgs))
-                                return try upsertAndReturn(
-                                    RunRecord(
-                                        runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
-                                        batchId: batchId, batchOutputFile: batchOut,
-                                        title: track.roleLabel ?? (tracks.count > 1 ? "Track \(idx + 1)" : nil),
-                                        roleLabel: track.roleLabel, mode: track.mode, strategy: .ask,
-                                        model: sub.appliedModel, level: track.mode == .task ? nil : sub.appliedLevel,
-                                        status: .running, deliveryState: .running, stage: "primary", reviewGate: false,
-                                        detach: detach, keepHistory: true, isTemporary: false,
-                                        folder: sub.appliedFolder ?? track.folder, outputFile: singleOut,
-                                        runNonce: nonce, note: Self.joinNotes(track.note, sub.note, packed.warning),
-                                        createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
-                            })
+                        var rec: RunRecord = try await uiActor.withSerialUI {
+                            let sub = try await driver.submit(
+                                SubmitRequest(
+                                    prompt: packed.prompt, mode: track.mode, model: track.model,
+                                    level: track.mode == .task ? nil : track.level, folder: track.folder,
+                                    referenceImages: trackImgs))
+                            return try upsertAndReturn(
+                                RunRecord(
+                                    runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
+                                    batchId: batchId, batchOutputFile: batchOut,
+                                    title: track.roleLabel ?? (tracks.count > 1 ? "Track \(idx + 1)" : nil),
+                                    roleLabel: track.roleLabel, mode: track.mode, strategy: .ask,
+                                    model: sub.appliedModel, level: track.mode == .task ? nil : sub.appliedLevel,
+                                    status: .running, deliveryState: .running, stage: "primary", reviewGate: false,
+                                    detach: detach, keepHistory: true, isTemporary: false,
+                                    folder: sub.appliedFolder ?? track.folder, outputFile: singleOut,
+                                    runNonce: nonce, note: Self.joinNotes(track.note, sub.note, packed.warning),
+                                    createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
+                        }
+                        if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
+                            rec = await convergePendingConversationBeforeNextTrack(rec)
+                        }
+                        launched.append(rec)
                     }
                 }
             } catch {
@@ -1646,6 +1712,7 @@ public struct ExecutionPipeline: Sendable {
             var anyTerminalOrApproval = false
             var allSettled = true
             var didProgress = false
+            var liveSelectedId = sidebarSnap.selectedId
             for (idx, id) in runIds.enumerated() {
                 let prevStatus = states[id]?.status
                 let prevNonce = states[id]?.runNonce
@@ -1664,7 +1731,7 @@ public struct ExecutionPipeline: Sendable {
                         && !current.conversationId.isEmpty && !current.conversationId.hasPrefix("pending-")
                     {
                         let isReady = sidebarSnap.readyIds.contains(current.conversationId)
-                            || sidebarSnap.selectedId == current.conversationId
+                            || liveSelectedId == current.conversationId
                         let sinceLast = Date().timeIntervalSince(lastImagePollAt[id] ?? waitStartedAt)
                         shouldCheckAX = isReady || sinceLast >= sidebarFallbackInterval
                         if shouldCheckAX { lastImagePollAt[id] = Date() }
@@ -1675,6 +1742,11 @@ public struct ExecutionPipeline: Sendable {
                         let updated = try await pollSingleRunOnce(
                             current, verifyProfile: verifyProfile, checkAXNow: true)
                         states[id] = updated
+                        if !current.strategy.usesSlot, !updated.conversationId.isEmpty,
+                            !updated.conversationId.hasPrefix("pending-")
+                        {
+                            liveSelectedId = updated.conversationId
+                        }
                         if updated.status.isTerminal || updated.status == .needsApproval {
                             anyTerminalOrApproval = true
                         } else {

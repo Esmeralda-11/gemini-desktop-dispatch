@@ -59,7 +59,7 @@ public enum Security {
         #"(^|[\\/])(\.ssh|\.gnupg|\.aws|\.kube|\.docker[\\/]config\.json|\.gcloud)([\\/]|$)|(^|[\\/])(\.git[\\/]config$|\.gitconfig$|\.env(?=$|[\\/]|\.(?!(?:example|sample|template)$))|\.envrc$|[^\\/]+\.env$|\.npmrc$|\.pypirc$|\.netrc$|\.git-credentials$|auth\.json$|credentials?(\.[^\\/]+)?$|terraform\.tfstate(\.backup)?$|(gh|github cli)[\\/]hosts\.yml$)|(^|[\\/])(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.|$)|\.(pem|key|p12|pfx|kdbx|keystore|jks)$|(^|[\\/])(etc[\\/](passwd|shadow|sudoers))|(^|[\\/_.-])(secret|secrets|api_?key|private_?key|access_?token|auth_?token|refresh_?token|service[_-]?account|keychain)($|[\\/_.-])"#,
         ci: true)
     private static let forbiddenOutputRegex = rx(
-        #"(^|[\\/])(\.git|\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.gitconfig|\.ssh|Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons|\.gemini[\\/]config[\\/]plugins|\.codex[\\/](?:hooks\.json|config\.toml)|\.cursor[\\/]mcp\.json|Library[\\/]Application Support[\\/]Claude[\\/]claude_desktop_config\.json)([\\/]|$)|\.app[\\/]Contents([\\/]|$)"#,
+        #"(^|[\\/])(\.git|\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.gitconfig|\.ssh|Library[\\/]LaunchAgents|Library[\\/]LaunchDaemons|\.gemini[\\/]config[\\/]plugins|\.gemini[\\/]settings\.json|\.claude(?:\.json)?|\.codex[\\/](?:hooks\.json|config\.toml|skills)|\.cursor[\\/](?:mcp|hooks)\.json|\.vscode[\\/](?:tasks|mcp|settings)\.json|Library[\\/]Application Support[\\/]Claude[\\/]claude_desktop_config\.json)([\\/]|$)|\.app[\\/]Contents([\\/]|$)"#,
         ci: true)
     private static let pemPrivateKeyRegex = rx(
         #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"#)
@@ -184,9 +184,11 @@ public enum Security {
         let stateRoot = canonicalizePath(GDDPaths.stateDirectoryURL.path)
         if isSubpath(resolved, of: stateRoot) {
             let runsRoot = canonicalizePath(GDDPaths.defaultRunsDirectoryURL.path)
-            if !isSubpath(resolved, of: runsRoot) || normMac(resolved) == normMac(runsRoot) {
-                return true
-            }
+            let normRuns = normMac(runsRoot)
+            let normRes = normMac(resolved)
+            guard normRes.hasPrefix(normRuns + "/") else { return true }
+            let relParts = String(normRes.dropFirst(normRuns.count + 1)).split(separator: "/")
+            guard relParts.count >= 3, relParts[1] == "outputs" else { return true }
         }
         return false
     }
@@ -355,6 +357,21 @@ public enum Security {
         }
         return resolved
     }
+    /// Ensures an explicit user-chosen output directory exists without altering permissions of existing directories.
+    public static func ensureExplicitOutputDirectory(_ dirURL: URL) throws {
+        var dirSt = Darwin.stat()
+        if Darwin.lstat(dirURL.path, &dirSt) == 0 {
+            if (dirSt.st_mode & S_IFMT) == S_IFLNK { throw SecurityError.symlinkRejected(dirURL.path) }
+            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+                throw SecurityError.invalidPath("Output parent path is not a directory: \(dirURL.path)")
+            }
+            return
+        }
+        try FileManager.default.createDirectory(
+            at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if isSymlink(dirURL.path) { throw SecurityError.symlinkRejected(dirURL.path) }
+    }
+
     @discardableResult
     public static func writeExplicitOutput(to path: String, content: String) throws -> String {
         let validatedPath = try validateOutputPath(path)
@@ -362,18 +379,7 @@ public enum Security {
             throw SecurityError.invalidPath("Failed to encode output as UTF-8.")
         }
         let fileURL = URL(fileURLWithPath: validatedPath)
-        let dirURL = fileURL.deletingLastPathComponent()
-        var dirSt = Darwin.stat()
-        if Darwin.lstat(dirURL.path, &dirSt) == 0 {
-            if (dirSt.st_mode & S_IFMT) == S_IFLNK { throw SecurityError.symlinkRejected(dirURL.path) }
-            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
-                throw SecurityError.invalidPath("Output parent path is not a directory: \(dirURL.path)")
-            }
-        } else {
-            try FileManager.default.createDirectory(
-                at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if isSymlink(dirURL.path) { throw SecurityError.symlinkRejected(dirURL.path) }
-        }
+        try ensureExplicitOutputDirectory(fileURL.deletingLastPathComponent())
         try GDDPaths.atomicWriteFileData(data, to: fileURL)
         return validatedPath
     }
@@ -538,18 +544,27 @@ public enum SubprocessRunner {
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         var stdout = Data(), stderr = Data(), timedOut = false, cancelled = false, settled = false, reaped = false,
-            exitCode: Int32 = -1, childPid: pid_t = 0
-        var timer: DispatchSourceTimer?, outSource: (any DispatchSourceRead)?, errSource: (any DispatchSourceRead)?,
-            procSource: (any DispatchSourceProcess)?, onCancelSettle: (@Sendable () -> Void)?
+            ioFinished = false, exitCode: Int32 = -1, childPid: pid_t = 0, childPgid: pid_t = 0, stdinOffset = 0
+        var timer: DispatchSourceTimer?, reapRetryTimer: DispatchSourceTimer?,
+            outSource: (any DispatchSourceRead)?, errSource: (any DispatchSourceRead)?,
+            stdinSource: (any DispatchSourceWrite)?, procSource: (any DispatchSourceProcess)?,
+            onCancelSettle: (@Sendable () -> Void)?
 
-        func claimSettle() -> (timer: DispatchSourceTimer?, sources: [any DispatchSourceProtocol])? {
+        func claimSettle() -> (
+            timer: DispatchSourceTimer?, reapRetry: DispatchSourceTimer?,
+            stdin: (any DispatchSourceWrite)?, readers: [any DispatchSourceProtocol]
+        )? {
             lock.withLock {
                 guard !settled else { return nil }
                 settled = true
                 let t = timer
-                let srcs: [any DispatchSourceProtocol] = [outSource, errSource].compactMap { $0 }
-                (timer, outSource, errSource, onCancelSettle) = (nil, nil, nil, nil)
-                return (t, srcs)
+                let rr = reapRetryTimer
+                let st = stdinSource
+                let readers: [any DispatchSourceProtocol] = [outSource, errSource].compactMap { $0 }
+                (timer, reapRetryTimer, stdinSource, outSource, errSource, onCancelSettle) = (
+                    nil, nil, nil, nil, nil, nil
+                )
+                return (t, rr, st, readers)
             }
         }
 
@@ -628,13 +643,25 @@ public enum SubprocessRunner {
             }
         }
 
+        @Sendable func isProcessGroupAlive(_ pgid: pid_t) -> Bool {
+            Darwin.kill(-pgid, 0) == 0 || errno == EPERM
+        }
+
         @Sendable func terminateChildGroup() {
-            let pid = state.lock.withLock { state.reaped ? 0 : state.childPid }
-            guard pid > 0, pid != Darwin.getpgrp() else { return }
-            _ = Darwin.kill(-pid, SIGTERM)
+            let pgid = state.lock.withLock { state.childPgid }
+            guard pgid > 0, pgid != Darwin.getpgrp() else { return }
+            _ = Darwin.kill(-pgid, SIGTERM)
+            if !isProcessGroupAlive(pgid) {
+                state.lock.withLock { if state.childPgid == pgid { state.childPgid = 0 } }
+                return
+            }
             ioQueue.asyncAfter(deadline: .now() + 1.5) {
-                let stillLive = state.lock.withLock { !state.reaped && state.childPid == pid }
-                if stillLive { _ = Darwin.kill(-pid, SIGKILL) }
+                let stillTracked = state.lock.withLock { state.childPgid == pgid }
+                guard stillTracked else { return }
+                if isProcessGroupAlive(pgid) {
+                    _ = Darwin.kill(-pgid, SIGKILL)
+                }
+                state.lock.withLock { if state.childPgid == pgid { state.childPgid = 0 } }
             }
         }
 
@@ -644,8 +671,10 @@ public enum SubprocessRunner {
                 @Sendable func settle(_ res: Result<SubprocessResult, Error>, cancelReaders: Bool = false) {
                     guard let claimed = state.claimSettle() else { return }
                     claimed.timer?.cancel()
+                    claimed.reapRetry?.cancel()
+                    claimed.stdin?.cancel()
                     if cancelReaders {
-                        for src in claimed.sources { src.cancel() }
+                        for src in claimed.readers { src.cancel() }
                     }
                     continuation.resume(with: res)
                 }
@@ -678,7 +707,7 @@ public enum SubprocessRunner {
                 var spawnAttr: posix_spawnattr_t? = nil
                 posix_spawnattr_init(&spawnAttr)
                 defer { posix_spawnattr_destroy(&spawnAttr) }
-                let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)
+                let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)
                 _ = posix_spawnattr_setflags(&spawnAttr, flags)
                 _ = posix_spawnattr_setpgroup(&spawnAttr, 0)
                 var sigDef = sigset_t()
@@ -712,7 +741,10 @@ public enum SubprocessRunner {
                 }
                 let childPid = spawnedPid
 
-                state.lock.withLock { state.childPid = childPid }
+                state.lock.withLock {
+                    state.childPid = childPid
+                    state.childPgid = childPid
+                }
                 _ = Darwin.close(outPair.writeFD)
                 _ = Darwin.close(errPair.writeFD)
                 if let inPair { _ = Darwin.close(inPair.readFD) }
@@ -721,6 +753,55 @@ public enum SubprocessRunner {
                 if outFlags >= 0 { _ = Darwin.fcntl(outPair.readFD, F_SETFL, outFlags | O_NONBLOCK) }
                 let errFlags = Darwin.fcntl(errPair.readFD, F_GETFL)
                 if errFlags >= 0 { _ = Darwin.fcntl(errPair.readFD, F_SETFL, errFlags | O_NONBLOCK) }
+
+                let inSrc: (any DispatchSourceWrite)?
+                if let data = stdinData, let inPair {
+                    if data.isEmpty {
+                        _ = Darwin.close(inPair.writeFD)
+                        inSrc = nil
+                    } else {
+                        let writeFD = inPair.writeFD
+                        let inFlags = Darwin.fcntl(writeFD, F_GETFL)
+                        if inFlags >= 0 { _ = Darwin.fcntl(writeFD, F_SETFL, inFlags | O_NONBLOCK) }
+                        let src = DispatchSource.makeWriteSource(fileDescriptor: writeFD, queue: ioQueue)
+                        src.setEventHandler {
+                            data.withUnsafeBytes { rawBuf in
+                                guard let base = rawBuf.baseAddress else {
+                                    src.cancel()
+                                    return
+                                }
+                                while true {
+                                    let offset = state.lock.withLock { state.stdinOffset }
+                                    if offset >= data.count {
+                                        src.cancel()
+                                        return
+                                    }
+                                    let n = Darwin.write(
+                                        writeFD, base.advanced(by: offset), data.count - offset)
+                                    if n > 0 {
+                                        let next = offset + n
+                                        state.lock.withLock { state.stdinOffset = next }
+                                        if next >= data.count {
+                                            src.cancel()
+                                            return
+                                        }
+                                    } else if n == -1 && errno == EINTR {
+                                        continue
+                                    } else if n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                        return
+                                    } else {
+                                        src.cancel()
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                        src.setCancelHandler { _ = Darwin.close(writeFD) }
+                        inSrc = src
+                    }
+                } else {
+                    inSrc = nil
+                }
 
                 func attachReader(fd: Int32, isOut: Bool, limit: Int) -> any DispatchSourceRead {
                     ioGroup.enter()
@@ -768,6 +849,28 @@ public enum SubprocessRunner {
                         cancelReaders: true)
                 }
 
+                @Sendable func finishIfReady() {
+                    let ready = state.lock.withLock {
+                        () -> (timedOut: Bool, cancelled: Bool, out: Data, err: Data, code: Int32, pgid: pid_t)? in
+                        guard state.reaped && state.ioFinished else { return nil }
+                        return (
+                            state.timedOut, state.cancelled, state.stdout, state.stderr,
+                            state.exitCode, state.childPgid
+                        )
+                    }
+                    guard let r = ready else { return }
+                    if !r.timedOut && !r.cancelled && r.pgid > 0 && !isProcessGroupAlive(r.pgid) {
+                        state.lock.withLock { if state.childPgid == r.pgid { state.childPgid = 0 } }
+                    }
+                    if r.cancelled {
+                        settle(.failure(CancellationError()))
+                    } else if !r.timedOut {
+                        settle(
+                            .success(SubprocessResult(exitCode: r.code, stdout: r.out, stderr: r.err, timedOut: false))
+                        )
+                    }
+                }
+
                 @Sendable func tryReapChild() {
                     var status: Int32 = 0
                     while true {
@@ -775,68 +878,89 @@ public enum SubprocessRunner {
                         if w == -1 && errno == EINTR { continue }
                         guard w == childPid || (w == -1 && errno == ECHILD) else { return }
                         let exitCode = (w == childPid) ? decodeWaitStatus(status) : -1
-                        let ps = state.lock.withLock { () -> (any DispatchSourceProcess)? in
+                        let toCancel = state.lock.withLock {
+                            () -> (proc: (any DispatchSourceProcess)?, retry: DispatchSourceTimer?)? in
                             guard !state.reaped else { return nil }
                             state.reaped = true
                             state.exitCode = exitCode
-                            let existing = state.procSource
+                            let existingProc = state.procSource
+                            let existingRetry = state.reapRetryTimer
                             state.procSource = nil
-                            return existing
+                            state.reapRetryTimer = nil
+                            return (existingProc, existingRetry)
                         }
-                        ps?.cancel()
-                        guard ps != nil else { return }
-                        ioGroup.notify(queue: ioQueue) {
-                            let (timedOut, cancelled, out, err, code) = state.lock.withLock {
-                                (state.timedOut, state.cancelled, state.stdout, state.stderr, state.exitCode)
-                            }
-                            if cancelled {
-                                settle(.failure(CancellationError()))
-                            } else if !timedOut {
-                                settle(
-                                    .success(SubprocessResult(exitCode: code, stdout: out, stderr: err, timedOut: false))
-                                )
-                            }
-                        }
+                        guard let toCancel else { return }
+                        toCancel.proc?.cancel()
+                        toCancel.retry?.cancel()
+                        finishIfReady()
                         return
                     }
                 }
 
+                /// Covers the Darwin `exit1()` race where `EVFILT_PROC` attaches after `NOTE_EXIT` fired
+                /// but microseconds before the kernel marks the exiting process `SZOMB` for `waitpid`.
+                @Sendable func scheduleReapFallbackIfStillUnreaped() {
+                    let retryTimer = DispatchSource.makeTimerSource(queue: ioQueue)
+                    let installed = state.lock.withLock { () -> Bool in
+                        guard !state.reaped, !state.settled, state.reapRetryTimer == nil else { return false }
+                        state.reapRetryTimer = retryTimer
+                        return true
+                    }
+                    guard installed else {
+                        retryTimer.cancel()
+                        retryTimer.resume()
+                        return
+                    }
+                    retryTimer.schedule(
+                        deadline: .now() + .milliseconds(2), repeating: .milliseconds(50), leeway: .milliseconds(5))
+                    retryTimer.setEventHandler { tryReapChild() }
+                    retryTimer.resume()
+                }
+
+                procSrc.setRegistrationHandler { tryReapChild() }
                 procSrc.setEventHandler { tryReapChild() }
-                state.lock.withLock {
+                let abortedEarly: Bool = state.lock.withLock {
+                    if state.settled || state.cancelled || Task.isCancelled {
+                        state.cancelled = true
+                        state.procSource = procSrc
+                        return true
+                    }
                     state.outSource = outSrc
                     state.errSource = errSrc
+                    state.stdinSource = inSrc
                     state.procSource = procSrc
                     state.timer = timer
+                    return false
+                }
+                if abortedEarly {
+                    outSrc.cancel()
+                    errSrc.cancel()
+                    timer.cancel()
+                    inSrc?.cancel()
+                    outSrc.resume()
+                    errSrc.resume()
+                    timer.resume()
+                    inSrc?.resume()
+                    procSrc.resume()
+                    terminateChildGroup()
+                    ioQueue.async { tryReapChild() }
+                    return settle(.failure(CancellationError()), cancelReaders: true)
                 }
                 outSrc.resume()
                 errSrc.resume()
+                inSrc?.resume()
                 procSrc.resume()
                 timer.resume()
-
-                if state.lock.withLock({ state.settled || state.cancelled }) || Task.isCancelled {
-                    terminateChildGroup()
-                    if let inPair { _ = Darwin.close(inPair.writeFD) }
-                    return settle(.failure(CancellationError()), cancelReaders: true)
-                }
-
-                if let data = stdinData, let inPair {
-                    let writeFD = inPair.writeFD
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        defer { _ = Darwin.close(writeFD) }
-                        data.withUnsafeBytes { rawBuf in
-                            guard let base = rawBuf.baseAddress else { return }
-                            var written = 0
-                            while written < data.count {
-                                let n = Darwin.write(writeFD, base.advanced(by: written), data.count - written)
-                                if n > 0 {
-                                    written += n
-                                } else if n == -1 && errno == EINTR {
-                                    continue
-                                } else {
-                                    break
-                                }
-                            }
-                        }
+                ioGroup.notify(queue: ioQueue) {
+                    let needsReap = state.lock.withLock { () -> Bool in
+                        state.ioFinished = true
+                        return !state.reaped && !state.settled
+                    }
+                    if needsReap {
+                        tryReapChild()
+                        scheduleReapFallbackIfStillUnreaped()
+                    } else {
+                        finishIfReady()
                     }
                 }
                 ioQueue.async { tryReapChild() }

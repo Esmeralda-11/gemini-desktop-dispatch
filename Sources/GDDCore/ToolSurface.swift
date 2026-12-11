@@ -341,6 +341,7 @@ public struct ToolExecutor: Sendable {
     public init(
         driver: any GeminiDriving, uiActor: UIActor = UIActor(), ledger: LedgerStore? = nil,
         workspace: WorkspaceEngine? = nil, apiClient: ApiMediaClient = ApiMediaClient(),
+        automationState: StageAutomationState = .shared,
         pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000,
         profileStateDir: URL? = nil, slotsRoot: URL? = nil,
@@ -357,6 +358,7 @@ public struct ToolExecutor: Sendable {
                     ?? GDDPaths.defaultRunsDirectoryURL)
         self.pipeline = ExecutionPipeline(
             driver: driver, uiActor: uiActor, ledger: resolvedLedger, workspace: resolvedWS, apiClient: apiClient,
+            automationState: automationState,
             pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds,
             progressHeartbeatSeconds: progressHeartbeatSeconds,
             unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, environmentProvider: environmentProvider)
@@ -600,7 +602,10 @@ public struct ToolExecutor: Sendable {
             let est = WorkspaceEngine.estimateContext(files: files, repoDir: repoDir ?? sourceRepo)
             let authFolders = await pipeline.currentAuthorizedFolders()
             let idleSlots = pipeline.workspace.idleSlotCount(authorizedFolders: authFolders)
-            let cools = Set(pipeline.ledger.activeCooldowns().keys.map { $0.lowercased() })
+            let activeCooldowns = Dictionary(
+                uniqueKeysWithValues: pipeline.ledger.activeCooldowns().map { ($0.key.lowercased(), $0.value) })
+            let textModels = ["carbon", "neon", "hydrogen", "auto"]
+            let textCools = Set(activeCooldowns.keys.filter { textModels.contains($0) })
             let intentConvId =
                 explicitScope ?? sessionId ?? (boundIdentity?.isGlobalAdminScope == true ? "global" : nil)
             let plan = try RouteCompiler.compile(
@@ -617,8 +622,15 @@ public struct ToolExecutor: Sendable {
                 explicitTrackInputs: explicitTrackInputs,
                 aspectRatio: aspectRatio,
                 imageInputFiles: topInputFiles,
-                availableModels: cools.isEmpty
-                    ? [] : ["carbon", "neon", "hydrogen", "auto"].filter { !cools.contains($0) })
+                availableModels: textCools.isEmpty
+                    ? [] : textModels.filter { !textCools.contains($0) })
+            if plan.tracks.contains(where: { $0.strategy == .askImage }),
+                let imgCoolReason = activeCooldowns["ask_image"]
+            {
+                return .error(
+                    "Desktop image generation is in quota cooldown (\(imgCoolReason)). Retry after cooldown expires.",
+                    errorCode: "image_quota_cooldown")
+            }
             if plan.tracks.first?.strategy == .apiMedia {
                 let packed = try await WorkspaceEngine.packSmallContext(
                     basePrompt: cleanedPrompt, files: files, repoDir: repoDir, diff: effDiff)
