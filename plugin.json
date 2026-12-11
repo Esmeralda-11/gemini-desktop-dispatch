@@ -2,7 +2,7 @@
   "name": "gemini-desktop-dispatch",
   "displayName": "桌面 Gemini 并行派单",
   "version": "5.4.0",
-  "description": "macOS 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/gdd，零外部依赖）：提供 dispatch / continue / inspect 三项紧凑 MCP 工具、并发桌面对话生图池与原对话追改、二进制文件总线零拷贝交接、统一持久化侧边栏会话与防串台校验、SQLite WAL 跨端共享账本与 FIFO 自动排队、原生虚拟舞台与生命周期钩子、6 槽位并发隔离与 2 次分层自动续跑，帮助 Antigravity / Codex 等客户端协同调用本机 Gemini.app。",
+  "description": "Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进程插件（./bin/gdd，零外部依赖）：提供 dispatch / continue / inspect 三项紧凑 MCP 工具、并发桌面对话生图池与原对话追改、二进制文件总线零拷贝交接、统一持久化侧边栏会话与防串台校验、SQLite WAL 跨端共享账本与 FIFO 自动排队、原生虚拟舞台与生命周期钩子、6 槽位并发隔离与 2 次分层自动续跑，帮助 Antigravity / Codex 等客户端协同调用本机 Gemini.app。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Esmeralda-11",

@@ -1,6 +1,6 @@
 # Mac `Gemini.app` 本地沙盒编码护栏与槽位技能配置指南
 
-本目录提供一套专为 `macOS` 桌面端 `Gemini.app` 准备的本地配置资产，用于配合常驻槽位工厂（`~/gemini-slots/slot-1` 至 `slot-6`）执行多轮自主编程与产品工作包交付。
+本目录提供一套专为 Apple Silicon `macOS 15+` 桌面端 `Gemini.app` 准备的本地配置资产，用于配合常驻槽位工厂（`~/gemini-slots/slot-1` 至 `slot-6`）执行多轮自主编程、只读全仓盲审与产品工作包交付。
 
 > **安全说明**：`Gemini.app` 的已授权文件夹、自定义本地 MCP 连接与全局技能分别由 `macOS` 系统安全书签、运行中数据库与账号托管。本工具链**严禁**私自改写 `Gemini.app` 的内部配置文件（`plist`）或核心数据库（`SQLite`），以下 3 项一次性界面配置只需在 `Gemini.app` 内点击完成，后续永久复用。
 
@@ -31,7 +31,7 @@ Gemini Coding Harness
 
 3. **命令**填入上一步终端输出并展开后的完整绝对路径命令行（形如 `<你的用户主目录>/.local/bin/gemini-coding-harness --stdio --client-sandbox`）。
 4. **沙盒设置**选择：**默认（Default）**。
-   - `macOS` 内核沙盒（Seatbelt）仅放行你在任务输入框当前选中的文件夹与 7 个工具链目录；编码护栏服务端同步屏蔽 `/`、`$HOME`、`~/.ssh`、`~/.local` 等受限路径，两者交集**严格等于你选中的单个项目或槽位目录**。
+   - `macOS` 内核沙盒（Seatbelt）仅放行你在任务输入框当前选中的文件夹与 7 个工具链目录（`~/.local`、`~/.npm`、`~/.nvm`、`~/.cache`、`~/.cargo`、`~/.bun`、`~/.deno`——系统沙盒允许从中启动 `~/.local/bin/` 下的本地 MCP 可执行文件，而编码护栏服务端在模型工具读写层同步拦截对 `/`、`$HOME`、`~/.ssh`、`~/.local` 等目录的数据访问），两层边界交集**严格等于你选中的单个项目或槽位目录**。
 5. 点击保存，确认状态显示已连接且识别出工具列表（如 14 个受控编码工具）。
 
 ---
@@ -42,7 +42,7 @@ Gemini Coding Harness
 
 | 技能文件夹 / 压缩包 | 技能标识（`name`） | 核心职责 |
 |---|---|---|
-| `slot-coding-factory/` 与 `slot-coding-factory.zip` | `slot-coding-factory` | 联动编码护栏工具、强制写前必读锁、快照回滚、禁碰主分支与凭据、按 `BRIEF.md` 的 `run_nonce` 更新工作包状态文件 `STATUS.json`（`status` / `outputs` / `summary`）与产物目录 `outputs/` |
+| `slot-coding-factory/` 与 `slot-coding-factory.zip` | `slot-coding-factory` | 首步必读槽位根目录 `BRIEF.md` 与 `inputs/` 并区分 `git` / `readonly` / `pack` 三种模式、联动编码护栏写前必读锁与快照回滚、严守 20 分钟阶段落盘与断点接力、禁碰主分支与凭据，并在全部产物（`workspace/` 与 `outputs/`）写盘完成后作为最后一步按精确 `run_nonce` 原子写入槽位根目录 `STATUS.json` |
 
 **导入方式（任选其一）**：
 - **方式 A（推荐，压缩包一键上传）**：打开 `Gemini.app` 顶部 **技能** 面板，上传本目录下的 `slot-coding-factory.zip`。

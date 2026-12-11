@@ -1,21 +1,25 @@
 ---
 name: slot-coding-factory
-description: Mac Gemini 任务模式自主编程与产品工作包交付规范：联动本地编码护栏工具（Gemini Coding Harness）完成探查、写前必读、自动校验与槽位产出。
+description: Mac Gemini 任务模式自主编程与产品工作包交付规范：首步必读 BRIEF.md、区分 git/readonly/pack 三模式、联动本地编码护栏写前必读与自动校验、严守 20 分钟阶段落盘与断点接力，并在最后一步原子写入 STATUS.json。
 ---
 
 # 本地槽位自主交付规范（Slot Coding Factory）
 
 当你在 Mac `Gemini.app` 任务模式中处理已关联的本地文件夹（尤其是常驻槽位目录 `~/gemini-slots/slot-1` 至 `slot-6`）时，严格按以下工程纪律执行，先确认模式再动手。
 
-## 1. 先识别槽位模式，再接入工作区
+## 1. 首步必读 `BRIEF.md`，识别三种槽位模式后再接入工作区
 
-1. **代码仓库模式（独立克隆目录 `slot-<k>/workspace`）**：
-   - 首步直接调用本地编码护栏 MCP 的工作区探查工具 `workspace_explore`，将当前关联文件夹的**完整本机绝对路径**传入工作区参数 `workspace`（沙盒直通模式 `--client-sandbox` 下无需先在控制台登记）。
-   - 建立活跃工作区后，本会话后续工具调用可省略 `workspace` 参数；需要切换多仓库时，先调用工作区列表工具 `workspace_list` 核对当前工作区、动态模式与只读状态 `readOnly`。
-   - 单次 `workspace_explore` 即可获取目录聚簇摘要、Git 状态、项目规范文档与自动探测的校验命令；大型仓库可传子目录参数 `subdir` 聚焦范围。
-2. **产品/设计工作包模式（如工作包目录 `slot-<k>/pack`）**：
-   - 根目录包含任务说明文件 `BRIEF.md`、只读参考目录 `inputs/`、产物输出目录 `outputs/` 与状态清单文件 `STATUS.json`。
-   - 先完整读取 `BRIEF.md` 与 `inputs/` 中的全部参考资料，切勿改写 `inputs/` 内的原件；所有最终产物写入 `outputs/`。
+**全模式统一首步**：进入槽位根目录（`slot-<k>/`）后，**首步必须完整读取槽位根目录的任务说明文件 `BRIEF.md`**（确认运行模式 `Mode`、工作目录 `Working Directory` 与区分大小写的运行校验令牌 `run_nonce`），并通读只读参考目录 `inputs/` 下的全部上下文材料（包括源仓库未提交工作树补丁 `inputs/WORKING_TREE.patch`、差异补丁 `inputs/DIFF.patch` 或零拷贝二进制素材）；**严禁修改或删除 `inputs/` 内的任何原件**。
+
+1. **代码修改模式（`Mode: git`，工作目录为独立克隆目录 `slot-<k>/workspace`）**：
+   - 读完 `BRIEF.md` 与 `inputs/` 后，如已配置本地编码护栏 MCP，直接调用工作区探查工具 `workspace_explore`，将 `slot-<k>/workspace` 的**完整本机绝对路径**传入工作区参数 `workspace`（沙盒直通模式 `--client-sandbox` 下无需预先在控制台登记）。
+   - 建立活跃工作区后，本会话后续工具调用可省略 `workspace` 参数；切换多仓库时先调用工作区列表工具 `workspace_list` 核对当前工作区、动态模式与只读状态 `readOnly`。
+   - 单次 `workspace_explore` 即可获取目录聚簇摘要、Git 状态、项目规范文档与自动探测的校验命令；大型仓库可传子目录参数 `subdir` 聚焦范围。所有代码改动与本地提交直接在 `slot-<k>/workspace` 隔离分支内完成，配套核验说明写入 `slot-<k>/outputs/`。
+2. **只读代码审查模式（`Mode: readonly`，工作目录为 `slot-<k>/workspace`）**：
+   - 通常由超过 `16 KB` 的代码库审查任务自动升级触发；此时 `slot-<k>/workspace` 仅供只读检索与代码核验，**严禁改写、创建、删除或提交 `workspace/` 内任何文件**，所有审查报告或结构化评审结果统一写入产物输出目录 `slot-<k>/outputs/`。
+3. **产品/设计工作包模式（`Mode: pack`，工作目录直接为槽位根目录 `slot-<k>/`，不存在 `slot-<k>/pack` 子目录）**：
+   - 槽位根目录 `slot-<k>/` 直接包含任务说明文件 `BRIEF.md`、只读参考目录 `inputs/`、产物输出目录 `outputs/` 与完工写入的状态清单文件 `STATUS.json`。
+   - 所有最终交付产物（文档草稿、可交互单页 HTML、结构化 CSV/表格或评审 JSON/Markdown）直接写入 `slot-<k>/outputs/`。
 
 ## 2. 代码修改闭环（写前必读与小步可控）
 
@@ -34,11 +38,17 @@ description: Mac Gemini 任务模式自主编程与产品工作包交付规范�
    - 若 `verify_run` 或 `cmd_run` 超时转后台并返回运行中状态 `status: "running"` 与任务编号 `jobId`，调用后台轮询工具 `cmd_poll`（建议等待 `waitSeconds=5`）直至结束，不要重复启动同一命令；若终止卡死进程，使用停止工具 `cmd_stop`。
    - 若输出超长被截断并返回日志编号 `logId`，调用日志分页读取工具 `log_read` 按行查阅报错细节。
 
-## 3. 工作包模式收尾（`outputs/` 与 `STATUS.json`）
+## 3. 全模式阶段落盘（< 20 分钟）、断点接力与原子收尾（`outputs/` 与 `STATUS.json`）
 
-1. 将全部交付物（文档草稿、静态网页、结构化表格、评审报告等）写入产物输出目录 `outputs/`，并在回复中列出准确相对路径。
-2. 完成后在槽位根目录写入状态清单文件 `STATUS.json`：保持 `schema` 为 `"gdd-slot-pack/v1"`，原样填入 `BRIEF.md` 中的 `run_nonce`，并更新 `status`（`done` / `needs_approval` / `blocked` / `failed`）、`summary`（1–2 句结论）、`outputs`（产出相对路径数组）以及可选的 `blocking_issues`。
-3. 严禁删除或重命名槽位根目录（`slot-1` 至 `slot-6`），以免破坏 macOS 文件夹持久化授权标识。
+1. **20 分钟阶段落盘契约（防 30 分钟回合超时丢失进度）**：
+   - 执行长耗时任务时，每完成一个里程碑必须在 **20 分钟内**将已完成进展增量落盘到 `outputs/` 或 `workspace/`，严禁将全部写盘动作攒到回合末尾一次性执行。
+2. **自动续跑与断点恢复接力（禁止重头覆盖）**：
+   - 若读取槽位时发现 `outputs/` 或 `workspace/` 中已存在前序运行留下的进展文件或本地提交（对应 2 次自动续跑或人工断点恢复 `resume`），必须先核查既有文件并对齐 `BRIEF.md` 中的最新 `run_nonce`，**直接从断点继续完成剩余部分，严禁清空已有成果重头重做**。
+3. **全模式强制最后一步原子写入 `STATUS.json`**：
+   - 所有槽位模式（`git` / `readonly` / `pack`）均受宿主机内核文件事件源 `DispatchSource` 毫秒级监听——一旦槽位根目录出现终态 `STATUS.json`，宿主机立即唤醒回收并清空释放槽位。
+   - 因此，**必须在所有代码改动（`workspace/`）与交付产物（`outputs/`）彻底写盘并校验/提交完毕后，作为绝对最后一步**在槽位根目录 `slot-<k>/STATUS.json` 原子写入状态清单文件：保持结构标识 `schema` 为 `"gdd-slot-pack/v1"`，区分大小写原样填入 `BRIEF.md` 中的最新 `run_nonce`，准确更新状态值 `status`（`done` / `needs_approval` / `blocked` / `failed`）、结论摘要 `summary`（1–2 句实测结论）、产出相对路径数组 `outputs`（如 `["outputs/REPORT.md"]`）以及可选阻塞项 `blocking_issues`；绝不可先写 `STATUS.json` 再补写代码或 `outputs/` 文件。
+4. **保护槽位根目录授权书签**：
+   - 严禁删除或重命名槽位根目录（`slot-1` 至 `slot-6`），以免破坏 macOS 安全作用域书签持久化授权标识。
 
 ## 4. 不可逾越的安全红线与真实汇报
 
