@@ -18,7 +18,7 @@ func printUsage() {
     print(
         """
         gdd — Pure macOS Swift 6 Single-Engine Gemini Desktop Dispatch (v\(Tools.version))
-          gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop|stage-status|stage-on|stage-off|park|recall] [--json]
+          gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop] [--json]
           gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--json]
           gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
           gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|api|profile] [--models] [--list-folders] [--json]
@@ -545,8 +545,8 @@ case "profile":
         )
     }
     exit(out.isError ? 1 : 0)
-case "dispatch", "batch": exit(await runStdinTool("dispatch", subcommand: command, args: subArgs, client: client))
-case "continue", "followup": exit(await runStdinTool("continue", subcommand: command, args: subArgs, client: client))
+case "dispatch": exit(await runStdinTool("dispatch", subcommand: command, args: subArgs, client: client))
+case "continue": exit(await runStdinTool("continue", subcommand: command, args: subArgs, client: client))
 case "inspect": exit(await runInspect(args: subArgs, client: client))
 case "doctor": exit(await runDoctor(args: subArgs, client: client))
 case "wait": exit(await runWait(args: subArgs, client: client))

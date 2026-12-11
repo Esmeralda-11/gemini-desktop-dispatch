@@ -799,42 +799,23 @@ struct GDDEngineAndDaemonClientTests {
         #expect(LedgerStore.openReadOnlyIfPresent(stateDir: emptyHookDir) == nil)
         #expect(!FileManager.default.fileExists(atPath: emptyHookDir.path))
 
-        // 2. Existing WAL DB -> record `gdd.sqlite3` and `gdd.sqlite3-wal` size/mtime, run PreInvocation + Stop + codex-prompt hooks,
-        //    and prove ZERO writes occurred on SQLite files (dedup & intents stored strictly in `hook_state.json`)!
-        let dbPath = stateDir.appendingPathComponent("gdd.sqlite3").path
-        let walPath = dbPath + "-wal"
-        var beforeDBStat = Darwin.stat(), beforeWALStat = Darwin.stat()
-        #expect(Darwin.lstat(dbPath, &beforeDBStat) == 0)
-        let hadWAL = (Darwin.lstat(walPath, &beforeWALStat) == 0)
-
+        // 2. Existing WAL DB -> PreInvocation stores bracket intent directly into single SQLite WAL (NO `hook_state.json`),
+        //    and an idle Stop hook performs pure read-only lookup without creating sidecar state files!
         let preIn = Data(#"{"hookEventName":"PreInvocation","conversationId":"codex-mcp-sess-9","invocationNum":0,"lastUserInput":"@g[hydrogen low] 快速测试"}"#.utf8)
         _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preIn, stateDir: stateDir, slotsRoot: slotsRoot)
         let stopIn = Data(#"{"hookEventName":"Stop","conversationId":"codex-mcp-sess-9","continuationActive":false}"#.utf8)
         let stopOut = HookEngine.handleEvent(eventName: "Stop", stdinData: stopIn, stateDir: stateDir, slotsRoot: slotsRoot)
         #expect(String(decoding: stopOut, as: UTF8.self).contains(#""stop""#))
 
-        var afterDBStat = Darwin.stat(), afterWALStat = Darwin.stat()
-        #expect(Darwin.lstat(dbPath, &afterDBStat) == 0)
-        #expect(afterDBStat.st_mtimespec.tv_sec == beforeDBStat.st_mtimespec.tv_sec)
-        #expect(afterDBStat.st_mtimespec.tv_nsec == beforeDBStat.st_mtimespec.tv_nsec)
-        if hadWAL && Darwin.lstat(walPath, &afterWALStat) == 0 {
-            #expect(afterWALStat.st_size == beforeWALStat.st_size)
-        }
-        #expect(FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("hook_state.json").path))
+        #expect(!FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("hook_state.json").path))
+        #expect(!FileManager.default.fileExists(atPath: stateDir.appendingPathComponent(".hook_state.lock").path))
         #expect(sharedLedger.latestActiveTurnIntent(conversationId: "codex-mcp-sess-9")?.allowDowngrade == true)
 
-        // 3. Missing `-shm` sidecar self-heal while `-wal` exists (simulating fresh `gdd hook` process opening WAL DB missing `-shm`):
-        let healDir = root.appendingPathComponent("hook-shm-heal", isDirectory: true)
-        try GDDPaths.ensurePrivateDirectory(healDir)
-        try FileManager.default.copyItem(atPath: dbPath, toPath: healDir.appendingPathComponent("gdd.sqlite3").path)
-        if FileManager.default.fileExists(atPath: walPath) {
-            try FileManager.default.copyItem(atPath: walPath, toPath: healDir.appendingPathComponent("gdd.sqlite3-wal").path)
-        }
-        #expect(!FileManager.default.fileExists(atPath: healDir.appendingPathComponent("gdd.sqlite3-shm").path))
-        let healedRO = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: healDir))
-        #expect(healedRO.isReadOnly == true)
-        #expect((try? healedRO.upsertRun(RunRecord(runId: "job-illegal-write"))) == nil)
-        #expect(healedRO.summary(sessionId: "codex-mcp-sess-9").totalRuns == 1)
+        // 3. Strictly read-only handle rejects writes and reads live summary cleanly:
+        let roLedger = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: stateDir))
+        #expect(roLedger.isReadOnly == true)
+        #expect((try? roLedger.upsertRun(RunRecord(runId: "job-illegal-write"))) == nil)
+        #expect(roLedger.summary(sessionId: "codex-mcp-sess-9").totalRuns == 1)
     }
 
     @Test("M2 Auto-Clear Sidebar Unread Blue Dot: covers all 5 hard guardrails (managed+terminal only, frontmost/approval defer & idle flush, context-menu mark-as-read & batch coalesce, 2-attempt bounded retry, and GDD_KEEP_UNREAD_DOT=1)")
@@ -862,18 +843,18 @@ struct GDDEngineAndDaemonClientTests {
             nowProvider: { clockBox.withLock { $0 } }
         )
 
-        try ledger.upsertRun(RunRecord(runId: "job-u1", conversationId: "c_done_1", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-u2", conversationId: "c_done_2", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-read", conversationId: "c_already_read", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-run", conversationId: "c_running", mode: .task, strategy: .slotPack, status: .running, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-tmp", conversationId: "c_temp", mode: .ask, strategy: .ask, status: .done, keepHistory: false, isTemporary: true))
+        try ledger.upsertRun(RunRecord(runId: "job-u1", conversationId: "c_done_1", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
+        try ledger.upsertRun(RunRecord(runId: "job-u2", conversationId: "c_done_2", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery))
+        try ledger.upsertRun(RunRecord(runId: "job-read", conversationId: "c_already_read", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
+        try ledger.upsertRun(RunRecord(runId: "job-run", conversationId: "c_running", mode: .task, strategy: .slotPack, status: .running))
+        try ledger.upsertRun(RunRecord(runId: "job-pend", conversationId: "pending-unconfirmed", mode: .ask, strategy: .ask, status: .done))
 
         await driver.configureSidebar(descriptions: [
             "c_done_1": "“任务一报告”，准备就绪",
             "c_done_2": "\"Blind Review 2\", ready",
             "c_already_read": "“已读历史任务”",
             "c_running": "“运行中任务”，准备就绪",
-            "c_temp": "“临时会话”，准备就绪",
+            "pending-unconfirmed": "“未确认会话”，准备就绪",
             "c_personal": "“我的私人笔记”，准备就绪",
         ])
 
@@ -884,10 +865,10 @@ struct GDDEngineAndDaemonClientTests {
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
         envBox.withLock { $0.removeAll() }
 
-        // Guardrail 1: Personal chat, running chat, and temporary chat are all strictly rejected!
+        // Guardrail 1: Personal chat, running chat, and unconfirmed pending chat are all strictly rejected!
         await pipeline.clearUnreadDot("c_personal")
         await pipeline.clearUnreadDot("c_running")
-        await pipeline.clearUnreadDot("c_temp")
+        await pipeline.clearUnreadDot("pending-unconfirmed")
         #expect(await uiActor.pendingUnreadConversationIds().isEmpty)
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
 
@@ -901,12 +882,12 @@ struct GDDEngineAndDaemonClientTests {
 
         // Guardrail 2 (Part B - `needs_approval` recall hold yield): Even after user leaves frontmost, an active `.needsApproval` run blocks clearing!
         await driver.setFrontmost(false)
-        try ledger.upsertRun(RunRecord(runId: "job-hold-appr", conversationId: "c_appr", mode: .task, strategy: .slotPack, status: .needsApproval, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-hold-appr", conversationId: "c_appr", mode: .task, strategy: .slotPack, status: .needsApproval))
         await pipeline.flushPendingUnreadDotsIfIdle()
         #expect(await uiActor.pendingUnreadConversationIds() == ["c_done_1", "c_done_2", "c_already_read"])
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
 
-        // Clear approval -> Guardrail 3 coalesced batch flush marks ONLY `c_done_1` & `c_done_2` as read, skipping `c_already_read`, `c_running`, `c_temp`, `c_personal`!
+        // Clear approval -> Guardrail 3 coalesced batch flush marks ONLY `c_done_1` & `c_done_2` as read, skipping `c_already_read`, `c_running`, `c_personal`!
         _ = try ledger.mutateRun("job-hold-appr") { $0.status = .cancelled }
         await pipeline.flushPendingUnreadDotsIfIdle()
         let snapAfterBatch = await driver.sidebarInteractionSnapshot()
@@ -917,8 +898,8 @@ struct GDDEngineAndDaemonClientTests {
         #expect(snapAfterBatch.descriptions["c_personal"] == "“我的私人笔记”，准备就绪")
 
         // Guardrail 4: Context-menu mark-as-read clears active selected row in 1 call and caps stubborn unread at 2 attempts (zero infinite loop)!
-        try ledger.upsertRun(RunRecord(runId: "job-sticky", conversationId: "c_sticky_sel", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        try ledger.upsertRun(RunRecord(runId: "job-stubborn", conversationId: "c_stubborn", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-sticky", conversationId: "c_sticky_sel", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
+        try ledger.upsertRun(RunRecord(runId: "job-stubborn", conversationId: "c_stubborn", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
         await driver.configureSidebar(
             descriptions: [
                 "c_sticky_sel": "“当前已选中会话”，准备就绪",
@@ -962,7 +943,7 @@ struct GDDEngineAndDaemonClientTests {
 
         // 1. Delayed blue dot (STATUS.json wrote before Gemini finished streaming): initial flush sees NO suffix,
         //    throttled tick (+5s) skips AX, and 10s reconcile tick catches & clears it!
-        try ledger.upsertRun(RunRecord(runId: "job-delayed", conversationId: "c_delayed", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-delayed", conversationId: "c_delayed", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
         await driver.configureSidebar(descriptions: ["c_delayed": "“仍在收尾的槽位任务”"])
         await pipeline.schedulePostCompletionSidebarCleanup(for: ledger.getRun("job-delayed")!, synchronousForTesting: true)
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
@@ -981,9 +962,8 @@ struct GDDEngineAndDaemonClientTests {
         #expect(afterDelaySnap.descriptions["c_delayed"] == "“仍在收尾的槽位任务”")
 
         // 2. Daemon restart (brand new UIActor with empty RAM queue) + cancelled Ask conversation:
-        //    even with GDD_AUTO_DELETE_MANAGED_ASK=1, cancelled Ask clears blue dot ONLY and is NEVER deleted!
-        envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
-        try ledger.upsertRun(RunRecord(runId: "job-cancel-ask", conversationId: "c_cancel_ask", mode: .ask, strategy: .ask, status: .cancelled, keepHistory: true, isTemporary: false))
+        //    unread flush clears blue dot ONLY and NEVER deletes sidebar history (deletion is owned solely by SidebarGCPolicy)!
+        try ledger.upsertRun(RunRecord(runId: "job-cancel-ask", conversationId: "c_cancel_ask", mode: .ask, strategy: .ask, status: .cancelled))
         await driver.configureSidebar(descriptions: [
             "c_cancel_ask": "“中途取消的问答”，准备就绪",
             "c_personal_untouched": "“个人聊天”，准备就绪",
@@ -1008,7 +988,7 @@ struct GDDEngineAndDaemonClientTests {
 
         // 3. Stubborn 2-attempt cap resets automatically when a new turn updates `updatedAt`:
         envBox.withLock { $0.removeAll() }
-        try ledger.upsertRun(RunRecord(runId: "job-reset", conversationId: "c_reset_cap", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: true, isTemporary: false, updatedAt: 2_010.0))
+        try ledger.upsertRun(RunRecord(runId: "job-reset", conversationId: "c_reset_cap", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, updatedAt: 2_010.0))
         await driver.configureSidebar(descriptions: ["c_reset_cap": "“可恢复对话”，准备就绪"], stubbornUnread: ["c_reset_cap"])
         clockBox.withLock { $0 += 15.0 }
         await restartedPipeline.flushPendingUnreadDotsIfIdle()
@@ -1034,10 +1014,9 @@ struct GDDEngineAndDaemonClientTests {
         #expect(await driver.sidebarInteractionSnapshot().markedRead.isEmpty)
         #expect(await driver.sidebarInteractionSnapshot().descriptions["c_reset_cap"] == "“用户手动续聊”，准备就绪")
 
-        // 4. Combo (GDD_KEEP_UNREAD_DOT=1, GDD_AUTO_DELETE_MANAGED_ASK=1) with empty queue performs ZERO idle AX probes!
+        // 4. `GDD_KEEP_UNREAD_DOT=1` with empty queue performs ZERO idle AX probes!
         envBox.withLock {
             $0["GDD_KEEP_UNREAD_DOT"] = "1"
-            $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1"
         }
         await driver.configureSidebar(descriptions: ["c_reset_cap": "“保留蓝点”，准备就绪"])
         clockBox.withLock { $0 += 30.0 }
@@ -1048,14 +1027,14 @@ struct GDDEngineAndDaemonClientTests {
         #expect(zeroAXSnap.markedRead.isEmpty)
     }
 
-    @Test("V5.1 Unified Persistent Ask/Task & Optional GDD_AUTO_DELETE_MANAGED_ASK=1: all Ask/Task runs generate persistent sidebar conversations, unread-dot clears cleanly, and optional managed Ask auto-deletion works")
-    func antiCrossTalkPersistentAskEnforcementAndOptionalManagedAskAutoDelete() async throws {
+    @Test("Unified Persistent Ask/Task: all Ask/Task runs generate persistent sidebar conversations, unread-dot clears cleanly without dual auto-delete, and followups/resumes stay consistent")
+    func antiCrossTalkPersistentAskEnforcementAndSingleUnreadCleanup() async throws {
         let root = try makeTempDir("gdd-v5-antixtalk-ask")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
 
-        // 1. V5.1 RouteCompiler deterministic rules: solo Ask, Task, and footer formatting are all persistent (no temporary chat).
+        // 1. RouteCompiler deterministic rules: solo Ask, Task, and footer formatting are all persistent (no temporary chat).
         let soloPlan = try RouteCompiler.compile(prompt: "Quick solo question", requestedIntent: .quick)
         #expect(soloPlan.tracks.count == 1)
         #expect(soloPlan.tracks[0].strategy == .ask)
@@ -1063,7 +1042,7 @@ struct GDDEngineAndDaemonClientTests {
         #expect(Presets.formatFooter(model: "carbon", level: "medium", elapsedSeconds: 2.3, mode: .ask).hasSuffix("· ask"))
         #expect(Presets.formatFooter(model: "carbon", level: nil, elapsedSeconds: 5.0, mode: .task).hasSuffix("· task"))
 
-        // 2. End-to-end ExecutionPipeline enforcement + `GDD_AUTO_DELETE_MANAGED_ASK=1` optional cleanup hook:
+        // 2. End-to-end ExecutionPipeline enforcement:
         let driver = V5MockDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
@@ -1080,14 +1059,12 @@ struct GDDEngineAndDaemonClientTests {
             environmentProvider: { envBox.withLock { $0 } }
         )
 
-        // Even a solo Ask with ZERO active runs launches as a persistent non-temporary sidebar conversation!
+        // Even a solo Ask with ZERO active runs launches as a persistent sidebar conversation!
         let (launchedSolo, _) = try await pipeline.launchPlan(
             tracks: [CompiledTrack(roleLabel: nil, prompt: "Solo Persistent Ask", strategy: .ask, mode: .ask, model: "carbon", level: "medium", attachDiff: false, downgradeBlocked: false)],
             detach: true
         )
         let persistentAskRun = try #require(launchedSolo.first)
-        #expect(persistentAskRun.keepHistory == true)
-        #expect(persistentAskRun.isTemporary == false)
         #expect(persistentAskRun.conversationId.hasPrefix("c_"))
 
         // Also verify ToolExecutor ignores any legacy `keep_history: false` argument and emits no `temporary_chat` field!
@@ -1115,11 +1092,9 @@ struct GDDEngineAndDaemonClientTests {
         let toolConvId = try #require(toolRes.payload["conversation_id"]?.stringValue)
         #expect(toolConvId.hasPrefix("c_"))
         let toolRunId = try #require(toolRes.payload["job_id"]?.stringValue)
-        let toolRun = try #require(ledger.getRun(toolRunId))
-        #expect(toolRun.isTemporary == false)
-        #expect(toolRun.keepHistory == true)
+        #expect(ledger.getRun(toolRunId)?.conversationId == toolConvId)
 
-        // Default (`GDD_AUTO_DELETE_MANAGED_ASK` unset): completing managed Ask clears unread dot and NEVER deletes history!
+        // Completing managed Ask clears unread dot and NEVER deletes history (SidebarGCPolicy owns deletion).
         await driver.configureSidebar(descriptions: [persistentAskRun.conversationId: "“持久化问答”，准备就绪"])
         await driver.setTurnState(.done(markdown: "Safe persistent answer", steps: []), for: persistentAskRun.conversationId)
         _ = try await pipeline.awaitRuns(runIds: [persistentAskRun.runId], waitMode: "all", waitSeconds: 15)
@@ -1129,36 +1104,10 @@ struct GDDEngineAndDaemonClientTests {
         #expect(snapDefault.deleted.isEmpty)
         #expect(snapDefault.descriptions[persistentAskRun.conversationId] == "“持久化问答”")
 
-        // Optional `GDD_AUTO_DELETE_MANAGED_ASK=1`: completing managed Ask deletes the managed Ask row (while NEVER deleting slot Task conversations!).
-        envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
-        let (launchedAutoDel, _) = try await pipeline.launchPlan(
-            tracks: [CompiledTrack(roleLabel: nil, prompt: "Auto-clean Ask", strategy: .ask, mode: .ask, model: "carbon", level: "medium", attachDiff: false, downgradeBlocked: false)],
-            detach: true
-        )
-        let autoDelAsk = try #require(launchedAutoDel.first)
-        await driver.configureSidebar(descriptions: [autoDelAsk.conversationId: "“待自动清理问答”，准备就绪"])
-        let completedAutoDel = try #require(try ledger.mutateRun(autoDelAsk.runId) {
-            $0.status = .done
-            $0.deliveryState = .pendingDelivery
-            $0.markdown = "Done"
-        })
-        await pipeline.schedulePostCompletionSidebarCleanup(for: completedAutoDel, synchronousForTesting: true)
-        #expect(await driver.sidebarInteractionSnapshot().deleted == [autoDelAsk.conversationId])
-
-        // Legacy temporary records decoded from older SQLite ledgers fail closed on followup (refusing blind write).
-        try ledger.upsertRun(RunRecord(runId: "job-legacy-temp", conversationId: "ephemeral-old-uuid", mode: .ask, strategy: .ask, status: .done, keepHistory: false, isTemporary: true))
-        var blockedLegacyFollowup = false
-        do {
-            _ = try await pipeline.followup(runId: "job-legacy-temp", conversationId: nil, prompt: "hi", approveButton: nil)
-        } catch DriverError.conversationNotFound {
-            blockedLegacyFollowup = true
-        }
-        #expect(blockedLegacyFollowup == true)
-
         // [V5.1 Blind-Review P1-4] Background sidebar cleanup MUST defer and requeue when user manually opened
         // a Temporary Chat or left an unsent draft (`shouldDeferBackgroundSidebarCleanup() == true`), then flush cleanly once cleared.
         envBox.withLock { $0.removeAll() }
-        try ledger.upsertRun(RunRecord(runId: "job-defer-1", conversationId: "c_defer_1", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-defer-1", conversationId: "c_defer_1", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery))
         await driver.configureSidebar(descriptions: ["c_defer_1": "“延迟清理”，准备就绪"])
         await driver.setDeferCleanup(true)
         await pipeline.clearUnreadDot("c_defer_1")
@@ -1168,19 +1117,6 @@ struct GDDEngineAndDaemonClientTests {
         await pipeline.flushPendingUnreadDotsIfIdle()
         #expect(await driver.sidebarInteractionSnapshot().markedRead == ["c_defer_1"])
         #expect(await driver.sidebarInteractionSnapshot().descriptions["c_defer_1"] == "“延迟清理”")
-
-        // [V5.1 Blind-Review P2-3] When `GDD_AUTO_DELETE_MANAGED_ASK=1` and menu delete fails (without yielding),
-        // fallback clears unread dot cleanly when `GDD_KEEP_UNREAD_DOT` is unset!
-        envBox.withLock { $0["GDD_AUTO_DELETE_MANAGED_ASK"] = "1" }
-        try ledger.upsertRun(RunRecord(runId: "job-del-fb", conversationId: "c_del_fb", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        await driver.configureSidebar(descriptions: ["c_del_fb": "“删菜单失败降级”，准备就绪"])
-        await driver.setFailDeleteConvIds(["c_del_fb"])
-        await pipeline.schedulePostCompletionSidebarCleanup(for: ledger.getRun("job-del-fb")!, synchronousForTesting: true)
-        #expect(await driver.sidebarInteractionSnapshot().deleted.isEmpty)
-        #expect(await driver.sidebarInteractionSnapshot().markedRead == ["c_del_fb"])
-        #expect(await driver.sidebarInteractionSnapshot().descriptions["c_del_fb"] == "“删菜单失败降级”")
-        await driver.setFailDeleteConvIds([])
-        envBox.withLock { $0.removeAll() }
 
         // [V5.1 Blind-Review P1-5] Followup resolving `pending-*` -> `c_real` MUST persist `conversationId` back
         // to SQLite ledger and bind it onto the active slot lease so subsequent polling never hits bind timeout!
@@ -1207,12 +1143,12 @@ struct GDDEngineAndDaemonClientTests {
         _ = try await pipeline.cancelRunAndDrain(pendSlotRun.runId)
 
         // [V5.1 Blind-Review P2-2 & R2 Carbon P1-1] Scoped `continue(action: "reply")` without explicit `job_id`
-        // skips legacy temporary rows, reopens completed persistent Ask into `.running` (clearing stale markdown/steps/savedTo),
-        // blocks premature unread-dot/auto-delete while Turn 2 runs, and synchronous reply returns Turn 2's fresh answer & rewrites outputFile!
+        // skips unconfirmed pending rows, reopens completed persistent Ask into `.running` (clearing stale markdown/steps/savedTo),
+        // blocks premature unread-dot clearing while Turn 2 runs, and synchronous reply returns Turn 2's fresh answer & rewrites outputFile!
         let turnOutPath = root.appendingPathComponent("turn-reply.md").path
         let nowSec = Date().timeIntervalSince1970
-        try ledger.upsertRun(RunRecord(runId: "job-sess-persist", conversationId: "c_sess_persist", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: true, isTemporary: false, outputFile: turnOutPath, savedTo: turnOutPath, markdown: "Turn 1 stale answer", steps: ["Step 1"], createdAt: nowSec - 20, updatedAt: nowSec - 20))
-        try ledger.upsertRun(RunRecord(runId: "job-sess-legacy-tmp", conversationId: "ephemeral-stale-top", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, keepHistory: false, isTemporary: true, createdAt: nowSec - 5, updatedAt: nowSec - 5))
+        try ledger.upsertRun(RunRecord(runId: "job-sess-persist", conversationId: "c_sess_persist", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, outputFile: turnOutPath, savedTo: turnOutPath, markdown: "Turn 1 stale answer", steps: ["Step 1"], createdAt: nowSec - 20, updatedAt: nowSec - 20))
+        try ledger.upsertRun(RunRecord(runId: "job-sess-pending-top", conversationId: "pending-stale-top", sessionId: "sess-implicit-reply", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered, createdAt: nowSec - 5, updatedAt: nowSec - 5))
         let implicitReply = await executor.execute(
             name: "continue",
             arguments: .object(["action": .string("reply"), "prompt": .string("follow up"), "detach": .bool(true)]),
@@ -1228,7 +1164,6 @@ struct GDDEngineAndDaemonClientTests {
         #expect(midTurnRec.steps.isEmpty)
         #expect(midTurnRec.savedTo == nil)
         #expect(ledger.isManagedCompletedConversation("c_sess_persist") == false)
-        #expect(ledger.isManagedAutoDeletableAskConversation("c_sess_persist") == false)
 
         // Complete Turn 2 via wait, then run a synchronous Turn 3 follow-up on the `.done` Ask and verify fresh answer & rewritten outputFile!
         await driver.setTurnState(.done(markdown: "Turn 2 fresh answer", steps: ["Step 2"]), for: "c_sess_persist")
@@ -1256,7 +1191,7 @@ struct GDDEngineAndDaemonClientTests {
 
         // [V5.1 R3 Carbon P2-1] If Turn 1 naturally hits `.done` while Turn 2 `reply` is submitting, Turn 2
         // MUST still reopen the ledger row to `.running` instead of stranding stale Turn-1 `.done`!
-        try ledger.upsertRun(RunRecord(runId: "job-r3-natural-done", conversationId: "c_r3_nat", mode: .ask, strategy: .ask, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-r3-natural-done", conversationId: "c_r3_nat", mode: .ask, strategy: .ask, status: .running, deliveryState: .running))
         await driver.setOnBeforeSubmit { _ in
             _ = try? ledger.mutateRun("job-r3-natural-done") {
                 $0.status = .done
@@ -1272,7 +1207,7 @@ struct GDDEngineAndDaemonClientTests {
 
         // [V5.1 R3 Carbon P2-1] If a run is concurrently cancelled while `followup` waits on `uiActor.withSerialUI`,
         // `followup` aborts with `CancellationError` BEFORE calling `driver.submit`!
-        try ledger.upsertRun(RunRecord(runId: "job-r3-cancel-wait", conversationId: "c_r3_cancel", mode: .ask, strategy: .ask, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-r3-cancel-wait", conversationId: "c_r3_cancel", mode: .ask, strategy: .ask, status: .running, deliveryState: .running))
         await driver.setSubmitDelay(nanoseconds: 180_000_000)
         let blockerTask = Task {
             try await pipeline.launchPlan(
@@ -1311,7 +1246,7 @@ struct GDDEngineAndDaemonClientTests {
             ],
             detach: true
         )
-        try ledger.upsertRun(RunRecord(runId: "job-r3-resume-q", conversationId: "c_old_fail", mode: .task, strategy: .slotPack, status: .failed, deliveryState: .delivered, keepHistory: true, isTemporary: false, partialSnapshotPath: snapDir.path, ignoredDomDoneCount: 4))
+        try ledger.upsertRun(RunRecord(runId: "job-r3-resume-q", conversationId: "c_old_fail", mode: .task, strategy: .slotPack, status: .failed, deliveryState: .delivered, partialSnapshotPath: snapDir.path, ignoredDomDoneCount: 4))
         let queuedResume = try await pipeline.resumeRun(runId: "job-r3-resume-q", noWait: true)
         #expect(queuedResume.status == .queued)
         #expect(queuedResume.ignoredDomDoneCount == 0)
@@ -1421,7 +1356,7 @@ struct GDDEngineAndDaemonClientTests {
         #expect(ws.slotStatus().first(where: { $0.slotId == slotRun.slotId })?.status == "idle")
     }
 
-    @Test("M2 Dual-Model Blind-Review P0/P1 Regressions: HookStateStore flock, V4->V5 delivery_state migration backfill, active-run delete guard, wait_seconds overflow clamp, drainingForUpgrade reject, strict unread suffix & cancellable UIActor")
+    @Test("M2 Dual-Model Blind-Review P0/P1 Regressions: concurrent SQLite WAL sticky writes, V4->V5 delivery_state migration backfill, active-run guard, wait_seconds overflow clamp, drainingForUpgrade reject, strict unread suffix & cancellable UIActor")
     func m2BlindReviewCoreP0P1Regressions() async throws {
         let root = try makeTempDir("gdd-m2-p0p1")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1429,24 +1364,25 @@ struct GDDEngineAndDaemonClientTests {
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(stateDir)
 
-        // 1. [Neon P0-1] Concurrent `HookStateStore.mutate` protected by cross-process `flock` preserves all updates:
+        // 1. Concurrent SQLite WAL sticky session upserts preserve all updates without sidecar hook_state.json:
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
         await withTaskGroup(of: Void.self) { group in
             for i in 0..<12 {
                 group.addTask {
-                    HookStateStore.mutate(stateDir: stateDir) { st in
-                        st.stickySessions["sess-\(i)"] = SessionStickyRecord(
-                            conversationId: "sess-\(i)",
-                            stickyActive: true,
-                            lastStopDigest: "stop-\(i)",
-                            updatedAt: Date().timeIntervalSince1970
-                        )
-                    }
+                    try? ledger.upsertStickySession(SessionStickyRecord(
+                        conversationId: "sess-\(i)",
+                        stickyActive: true,
+                        lastStopDigest: "stop-\(i)",
+                        updatedAt: Date().timeIntervalSince1970
+                    ))
                 }
             }
         }
-        let mergedHook = HookStateStore.load(stateDir: stateDir)
-        #expect(mergedHook.stickySessions.count == 12)
-        #expect(FileManager.default.fileExists(atPath: GDDPaths.hookStateLockFileURL(stateDir: stateDir).path))
+        for i in 0..<12 {
+            #expect(ledger.getStickySession("sess-\(i)")?.lastStopDigest == "stop-\(i)")
+        }
+        #expect(!FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("hook_state.json").path))
+        #expect(!FileManager.default.fileExists(atPath: stateDir.appendingPathComponent(".hook_state.lock").path))
 
         // 2. [Neon P0-2] Legacy V4 JSON decoding maps `backgroundCompleted` / `notifiedStop` / `harvested` accurately:
         let bgPendingJSON = Data(#"{"runId":"job-v4-bg","conversationId":"c_v4_bg","mode":"task","strategy":"slot_pack","status":"done","harvestJSON":"{\"ok\":true}","backgroundCompleted":true,"notifiedStop":false,"harvested":true}"#.utf8)
@@ -1457,17 +1393,14 @@ struct GDDEngineAndDaemonClientTests {
         #expect(notifiedRec.deliveryState == .delivered)
 
         // 3. [Neon P0-3] `isManagedCompletedConversation` rejects conversations with ANY active follow-up run:
-        let ledger = try LedgerStore.persistent(stateDir: stateDir)
-        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery))
         #expect(ledger.isManagedCompletedConversation("c_active_followup") == true)
-        #expect(ledger.isManagedAutoDeletableAskConversation("c_active_followup") == true)
-        try ledger.upsertRun(RunRecord(runId: "job-c1-r2", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .running, deliveryState: .running, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r2", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .running, deliveryState: .running))
         #expect(ledger.isManagedCompletedConversation("c_active_followup") == false)
-        #expect(ledger.isManagedAutoDeletableAskConversation("c_active_followup") == false)
-        try ledger.upsertRun(RunRecord(runId: "job-c2-slot", conversationId: "c_slot_conv", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery, keepHistory: true, isTemporary: false))
-        #expect(ledger.isManagedAutoDeletableAskConversation("c_slot_conv") == false)
+        try ledger.upsertRun(RunRecord(runId: "job-c2-slot", conversationId: "c_slot_conv", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
+        #expect(ledger.isManagedCompletedConversation("c_slot_conv") == true)
         #expect(ledger.hasPendingApprovalRuns() == false)
-        try ledger.upsertRun(RunRecord(runId: "job-appr", conversationId: "c_appr_only", mode: .task, strategy: .slotPack, status: .needsApproval, deliveryState: .running, keepHistory: true, isTemporary: false))
+        try ledger.upsertRun(RunRecord(runId: "job-appr", conversationId: "c_appr_only", mode: .task, strategy: .slotPack, status: .needsApproval, deliveryState: .running))
         #expect(ledger.hasPendingApprovalRuns() == true)
 
         // 4. [Neon P1-2] `parseRequestedWaitSeconds` clamps extreme finite floats without Int overflow trap:

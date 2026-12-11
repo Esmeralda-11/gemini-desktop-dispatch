@@ -1199,13 +1199,12 @@ struct StageContractTests {
             }
         }
 
-        // Legacy `gdd daemon [stage-status|stage-on|stage-off|park|recall]` remains 100% intact:
+        // Removed legacy `gdd daemon [stage-status|stage-on|stage-off|park|recall]` aliases are rejected with hint:
         for legacy in ["stage-status", "stage-on", "stage-off", "park", "recall"] {
-            if case .options(let parsed) = DaemonCLIParser.parse(args: [legacy, "--json"]) {
-                #expect(parsed.subcommand == legacy)
-                #expect(parsed.outputJSON == true)
+            if case .error(let msg, _) = DaemonCLIParser.parse(args: [legacy, "--json"]) {
+                #expect(msg.contains("gdd stage"))
             } else {
-                Issue.record("Legacy daemon command '\(legacy)' failed to parse")
+                Issue.record("Expected removed legacy daemon subcommand '\(legacy)' to fail parsing")
             }
         }
     }

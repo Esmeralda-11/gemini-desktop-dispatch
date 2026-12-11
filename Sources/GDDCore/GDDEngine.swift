@@ -184,7 +184,14 @@ public enum DaemonCLIParser {
                 _ = assign(a, args[i + 1])
                 i += 1
             } else if !a.hasPrefix("-"), opts.subcommand == nil {
-                opts.subcommand = a.lowercased()
+                let cmd = a.lowercased()
+                guard ["serve", "status", "ping", "health", "stop", "off", "shutdown"].contains(cmd) else {
+                    let hint = ["stage-status", "stage-on", "stage-off", "park", "recall"].contains(cmd)
+                        ? " Use `gdd stage ...` instead." : ""
+                    return .error(
+                        message: "Unknown daemon subcommand '\(a)'.\(hint)", outputJSON: opts.outputJSON)
+                }
+                opts.subcommand = cmd
             } else {
                 return .error(message: "Unknown argument '\(a)' for `gdd daemon`.", outputJSON: opts.outputJSON)
             }

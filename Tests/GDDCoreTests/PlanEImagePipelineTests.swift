@@ -311,7 +311,7 @@ struct PlanEImagePipelineTests {
             beforeImageCardCount: 0
         )
         try ledger.upsertRun(imgRun)
-        #expect(ledger.isManagedAutoDeletableAskConversation("c_img_keep") == false)
+        #expect(ledger.isManagedCompletedConversation("c_img_keep") == true)
 
         let loaded = try #require(ledger.getRun("job-img-keep"))
         #expect(loaded.strategy == .askImage)

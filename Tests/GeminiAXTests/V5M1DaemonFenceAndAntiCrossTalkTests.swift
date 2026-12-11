@@ -394,18 +394,33 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             #expect(err.isRecoverableTransient == true)
         }
 
-        //    - Legacy `ephemeral-` ID -> fails fast with `conversationNotFound` (never blind reads DOM).
+        //    - Missing sidebar conversation ID -> fails cleanly with `conversationNotFound` (never blind reads DOM).
         do {
             try await GeminiDriver.verifyAndSelectSidebarConversation(
-                convID: "ephemeral-legacy-ask",
+                convID: "c_missing_sidebar_row",
+                pollIntervalNanoseconds: 0,
+                readConversations: { [] },
+                expandSidebar: {},
+                pressTargetButton: { false }
+            )
+            Issue.record("Expected conversationNotFound when target sidebar row is absent")
+        } catch DriverError.conversationNotFound(let msg) {
+            #expect(msg.contains("c_missing_sidebar_row"))
+        }
+
+        //    - Pressed row that never confirms selected -> fails with `transientWindowLost` (refusing blind DOM read).
+        do {
+            try await GeminiDriver.verifyAndSelectSidebarConversation(
+                convID: "c_unconfirmed_selection",
+                maxVerifyPolls: 2,
                 pollIntervalNanoseconds: 0,
                 readConversations: { [] },
                 expandSidebar: {},
                 pressTargetButton: { true }
             )
-            Issue.record("Expected conversationNotFound for legacy ephemeral- conversation ID")
-        } catch DriverError.conversationNotFound(let msg) {
-            #expect(msg.contains("ephemeral-legacy-ask"))
+            Issue.record("Expected transientWindowLost when sidebar row never confirms selected")
+        } catch let err as DriverError {
+            #expect(err.isRecoverableTransient == true)
         }
 
         //    - Switches cleanly from `c_other_ask` (even if right pane was temporarily non-persistent) to confirmed `c_slot_2`.

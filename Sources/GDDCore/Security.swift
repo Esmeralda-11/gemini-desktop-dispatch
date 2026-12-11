@@ -422,10 +422,6 @@ public enum GDDPaths {
 
     public static func daemonLockPath(stateDir: URL? = nil) -> String { item("gdd.lock", stateDir).path }
 
-    public static func hookStateFileURL(stateDir: URL? = nil) -> URL { item("hook_state.json", stateDir) }
-
-    public static func hookStateLockFileURL(stateDir: URL? = nil) -> URL { item(".hook_state.lock", stateDir) }
-
     public static func stageWindowPrefsPath(stateDir: URL? = nil) -> String {
         item("stage_window_prefs.json", stateDir).path
     }

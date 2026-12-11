@@ -68,7 +68,7 @@ public struct GeminiDriver: GeminiDriving {
         func registeredConfirmedConversationIds(excluding convId: String) -> Set<String> {
             Set(
                 metadata.keys.filter {
-                    !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-") && $0 != convId
+                    !$0.isEmpty && !$0.hasPrefix("pending-") && $0 != convId
                 })
         }
 
@@ -632,7 +632,7 @@ public struct GeminiDriver: GeminiDriving {
         afterPress: (_ appEl: AXUIElement, _ window: AXUIElement, _ btn: AXUIElement, _ pid: pid_t) async -> Bool
     ) async -> Bool {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return false }
+        guard !clean.isEmpty, !clean.hasPrefix("pending-") else { return false }
         if await shouldAbortSidebarCleanup(shouldAbort) { return false }
         return await withBackgroundSidebarWindow(op: op) { window, pid in
             if await shouldAbortSidebarCleanup(shouldAbort) { return false }
@@ -855,22 +855,8 @@ public struct GeminiDriver: GeminiDriving {
             snap.recallHoldReason == nil, !snap.isGeminiParked,
             snap.stagePrefs?.backend != StageBackendPreference.none
         else { return }
-        let env = environmentProvider()
         let stageEligible =
             (snap.activeMode == .virtualStage) || (snap.virtualDisplayAvailable && snap.degradedReason == nil)
-        if let rawMode = env["GDD_STAGE_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rawMode.isEmpty,
-            let parsed = StageMode.parse(rawMode)
-        {
-            if parsed == .virtualStage || (parsed == .auto && stageEligible) {
-                _ = await stageController?.handle(.park(respectRecallHold: true))
-            }
-            return
-        }
-        if ["GDD_BACKGROUND_HIDE", "GDD_AUTO_HIDE"].contains(where: {
-            ["1", "true", "yes"].contains(env[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
-        }) {
-            return
-        }
         if stageEligible { _ = await stageController?.handle(.park(respectRecallHold: true)) }
     }
 
@@ -1009,11 +995,6 @@ public struct GeminiDriver: GeminiDriving {
         let pid = running.processIdentifier
         let window = try await ax.findMainWindow(appEl: ax.appElement(for: pid), maxAttempts: 1)
         await state.setCachedWindow(AXElementHandle(window), pid: pid)
-        if conv.id.hasPrefix("ephemeral-") {
-            throw DriverError.conversationNotFound(
-                "Legacy temporary conversation '\(conv.id)' is unsupported in V5.1 (refusing blind DOM read)."
-            )
-        }
         if conv.id.isEmpty || conv.id.hasPrefix("pending-") {
             throw DriverError.transientWindowLost(
                 "Cannot verify target conversation selection for unconfirmed ID '\(conv.id)' (refusing cross-conversation DOM read)."
@@ -1293,11 +1274,6 @@ public struct GeminiDriver: GeminiDriving {
     private func verifyAndSelectWriteTarget(_ conv: ConversationRef, in window: AXUIElement, pid: pid_t) async throws
         -> ConversationRef
     {
-        if conv.id.hasPrefix("ephemeral-") {
-            throw DriverError.conversationNotFound(
-                "Legacy temporary conversation '\(conv.id)' is unsupported in V5.1 (refusing cross-conversation blind action)."
-            )
-        }
         var resolved = conv
         if resolved.id.isEmpty || resolved.id.hasPrefix("pending-") {
             guard !resolved.id.isEmpty,
@@ -2655,11 +2631,6 @@ public struct GeminiDriver: GeminiDriving {
         expandSidebar: @Sendable () async throws -> Void,
         pressTargetButton: @Sendable () async -> Bool
     ) async throws {
-        if convID.hasPrefix("ephemeral-") {
-            throw DriverError.conversationNotFound(
-                "Legacy temporary conversation '\(convID)' is unsupported in V5.1 (refusing cross-conversation DOM read)."
-            )
-        }
         guard !convID.isEmpty, !convID.hasPrefix("pending-") else {
             throw DriverError.transientWindowLost(
                 "Cannot verify sidebar selection for unconfirmed conversation ID '\(convID)'.")

@@ -12,7 +12,7 @@ enum DaemonCommand {
         switch DaemonCLIParser.parse(args: args) {
         case .helpRequested:
             print(
-                "Usage: gdd daemon [serve|status|ping|health|stop|stage-status|stage-on|stage-off|park|recall] [--state-dir PATH] [--socket PATH] [--lock PATH] [--auto-ensure] [--no-keeper] [--json]"
+                "Usage: gdd daemon [serve|status|ping|health|stop] [--state-dir PATH] [--socket PATH] [--lock PATH] [--auto-ensure] [--no-keeper] [--json]"
             )
             return (nil, 0)
         case .error(let msg, let json): return (nil, emitError(msg, outputJSON: json))
@@ -64,24 +64,6 @@ enum DaemonCommand {
                         ]).prettyPrintedJSONString() : "GDD Resident Daemon: offline (socket=\(socketPath))")
                 return 1
             }
-        case "stage-status", "stage-on", "stage-off", "park", "recall":
-            let dir: StageDirective =
-                action == "stage-on"
-                ? .ensure()
-                : (action == "stage-off"
-                    ? .stop : (action == "park" ? .park : (action == "recall" ? .recall(reason: "cli") : .status)))
-            do {
-                let out = try await DaemonClient(
-                    stateDir: stateDir, socketPath: socketPath, timeoutMilliseconds: 6_000,
-                    enableAutoBootstrap: action != "stage-status" && action != "stage-off"
-                ).stage(dir)
-                print(
-                    opts.outputJSON
-                        ? ((try? JSONValue.fromEncodable(out).prettyPrintedJSONString()) ?? #"{"ok":true}"#)
-                        : "Virtual Stage (\(action)): ok=\(out.ok), mode=\(out.status?.activeMode.rawValue ?? "unknown"), parked=\(out.status?.isGeminiParked ?? false)"
-                )
-                return out.ok ? 0 : 1
-            } catch { return emitError("Stage RPC failed: \(error.localizedDescription)", outputJSON: opts.outputJSON) }
         case "stop", "off", "shutdown":
             do {
                 let resp = try await DaemonClient(

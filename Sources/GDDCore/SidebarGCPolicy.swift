@@ -53,8 +53,6 @@ public struct SidebarGCConfig: Sendable, Equatable {
             if let dur = SidebarGCPlanner.parseDuration(raw) { return dur }
             return fallback
         }
-        let legacyZeroAsk = env["GDD_AUTO_DELETE_MANAGED_ASK"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-        let askFallback: TimeInterval = legacyZeroAsk ? 0 : defaultAskTTLSeconds
         let minKeep = env["GDD_GC_IMAGE_MIN_KEEP"].flatMap {
             Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
         } ?? defaultImageMinKeepCount
@@ -64,7 +62,7 @@ public struct SidebarGCConfig: Sendable, Equatable {
         return SidebarGCConfig(
             enabled: enabled,
             taskTTLSeconds: parseTTL("GDD_GC_TASK_TTL_SECONDS", fallback: defaultTaskTTLSeconds),
-            askTTLSeconds: parseTTL("GDD_GC_ASK_TTL_SECONDS", fallback: askFallback),
+            askTTLSeconds: parseTTL("GDD_GC_ASK_TTL_SECONDS", fallback: defaultAskTTLSeconds),
             imageTTLSeconds: parseTTL("GDD_GC_IMAGE_TTL_SECONDS", fallback: defaultImageTTLSeconds),
             imageMinKeepCount: max(0, minKeep),
             backgroundMaxDeletesPerTick: min(max(1, maxPerTick), 10),
@@ -306,7 +304,7 @@ public enum SidebarGCPlanner {
             return SidebarGCPlan()
         }
         var grouped: [String: [RunRecord]] = [:]
-        for run in runs where !run.isTemporary {
+        for run in runs {
             let cid = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isManagedSidebarConversationId(cid) else { continue }
             grouped[cid, default: []].append(run)

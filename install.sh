@@ -156,7 +156,7 @@ fi
 
 STAGE_MODE_ACTIVE=""
 if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
-  STAGE_STATUS_JSON="$("${PROBE_BIN}" daemon stage-status --json 2>/dev/null || true)"
+  STAGE_STATUS_JSON="$("${PROBE_BIN}" stage status --json 2>/dev/null || true)"
   if [[ -n "${STAGE_STATUS_JSON}" ]] && [[ -x "/usr/bin/plutil" ]]; then
     STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
   fi
@@ -434,7 +434,7 @@ if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1
 fi
 
 if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}" == "true" ) && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
-  "${TARGET_DIR}/bin/gdd" daemon stage-on >/dev/null 2>&1 || true
+  "${TARGET_DIR}/bin/gdd" stage on >/dev/null 2>&1 || true
   echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
 fi
 

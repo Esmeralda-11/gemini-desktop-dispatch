@@ -45,7 +45,7 @@ public actor UIActor {
     }
     private nonisolated let writeGuardHooks = OSAllocatedUnfairLock<WriteGuardHooksState>(
         initialState: WriteGuardHooksState())
-    private var pendingUnreadConvIds: [String] = [], pendingAutoDeleteAskConvIds: Set<String> = []
+    private var pendingUnreadConvIds: [String] = []
     private var lastUnreadReconcileAt: Double?
     private var lastBackgroundSidebarGCAt: Double?
     private var lastDiskSnapshotGCAt: Double?
@@ -129,12 +129,11 @@ public actor UIActor {
         uiApprovalTimestamps.withLock { $0[runId] }
     }
 
-    public func enqueuePostCompletionSidebarCleanup(convId: String, autoDeleteManagedAsk: Bool = false) {
+    public func enqueuePostCompletionSidebarCleanup(convId: String) {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.hasPrefix("pending-"), !clean.hasPrefix("ephemeral-") else { return }
+        guard !clean.isEmpty, !clean.hasPrefix("pending-") else { return }
         if unreadClearStates[clean]?.cleared == true { unreadClearStates.removeValue(forKey: clean) }
         if !pendingUnreadConvIds.contains(clean) { pendingUnreadConvIds.append(clean) }
-        if autoDeleteManagedAsk { pendingAutoDeleteAskConvIds.insert(clean) }
     }
 
     public func pendingUnreadConversationIds() -> [String] { pendingUnreadConvIds }
@@ -194,15 +193,14 @@ public actor UIActor {
         setUnreadClearState((updatedAt: updatedAt, failureCount: 0, cleared: true), for: convId)
     }
 
-    public func drainPendingSidebarCleanupBatch() -> [(convId: String, autoDeleteAsk: Bool)] {
-        defer { (pendingUnreadConvIds, pendingAutoDeleteAskConvIds) = ([], []) }
-        return pendingUnreadConvIds.map { ($0, pendingAutoDeleteAskConvIds.contains($0)) }
+    public func drainPendingSidebarCleanupBatch() -> [String] {
+        defer { pendingUnreadConvIds = [] }
+        return pendingUnreadConvIds
     }
 
-    public func requeueDeferredSidebarCleanup(_ items: [(convId: String, autoDeleteAsk: Bool)]) {
-        for item in items.reversed() {
-            if !pendingUnreadConvIds.contains(item.convId) { pendingUnreadConvIds.insert(item.convId, at: 0) }
-            if item.autoDeleteAsk { pendingAutoDeleteAskConvIds.insert(item.convId) }
+    public func requeueDeferredSidebarCleanup(_ convIds: [String]) {
+        for convId in convIds.reversed() where !pendingUnreadConvIds.contains(convId) {
+            pendingUnreadConvIds.insert(convId, at: 0)
         }
     }
 
@@ -470,17 +468,13 @@ public struct ExecutionPipeline: Sendable {
             || message.contains("限流") || message.contains("额度")
     }
     private var isKeepUnreadDotEnabled: Bool { environmentProvider()["GDD_KEEP_UNREAD_DOT"] == "1" }
-    private var isAutoDeleteManagedAskEnabled: Bool { environmentProvider()["GDD_AUTO_DELETE_MANAGED_ASK"] == "1" }
 
     public func schedulePostCompletionSidebarCleanup(for run: RunRecord, synchronousForTesting: Bool = false) async {
         let convId = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let autoDeleteAsk =
-            run.status == .done && isAutoDeleteManagedAskEnabled && run.mode == .ask
-            && !run.strategy.usesSlot && run.strategy != .askImage
-        guard run.status.isTerminal, !run.isTemporary, !convId.isEmpty, !convId.hasPrefix("pending-"),
-            !convId.hasPrefix("ephemeral-"), !isKeepUnreadDotEnabled || autoDeleteAsk
-        else { return }
-        await uiActor.enqueuePostCompletionSidebarCleanup(convId: convId, autoDeleteManagedAsk: autoDeleteAsk)
+        guard run.status.isTerminal, !convId.isEmpty, !convId.hasPrefix("pending-"), !isKeepUnreadDotEnabled else {
+            return
+        }
+        await uiActor.enqueuePostCompletionSidebarCleanup(convId: convId)
         if synchronousForTesting {
             await flushPendingUnreadDotsIfIdle()
         } else {
@@ -492,19 +486,17 @@ public struct ExecutionPipeline: Sendable {
     public func clearUnreadDot(_ convId: String) async {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isKeepUnreadDotEnabled, ledger.managedUnreadClearableUpdatedAt(clean) != nil else { return }
-        await uiActor.enqueuePostCompletionSidebarCleanup(convId: clean, autoDeleteManagedAsk: false)
+        await uiActor.enqueuePostCompletionSidebarCleanup(convId: clean)
         await flushPendingUnreadDotsIfIdle()
     }
 
     public func flushPendingUnreadDotsIfIdle(now: Double? = nil) async {
-        let keepUnread = isKeepUnreadDotEnabled
-        let autoDeleteEnabled = isAutoDeleteManagedAskEnabled
-        guard !keepUnread || autoDeleteEnabled else { return }
+        guard !isKeepUnreadDotEnabled else { return }
         let tickNow = now ?? nowProvider()
         let gcConfig = SidebarGCConfig.fromEnvironment(environmentProvider())
         let requiredIdle = gcConfig.unreadClearIdleSeconds
         let begin = await uiActor.tryBeginUnreadFlush(
-            now: tickNow, reconcileIntervalSeconds: unreadReconcileIntervalSeconds, includeReconcile: !keepUnread)
+            now: tickNow, reconcileIntervalSeconds: unreadReconcileIntervalSeconds, includeReconcile: true)
         guard begin.started else { return }
         let preemptGen = automationState.currentBackgroundPreemptGeneration()
         let shouldYieldNow: @Sendable () async -> Bool = { [self] in
@@ -516,7 +508,7 @@ public struct ExecutionPipeline: Sendable {
             _ = await withPreemptibleBackgroundTask(expectedGeneration: preemptGen) { [self] in
                 try? await self.uiActor.withSerialUI {
                     var didReconcile = false
-                    func yieldRequeue(_ items: [(convId: String, autoDeleteAsk: Bool)]) async -> Bool {
+                    func yieldRequeue(_ items: [String]) async -> Bool {
                         guard await shouldYieldNow() else { return false }
                         await self.uiActor.requeueDeferredSidebarCleanup(items)
                         return true
@@ -528,65 +520,46 @@ public struct ExecutionPipeline: Sendable {
                             didReconcile = true
                             let unreadIds = await self.driver.listUnreadSidebarConversationIds()
                             await self.uiActor.recordUnreadReconcileCompleted(at: now ?? self.nowProvider())
-                            var seen = Set(batch.map(\.convId))
+                            var seen = Set(batch)
                             for id in unreadIds where !seen.contains(id) {
                                 guard let updatedAt = self.ledger.managedUnreadClearableUpdatedAt(id),
                                     !(await self.uiActor.hasAlreadyClearedUnread(convId: id, updatedAt: updatedAt)),
                                     await self.uiActor.canAttemptUnreadClear(convId: id, updatedAt: updatedAt)
                                 else { continue }
                                 seen.insert(id)
-                                let canDelete =
-                                    autoDeleteEnabled && self.ledger.isManagedAutoDeletableAskConversation(id)
-                                batch.append((convId: id, autoDeleteAsk: canDelete))
+                                batch.append(id)
                             }
                         }
                         guard !batch.isEmpty, !(await yieldRequeue(batch)) else { break batchLoop }
                         for idx in batch.indices {
                             let tail = Array(batch[idx...])
-                            let item = batch[idx]
+                            let convId = batch[idx]
                             if await yieldRequeue(tail) { break batchLoop }
-                            if item.autoDeleteAsk {
-                                if self.ledger.isManagedAutoDeletableAskConversation(item.convId) {
-                                    let step = await self.driver.deleteManagedConversationDetailed(
-                                        item.convId, shouldAbort: shouldYieldNow)
-                                    if step == .deleted {
-                                        self.ledger.markConversationSidebarCleaned(
-                                            item.convId, state: "deleted", at: now ?? self.nowProvider())
-                                        await self.uiActor.clearUnreadClearAttempts(convId: item.convId)
-                                        await self.uiActor.clearGCBackoff(convId: item.convId)
-                                        continue
-                                    }
-                                    if await yieldRequeue(tail) { break batchLoop }
-                                } else {
-                                    continue
-                                }
-                            }
-                            guard !keepUnread,
-                                let updatedAt = self.ledger.managedUnreadClearableUpdatedAt(item.convId),
-                                await self.uiActor.canAttemptUnreadClear(convId: item.convId, updatedAt: updatedAt),
-                                let desc = await self.driver.readSidebarConversationDescription(item.convId),
+                            guard let updatedAt = self.ledger.managedUnreadClearableUpdatedAt(convId),
+                                await self.uiActor.canAttemptUnreadClear(convId: convId, updatedAt: updatedAt),
+                                let desc = await self.driver.readSidebarConversationDescription(convId),
                                 UnreadSidebarInspector.hasUnreadReadySuffix(desc)
                             else { continue }
                             let marked = await self.driver.markSidebarConversationAsRead(
-                                item.convId, shouldAbort: shouldYieldNow)
+                                convId, shouldAbort: shouldYieldNow)
                             if !marked, await yieldRequeue(tail) { break batchLoop }
                             if marked { await self.sleepNs(self.unreadVerifyDelayNanoseconds) }
-                            guard let afterDesc = await self.driver.readSidebarConversationDescription(item.convId)
+                            guard let afterDesc = await self.driver.readSidebarConversationDescription(convId)
                             else {
                                 if await yieldRequeue(tail) { break batchLoop }
                                 continue
                             }
                             if UnreadSidebarInspector.hasUnreadReadySuffix(afterDesc) {
                                 let attempts = await self.uiActor.recordUnreadClearFailure(
-                                    convId: item.convId, updatedAt: updatedAt)
+                                    convId: convId, updatedAt: updatedAt)
                                 if attempts >= 2 {
                                     StderrLog.write(
                                         "[gdd] markSidebarConversationAsRead exhausted after \(attempts) attempts "
-                                            + "for \(item.convId); skipping until next turn."
+                                            + "for \(convId); skipping until next turn."
                                     )
                                 }
                             } else {
-                                await self.uiActor.recordUnreadCleared(convId: item.convId, updatedAt: updatedAt)
+                                await self.uiActor.recordUnreadCleared(convId: convId, updatedAt: updatedAt)
                             }
                         }
                     }
@@ -1252,7 +1225,7 @@ public struct ExecutionPipeline: Sendable {
             let knownIds = ledger.allKnownManagedConversationIds(excludingRunId: rec.runId)
                 .union(
                     workspace.slotStatus().filter { $0.runId != rec.runId }.compactMap(\.convId).filter {
-                        !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-")
+                        !$0.isEmpty && !$0.hasPrefix("pending-")
                     })
             let pendingRef = rec.conversationRef
             if let resolved = try? await uiActor.withSerialUI({
@@ -1362,7 +1335,7 @@ public struct ExecutionPipeline: Sendable {
                                         model: sub.appliedModel, level: nil, status: .running,
                                         deliveryState: .running, stage: reviewGate ? "build" : "primary",
                                         reworkCount: 0, maxRework: 1, reviewGate: reviewGate, detach: detach,
-                                        keepHistory: true, isTemporary: false, slotId: acq.slotId,
+                                        slotId: acq.slotId,
                                         leaseId: acq.leaseId, branch: acq.branch, baseCommit: acq.baseCommit,
                                         folder: acq.slotPath, sourceRepo: acq.sourceRepo, workDir: acq.workDir,
                                         outputFile: singleOut, runNonce: nonce,
@@ -1391,7 +1364,7 @@ public struct ExecutionPipeline: Sendable {
                                         roleLabel: track.roleLabel, mode: .task, strategy: track.strategy,
                                         model: track.model, level: nil, status: .queued, deliveryState: .running,
                                         stage: reviewGate ? "build" : "primary", reworkCount: 0, maxRework: 1,
-                                        reviewGate: reviewGate, detach: detach, keepHistory: true, isTemporary: false,
+                                        reviewGate: reviewGate, detach: detach,
                                         sourceRepo: track.sourceRepo ?? repoDir, outputFile: singleOut, runNonce: nonce,
                                         note: Self.joinNotes(track.note, "queued_waiting_for_slot"),
                                         requestedVerifyProfile: reqVerifyRaw, verifyJSON: verifyReqJSON,
@@ -1421,7 +1394,7 @@ public struct ExecutionPipeline: Sendable {
                                         roleLabel: track.roleLabel, mode: .ask, strategy: .askImage,
                                         model: sub.appliedModel, level: sub.appliedLevel,
                                         status: .running, deliveryState: .running, stage: "primary",
-                                        reviewGate: false, detach: detach, keepHistory: true, isTemporary: false,
+                                        reviewGate: false, detach: detach,
                                         outputFile: singleOut, runNonce: nonce,
                                         note: Self.joinNotes(track.note, sub.note),
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt,
@@ -1446,7 +1419,7 @@ public struct ExecutionPipeline: Sendable {
                                         roleLabel: track.roleLabel, mode: .ask, strategy: .askImage,
                                         model: track.model, level: track.level,
                                         status: .failed, deliveryState: .running, stage: "primary",
-                                        reviewGate: false, detach: detach, keepHistory: true, isTemporary: false,
+                                        reviewGate: false, detach: detach,
                                         outputFile: singleOut, runNonce: nonce,
                                         errorReason: errMsg, note: track.note,
                                         createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt,
@@ -1476,7 +1449,7 @@ public struct ExecutionPipeline: Sendable {
                                     roleLabel: track.roleLabel, mode: track.mode, strategy: .ask,
                                     model: sub.appliedModel, level: track.mode == .task ? nil : sub.appliedLevel,
                                     status: .running, deliveryState: .running, stage: "primary", reviewGate: false,
-                                    detach: detach, keepHistory: true, isTemporary: false,
+                                    detach: detach,
                                     folder: sub.appliedFolder ?? track.folder, outputFile: singleOut,
                                     runNonce: nonce, note: Self.joinNotes(track.note, sub.note, packed.warning),
                                     createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
@@ -1952,7 +1925,7 @@ public struct ExecutionPipeline: Sendable {
                     let knownIds: Set<String> = ledger.allKnownManagedConversationIds(excludingRunId: active.runId)
                         .union(
                             workspace.slotStatus().filter { $0.runId != active.runId }.compactMap(\.convId).filter {
-                                !$0.isEmpty && !$0.hasPrefix("pending-") && !$0.hasPrefix("ephemeral-")
+                                !$0.isEmpty && !$0.hasPrefix("pending-")
                             })
                     let pendingRef = active.conversationRef
                     if let resolved = try? await uiActor.withSerialUI({
@@ -2743,8 +2716,8 @@ public struct ExecutionPipeline: Sendable {
                                 conversationId: sub.conversation.id, sessionId: current.sessionId,
                                 title: "Independent Blind Review (\(current.runId))", mode: .ask,
                                 strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
-                                status: .running, deliveryState: .running, stage: "blind_review", keepHistory: true,
-                                isTemporary: false, ownerClientKind: current.ownerClientKind,
+                                status: .running, deliveryState: .running, stage: "blind_review",
+                                ownerClientKind: current.ownerClientKind,
                                 ownerClientPID: current.ownerClientPID))
                         reviewSummaryJSON = JSONValue.object([
                             "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
@@ -2923,11 +2896,6 @@ public struct ExecutionPipeline: Sendable {
                 "Slot for job '\(ex.runId)' (status=\(ex.status.rawValue)) has already been released. \(hint)")
         }
         let convRef = existing?.conversationRef ?? ConversationRef(id: conversationId!)
-        if existing?.isTemporary == true || convRef.id.hasPrefix("ephemeral-") {
-            throw DriverError.conversationNotFound(
-                "Legacy temporary conversation '\(convRef.id)' is unsupported in V5.1; start a new conversation."
-            )
-        }
         if (!inputFiles.isEmpty || aspectRatio != nil),
             (existing?.strategy.usesSlot == true || existing?.mode == .task)
         {
@@ -3161,7 +3129,7 @@ public struct ExecutionPipeline: Sendable {
                             conversationId: sub.conversation.id, mode: sub.appliedMode,
                             strategy: unrecordedImageStrategy,
                             model: sub.appliedModel, level: sub.appliedLevel, status: .running,
-                            deliveryState: .running, keepHistory: true, isTemporary: false,
+                            deliveryState: .running,
                             outputFile: validatedOut, lastProgressAt: now,
                             aspectRatio: unrecordedImageStrategy == .askImage ? aspectRatio : nil,
                             beforeImageCardCount: unrecordedImageStrategy == .askImage

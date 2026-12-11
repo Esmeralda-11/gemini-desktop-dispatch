@@ -75,15 +75,13 @@ struct LedgerAndHookTests {
         #expect(ledger2.isTierCoolingDown("neon") == true)
         #expect(ledger2.isTierCoolingDown("carbon") == false)
 
-        // Backward-compatible decoding of legacy pre-v5.1 RunRecord JSON (explicit `isTemporary: false`,
-        // explicit `isTemporary: true`, and minimal JSON omitting `isTemporary` / `keepHistory`).
+        // Backward-compatible decoding of legacy pre-v5.4 RunRecord JSON (carrying legacy `isTemporary` /
+        // `keepHistory` keys, and minimal JSON omitting them).
         let legacyRunJSON = #"""
         {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
         """#
         let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: Data(legacyRunJSON.utf8))
         #expect(decodedLegacy.runId == "legacy-job-1")
-        #expect(decodedLegacy.isTemporary == false)
-        #expect(decodedLegacy.keepHistory == true)
         #expect(decodedLegacy.deliveryState == .pendingDelivery)
         #expect(decodedLegacy.queuedSpecJSON == nil)
         #expect(decodedLegacy.autoResumeCount == 0)
@@ -97,16 +95,12 @@ struct LedgerAndHookTests {
         let decodedLegacyTemp = try JSONDecoder().decode(RunRecord.self, from: Data(legacyTempJSON.utf8))
         #expect(decodedLegacyTemp.runId == "legacy-temp-1")
         #expect(decodedLegacyTemp.strategy == .ask)
-        #expect(decodedLegacyTemp.isTemporary == true)
-        #expect(decodedLegacyTemp.keepHistory == false)
 
         let v51MinimalJSON = #"""
         {"runId":"v51-job-1","conversationId":"c_persist_1","mode":"ask","strategy":"ask","model":"carbon","status":"done"}
         """#
         let decodedV51 = try JSONDecoder().decode(RunRecord.self, from: Data(v51MinimalJSON.utf8))
         #expect(decodedV51.runId == "v51-job-1")
-        #expect(decodedV51.isTemporary == false)
-        #expect(decodedV51.keepHistory == true)
 
         // FIFO queued runs ordering & queuedRuns summary counter.
         for idx in 1...3 {
@@ -657,74 +651,68 @@ struct LedgerAndHookTests {
         #expect(verifier.loadAllSlots().map(\.slotId) == ["slot-1"])
     }
 
-    @Test("P2-3: HookStateStore.withExclusiveLock and mutate explicitly reject lock or state file symlinks without unlocked fallback")
-    func hookStateStoreRejectsLockAndStateSymlinksWithoutUnlockedFallback() throws {
-        let root = try makeTempDir("gdd-p2-3-symlink")
+    @Test("v5.4 Wave A: LedgerStore rejects symlinked DB/stateDir and silently migrates & removes legacy hook_state.json without overwriting newer SQLite rows")
+    func ledgerRejectsSymlinksAndMigratesLegacyHookStateJsonOnce() throws {
+        let root = try makeTempDir("gdd-v54-hook-migrate")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(stateDir)
-        let victimFile = root.appendingPathComponent("victim.json")
+        let victimFile = root.appendingPathComponent("victim.sqlite3")
         try "untouched-victim".write(to: victimFile, atomically: true, encoding: .utf8)
 
-        let lockURL = GDDPaths.hookStateLockFileURL(stateDir: stateDir)
-        let stateURL = GDDPaths.hookStateFileURL(stateDir: stateDir)
-
-        // 1. Symlink at `.hook_state.lock` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` refuses write.
-        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
-        try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: victimFile)
-        var lockBodyExecuted = false
-        #expect(throws: SecurityError.symlinkRejected(lockURL.path)) {
-            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
-                lockBodyExecuted = true
-            }
+        // 1. Symlink at `gdd.sqlite3` is rejected on persistent write open and leaves victim untouched.
+        let dbURL = stateDir.appendingPathComponent("gdd.sqlite3")
+        try FileManager.default.createSymbolicLink(at: dbURL, withDestinationURL: victimFile)
+        #expect(throws: SecurityError.symlinkRejected(dbURL.path)) {
+            _ = try LedgerStore.persistent(stateDir: stateDir)
         }
-        #expect(lockBodyExecuted == false)
-        let lockDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
-        #expect(lockDiag.contains("HookStateStore rejected write"))
-        #expect(lockDiag.contains(lockURL.path))
-
-        var mutateOnLockSymlinkRan = false
-        HookStateStore.mutate(stateDir: stateDir) { payload in
-            mutateOnLockSymlinkRan = true
-            payload.stickySessions["s1"] = SessionStickyRecord(conversationId: "s1", stickyActive: true, updatedAt: 100)
-        }
-        #expect(mutateOnLockSymlinkRan == false)
-        #expect(!FileManager.default.fileExists(atPath: stateURL.path))
+        #expect(LedgerStore.openForHookWrite(stateDir: stateDir) == nil)
         #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
-        try FileManager.default.removeItem(at: lockURL)
+        try FileManager.default.removeItem(at: dbURL)
 
-        // 2. Symlink at `hook_state.json` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` preserves symlink & victim.
-        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
-        try FileManager.default.createSymbolicLink(at: stateURL, withDestinationURL: victimFile)
-        var stateBodyExecuted = false
-        #expect(throws: SecurityError.symlinkRejected(stateURL.path)) {
-            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
-                stateBodyExecuted = true
-            }
-        }
-        #expect(stateBodyExecuted == false)
-        let stateDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
-        #expect(stateDiag.contains("HookStateStore rejected write"))
-        #expect(stateDiag.contains(stateURL.path))
-
-        var mutateOnStateSymlinkRan = false
-        HookStateStore.mutate(stateDir: stateDir) { payload in
-            mutateOnStateSymlinkRan = true
-            payload.stickySessions["s2"] = SessionStickyRecord(conversationId: "s2", stickyActive: true, updatedAt: 200)
-        }
-        #expect(mutateOnStateSymlinkRan == false)
-        #expect(Security.isSymlink(stateURL.path) == true)
-        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
-        #expect(HookStateStore.load(stateDir: stateDir).stickySessions.isEmpty)
-
-        // 3. Remove symlink -> legitimate protected write succeeds with 0600 regular file.
-        try FileManager.default.removeItem(at: stateURL)
+        // 2. Seed SQLite with a newer sticky session, plus a legacy `hook_state.json` containing one older
+        //    conflicting sticky (must NOT overwrite newer SQLite!) and one fresh sticky + turn intent (must migrate!).
         let now = Date().timeIntervalSince1970
-        HookStateStore.mutate(stateDir: stateDir, now: now) { payload in
-            payload.stickySessions["s-clean"] = SessionStickyRecord(conversationId: "s-clean", stickyActive: true, updatedAt: now)
+        do {
+            let initial = try LedgerStore.persistent(stateDir: stateDir)
+            try initial.upsertStickySession(SessionStickyRecord(
+                conversationId: "sess-newer", stickyActive: true, lastDigest: "fresh-sqlite-digest",
+                lastStopDigest: "fresh-stop", updatedAt: now + 50))
         }
-        #expect(Security.isSymlink(stateURL.path) == false)
-        #expect(HookStateStore.load(stateDir: stateDir).stickySessions["s-clean"]?.stickyActive == true)
+        let legacyPayload: [String: JSONValue] = [
+            "turnIntents": .object([
+                "sess-migrated": .object([
+                    "conversationId": .string("sess-migrated"), "allowDowngrade": .bool(true),
+                    "explicitModel": .string("hydrogen"), "explicitLevel": .string("low"),
+                    "updatedAt": .double(now), "expiresAt": .double(now + 600),
+                ])
+            ]),
+            "stickySessions": .object([
+                "sess-newer": .object([
+                    "conversationId": .string("sess-newer"), "stickyActive": .bool(true),
+                    "lastDigest": .string("stale-json-digest"), "lastStopDigest": .string("stale-stop"),
+                    "updatedAt": .double(now - 20),
+                ]),
+                "sess-migrated": .object([
+                    "conversationId": .string("sess-migrated"), "stickyActive": .bool(true),
+                    "lastDigest": .string("migrated-digest"), "updatedAt": .double(now),
+                ]),
+            ]),
+        ]
+        let legacyURL = stateDir.appendingPathComponent("hook_state.json")
+        let legacyLockURL = stateDir.appendingPathComponent(".hook_state.lock")
+        try JSONEncoder().encode(JSONValue.object(legacyPayload)).write(to: legacyURL)
+        try Data().write(to: legacyLockURL)
+
+        let migrated = try LedgerStore.persistent(stateDir: stateDir)
+        #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
+        #expect(!FileManager.default.fileExists(atPath: legacyLockURL.path))
+        #expect(migrated.latestActiveTurnIntent(conversationId: "sess-migrated", now: now)?.allowDowngrade == true)
+        #expect(migrated.getStickySession("sess-migrated")?.lastDigest == "migrated-digest")
+        // Newer SQLite row must never be shadowed by older hook_state.json values!
+        let newerSticky = try #require(migrated.getStickySession("sess-newer"))
+        #expect(newerSticky.lastDigest == "fresh-sqlite-digest")
+        #expect(newerSticky.lastStopDigest == "fresh-stop")
     }
 
     @Test("Pack 1 HookEngine & LedgerStore: empty/default convId Stop fail-open, UserPromptSubmit conversationId fallback, multi-window turnIntent refresh, Codex multi-candidate Stop barrier, and persistence scrubbing")
@@ -834,8 +822,8 @@ struct LedgerAndHookTests {
         let realSub = dir.appendingPathComponent("real-sub", isDirectory: true)
         try FileManager.default.createDirectory(at: realSub, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: symStateDir, withDestinationURL: realSub)
-        #expect(throws: SecurityError.symlinkRejected(symStateDir.standardizedFileURL.path)) {
-            try HookStateStore.withExclusiveLock(stateDir: symStateDir) {}
+        #expect(throws: SecurityError.symlinkRejected(symStateDir.path)) {
+            _ = try LedgerStore.persistent(stateDir: symStateDir)
         }
     }
 

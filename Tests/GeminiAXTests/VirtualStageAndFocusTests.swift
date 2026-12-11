@@ -620,7 +620,6 @@ struct VirtualStageAndFocusTests {
 
     @Test("FocusGuard pure-fallback keep-behind focus restorer: zero raise when focus unstolen, immediate restore on stolen focus, and original hidden-state restore")
     func focusGuardPureFallbackKeepBehindAndOriginalHiddenRestore() async {
-        FocusGuard.updateVirtualStageActiveCache(true)
         let extracted = FocusGuard.extractWindowFrame(from: ["X": 60, "Y": 80, "Width": 1280, "Height": 820] as [String: Any])
         #expect(extracted == CGRect(x: 60, y: 80, width: 1280, height: 820))
 
@@ -866,16 +865,6 @@ struct VirtualStageAndFocusTests {
         ipcStub.withLock { $0.sentActions.removeAll() }
         await driver.parkWindowOnStageIfEnabled()
         #expect(ipcStub.withLock { $0.sentActions } == [.status])
-
-        // Explicit GDD_STAGE_MODE=keep_behind -> skips .park even if unparked!
-        ipcStub.withLock {
-            $0.sentActions.removeAll()
-            $0.isGeminiParked = false
-            $0.env = ["GDD_STAGE_MODE": "keep_behind"]
-        }
-        await driver.parkWindowOnStageIfEnabled()
-        #expect(ipcStub.withLock { $0.sentActions } == [.status])
-        ipcStub.withLock { $0.env = [:] }
 
         // 3. recallWindowToMainDisplay while online -> delegates via .recall(reason:)!
         ipcStub.withLock { $0.sentActions.removeAll() }
@@ -1346,7 +1335,6 @@ struct VirtualStageAndFocusTests {
             displayController: harness,
             windowPositioner: harness,
             stageController: manager,
-            environmentProvider: { ["GDD_STAGE_MODE": "auto"] },
             stageMoveVerifyDelayNanoseconds: 0
         )
         await driver.parkWindowOnStageIfEnabled()
@@ -2075,7 +2063,7 @@ struct VirtualStageAndFocusTests {
         let originalStage = try #require(parked.status?.stageDisplay)
         #expect(originalStage.id != physicalMain.id)
         #expect(parked.status?.isGeminiParked == true)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
+        #expect(parked.status?.activeMode == .virtualStage)
 
         // Simulate physical display disconnect (ToDesk remote single-display): macOS promotes originalStage to sole main at (0,0)
         harness.state.withLock { s in
@@ -2089,7 +2077,6 @@ struct VirtualStageAndFocusTests {
         #expect(preReconcile.activeMode == .keepBehind)
         #expect(preReconcile.stageDisplay == nil)
         #expect(preReconcile.isGeminiParked == false)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
 
         // Trigger topology reconcile: MUST NOT destroy originalStage; promotes it to primary & creates 2nd diagonal stage!
         let rec = await manager.reconcileTopologyAfterSystemEvent(reason: "screen_parameters_changed")
@@ -2105,7 +2092,6 @@ struct VirtualStageAndFocusTests {
         #expect(newStage.isMain == false)
         #expect(post.activeMode == .virtualStage)
         #expect(post.isGeminiParked == true)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == true)
         let migratedWin = try #require(harness.state.withLock { $0.windowFrame })
         #expect(StageTopologyPlanner.isWindowFullyContained(migratedWin, within: newStage.frame, inset: StageTopologyPlanner.safeWindowInset))
     }
@@ -2138,7 +2124,6 @@ struct VirtualStageAndFocusTests {
         #expect(snap.stageDisplay == nil)
         #expect(snap.isGeminiParked == false)
         #expect(snap.degradedReason == StageFallbackReason.stageBecameMainDisplay.rawValue)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
 
         // Subsequent ensureStage while sole promoted primary is alive MUST still not destroy originalStage if creation fails again:
         harness.state.withLock { $0.failNextCreateVirtualDisplay = true }
@@ -2146,7 +2131,6 @@ struct VirtualStageAndFocusTests {
         #expect(retry.ok == false)
         #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(originalStage.id))
         #expect(retry.status?.activeMode == .keepBehind)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
     }
 
     @Test("Remote single-display stage collision Scenario C: statusSnapshot and parkGeminiWindow never report .virtualStage or .cloakedOnStage when stageDisplay.id == mainDisplay.id")
@@ -2171,7 +2155,6 @@ struct VirtualStageAndFocusTests {
         #expect(snap.activeMode == .keepBehind)
         #expect(snap.stageDisplay == nil)
         #expect(snap.isGeminiParked == false)
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
 
         let parkOut = await manager.parkGeminiWindow(respectRecallHold: false)
         #expect(parkOut.ok == false)
@@ -2180,7 +2163,6 @@ struct VirtualStageAndFocusTests {
         #expect(parkOut.status?.isGeminiParked == false)
         #expect(parkOut.status?.windowState != .cloakedOnStage)
         #expect(!harness.state.withLock({ $0.destroyedDisplayIDs }).contains(stageID))
-        #expect(FocusGuard.isVirtualStageCurrentlyActive() == false)
     }
 
     @Test("M3 Round-1 ToDesk Single-Display Protection: manualStageOff preserves ownedPrimary & daemonRunning, reconfigure/overlap/usurpation rollbacks preserve ownedPrimary with headless placeholder, foreground/pinnedForHuman window stays on primary, physical reconnect retires isMain ownedPrimary + clears transient degradedReason, and serialNumbers never collide")

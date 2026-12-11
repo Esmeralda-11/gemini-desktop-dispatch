@@ -149,9 +149,9 @@ struct SidebarGCTests {
                 mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered,
                 createdAt: now - 7200, updatedAt: now - 7200),
             RunRecord(
-                runId: "r-temp", conversationId: "c_temp_ignore",
+                runId: "r-non-c-prefix", conversationId: "legacy-old-id",
                 mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered,
-                isTemporary: true, createdAt: now - 7200, updatedAt: now - 7200),
+                createdAt: now - 7200, updatedAt: now - 7200),
         ]
 
         for i in 1...17 {
@@ -197,12 +197,12 @@ struct SidebarGCTests {
             "c_ask_old", "c_task_old", "c_img_15", "c_img_16",
         ])
 
-        // Environment overrides for idle/cooldown/unread thresholds.
+        // Environment overrides for idle/cooldown/unread/ask TTL thresholds.
         let tunedCfg = SidebarGCConfig.fromEnvironment([
             "GDD_AUTO_GC_IDLE_SECONDS": "10m",
             "GDD_AUTO_GC_COOLDOWN_SECONDS": "45s",
             "GDD_UNREAD_CLEAR_IDLE_SECONDS": "15",
-            "GDD_AUTO_DELETE_MANAGED_ASK": "1",
+            "GDD_GC_ASK_TTL_SECONDS": "0",
         ])
         #expect(tunedCfg.backgroundIdleSeconds == 600)
         #expect(tunedCfg.backgroundCooldownSeconds == 45)

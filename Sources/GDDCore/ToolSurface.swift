@@ -154,6 +154,15 @@ public struct ApiMediaClient: Sendable {
     private static let configFiles = [
         "config.yaml", "config.yml", "config.json", "config.toml", "credentials.json", "auth.json",
     ]
+    private static let allowedEnvKeys: Set<String> = [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_ACCESS_TOKEN",
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GEMINI_API_BASE_URL",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ]
     public let envOverride: [String: String]?, binaryOverride: String?, stateDirOverride: URL?
     public init(binaryOverride: String? = nil, stateDirOverride: URL? = nil, envOverride: [String: String]? = nil) {
         self.binaryOverride = binaryOverride
@@ -162,6 +171,29 @@ public struct ApiMediaClient: Sendable {
     }
 
     private func envMap() -> [String: String] { envOverride ?? ProcessInfo.processInfo.environment }
+
+    public static func sanitizedEnvironment(from base: [String: String]) -> [String: String] {
+        var filtered: [String: String] = [:]
+        for (key, value) in base where allowedEnvKeys.contains(key) {
+            filtered[key] = value
+        }
+        if filtered["PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            filtered["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        }
+        return filtered
+    }
+
+    public static func validateModelName(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-"),
+            !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains($0) })
+        else {
+            throw SecurityError.invalidPath(
+                "Invalid API model name '\(trimmed)': must not start with '-' or contain whitespace/control characters."
+            )
+        }
+        return trimmed
+    }
 
     public func resolveTrustedBinary() -> String? {
         let env = envMap()
@@ -239,12 +271,22 @@ public struct ApiMediaClient: Sendable {
             validatedOut = try outputFile.map(Security.validateOutputPath)
         } catch { return .fromError(error) }
         let normM = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let mapped =
-            (normM?.isEmpty == false)
-            ? ([
-                "hydrogen": "gemini-4-hydrogen", "fast": "gemini-4-hydrogen", "neon": "gemini-4-neon",
-                "deep": "gemini-4-neon", "carbon": "gemini-4-carbon", "code": "gemini-4-carbon",
-            ][normM!.lowercased()] ?? (normM!.lowercased() == "auto" ? nil : normM)) : nil
+        let mapped: String?
+        if let normM, !normM.isEmpty {
+            let safeModel: String
+            do {
+                safeModel = try Self.validateModelName(normM)
+            } catch {
+                return .error(error.localizedDescription, errorCode: "validation_error")
+            }
+            mapped =
+                [
+                    "hydrogen": "gemini-4-hydrogen", "fast": "gemini-4-hydrogen", "neon": "gemini-4-neon",
+                    "deep": "gemini-4-neon", "carbon": "gemini-4-carbon", "code": "gemini-4-carbon",
+                ][safeModel.lowercased()] ?? (safeModel.lowercased() == "auto" ? nil : safeModel)
+        } else {
+            mapped = nil
+        }
         let isAgentCmd = cmd == "deep_research" || cmd == "agent"
         let model =
             mapped
@@ -288,8 +330,9 @@ public struct ApiMediaClient: Sendable {
             return .error("Executable 'gemini-api' not found in trusted system paths.", errorCode: "binary_missing")
         }
         do {
+            let childEnv = Self.sanitizedEnvironment(from: envMap())
             let res = try await SubprocessRunner.run(
-                executable: executable, arguments: argv, environment: envOverride, stdinData: stdinData,
+                executable: executable, arguments: argv, environment: childEnv, stdinData: stdinData,
                 timeoutSeconds: min(600, max(10, timeoutSec)))
             if res.timedOut { return .error("gemini-api timed out after \(Int(timeoutSec))s.", errorCode: "timeout") }
             if res.exitCode != 0 {
@@ -736,9 +779,7 @@ public struct ToolExecutor: Sendable {
                     : (action == "cancel"
                         ? runs.first(where: { [.running, .queued, .needsApproval].contains($0.status) })?.runId
                         : (runs.first(where: {
-                            !$0.isTemporary && !$0.conversationId.isEmpty
-                                && !$0.conversationId.hasPrefix("pending-")
-                                && !$0.conversationId.hasPrefix("ephemeral-")
+                            !$0.conversationId.isEmpty && !$0.conversationId.hasPrefix("pending-")
                         })?.runId ?? runs.first?.runId))
                 guard singleId != nil else {
                     return .error(

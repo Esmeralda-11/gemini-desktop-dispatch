@@ -1161,7 +1161,6 @@ public actor VirtualStageManager: StageControlling {
         let effectiveWallBackend: CursorWallBackend =
             (!prefs.cursorWall || wallDiag.backend == .disabled) ? .disabled : wallDiag.backend
 
-        FocusGuard.updateVirtualStageActiveCache(daemonRunning && effectiveMode == .virtualStage)
         return StageStatusSnapshot(
             daemonRunning: daemonRunning, daemonPID: daemonRunning ? (daemonPID ?? Darwin.getpid()) : nil,
             virtualDisplayAvailable: displayController.isVirtualDisplayAvailable, activeMode: effectiveMode,
@@ -2240,7 +2239,6 @@ public actor VirtualStageManager: StageControlling {
                 windowState = (degraded != nil) ? .degradedKeepBehind : resolvedUnparkedState()
             }
         }
-        FocusGuard.updateVirtualStageActiveCache(mode == .virtualStage)
         let ownedPrimaryID = ownedPrimaryAllocation?.displayID
         let edgeHint = lastAttachedEdge
         let hostHint = lastHostDisplayID

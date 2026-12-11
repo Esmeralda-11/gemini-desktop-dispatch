@@ -366,6 +366,27 @@ struct RouteAndVerifyTests {
             "--background", "--", "Survey Swift 6 actors",
         ])
 
+        // 4B. [v5.4 Wave A] ApiMediaClient blocks leading-hyphen / whitespace model injection and scrubs child environment:
+        for badModel in ["-m", "--evil-flag", "gemini\n--inject", "gemini bad"] {
+            let rej = await api.run(command: "generate", prompt: "hi", model: badModel, dryRun: true)
+            #expect(rej.isError == true)
+            #expect(rej.payload["error_code"]?.stringValue == "validation_error")
+        }
+        let filteredEnv = ApiMediaClient.sanitizedEnvironment(from: [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/fakehome",
+            "GEMINI_API_KEY": "test-api-key",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "AWS_SECRET_ACCESS_KEY": "must-not-leak",
+            "GITHUB_TOKEN": "ghp_must_not_leak",
+            "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+        ])
+        #expect(filteredEnv["GEMINI_API_KEY"] == "test-api-key")
+        #expect(filteredEnv["HTTPS_PROXY"] == "http://127.0.0.1:7890")
+        #expect(filteredEnv["AWS_SECRET_ACCESS_KEY"] == nil)
+        #expect(filteredEnv["GITHUB_TOKEN"] == nil)
+        #expect(filteredEnv["SSH_AUTH_SOCK"] == nil)
+
         // 5. [Pack2 P2] `StageTopologyPlanner.clampCursorOutOfVirtualStage` clamps to nearest secondary monitor instead of warping to main:
         let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
         let secondaryRect = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
