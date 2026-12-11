@@ -6,7 +6,7 @@ import os
 /// SQLite FIFO auto-queueing, `kqueue` File Bus waiting, 2x tiered auto-resume, and approval hard-stops.
 public struct ExecutionPipeline: Sendable {
     public let driver: any GeminiDriving, uiActor: UIActor, ledger: LedgerStore, workspace: WorkspaceEngine,
-        apiClient: ApiMediaClient, automationState: StageAutomationState
+        automationState: StageAutomationState
     public let pollIntervalNanoseconds, relayRetryDelayNanoseconds, unreadVerifyDelayNanoseconds: UInt64
     public let deadlineOverrideSeconds, progressHeartbeatSeconds: TimeInterval?, maxIgnoredDomDoneChecks: Int,
         pendingConversationTimeoutSeconds: TimeInterval, unreadReconcileIntervalSeconds: TimeInterval
@@ -41,7 +41,7 @@ public struct ExecutionPipeline: Sendable {
 
     public init(
         driver: any GeminiDriving, uiActor: UIActor = UIActor(), ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
-        apiClient: ApiMediaClient = ApiMediaClient(), automationState: StageAutomationState = .shared,
+        automationState: StageAutomationState = .shared,
         pollIntervalNanoseconds: UInt64 = 400_000_000,
         relayRetryDelayNanoseconds: UInt64 = 350_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, maxIgnoredDomDoneChecks: Int = 3,
@@ -56,7 +56,6 @@ public struct ExecutionPipeline: Sendable {
         self.uiActor = uiActor
         self.ledger = ledger
         self.workspace = workspace ?? WorkspaceEngine(ledger: ledger)
-        self.apiClient = apiClient
         self.automationState = automationState
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
         self.relayRetryDelayNanoseconds = relayRetryDelayNanoseconds

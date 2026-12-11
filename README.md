@@ -15,7 +15,6 @@ Antigravity / Codex / Claude Desktop / Cursor
    │                      ├─ 满槽自动入队（单批最多 12 路任务，释槽按 FIFO 自动补位点火）
    │                      ├─ 2 次分层自动续跑（原对话续跑 / 新窗接力）+ APFS partial 快照保底 + continue(resume)
    │                      └─ 可选宿主机闭集校验（VerifyGate）与异步独立 Neon 盲审
-   └─ 多媒体 / 显式 API ─▶ 官方 gemini-api（仅按需路由，纯文本始终优先桌面端）
 ```
 
 ---

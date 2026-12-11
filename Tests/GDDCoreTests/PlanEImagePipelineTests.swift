@@ -197,14 +197,13 @@ struct PlanEImagePipelineTests {
 
     // MARK: - RouteCompiler Plan E Tests
 
-    @Test("RouteCompiler routes image to desktop ask_image, enforces 6-track cap, and guards binary full-slot")
+    @Test("RouteCompiler routes image to desktop ask_image, enforces 12-track cap, and guards binary full-slot")
     func routeCompilerImageAndBinaryRules() throws {
-        // 1. Default engine="auto" with apiCommand="image" routes to .askImage (zero paid API fallback).
+        // 1. Desktop command="image" routes to .askImage (pure desktop pool).
         let desktopImg = try RouteCompiler.compile(
             prompt: "Draw a cozy watercolor cat",
             profile: .power,
-            engine: "auto",
-            apiCommand: "image",
+            command: "image",
             aspectRatio: "16:9",
             imageInputFiles: ["/tmp/ref.png"]
         )
@@ -215,22 +214,12 @@ struct PlanEImagePipelineTests {
         #expect(desktopImg.tracks[0].aspectRatio == "16:9")
         #expect(desktopImg.tracks[0].inputFiles == ["/tmp/ref.png"])
 
-        // 2. Explicit engine="api" routes to .apiMedia.
-        let apiImg = try RouteCompiler.compile(
-            prompt: "Draw a cozy watercolor cat",
-            profile: .power,
-            engine: "api",
-            apiCommand: "image"
-        )
-        #expect(apiImg.tracks[0].strategy == .apiMedia)
-
-        // 3. Desktop image pool supports 1..12 tracks (first 6 run concurrently, 7..12 queue FIFO); >12 rejected.
+        // 2. Desktop image pool supports 1..12 tracks (first 6 run concurrently, 7..12 queue FIFO); >12 rejected.
         let twelveTasks = (1...12).map { ExplicitTrackInput(prompt: "Cat \($0)") }
         let twelvePlan = try RouteCompiler.compile(
             prompt: "",
             profile: .power,
-            engine: "desktop",
-            apiCommand: "image",
+            command: "image",
             explicitTrackInputs: twelveTasks
         )
         #expect(twelvePlan.tracks.count == 12)
@@ -242,8 +231,7 @@ struct PlanEImagePipelineTests {
             _ = try RouteCompiler.compile(
                 prompt: "",
                 profile: .power,
-                engine: "desktop",
-                apiCommand: "image",
+                command: "image",
                 explicitTrackInputs: thirteenTasks
             )
         } catch {
@@ -251,23 +239,21 @@ struct PlanEImagePipelineTests {
         }
         #expect(capError?.contains("at most 12 tracks per batch") == true)
 
-        // 4. Brainstorm / review lens fan-out is disabled on .askImage.
+        // 3. Brainstorm / review lens fan-out is disabled on .askImage.
         let brainstormImg = try RouteCompiler.compile(
             prompt: "Brainstorm three poster styles",
             requestedIntent: .brainstorm,
             profile: .power,
-            engine: "auto",
-            apiCommand: "image"
+            command: "image"
         )
         #expect(brainstormImg.tracks.count == 1)
         #expect(brainstormImg.tracks[0].strategy == .askImage)
 
-        // 5. Binary files with 0 idle slots still force .slotPack (never degrade to .ask!).
+        // 4. Binary files with 0 idle slots still force .slotPack (never degrade to .ask!).
         let binaryFullSlot = try RouteCompiler.compile(
             prompt: "Inspect these screenshots",
             requestedIntent: .deep,
             profile: .power,
-            engine: "auto",
             hasBinaryFiles: true,
             hasIdleSlot: false,
             idleSlotCount: 0
@@ -1328,19 +1314,14 @@ struct PlanEImagePipelineTests {
         )
         #expect(badReplyOutDir.isError == true)
 
-        let badApiTasks = await exec.execute(
+        let unsupportedCmd = await exec.execute(
             name: "dispatch",
             arguments: .object([
                 "command": .string("analyze"),
-                "tasks": .array([
-                    .object([
-                        "prompt": .string("Analyze clip"),
-                        "input_files": .array([.string("https://youtu.be/dQw4w9WgXcQ")]),
-                    ]),
-                ]),
+                "prompt": .string("Analyze clip"),
             ])
         )
-        #expect(badApiTasks.isError == true)
+        #expect(unsupportedCmd.isError == true)
     }
 
     @Test("v5.3.0 P0/P1: Plain-text image followup keeps Generate Image chip & derives sibling _edit1 path; image quota cooldown does not poison carbon tier")

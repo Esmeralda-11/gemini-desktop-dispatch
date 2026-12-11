@@ -25,7 +25,6 @@ public enum RunStrategyKind: String, Codable, Sendable, Equatable {
     case slotGit = "slot_git"
     case slotPack = "slot_pack"
     case slotReadOnly = "slot_readonly"
-    case apiMedia = "api"
     public var usesSlot: Bool { self == .slotGit || self == .slotPack || self == .slotReadOnly }
 }
 

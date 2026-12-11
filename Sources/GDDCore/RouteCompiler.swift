@@ -435,13 +435,13 @@ public enum RouteCompiler {
 
     public static func compile(
         prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
-        quotaPolicy: QuotaPolicy = .desktopFirst, engine: String = "auto", explicitMode: GeminiMode? = nil,
+        quotaPolicy: QuotaPolicy = .desktopFirst, explicitMode: GeminiMode? = nil,
         explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false,
         bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil,
         parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil,
         slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, hasBinaryFiles: Bool = false,
         estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil,
-        isGitRepoDir: Bool = false, apiCommand: String? = nil, explicitTasks: [String]? = nil,
+        isGitRepoDir: Bool = false, command: String? = nil, explicitTasks: [String]? = nil,
         explicitTrackInputs: [ExplicitTrackInput]? = nil, aspectRatio: String? = nil,
         imageInputFiles: [String]? = nil, availableModels: [String] = [],
         availableLevelsByModel: [String: [String]] = [:]
@@ -461,12 +461,11 @@ public enum RouteCompiler {
                 explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             }
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
-        let lowerEngine = engine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let lowerApiCmd = apiCommand?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerCmd = command?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedIntent: DispatchIntent
         if requestedIntent != .auto {
             resolvedIntent = requestedIntent
-        } else if lowerApiCmd == "image" {
+        } else if lowerCmd == "image" {
             resolvedIntent = .quick
         } else if !hasDiff && (explicitFolder != nil || sourceRepo != nil) {
             resolvedIntent = .build
@@ -486,25 +485,15 @@ public enum RouteCompiler {
             !(imageInputFiles?.isEmpty ?? true)
             || (cleanedTrackInputs?.contains(where: { !($0.inputFiles?.isEmpty ?? true) }) ?? false)
 
-        if lowerApiCmd == "image" {
-            // Desktop-first routing: only explicit engine="api" goes to paid API media.
-            if lowerEngine == "api" {
-                strategy = .apiMedia
-            } else {
-                let requestedCount = max(1, cleanedTasks?.count ?? 1)
-                if requestedCount > maxDesktopImageTracks {
-                    throw CommandParseError.invalidInput(
-                        "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch " +
-                        "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO). " +
-                        "Split into batches of <= \(maxDesktopImageTracks) or pass engine: 'api'."
-                    )
-                }
-                strategy = .askImage
+        if lowerCmd == "image" {
+            let requestedCount = max(1, cleanedTasks?.count ?? 1)
+            if requestedCount > maxDesktopImageTracks {
+                throw CommandParseError.invalidInput(
+                    "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch " +
+                    "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO)."
+                )
             }
-        } else if lowerEngine == "api"
-            || (lowerApiCmd.map { ["analyze", "deep_research", "agent"].contains($0) } ?? false)
-        {
-            strategy = .apiMedia
+            strategy = .askImage
         } else if let sm = slotMode?.lowercased(), ["none", "git", "pack"].contains(sm) {
             strategy = sm == "none" ? .ask : (sm == "git" ? .slotGit : .slotPack)
             if strategy == .slotGit && resolvedSourceRepo == nil { resolvedSourceRepo = repoDir }
@@ -536,13 +525,13 @@ public enum RouteCompiler {
         }
 
         // Full-slot binary fallback fix: never degrade binary files into `.ask` (packSmallContext rejects binaries).
-        if hasBinaryFiles && lowerEngine != "api" && strategy == .ask {
+        if hasBinaryFiles && strategy == .ask {
             strategy = .slotPack
             escalated = true
             escalationReason = "binary input files routed to File Bus slot (zero-copy staging)"
         }
 
-        if hasReferenceImages && strategy != .askImage && strategy != .apiMedia
+        if hasReferenceImages && strategy != .askImage
             && (strategy.usesSlot || explicitFolder != nil || explicitMode == .task)
         {
             throw CommandParseError.invalidInput(
@@ -554,14 +543,12 @@ public enum RouteCompiler {
         let reqModel = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reqLevel = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
-        if strategy != .apiMedia {
-            if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
-                normAvail.isEmpty || !normAvail.contains(rm.lowercased())
-            {
-                throw PresetError.unknownModel(rm)
-            }
-            if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
+        if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
+            normAvail.isEmpty || !normAvail.contains(rm.lowercased())
+        {
+            throw PresetError.unknownModel(rm)
         }
+        if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
         let seeds = buildSeeds(
             prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil,
             intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel,

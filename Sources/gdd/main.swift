@@ -21,9 +21,9 @@ func printUsage() {
           gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop] [--json]
           gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--json]
           gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
-          gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|api|profile] [--models] [--list-folders] [--json]
+          gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--json]
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
-          gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release] | gdd api [status]
+          gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release]
           gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>]
                  [--state-dir <path>] [--socket <path>] [--json]
         """)
@@ -617,10 +617,6 @@ case "slot":
         map["slot"] = .string(subArgs[1])
     }
     let out = await client.executeTool(name: "inspect", arguments: .object(map))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
-case "api":
-    let out = await client.executeTool(name: "inspect", arguments: .object(["scope": .string("api")]))
     print(out.payload.prettyPrintedJSONString())
     exit(out.isError ? 1 : 0)
 case "-h", "--help", "help": printUsage()
