@@ -92,9 +92,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     public static func isPromisedType(_ rawType: String) -> Bool {
         let lower = rawType.lowercased()
-        if lower.contains("promised") { return true }
-        if lower.contains("promise") && lower.contains("file") { return true }
-        return false
+        return lower.contains("promised") || (lower.contains("promise") && lower.contains("file"))
     }
 
     public var changeCount: Int {
@@ -332,31 +330,32 @@ public actor ClipboardGuard {
         return try await withUploadPNGData(pngData, skipIdleWait: skipIdleWait, performPaste: performPaste)
     }
 
+    private func snapshotProtectedClipboard() throws -> PasteboardSnapshot {
+        let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+        if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
+            throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
+        }
+        return snapshot
+    }
+
     @discardableResult
     public func withUploadPNGData(
         _ pngData: Data,
         skipIdleWait: Bool = false,
         performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
-        if !skipIdleWait { try await waitForUserIdleIfNeeded() }
+        if !skipIdleWait { try await waitForUserIdleBeforeUI() }
         return try await withClipboardLock {
-            let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
-            if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
-                throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
-            }
+            let snapshot = try snapshotProtectedClipboard()
             let expectedCount = pasteboard.writePNGData(pngData)
             var restored = false
             do {
                 try await performPaste()
             } catch {
-                if pasteboard.changeCount == expectedCount {
-                    _ = pasteboard.restore(snapshot)
-                }
+                if pasteboard.changeCount == expectedCount { _ = pasteboard.restore(snapshot) }
                 throw error
             }
-            if pasteboard.changeCount == expectedCount {
-                restored = pasteboard.restore(snapshot)
-            }
+            if pasteboard.changeCount == expectedCount { restored = pasteboard.restore(snapshot) }
             return restored
         }
     }
@@ -384,14 +383,17 @@ public actor ClipboardGuard {
         skipIdleWait: Bool,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (data: Data, restored: Bool) {
-        if !skipIdleWait { try await waitForUserIdleIfNeeded() }
+        if !skipIdleWait { try await waitForUserIdleBeforeUI() }
         return try await withClipboardLock {
             try await waitForHarvestBreathingGapIfNeeded()
-            let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
-            if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
-                throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
-            }
+            let snapshot = try snapshotProtectedClipboard()
             let preCopyCount = pasteboard.clearContents()
+            func restoreAfterFailedCopy() {
+                if pasteboard.changeCount == preCopyCount || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5) {
+                    _ = pasteboard.restore(snapshot)
+                }
+                lastHarvestCompletedAt = Date()
+            }
             var copiedData: Data?
             var expectedCount = preCopyCount
             do {
@@ -409,34 +411,17 @@ public actor ClipboardGuard {
                     try await sleepFn(copyPollIntervalSeconds)
                 }
             } catch {
-                if pasteboard.changeCount == preCopyCount
-                    || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5)
-                {
-                    _ = pasteboard.restore(snapshot)
-                }
-                lastHarvestCompletedAt = Date()
+                restoreAfterFailedCopy()
                 throw error
             }
-            var restored = false
             if let data = copiedData {
-                if pasteboard.changeCount == expectedCount {
-                    restored = pasteboard.restore(snapshot)
-                }
+                let restored = (pasteboard.changeCount == expectedCount) ? pasteboard.restore(snapshot) : false
                 lastHarvestCompletedAt = Date()
                 return (data, restored)
             }
-            if pasteboard.changeCount == preCopyCount
-                || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5)
-            {
-                _ = pasteboard.restore(snapshot)
-            }
-            lastHarvestCompletedAt = Date()
+            restoreAfterFailedCopy()
             throw ClipboardGuardError.emptyClipboardAfterCopy
         }
-    }
-
-    private func waitForUserIdleIfNeeded() async throws {
-        try await waitForUserIdleBeforeUI()
     }
 
     private func waitForHarvestBreathingGapIfNeeded() async throws {

@@ -471,6 +471,32 @@ extension ExecutionPipeline {
         var report = BackgroundKeeperTickReport(
             diskSnapshotDeletedCount: diskDeletedCount,
             diskSnapshotReclaimedBytes: diskReclaimedBytes)
+        func recordPollOutcome(_ updated: RunRecord) {
+            if updated.status == .done && updated.deliveryState == .pendingDelivery {
+                report.harvestedIds.append(updated.runId)
+            } else if updated.status == .needsApproval {
+                report.approvalIds.append(updated.runId)
+            } else if updated.status == .failed {
+                report.failedIds.append(updated.runId)
+            }
+        }
+        func cancelOrphanedSlotRun(
+            _ run: RunRecord, sid: String, reason: String, partialSnapshot: String? = nil
+        ) -> Bool {
+            guard
+                let c = try? ledger.mutateRun(
+                    run.runId,
+                    {
+                        if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId {
+                            $0.status = .cancelled
+                            if let partialSnapshot { $0.partialSnapshotPath = partialSnapshot }
+                            $0.errorReason = reason
+                        }
+                    }), c.status == .cancelled
+            else { return false }
+            report.reapedOrphanIds.append(run.runId)
+            return true
+        }
         for run in ledger.listActiveSlotRuns(limit: 24) {
             if Task.isCancelled { break }
             guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
@@ -480,13 +506,7 @@ extension ExecutionPipeline {
             {
                 if let u = try? await pollSingleRunOnce(run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
                 {
-                    if u.status == .done && u.deliveryState == .pendingDelivery {
-                        report.harvestedIds.append(run.runId)
-                    } else if u.status == .needsApproval {
-                        report.approvalIds.append(run.runId)
-                    } else if u.status == .failed {
-                        report.failedIds.append(run.runId)
-                    }
+                    recordPollOutcome(u)
                 }
                 continue
             }
@@ -496,17 +516,7 @@ extension ExecutionPipeline {
 
             func verifyOwned(_ candidate: SlotLeaseRecord?) -> Bool {
                 if let candidate, Self.slotOwnsRun(candidate, run) { return true }
-                if let c = try? ledger.mutateRun(
-                    run.runId,
-                    {
-                        if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId {
-                            $0.status = .cancelled
-                            $0.errorReason = "Reaped orphaned slot run (slot reassigned)."
-                        }
-                    }), c.status == .cancelled
-                {
-                    report.reapedOrphanIds.append(run.runId)
-                }
+                _ = cancelOrphanedSlotRun(run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).")
                 return false
             }
             guard verifyOwned(slot), let expiresAt = slot.expiresAt else { continue }
@@ -530,22 +540,14 @@ extension ExecutionPipeline {
                 ((run.strategy == .slotGit && wsExists) || Self.slotOutputsContainAnyFile(slotPath: slotPath))
                 ? ((try? await workspace.snapshotPartial(slotPath: slotPath, runId: run.runId, tag: "orphan"))
                     ?? run.partialSnapshotPath) : run.partialSnapshotPath
-            if let c = try? ledger.mutateRun(
-                run.runId,
-                {
-                    if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId {
-                        $0.status = .cancelled
-                        $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
-                        $0.errorReason = "Reaped orphaned slot run (lease expired & inactive)."
-                    }
-                }), c.status == .cancelled
+            if cancelOrphanedSlotRun(
+                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).", partialSnapshot: snap)
             {
                 if let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
                     Self.slotOwnsRun(rechecked, run), let releaseKey = rechecked.leaseId ?? run.leaseId
                 {
                     _ = try? workspace.releaseSlot(releaseKey, force: true)
                 }
-                report.reapedOrphanIds.append(run.runId)
             }
         }
         if !Task.isCancelled {
@@ -556,9 +558,7 @@ extension ExecutionPipeline {
         }
         var hasActiveSidebarRun = false
         if !Task.isCancelled {
-            let activeImgRuns = ledger.listActiveRuns(strategy: .askImage)
-            let activeAskRuns = ledger.listActiveRuns(strategy: .ask).filter(\.detach)
-            let sidebarRuns = activeImgRuns + activeAskRuns
+            let sidebarRuns = ledger.listActiveRuns(strategy: .askImage) + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
             hasActiveSidebarRun = !sidebarRuns.isEmpty
             if !sidebarRuns.isEmpty {
                 let snap = (try? await uiActor.withSerialUI {
@@ -571,11 +571,8 @@ extension ExecutionPipeline {
                     let isPending = convId.isEmpty || convId.hasPrefix("pending-")
                     let staleSeconds = now - (run.lastProgressAt ?? run.updatedAt)
                     let isStaleFallback = staleSeconds >= 30.0 && (now - run.createdAt) < 3600.0
-                    let shouldPoll = isPending
-                        || snap.readyIds.contains(convId)
-                        || snap.selectedId == convId
-                        || isStaleFallback
-                    guard shouldPoll else { continue }
+                    guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStaleFallback
+                    else { continue }
                     if let u = try? await pollSingleRunOnce(
                         run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
                     {
@@ -589,13 +586,7 @@ extension ExecutionPipeline {
                                 writeAskBatchOutputIfReady(for: u)
                             }
                         }
-                        if u.status == .done && u.deliveryState == .pendingDelivery {
-                            report.harvestedIds.append(run.runId)
-                        } else if u.status == .needsApproval {
-                            report.approvalIds.append(run.runId)
-                        } else if u.status == .failed {
-                            report.failedIds.append(run.runId)
-                        }
+                        recordPollOutcome(u)
                     }
                 }
             }

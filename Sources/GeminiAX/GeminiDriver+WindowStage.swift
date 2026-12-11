@@ -45,11 +45,19 @@ extension GeminiDriver {
         return resolved
     }
 
+    private func liveVisibleGeminiWindow() async -> AXUIElement? {
+        guard ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running) else { return nil }
+        return await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
+    }
+
+    private func hasForegroundTempChatOrDraft(in window: AXUIElement) -> Bool {
+        isRightPaneShowingUserTemporaryChat(in: window) || hasUnsentUserComposerDraft(in: window)
+    }
+
     public func currentAttachedFolderHint() async -> String? {
         let running = ax.runningApp()
         return await resolveAttachedFolderHint(pid: running?.processIdentifier) {
-            guard ax.isAXTrusted(), let running, !FocusGuard.isAppHidden(running),
-                let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false),
+            guard let window = await liveVisibleGeminiWindow(),
                 let snap = try? await ax.snapshotTree(
                     ax.findRightPaneElement(in: window) ?? window, maxDepth: 6, outlineRowLimit: 1,
                     skipMessageListRows: true, maxAttempts: 1)
@@ -130,18 +138,14 @@ extension GeminiDriver {
     /// is not running, hidden, or minimized, or when the user opened a Temporary Chat or left an unsent draft.
     public func shouldDeferBackgroundSidebarCleanup() async -> Bool {
         guard ax.isAXTrusted() else { return false }
-        guard let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
-            let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
-        else {
+        guard let window = await liveVisibleGeminiWindow() else {
             return windowPositioner is LiveGeminiWindowPositioner
         }
-        return isRightPaneShowingUserTemporaryChat(in: window) || hasUnsentUserComposerDraft(in: window)
+        return hasForegroundTempChatOrDraft(in: window)
     }
 
     internal func canPerformBackgroundSidebarCleanupLocked(in window: AXUIElement) async -> Bool {
-        await evaluateBackgroundSidebarCleanupAllowed {
-            self.isRightPaneShowingUserTemporaryChat(in: window) || self.hasUnsentUserComposerDraft(in: window)
-        }
+        await evaluateBackgroundSidebarCleanupAllowed { self.hasForegroundTempChatOrDraft(in: window) }
     }
 
     internal func evaluateForegroundUserActivity(hidIdleSeconds: Double, probeDraft: () async -> Bool) async -> Bool {
@@ -153,12 +157,10 @@ extension GeminiDriver {
 
     public func isUserActivelyUsingGeminiForeground() async -> Bool {
         await evaluateForegroundUserActivity(hidIdleSeconds: Self.liveHIDIdleSeconds()) {
-            guard windowPositioner is LiveGeminiWindowPositioner, ax.isAXTrusted(),
-                let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
-                let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
+            guard windowPositioner is LiveGeminiWindowPositioner,
+                let window = await liveVisibleGeminiWindow()
             else { return false }
-            if isRightPaneShowingUserTemporaryChat(in: window) { return true }
-            return hasUnsentUserComposerDraft(in: window)
+            return hasForegroundTempChatOrDraft(in: window)
         }
     }
 
@@ -203,7 +205,6 @@ extension GeminiDriver {
             await recallWindowToMainDisplay(reason: "offscreen_rescue")
         }
     }
-
 
     internal func ensureTaskFolder(_ folder: String?, in window: AXUIElement, appEl: AXUIElement, pid: pid_t)
         async throws -> String?
@@ -433,7 +434,6 @@ extension GeminiDriver {
         return (nil, activeButton, nil)
     }
 
-
     internal func enterPromptAndSend(
         _ prompt: String, in window: AXUIElement, pid: pid_t, expectedAttachmentCount: Int = 0
     ) async throws {
@@ -493,11 +493,7 @@ extension GeminiDriver {
                 timeout: 1.6, pollNanoseconds: 200_000_000, evaluateFirst: false
             ) { () -> Bool? in
                 let pane = ax.findRightPaneElement(in: window) ?? window
-                let stopFound =
-                    ax.findFirstElement(in: pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true) {
-                        GeminiSelectors.isStopGeneratingButton($0)
-                    } != nil
-                return (stopFound || findSendLiveButton(in: pane) == nil) ? true : nil
+                return (findStopGeneratingButton(in: pane) != nil || findSendLiveButton(in: pane) == nil) ? true : nil
             }
             if confirmed != true {
                 throw DriverError.submissionFailed("Failed to click Gemini send button (AXError \(pressErr.rawValue)).")

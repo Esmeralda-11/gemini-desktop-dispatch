@@ -417,12 +417,7 @@ public struct GeminiDriver: GeminiDriving {
         var targets: [AXUIElement] = []
         if let rightPane = ax.findRightPaneElement(in: window) {
             targets.append(rightPane)
-            if let stopBtn = ax.findFirstElement(
-                in: rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: { GeminiSelectors.isStopGeneratingButton($0) })
-            {
-                targets.append(stopBtn)
-            }
+            if let stopBtn = findStopGeneratingButton(in: rightPane) { targets.append(stopBtn) }
         }
         if let outline = ax.findFirstElement(
             in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
@@ -524,6 +519,29 @@ public struct GeminiDriver: GeminiDriving {
         return (true, Array(trailingRows[range]))
     }
 
+    internal func messageRootElement(in pane: AXUIElement) -> AXUIElement {
+        findLastScrollArea(in: pane) ?? pane
+    }
+
+    internal func findLastScrollArea(in pane: AXUIElement) -> AXUIElement? {
+        ax.findAllElements(
+            in: pane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
+            matching: { $0.role == "AXScrollArea" }
+        ).last
+    }
+
+    internal func findStopGeneratingButton(in pane: AXUIElement) -> AXUIElement? {
+        ax.findFirstElement(
+            in: pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
+            matching: { GeminiSelectors.isStopGeneratingButton($0) })
+    }
+
+    internal func detectPaneMode(in pane: AXUIElement, fallback: GeminiMode) async -> GeminiMode {
+        (try? await ax.snapshotTree(pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true)).flatMap {
+            GeminiSelectors.detectMode(in: $0)
+        } ?? fallback
+    }
+
     internal func readOnce(_ conv: ConversationRef) async throws -> TurnState {
         try Task.checkCancellation()
         guard let running = ax.runningApp() else { throw DriverError.unavailable("Gemini.app is not running.") }
@@ -547,14 +565,8 @@ public struct GeminiDriver: GeminiDriving {
         let meta = await state.meta(for: conv.id)
         let elapsed = meta.map { Date().timeIntervalSince($0.startedAt) } ?? 0
         let rightPane = ax.findRightPaneElement(in: window) ?? window
-        let messageRoot =
-            ax.findAllElements(
-                in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: { $0.role == "AXScrollArea" }
-            ).last ?? rightPane
-        if ax.findFirstElement(
-            in: rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: { GeminiSelectors.isStopGeneratingButton($0) }) != nil,
+        let messageRoot = messageRootElement(in: rightPane)
+        if findStopGeneratingButton(in: rightPane) != nil,
             let outerSnap = try? await ax.snapshotTree(
                 rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
         {

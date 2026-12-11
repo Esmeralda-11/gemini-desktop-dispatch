@@ -93,6 +93,28 @@ public actor VirtualStageManager: StageControlling {
         _ = stagePrefsStore?.savePrefs(cur)
     }
 
+    internal func resolvePlacementHosts(in displays: [DisplayInfo], excludingStageID stageID: UInt32) -> [DisplayInfo] {
+        let nonOwned = displays.filter { $0.id != stageID && $0.id != ownedPrimaryAllocation?.displayID }
+        if hasUsableNonOwnedDisplay(in: nonOwned) { return nonOwned }
+        if let primaryAlloc = ownedPrimaryAllocation,
+            let primaryDisp = displays.first(where: { $0.id == primaryAlloc.displayID })
+        {
+            return [primaryDisp]
+        }
+        return nonOwned
+    }
+
+    internal func relocateParkedWindow(from initialFrame: StageRect, toStageFrame stageFrame: StageRect) async -> Bool {
+        let moved = await relocateWindow(initialFrame: initialFrame, stageFrame: stageFrame)
+        if moved {
+            windowState = .cloakedOnStage
+        } else {
+            degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
+            windowState = .degradedKeepBehind
+        }
+        return moved
+    }
+
     internal func readEnvironment(for displays: [DisplayInfo]) -> StageSystemEnvironment {
         let mFrame = mainDisplay(in: displays)?.frame
         return systemEnvironmentReader(mFrame, windowPositioner.visibleMainDisplayFrame())
@@ -254,6 +276,19 @@ public actor VirtualStageManager: StageControlling {
         }
     }
 
+    internal func shouldPreserveOwnedPrimary(in displays: [DisplayInfo]) -> Bool {
+        ownedPrimaryAllocation != nil && !hasUsableNonOwnedDisplay(in: displays)
+    }
+
+    internal func recordPlacementMetadata(
+        _ placement: StageResolvedPlacement, fallbackHostID: UInt32? = nil, keepExistingIfNil: Bool = false
+    ) {
+        lastAttachedEdge = keepExistingIfNil ? (placement.attachedEdge ?? lastAttachedEdge) : placement.attachedEdge
+        let resolvedHost = placement.hostDisplay?.id ?? fallbackHostID
+        lastHostDisplayID = keepExistingIfNil ? (resolvedHost ?? lastHostDisplayID) : resolvedHost
+        lastCornerMargins = keepExistingIfNil ? (placement.cornerMargins ?? lastCornerMargins) : placement.cornerMargins
+    }
+
     internal func hasUsableNonOwnedDisplay(in displays: [DisplayInfo]) -> Bool {
         displays.contains {
             $0.id != ownedStageAllocation?.displayID && $0.id != ownedPrimaryAllocation?.displayID
@@ -300,32 +335,15 @@ public actor VirtualStageManager: StageControlling {
                         msg: "Virtual stage already active.")
                 }
             } else if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
-                let nonOwned = displays.filter {
-                    $0.id != existing.id && $0.id != ownedPrimaryAllocation?.displayID
-                }
-                let placementHosts: [DisplayInfo] =
-                    if hasUsableNonOwnedDisplay(in: nonOwned) {
-                        nonOwned
-                    } else if let primaryAlloc = ownedPrimaryAllocation,
-                        let primaryDisp = displays.first(where: { $0.id == primaryAlloc.displayID })
-                    {
-                        [primaryDisp]
-                    } else {
-                        nonOwned
-                    }
+                let placementHosts = resolvePlacementHosts(in: displays, excludingStageID: existing.id)
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
                     displays: placementHosts, windowSize: targetSize, preferReuseExternal: false,
                     virtualDisplayAvailable: true,
                     context: currentPlacementContext(for: placementHosts))
-                let desiredSize: StageSize =
+                let (desiredSize, desiredOriginOpt): (StageSize, StagePoint?) =
                     switch desiredPlacement.action {
-                    case .createSingleStage(_, let sz, _), .createHeadlessPair(_, let sz, _): sz
-                    default: existing.frame.size
-                    }
-                let desiredOriginOpt: StagePoint? =
-                    switch desiredPlacement.action {
-                    case .createSingleStage(_, _, let orig), .createHeadlessPair(_, _, let orig): orig
-                    default: nil
+                    case .createSingleStage(_, let sz, let orig), .createHeadlessPair(_, let sz, let orig): (sz, orig)
+                    default: (existing.frame.size, nil)
                     }
                 let originAligned =
                     desiredOriginOpt.map {
@@ -383,9 +401,7 @@ public actor VirtualStageManager: StageControlling {
                     } else if !needsResize {
                         await sleepIfNeeded(topologySettleDelayNanoseconds)
                     }
-                    lastAttachedEdge = desiredPlacement.attachedEdge ?? lastAttachedEdge
-                    lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mainPair?.id ?? lastHostDisplayID
-                    lastCornerMargins = desiredPlacement.cornerMargins ?? lastCornerMargins
+                    recordPlacementMetadata(desiredPlacement, fallbackHostID: mainPair?.id, keepExistingIfNil: true)
                     if wasParkedBeforeEnsure && (needsResize || originChanged),
                         let rel = activeStage(in: displayController.onlineDisplays()),
                         let w = windowPositioner.readGeminiWindowFrame() ?? winBeforeEnsure
@@ -397,11 +413,10 @@ public actor VirtualStageManager: StageControlling {
                         msg: "Reconfigured virtual stage to \(Int(desiredSize.width))x\(Int(desiredSize.height)).")
                 }
                 let win = windowPositioner.readGeminiWindowFrame()
-                let preservePrimary = !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
                 await teardownOwned(
                     mainID: expectedMainDisplayID,
                     rescue: (win.map { Self.isWindowOnDisplay($0, existing) } ?? false, win, displays), settle: true,
-                    preserveOwnedPrimary: preservePrimary)
+                    preserveOwnedPrimary: shouldPreserveOwnedPrimary(in: displays))
             }
         } else if let ownedPrimary = ownedPrimaryAllocation, !hasUsableNonOwnedDisplay(in: displays),
             let primaryDisp = displays.first(where: { $0.id == ownedPrimary.displayID })
@@ -415,8 +430,7 @@ public actor VirtualStageManager: StageControlling {
             ).outcome
         } else if ownedStageAllocation != nil || ownedPrimaryAllocation != nil {
             await teardownOwned(
-                mainID: expectedMainDisplayID,
-                preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
+                mainID: expectedMainDisplayID, preserveOwnedPrimary: shouldPreserveOwnedPrimary(in: displays))
         }
         let refreshed = displayController.onlineDisplays()
         let placement = StageTopologyPlanner.resolvePlacement(
@@ -429,9 +443,7 @@ public actor VirtualStageManager: StageControlling {
         let stageOrigin: StagePoint
         switch placement.action {
         case .reuseExistingStage(let reusable, _):
-            lastAttachedEdge = placement.attachedEdge
-            lastHostDisplayID = placement.hostDisplay?.id
-            lastCornerMargins = placement.cornerMargins
+            recordPlacementMetadata(placement)
             return setStage(
                 id: reusable.id, mainID: refreshed.first(where: \.isMain)?.id, reused: true,
                 msg: "Reused existing external virtual display '\(reusable.name ?? String(reusable.id))'.")
@@ -483,9 +495,7 @@ public actor VirtualStageManager: StageControlling {
             fail = await configureAndProtectMain(
                 origins, mainID: mainID, mainOrigin: mainOrigin, stageID: stageID, stageOrigin: stageOrigin)
             if fail == nil {
-                lastAttachedEdge = placement.attachedEdge
-                lastHostDisplayID = placement.hostDisplay?.id ?? mainID
-                lastCornerMargins = placement.cornerMargins
+                recordPlacementMetadata(placement, fallbackHostID: mainID)
                 let edgeDesc = placement.attachedEdge?.rawValue ?? "diagonal_corner"
                 return setStage(
                     id: stageID, mainID: mainID,
@@ -499,15 +509,14 @@ public actor VirtualStageManager: StageControlling {
         }
         return await teardownOwned(
             mainID: expectedMainDisplayID, degraded: fail!.0, restorePlaceholders: placeholders, settle: true,
-            preserveOwnedPrimary: (primarySize == nil) && !hasUsableNonOwnedDisplay(in: refreshed)
-                && ownedPrimaryAllocation != nil, msg: fail!.1)
+            preserveOwnedPrimary: (primarySize == nil) && shouldPreserveOwnedPrimary(in: refreshed), msg: fail!.1)
     }
 
     public func shutdown(reason: String = "daemon_shutdown", manualStageOff: Bool = false) async -> StageOutcome {
         let displays = displayController.onlineDisplays()
         let ownedStageID = ownedStageAllocation?.displayID
         let winFrame = windowPositioner.readGeminiWindowFrame()
-        let preservePrimary = manualStageOff && !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil
+        let preservePrimary = manualStageOff && shouldPreserveOwnedPrimary(in: displays)
         let isOnStage =
             winFrame.flatMap { w in
                 (activeStageDisplayID ?? ownedStageID).flatMap { id in displays.first(where: { $0.id == id }) }.map {

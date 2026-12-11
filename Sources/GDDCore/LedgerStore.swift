@@ -438,9 +438,8 @@ private struct SQLRow {
 }
 
 /// Single-writer, multi-reader SQLite WAL ledger (`runs`, `slots`, `turn_intents`, `session_sticky`, `cooldowns`)
-/// with generic statement binding/decoding, atomic schema v5 migration (`BEGIN IMMEDIATE` + `DeliveryState` backfill),
-/// secret scrubbing on write, one-time silent migration of legacy `hook_state.json`, and strictly read-only open mode
-/// for fast lifecycle hook probes.
+/// with generic statement binding/decoding, atomic schema v5 initialization, secret scrubbing on write,
+/// and strictly read-only open mode for fast lifecycle hook probes.
 public final class LedgerStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 5
     public let databaseURL: URL, isReadOnly: Bool
@@ -873,20 +872,10 @@ public final class LedgerStore: @unchecked Sendable {
 
     /// Fast indexed column-only query for all known `c_*` conversation IDs without decoding `payload_json`.
     public func allKnownManagedConversationIds(excludingRunId: String? = nil) -> Set<String> {
-        let rows: [String] =
-            (try? withDB { handle in
-                if let exclude = excludingRunId, !exclude.isEmpty {
-                    return queryUnlocked(
-                        handle,
-                        "SELECT DISTINCT conversation_id FROM runs WHERE conversation_id GLOB 'c_*' AND run_id != ?",
-                        [exclude]
-                    ) { $0.text(0) }
-                }
-                return queryUnlocked(
-                    handle,
-                    "SELECT DISTINCT conversation_id FROM runs WHERE conversation_id GLOB 'c_*'"
-                ) { $0.text(0) }
-            }) ?? []
+        let exclude = (excludingRunId?.isEmpty == false) ? excludingRunId : nil
+        let sql =
+            "SELECT DISTINCT conversation_id FROM runs WHERE conversation_id GLOB 'c_*'\(exclude != nil ? " AND run_id != ?" : "")"
+        let rows: [String] = (try? withDB { queryUnlocked($0, sql, exclude.map { [$0] } ?? []) { $0.text(0) } }) ?? []
         return Set(rows)
     }
 
@@ -897,17 +886,18 @@ public final class LedgerStore: @unchecked Sendable {
             [strategy.rawValue])
     }
 
+    private func activeAndClaimingCountUnlocked(_ handle: OpaquePointer, strategy: RunStrategyKind) -> Int {
+        let rows: [RunRecord] = queryJSONUnlocked(
+            handle, "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'queued')",
+            [strategy.rawValue])
+        return rows.reduce(into: 0) { count, r in
+            if r.status == .running || (r.status == .queued && r.slotId == "claiming") { count += 1 }
+        }
+    }
+
     /// Counts active runs plus in-flight `claiming` queued runs for a non-slot desktop pool (`ask` / `ask_image`).
     public func activeAndClaimingCount(strategy: RunStrategyKind) -> Int {
-        (try? withDB { handle in
-            let rows: [RunRecord] = queryJSONUnlocked(
-                handle,
-                "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'queued')",
-                [strategy.rawValue])
-            return rows.reduce(into: 0) { count, r in
-                if r.status == .running || (r.status == .queued && r.slotId == "claiming") { count += 1 }
-            }
-        }) ?? 0
+        (try? withDB { activeAndClaimingCountUnlocked($0, strategy: strategy) }) ?? 0
     }
 
     /// Atomically verifies pool concurrency (`running + claiming < maxConcurrent`) and claims a queued non-slot run
@@ -916,14 +906,7 @@ public final class LedgerStore: @unchecked Sendable {
         runId: String, strategy: RunStrategyKind, maxConcurrent: Int
     ) -> QueuedTaskSpec? {
         (try? withTransaction { handle -> QueuedTaskSpec? in
-            let poolRows: [RunRecord] = queryJSONUnlocked(
-                handle,
-                "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'queued')",
-                [strategy.rawValue])
-            let activeOrClaiming = poolRows.reduce(into: 0) { count, r in
-                if r.status == .running || (r.status == .queued && r.slotId == "claiming") { count += 1 }
-            }
-            guard activeOrClaiming < maxConcurrent else { return nil }
+            guard activeAndClaimingCountUnlocked(handle, strategy: strategy) < maxConcurrent else { return nil }
             guard var rec: RunRecord = queryJSONUnlocked(
                 handle, "SELECT payload_json FROM runs WHERE run_id = ? LIMIT 1", [runId]
             ).first,
@@ -992,13 +975,10 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {
         let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (sid?.isEmpty == false)
-            ? queryRuns(
-                "SELECT payload_json FROM runs WHERE status = 'queued' AND session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
-                [sid!, max(1, limit)])
-            : queryRuns(
-                "SELECT payload_json FROM runs WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?",
-                [max(1, limit)])
+        let scoped = (sid?.isEmpty == false) ? sid : nil
+        return queryRuns(
+            "SELECT payload_json FROM runs WHERE status = 'queued'\(scoped != nil ? " AND session_id = ?" : "") ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            scoped.map { [$0 as any SQLBindable, max(1, limit)] } ?? [max(1, limit)])
     }
 
     public func listStaleRunningAskRuns(olderThanCutoff cutoffEpoch: Double, limit: Int = 100) -> [RunRecord] {
@@ -1028,14 +1008,15 @@ public final class LedgerStore: @unchecked Sendable {
     private func queryScopedStatusRuns(
         status: String, extra: String = "", sessionId: String?, includeNull: Bool, since: Double, limit: Int
     ) -> [RunRecord] {
-        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty, sid != "default" {
-            return queryRuns(
-                "SELECT payload_json FROM runs WHERE status = ?\(extra) AND updated_at >= ? AND \(includeNull ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?") ORDER BY updated_at DESC LIMIT ?",
-                [status, since, sid, max(1, limit)])
-        }
+        let trimmed = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scoped = (trimmed?.isEmpty == false && trimmed != "default") ? trimmed : nil
+        let sidClause =
+            scoped != nil ? " AND \(includeNull ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?")" : ""
+        let params: [any SQLBindable] =
+            scoped.map { [status, since, $0, max(1, limit)] } ?? [status, since, max(1, limit)]
         return queryRuns(
-            "SELECT payload_json FROM runs WHERE status = ?\(extra) AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
-            [status, since, max(1, limit)])
+            "SELECT payload_json FROM runs WHERE status = ?\(extra) AND updated_at >= ?\(sidClause) ORDER BY updated_at DESC LIMIT ?",
+            params)
     }
 
     public func listPendingDeliveryRuns(

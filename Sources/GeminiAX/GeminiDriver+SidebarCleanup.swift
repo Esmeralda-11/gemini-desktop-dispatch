@@ -101,24 +101,35 @@ extension GeminiDriver {
         "delete", "delete chat", "delete conversation", "删除", "删除对话", "刪除", "刪除對話",
     ]
 
-    internal func withSidebarContextMenuAction(
+    internal func withSidebarContextMenuAction<T: Sendable>(
         convId: String,
         op: String,
         menuTitles: Set<String>,
+        rowLimit: Int = GeminiDriver.sidebarOutlineRowLimit,
+        failureResult: T,
         shouldAbort: (@Sendable () async -> Bool)? = nil,
-        afterPress: (_ appEl: AXUIElement, _ window: AXUIElement, _ btn: AXUIElement, _ pid: pid_t) async -> Bool
-    ) async -> Bool {
+        onButtonMissing: ((_ window: AXUIElement) -> T)? = nil,
+        afterPress: (_ appEl: AXUIElement, _ window: AXUIElement, _ btn: AXUIElement, _ pid: pid_t) async -> T
+    ) async -> T {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.hasPrefix("pending-") else { return false }
-        if await shouldAbortSidebarCleanup(shouldAbort) { return false }
-        return await withBackgroundSidebarWindow(op: op) { window, pid in
-            if await shouldAbortSidebarCleanup(shouldAbort) { return false }
+        guard !clean.isEmpty, !clean.hasPrefix("pending-") else { return failureResult }
+        if await shouldAbortSidebarCleanup(shouldAbort) { return failureResult }
+        return await withBackgroundSidebarWindow(op: op) { window, pid -> T in
+            if await shouldAbortSidebarCleanup(shouldAbort) { return failureResult }
             let appEl = ax.appElement(for: pid)
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
-            guard !(await shouldAbortSidebarCleanup(shouldAbort)),
-                let btn = findSidebarConversationButton(clean, in: window)
-            else { return false }
+            if await shouldAbortSidebarCleanup(shouldAbort) { return failureResult }
+            guard let btn = findSidebarConversationButton(clean, in: window, rowLimit: rowLimit) else {
+                return onButtonMissing?(window) ?? failureResult
+            }
             let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
+            func dismissCurrentMenu() {
+                let allowEsc = !windowPositioner.isGeminiFrontmost()
+                ax.dismissMenuSafely(
+                    appEl: appEl, window: window, anchor: btn, pid: pid,
+                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
+                    allowEscapeFallback: allowEsc)
+            }
             let menuItem = try? await Self.awaitCondition(
                 timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
             ) { () -> AXUIElement? in
@@ -133,27 +144,19 @@ extension GeminiDriver {
                 }?.element
             }
             if await shouldAbortSidebarCleanup(shouldAbort) {
-                let allowEsc = !windowPositioner.isGeminiFrontmost()
-                ax.dismissMenuSafely(
-                    appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
-                    allowEscapeFallback: allowEsc)
-                return false
+                dismissCurrentMenu()
+                return failureResult
             }
             if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
             guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
                 if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                 }
-                let allowEsc = !windowPositioner.isGeminiFrontmost()
-                ax.dismissMenuSafely(
-                    appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
-                    allowEscapeFallback: allowEsc)
-                return false
+                dismissCurrentMenu()
+                return failureResult
             }
             return await afterPress(appEl, window, btn, pid)
-        } ?? false
+        } ?? failureResult
     }
 
     public func markSidebarConversationAsRead(_ conversationId: String) async -> Bool {
@@ -165,7 +168,7 @@ extension GeminiDriver {
     ) async -> Bool {
         await withSidebarContextMenuAction(
             convId: conversationId, op: "mark_sidebar_read", menuTitles: Self.markAsReadMenuTitles,
-            shouldAbort: shouldAbort
+            failureResult: false, shouldAbort: shouldAbort
         ) { appEl, window, btn, pid in
             _ = try? await Self.awaitCondition(
                 timeout: 0.25, pollNanoseconds: 35_000_000, evaluateFirst: false
@@ -207,52 +210,16 @@ extension GeminiDriver {
     ) async -> SidebarDeletionOutcome {
         let clean = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return .yieldedOrFailed }
-        if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
         let effectiveRowLimit = max(Self.sidebarOutlineRowLimit, min(rowLimit ?? Self.sidebarOutlineRowLimit, 300))
-        return await withBackgroundSidebarWindow(op: "delete_managed_conv") { window, pid -> SidebarDeletionOutcome in
-            if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
-            let appEl = ax.appElement(for: pid)
-            _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
-            if await shouldAbortSidebarCleanup(shouldAbort) { return .yieldedOrFailed }
-            guard let btn = findSidebarConversationButton(clean, in: window, rowLimit: effectiveRowLimit) else {
+        return await withSidebarContextMenuAction(
+            convId: clean, op: "delete_managed_conv", menuTitles: Self.deleteConversationMenuTitles,
+            rowLimit: effectiveRowLimit, failureResult: .yieldedOrFailed, shouldAbort: shouldAbort,
+            onButtonMissing: { window in
                 guard let outline = findSidebarOutlineElement(in: window) else { return .yieldedOrFailed }
                 let totalRows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute).count
                 return totalRows <= effectiveRowLimit ? .absentFromFullSidebar : .notVisibleInSidebar
             }
-            let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
-            let menuItem = try? await Self.awaitCondition(
-                timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
-            ) { () -> AXUIElement? in
-                if await shouldAbortSidebarCleanup(shouldAbort) { throw CancellationError() }
-                return ax.findPopupMenuItems(
-                    in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn), requirePathValue: false
-                ).first {
-                    Self.deleteConversationMenuTitles.contains(
-                        GeminiSelectors.stripShortcutSuffix($0.node.primaryLabel ?? "")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                            .lowercased())
-                }?.element
-            }
-            if await shouldAbortSidebarCleanup(shouldAbort) {
-                let allowEsc = !windowPositioner.isGeminiFrontmost()
-                ax.dismissMenuSafely(
-                    appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
-                    allowEscapeFallback: allowEsc)
-                return .yieldedOrFailed
-            }
-            if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
-            guard let menuItem, Self.isPressAccepted(ax.press(menuItem)) else {
-                if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                }
-                let allowEsc = !windowPositioner.isGeminiFrontmost()
-                ax.dismissMenuSafely(
-                    appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
-                    allowEscapeFallback: allowEsc)
-                return .yieldedOrFailed
-            }
+        ) { appEl, window, btn, pid in
             let confirmLabels: Set<String> = [
                 "delete", "delete chat", "confirm", "删除", "删除对话", "确认删除",
             ]
@@ -318,7 +285,7 @@ extension GeminiDriver {
                 appEl: appEl, window: window, anchor: btn, pid: pid,
                 alwaysSendEscapeFallback: allowEsc, allowEscapeFallback: allowEsc)
             return .yieldedOrFailed
-        } ?? .yieldedOrFailed
+        }
     }
 
     // MARK: - Sidebar Selection & Live Element Finders

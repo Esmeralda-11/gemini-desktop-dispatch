@@ -182,9 +182,7 @@ extension GeminiDriver {
     ) async throws -> SubmitResult {
         let resolvedConv = try await verifyAndSelectWriteTarget(conv, in: window, pid: pid)
         let rightPane = ax.findRightPaneElement(in: window) ?? window
-        let detectedMode =
-            (try? await ax.snapshotTree(rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true)).flatMap
-        { GeminiSelectors.detectMode(in: $0) } ?? req.mode
+        let detectedMode = await detectPaneMode(in: rightPane, fallback: req.mode)
         if detectedMode == .task && (req.imageGen != nil || !req.referenceImages.isEmpty) {
             throw DriverError.submissionFailed(
                 "Reference images ('input_files') and image generation parameters ('aspect_ratio') "
@@ -194,12 +192,8 @@ extension GeminiDriver {
             mode: detectedMode, requestedModel: req.model, requestedLevel: req.level, in: window, pid: pid)
         let appliedFolder: String? =
             (detectedMode == .task) ? (await state.meta(for: resolvedConv.id)?.lastFolder ?? req.folder) : nil
-        let preMsgRoot =
-            ax.findAllElements(
-                in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: { $0.role == "AXScrollArea" }
-            ).last ?? rightPane
-        let preSnapshot = try? await snapshotLatestMessageWindow(in: preMsgRoot, window: window)
+        let preSnapshot = try? await snapshotLatestMessageWindow(
+            in: messageRootElement(in: rightPane), window: window)
         let beforeImageCardCount: Int? = preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) }
         if let imageGen = req.imageGen {
             try await configureImageGenerationIfNeeded(
@@ -220,18 +214,9 @@ extension GeminiDriver {
             _ = try? await Self.awaitCondition(timeout: 0.8, pollNanoseconds: 100_000_000, evaluateFirst: true) {
                 () -> Bool? in
                 let currentPane = ax.findRightPaneElement(in: window) ?? window
-                if ax.findFirstElement(
-                    in: currentPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-                    matching: { GeminiSelectors.isStopGeneratingButton($0) }) != nil
-                {
-                    return true
-                }
-                let currentMsgRoot =
-                    ax.findAllElements(
-                        in: currentPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-                        matching: { $0.role == "AXScrollArea" }
-                    ).last ?? currentPane
-                if let postSnap = try? await snapshotLatestMessageWindow(in: currentMsgRoot, window: window),
+                if findStopGeneratingButton(in: currentPane) != nil { return true }
+                if let postSnap = try? await snapshotLatestMessageWindow(
+                    in: messageRootElement(in: currentPane), window: window),
                     GeminiSelectors.hasFollowupTurnMounted(in: postSnap, gate: gate)
                 {
                     mounted = true
@@ -278,12 +263,7 @@ extension GeminiDriver {
         }
         let resolvedConv = try await verifyAndSelectWriteTarget(targetConv, in: window, pid: pid)
         let rightPane = ax.findRightPaneElement(in: window) ?? window
-        let msgRoot =
-            ax.findAllElements(
-                in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: { $0.role == "AXScrollArea" }
-            ).last ?? rightPane
-        let lookup = await findApprovalButtonInLatestTurn(named: buttonName, in: msgRoot)
+        let lookup = await findApprovalButtonInLatestTurn(named: buttonName, in: messageRootElement(in: rightPane))
         if !lookup.hasActiveRows {
             throw DriverError.submissionFailed(
                 "No active assistant rows in latest Gemini turn for approval button '\(buttonName)'.")
@@ -296,24 +276,13 @@ extension GeminiDriver {
         _ = try? await Self.awaitCondition(timeout: 1.0, pollNanoseconds: 60_000_000, evaluateFirst: true) {
             () -> Bool? in
             let currentPane = ax.findRightPaneElement(in: window) ?? window
-            if ax.findFirstElement(
-                in: currentPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: { GeminiSelectors.isStopGeneratingButton($0) }) != nil
-            {
-                return true
-            }
-            let currentMsgRoot =
-                ax.findAllElements(
-                    in: currentPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-                    matching: { $0.role == "AXScrollArea" }
-                ).last ?? currentPane
-            let afterLookup = await findApprovalButtonInLatestTurn(named: buttonName, in: currentMsgRoot)
+            if findStopGeneratingButton(in: currentPane) != nil { return true }
+            let afterLookup = await findApprovalButtonInLatestTurn(
+                named: buttonName, in: messageRootElement(in: currentPane))
             return afterLookup.button == nil ? true : nil
         }
         let refreshedPane = ax.findRightPaneElement(in: window) ?? window
-        let detectedMode =
-            (try? await ax.snapshotTree(refreshedPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true))
-            .flatMap { GeminiSelectors.detectMode(in: $0) } ?? req.mode
+        let detectedMode = await detectPaneMode(in: refreshedPane, fallback: req.mode)
         let existingMeta = await state.meta(for: resolvedConv.id)
         let appliedFolder: String? = (detectedMode == .task) ? (existingMeta?.lastFolder ?? req.folder) : nil
         await state.recordSubmission(
@@ -438,10 +407,7 @@ extension GeminiDriver {
     }
 
     internal func hasActiveMessageRows(in pane: AXUIElement, window: AXUIElement) -> Bool {
-        if let msgRoot = ax.findAllElements(
-            in: pane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: { $0.role == "AXScrollArea" }
-        ).last {
+        if let msgRoot = findLastScrollArea(in: pane) {
             return !ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 1).isEmpty
         }
         return pane != window ? !ax.findTrailingMessageRowElements(in: pane, trailingCount: 1).isEmpty : false

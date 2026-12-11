@@ -103,7 +103,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
 
 ### 2.3 状态检查工具 `inspect` 与虚拟舞台管理命令 `gdd stage`
 
-- 检查范围参数 `scope`（总览 `summary` | 诊断 `doctor` | 槽位 `slots` | 接口 `api` | 配置档 `profile`）、模型列表开关 `include_models`、授权目录列表开关 `list_folders`、切换配置档参数 `set_profile`（均衡档 `balanced` | 高并发档 `power` | 快速档 `fast`）、槽位操作参数 `slot_action`（初始化 `init` | 状态 `status` | 释放 `release`）、目标槽位参数 `slot`（槽位编号 `slot-1..slot-6`）。
+- 检查范围参数 `scope`（总览 `summary` | 诊断 `doctor` | 槽位 `slots` | 配置档 `profile`）、模型列表开关 `include_models`、授权目录列表开关 `list_folders`、切换配置档参数 `set_profile`（均衡档 `balanced` | 高并发档 `power` | 快速档 `fast`）、槽位操作参数 `slot_action`（初始化 `init` | 状态 `status` | 释放 `release`）、目标槽位参数 `slot`（槽位编号 `slot-1..slot-6`）。
 - 调用总览检查 `inspect({ scope: "summary" })` 自动清理超 1 小时失联的僵尸问答单，并输出排队计数字段 `counts.queued`、排队任务列表 `queued_tasks`、待审批任务列表 `needs_approval_tasks` 与 6 槽实时状态。
 - **顶层虚拟舞台管理命令 `gdd stage`**（旧版冗余别名 `gdd daemon stage-*`、`gdd batch`、`gdd followup` 已移除）：
   - 状态与诊断命令 `gdd stage status [--json]` / `gdd stage doctor [--json]`：展示辅助功能授权状态、自适应虚拟屏在线坐标与挂载边、四角纯物理硬墙留白、程序坞方向与四触发角状态、光标空气墙后端（会话拦截后端 `cgeventtap` / 全局监听降级后端 `nsevent_fallback` / 已停用 `disabled`）及熔断状态、统一配置文件 `config.json`。

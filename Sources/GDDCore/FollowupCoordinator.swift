@@ -104,10 +104,8 @@ extension ExecutionPipeline {
             for spec in files {
                 let validSrc = try Security.validateInputFile(spec.path)
                 if WorkspaceEngine.isBinaryFile(atPath: validSrc) {
-                    let fallbackName = URL(fileURLWithPath: validSrc).lastPathComponent
-                    let rawAlias = spec.asName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let safeName = try WorkspaceEngine.validateSafeInputAlias(
-                        (rawAlias?.isEmpty == false) ? rawAlias! : fallbackName)
+                    let safeName = try WorkspaceEngine.resolveInputFileName(
+                        spec, validatedPath: validSrc, validateFallback: true)
                     var targetName = safeName
                     var suffix = 2
                     while usedNames.contains(targetName) {

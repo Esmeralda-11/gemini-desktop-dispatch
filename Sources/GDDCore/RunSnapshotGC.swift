@@ -200,11 +200,6 @@ public enum RunSnapshotGC {
         return .completedSnapshot
     }
 
-    private static func isRealDirectory(_ path: String) -> Bool {
-        var st = Darwin.stat()
-        return Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
-    }
-
     private static func isStrictlyInsideCanonicalRoot(_ candidatePath: String, canonicalRoot: String) -> Bool {
         let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
         let canon = Security.canonicalizePath(candidatePath)
@@ -235,14 +230,14 @@ public enum RunSnapshotGC {
     }
 
     private struct ScannedEntry {
-        let runId: String
-        let subdirName: String
-        let url: URL
-        let bucket: RunSnapshotBucket
-        let sizeBytes: UInt64
-        let effectiveTimestamp: Double
-        let ageSeconds: Double
-        let isProtectedActive: Bool
+        let runId, subdirName: String, url: URL, bucket: RunSnapshotBucket, sizeBytes: UInt64,
+            effectiveTimestamp, ageSeconds: Double
+
+        func candidate(reason: RunSnapshotEvictionReason) -> RunSnapshotCandidate {
+            RunSnapshotCandidate(
+                runId: runId, subdirName: subdirName, path: url.path, bucket: bucket, reason: reason,
+                sizeBytes: sizeBytes, ageSeconds: Int(ageSeconds.rounded()), effectiveTimestamp: effectiveTimestamp)
+        }
     }
 
     public static func plan(
@@ -254,7 +249,7 @@ public enum RunSnapshotGC {
         config: RunSnapshotGCConfig = RunSnapshotGCConfig(),
         isCancelled: @Sendable () -> Bool = { false }
     ) -> RunSnapshotGCPlan {
-        guard !isCancelled(), isRealDirectory(runsRoot.path) else { return RunSnapshotGCPlan() }
+        guard !isCancelled(), WorkspaceEngine.inode(of: runsRoot.path) != nil else { return RunSnapshotGCPlan() }
         let canonRoot = Security.canonicalizePath(runsRoot.path)
         guard
             let runEntries = try? FileManager.default.contentsOfDirectory(
@@ -267,7 +262,8 @@ public enum RunSnapshotGC {
 
         for runDir in runEntries {
             if isCancelled() { return RunSnapshotGCPlan() }
-            guard isRealDirectory(runDir.path), isStrictlyInsideCanonicalRoot(runDir.path, canonicalRoot: canonRoot)
+            guard WorkspaceEngine.inode(of: runDir.path) != nil,
+                isStrictlyInsideCanonicalRoot(runDir.path, canonicalRoot: canonRoot)
             else { continue }
             let runId = runDir.lastPathComponent
             let run = runsById[runId]
@@ -286,7 +282,7 @@ public enum RunSnapshotGC {
             for child in children {
                 let subdirName = child.lastPathComponent
                 guard isManagedHeavySnapshotSubdirName(subdirName),
-                    isRealDirectory(child.path),
+                    WorkspaceEngine.inode(of: child.path) != nil,
                     isStrictlyInsideCanonicalRoot(child.path, canonicalRoot: canonRoot)
                 else { continue }
                 let size = directoryAllocatedBytes(child)
@@ -298,13 +294,11 @@ public enum RunSnapshotGC {
                 let vals = try? child.resourceValues(forKeys: [.contentModificationDateKey])
                 let dirMtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? now
                 let effectiveTs = max(dirMtime, run?.updatedAt ?? dirMtime)
-                let age = max(0, now - effectiveTs)
                 scanned.append(
                     ScannedEntry(
                         runId: runId, subdirName: subdirName, url: child,
                         bucket: classifyBucket(subdirName: subdirName, run: run),
-                        sizeBytes: size, effectiveTimestamp: effectiveTs, ageSeconds: age,
-                        isProtectedActive: false))
+                        sizeBytes: size, effectiveTimestamp: effectiveTs, ageSeconds: max(0, now - effectiveTs)))
             }
         }
 
@@ -315,11 +309,7 @@ public enum RunSnapshotGC {
         for entry in scanned {
             let ttl = entry.bucket == .resumablePartial ? config.partialTTLSeconds : config.completedTTLSeconds
             if entry.ageSeconds >= ttl {
-                selected.append(
-                    RunSnapshotCandidate(
-                        runId: entry.runId, subdirName: entry.subdirName, path: entry.url.path,
-                        bucket: entry.bucket, reason: .ttlExpired, sizeBytes: entry.sizeBytes,
-                        ageSeconds: Int(entry.ageSeconds.rounded()), effectiveTimestamp: entry.effectiveTimestamp))
+                selected.append(entry.candidate(reason: .ttlExpired))
                 reclaimable &+= entry.sizeBytes
             } else {
                 survivors.append(entry)
@@ -330,35 +320,25 @@ public enum RunSnapshotGC {
         if remaining > config.maxTotalBytes {
             let evictable = survivors
                 .filter { $0.ageSeconds >= config.minProtectAgeSeconds }
-                .sorted { lhs, rhs in
-                    let lp = lhs.bucket == .resumablePartial ? 1 : 0
-                    let rp = rhs.bucket == .resumablePartial ? 1 : 0
-                    if lp != rp { return lp < rp }
-                    if lhs.effectiveTimestamp != rhs.effectiveTimestamp {
-                        return lhs.effectiveTimestamp < rhs.effectiveTimestamp
-                    }
-                    if lhs.runId != rhs.runId { return lhs.runId < rhs.runId }
-                    return lhs.subdirName < rhs.subdirName
+                .sorted {
+                    let lp = $0.bucket == .resumablePartial ? 1 : 0
+                    let rp = $1.bucket == .resumablePartial ? 1 : 0
+                    return (lp, $0.effectiveTimestamp, $0.runId, $0.subdirName)
+                        < (rp, $1.effectiveTimestamp, $1.runId, $1.subdirName)
                 }
             for entry in evictable {
                 if remaining <= config.maxTotalBytes { break }
-                selected.append(
-                    RunSnapshotCandidate(
-                        runId: entry.runId, subdirName: entry.subdirName, path: entry.url.path,
-                        bucket: entry.bucket, reason: .capacityCap, sizeBytes: entry.sizeBytes,
-                        ageSeconds: Int(entry.ageSeconds.rounded()), effectiveTimestamp: entry.effectiveTimestamp))
+                selected.append(entry.candidate(reason: .capacityCap))
                 reclaimable &+= entry.sizeBytes
                 remaining = remaining >= entry.sizeBytes ? (remaining - entry.sizeBytes) : 0
             }
         }
 
-        selected.sort { lhs, rhs in
-            if lhs.reason != rhs.reason { return lhs.reason == .ttlExpired }
-            if lhs.effectiveTimestamp != rhs.effectiveTimestamp {
-                return lhs.effectiveTimestamp < rhs.effectiveTimestamp
-            }
-            if lhs.runId != rhs.runId { return lhs.runId < rhs.runId }
-            return lhs.subdirName < rhs.subdirName
+        selected.sort {
+            let lr = $0.reason == .ttlExpired ? 0 : 1
+            let rr = $1.reason == .ttlExpired ? 0 : 1
+            return (lr, $0.effectiveTimestamp, $0.runId, $0.subdirName)
+                < (rr, $1.effectiveTimestamp, $1.runId, $1.subdirName)
         }
 
         return RunSnapshotGCPlan(
@@ -388,45 +368,42 @@ public enum RunSnapshotGC {
             inFlightHarvestRunIds: inFlightHarvestRunIds, now: now, config: config, isCancelled: isCancelled)
         let ttlCount = planned.candidates.filter { $0.reason == .ttlExpired }.count
         let capCount = planned.candidates.filter { $0.reason == .capacityCap }.count
-        if dryRun {
-            return RunSnapshotGCResult(
-                dryRun: true, scannedCount: planned.scannedCount, candidateCount: planned.candidates.count,
-                deletedCount: 0, failedCount: 0, ttlExpiredCount: ttlCount, capacityCapCount: capCount,
-                protectedActiveCount: planned.protectedActiveCount, reclaimedBytes: planned.reclaimableBytes,
-                remainingBytes: planned.remainingBytesAfter, deletedRunIds: [], candidates: planned.candidates)
-        }
-        let canonRoot = Security.canonicalizePath(runsRoot.path)
         var deletedCount = 0
         var failedCount = 0
         var protectedNowCount = planned.protectedActiveCount
-        var reclaimed: UInt64 = 0
+        var reclaimed: UInt64 = dryRun ? planned.reclaimableBytes : 0
         var deletedRunIds: [String] = []
-        var seenRuns: Set<String> = []
-        for cand in planned.candidates {
-            if isCancelled() { break }
-            if let shouldPreserveRunNow, shouldPreserveRunNow(cand.runId) {
-                protectedNowCount += 1
-                continue
-            }
-            guard isManagedHeavySnapshotSubdirName(cand.subdirName),
-                isRealDirectory(cand.path),
-                isStrictlyInsideCanonicalRoot(cand.path, canonicalRoot: canonRoot)
-            else {
-                failedCount += 1
-                continue
-            }
-            do {
-                try FileManager.default.removeItem(atPath: cand.path)
-                deletedCount += 1
-                reclaimed &+= cand.sizeBytes
-                if seenRuns.insert(cand.runId).inserted { deletedRunIds.append(cand.runId) }
-            } catch {
-                failedCount += 1
+        if !dryRun {
+            let canonRoot = Security.canonicalizePath(runsRoot.path)
+            var seenRuns: Set<String> = []
+            for cand in planned.candidates {
+                if isCancelled() { break }
+                if let shouldPreserveRunNow, shouldPreserveRunNow(cand.runId) {
+                    protectedNowCount += 1
+                    continue
+                }
+                guard isManagedHeavySnapshotSubdirName(cand.subdirName),
+                    WorkspaceEngine.inode(of: cand.path) != nil,
+                    isStrictlyInsideCanonicalRoot(cand.path, canonicalRoot: canonRoot)
+                else {
+                    failedCount += 1
+                    continue
+                }
+                do {
+                    try FileManager.default.removeItem(atPath: cand.path)
+                    deletedCount += 1
+                    reclaimed &+= cand.sizeBytes
+                    if seenRuns.insert(cand.runId).inserted { deletedRunIds.append(cand.runId) }
+                } catch {
+                    failedCount += 1
+                }
             }
         }
-        let remaining = planned.totalBytesBefore >= reclaimed ? (planned.totalBytesBefore - reclaimed) : 0
+        let remaining = dryRun
+            ? planned.remainingBytesAfter
+            : (planned.totalBytesBefore >= reclaimed ? (planned.totalBytesBefore - reclaimed) : 0)
         return RunSnapshotGCResult(
-            dryRun: false, scannedCount: planned.scannedCount, candidateCount: planned.candidates.count,
+            dryRun: dryRun, scannedCount: planned.scannedCount, candidateCount: planned.candidates.count,
             deletedCount: deletedCount, failedCount: failedCount, ttlExpiredCount: ttlCount,
             capacityCapCount: capCount, protectedActiveCount: protectedNowCount,
             reclaimedBytes: reclaimed, remainingBytes: remaining, deletedRunIds: deletedRunIds,

@@ -42,6 +42,11 @@ func emitCLIError(_ msg: String, json: Bool) -> Int32 {
     return 1
 }
 
+func emitToolOutcome(_ out: ToolCallOutcome) -> Int32 {
+    print(out.payload.prettyPrintedJSONString())
+    return out.isError ? 1 : 0
+}
+
 struct DaemonBackedDoctorDriver: GeminiDriving {
     let client: DaemonClient
     func doctorWithConfig(includeModels: Bool, includeFolders: Bool) async -> (report: DoctorReport, remoteConfig: JSONValue?) {
@@ -103,9 +108,7 @@ func runStdinTool(_ toolName: String, subcommand: String, args: [String], client
         if args.contains("--no-wait") && payload["detach"] == nil && payload["no_wait"] == nil {
             payload["detach"] = .bool(true)
         }
-        let out = await client.executeTool(name: toolName, arguments: .object(payload))
-        print(out.payload.prettyPrintedJSONString())
-        return out.isError ? 1 : 0
+        return emitToolOutcome(await client.executeTool(name: toolName, arguments: .object(payload)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
@@ -136,9 +139,7 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
                 payload["scope"] = .string("summary")
             }
         }
-        let out = await client.executeTool(name: "inspect", arguments: .object(payload))
-        print(out.payload.prettyPrintedJSONString())
-        return out.isError ? 1 : 0
+        return emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(payload)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
@@ -185,9 +186,7 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
             }
         }
         defer { hb.cancel() }
-        let out = await client.executeTool(name: "continue", arguments: .object(toolArgs))
-        print(out.payload.prettyPrintedJSONString())
-        return out.isError ? 1 : 0
+        return emitToolOutcome(await client.executeTool(name: "continue", arguments: .object(toolArgs)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
@@ -549,21 +548,23 @@ case "daemon": exit(await DaemonCommand.run(args: subArgs))
 case "stage": exit(await StageCommand.run(args: subArgs))
 case "setup": exit(await SetupWizard.run(args: subArgs, driver: DaemonBackedDoctorDriver(client: client)))
 case "profile":
-    if subArgs.contains("-h") || subArgs.contains("--help") {
+    let wantJSON = subArgs.contains("--json")
+    let parsed: ParsedCLIArgs
+    do {
+        parsed = try CLIParser.parse(
+            subArgs, valued: [], allowedFlags: ["--json"], helpTokens: ["-h", "--help"], commandLabel: "`gdd profile`")
+    } catch { exit(emitCLIError(error.localizedDescription, json: wantJSON)) }
+    if parsed.helpRequested {
         print("Usage: gdd profile [balanced|power|fast] [--json]")
         exit(0)
-    }
-    let json = subArgs.contains("--json")
-    let target = subArgs.first { !$0.hasPrefix("-") }
-    if let bad = subArgs.first(where: { $0.hasPrefix("-") && $0 != "--json" }) {
-        exit(emitCLIError("Unknown option '\(bad)'", json: json))
     }
     let out = await client.executeTool(
         name: "inspect",
         arguments: .object(
-            target.map { ["scope": .string("profile"), "set_profile": .string($0)] } ?? ["scope": .string("profile")]))
-    if json {
-        print(out.payload.prettyPrintedJSONString())
+            parsed.positional.first.map { ["scope": .string("profile"), "set_profile": .string($0)] }
+                ?? ["scope": .string("profile")]))
+    if parsed.has("--json") {
+        exit(emitToolOutcome(out))
     } else if out.isError {
         StderrLog.write(out.payload["error"]?.stringValue ?? "Profile error.")
     } else {
@@ -603,9 +604,7 @@ case "ask":
         }
         if p.flags.contains("--detach") || p.flags.contains("--no-wait") { map["detach"] = .bool(true) }
         if p.flags.contains("--review-gate") { map["review_gate"] = .bool(true) }
-        let out = await client.executeTool(name: "dispatch", arguments: .object(map))
-        print(out.payload.prettyPrintedJSONString())
-        exit(out.isError ? 1 : 0)
+        exit(emitToolOutcome(await client.executeTool(name: "dispatch", arguments: .object(map))))
     } catch { exit(emitCLIError(error.localizedDescription, json: false)) }
 case "slot":
     var map =
@@ -616,9 +615,7 @@ case "slot":
     if !subArgs.contains("--stdin-json"), subArgs.count > 1, !subArgs[1].hasPrefix("-") {
         map["slot"] = .string(subArgs[1])
     }
-    let out = await client.executeTool(name: "inspect", arguments: .object(map))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
+    exit(emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(map))))
 case "-h", "--help", "help": printUsage()
 default:
     StderrLog.write("Unknown subcommand '\(command)'.")

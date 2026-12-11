@@ -96,11 +96,11 @@ enum DaemonCommand {
             enableBackgroundKeeper: standardInstance && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
     }
 
-    private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {
+    internal static func emitError(_ message: String, code: String = "DAEMON_COMMAND_ERROR", outputJSON: Bool) -> Int32 {
         if outputJSON {
             print(
                 JSONValue.object([
-                    "ok": .bool(false), "error_code": .string("DAEMON_COMMAND_ERROR"), "error": .string(message),
+                    "ok": .bool(false), "error_code": .string(code), "error": .string(message),
                 ]).prettyPrintedJSONString())
         } else {
             StderrLog.write(message)
@@ -117,7 +117,7 @@ enum StageCommand {
             print(StageCLIParser.usageLine)
             return 0
         case .error(let msg, let json):
-            return emitError(msg, outputJSON: json)
+            return DaemonCommand.emitError(msg, code: "STAGE_COMMAND_ERROR", outputJSON: json)
         case .options(let parsed):
             opts = parsed
         }
@@ -154,7 +154,9 @@ enum StageCommand {
                     out, subcommand: opts.subcommand, prefsPath: prefsStore.fileURL.path, json: opts.outputJSON)
                 return (opts.subcommand == .off) ? 0 : (ok ? 0 : 1)
             default:
-                return emitError("Stage RPC failed: \(error.localizedDescription)", outputJSON: opts.outputJSON)
+                return DaemonCommand.emitError(
+                    "Stage RPC failed: \(error.localizedDescription)", code: "STAGE_COMMAND_ERROR",
+                    outputJSON: opts.outputJSON)
             }
         }
     }
@@ -167,34 +169,14 @@ enum StageCommand {
         let env = StageSystemEnvironmentResolver.liveRead(
             mainFrame: mainDisp?.frame, visibleMainFrame: winPos.visibleMainDisplayFrame())
         let prefs = prefsStore.loadPrefs()
-        let winPrefs = StageWindowPrefsStore(stateDir: stateDir).loadLastMainScreenFrame()
         return StageStatusSnapshot(
-            daemonRunning: false,
-            daemonPID: nil,
-            virtualDisplayAvailable: displayCtrl.isVirtualDisplayAvailable,
-            activeMode: .keepBehind,
-            isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
-            reusedExternalDisplay: false,
-            mainDisplay: mainDisp,
-            stageDisplay: nil,
-            geminiWindowFrame: winPos.readGeminiWindowFrame(),
-            isGeminiParked: false,
-            recallHoldReason: nil,
-            degradedReason: prefs.backend == .none ? "manual_stage_off" : nil,
-            onlineDisplayCount: displays.count,
-            windowState: .backgroundMain,
-            lastMainScreenFrame: winPrefs,
-            attachedEdge: nil,
-            hostDisplayID: nil,
-            cornerMargins: nil,
-            cursorWallBackend: .disabled,
-            cursorWallActive: false,
-            cursorWallTripped: false,
-            dockOrientation: env.dockOrientation,
-            hotCorners: env.hotCorners,
-            stagePrefs: prefs,
-            axTrusted: env.axTrusted
-        )
+            daemonRunning: false, virtualDisplayAvailable: displayCtrl.isVirtualDisplayAvailable,
+            activeMode: .keepBehind, isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
+            mainDisplay: mainDisp, geminiWindowFrame: winPos.readGeminiWindowFrame(),
+            degradedReason: prefs.backend == .none ? "manual_stage_off" : nil, onlineDisplayCount: displays.count,
+            windowState: .backgroundMain, lastMainScreenFrame: StageWindowPrefsStore(stateDir: stateDir).loadLastMainScreenFrame(),
+            cursorWallBackend: .disabled, cursorWallActive: false, cursorWallTripped: false,
+            dockOrientation: env.dockOrientation, hotCorners: env.hotCorners, stagePrefs: prefs, axTrusted: env.axTrusted)
     }
 
     private static func renderOutcome(
@@ -252,17 +234,5 @@ enum StageCommand {
         if let msg = out.message, !msg.isEmpty {
             print("  note: \(msg)")
         }
-    }
-
-    private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {
-        if outputJSON {
-            print(
-                JSONValue.object([
-                    "ok": .bool(false), "error_code": .string("STAGE_COMMAND_ERROR"), "error": .string(message),
-                ]).prettyPrintedJSONString())
-        } else {
-            StderrLog.write(message)
-        }
-        return 1
     }
 }

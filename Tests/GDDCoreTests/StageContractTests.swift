@@ -144,24 +144,24 @@ struct StageContractTests {
         let winSize = StageSize(width: 1286, height: 820)
 
         // 1. Crisp virtual display >= 1456x944 is reused automatically (even if CGVirtualDisplay API were unavailable!).
-        let reusePlan = StageTopologyPlanner.planTopology(
+        let reusePlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell, crispVirtual],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: false
-        )
+        ).action
         let expectedOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: crispVirtual.frame, windowSize: winSize)
         #expect(reusePlan == .reuseExistingStage(display: crispVirtual, parkOrigin: expectedOrigin))
 
         // 2. Physical second monitor alone (without Crisp) is NEVER hijacked as a hidden stage;
         // in v5.2.0 adaptive `.auto` mode, attaches to exposed right free edge of `mainScreen` leaving 118pt/119pt hard corners,
         // while explicit `.corner` preference preserves union diagonal vertex `(1728, 1440)`.
-        let dualPhysicalPlan = StageTopologyPlanner.planTopology(
+        let dualPhysicalPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             dualPhysicalPlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -169,13 +169,13 @@ struct StageContractTests {
                 stageOrigin: StagePoint(x: 1728, y: 118)
             )
         )
-        let explicitCornerDualPlan = StageTopologyPlanner.planTopology(
+        let explicitCornerDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(edgePreference: .corner)
-        )
+        ).action
         #expect(
             explicitCornerDualPlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -193,12 +193,12 @@ struct StageContractTests {
             vendorNumber: 0x10AC,
             name: "DELL U2723QE"
         )
-        let rightDualPlan = StageTopologyPlanner.planTopology(
+        let rightDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, rightPhysicalDell],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             rightDualPlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -222,12 +222,12 @@ struct StageContractTests {
             vendorNumber: 0xC215,
             name: "Crisp"
         )
-        let resizePlan = StageTopologyPlanner.planTopology(
+        let resizePlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, tinyCrisp],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             resizePlan == .createSingleStage(
                 mainDisplay: mainScreen,
@@ -253,12 +253,12 @@ struct StageContractTests {
             vendorNumber: StageDisplayConstants.crispVendorID,
             name: nil
         )
-        let crispReusePlan = StageTopologyPlanner.planTopology(
+        let crispReusePlan = StageTopologyPlanner.resolvePlacement(
             displays: [liveCrispMain, liveCrispStage],
             windowSize: StageSize(width: 1286, height: 752),
             preferReuseExternal: true,
             virtualDisplayAvailable: true
-        )
+        ).action
         #expect(
             crispReusePlan == .reuseExistingStage(
                 display: liveCrispStage,
@@ -300,20 +300,20 @@ struct StageContractTests {
         )
 
         // 5. Private API removed by future macOS -> clean fallback to keepBehind.
-        let degradedSingle = StageTopologyPlanner.planTopology(
+        let degradedSingle = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: false
-        )
+        ).action
         #expect(degradedSingle == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
 
-        let degradedHeadless = StageTopologyPlanner.planTopology(
+        let degradedHeadless = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
             preferReuseExternal: true,
             virtualDisplayAvailable: false
-        )
+        ).action
         #expect(degradedHeadless == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
     }
 

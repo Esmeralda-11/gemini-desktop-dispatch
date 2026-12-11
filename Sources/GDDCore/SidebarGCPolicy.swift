@@ -368,26 +368,16 @@ public enum SidebarGCPlanner {
         var eligible: [SidebarGCCandidate] = []
         for item in readyConvs {
             if excludedConversationIds.contains(item.convId) { continue }
+            let category: String
             if item.isImage {
                 let liftImageShield = !isBackgroundAuto && request.includeImages
-                let ttl =
-                    liftImageShield
-                    ? (request.olderThanSeconds ?? config.imageTTLSeconds)
-                    : config.imageTTLSeconds
+                let ttl = liftImageShield ? (request.olderThanSeconds ?? config.imageTTLSeconds) : config.imageTTLSeconds
                 let protectedByKeepWindow = !liftImageShield && protectedImageIds.contains(item.convId)
                 if protectedByKeepWindow || item.ageSeconds < ttl {
                     plan.skippedProtectedImageCount += 1
                     continue
                 }
-                eligible.append(
-                    SidebarGCCandidate(
-                        conversationId: item.convId,
-                        runIds: item.runIds,
-                        category: "ask_image",
-                        lastActivityAt: item.lastActivityAt,
-                        ageSeconds: item.ageSeconds,
-                        title: item.title
-                    ))
+                category = "ask_image"
             } else {
                 let defaultTTL = item.isTask ? config.taskTTLSeconds : config.askTTLSeconds
                 let ttl = isBackgroundAuto ? defaultTTL : (request.olderThanSeconds ?? defaultTTL)
@@ -395,16 +385,12 @@ public enum SidebarGCPlanner {
                     plan.skippedWithinTTLCount += 1
                     continue
                 }
-                eligible.append(
-                    SidebarGCCandidate(
-                        conversationId: item.convId,
-                        runIds: item.runIds,
-                        category: item.isTask ? "task" : "ask",
-                        lastActivityAt: item.lastActivityAt,
-                        ageSeconds: item.ageSeconds,
-                        title: item.title
-                    ))
+                category = item.isTask ? "task" : "ask"
             }
+            eligible.append(
+                SidebarGCCandidate(
+                    conversationId: item.convId, runIds: item.runIds, category: category,
+                    lastActivityAt: item.lastActivityAt, ageSeconds: item.ageSeconds, title: item.title))
         }
         // Sort eligible candidates newest-eligible-first (DESC) to match Gemini.app's top-down sidebar order,
         // so both auto-GC and `gdd gc --limit N` immediately hit visible rows and pull deeper old rows up into view.
@@ -485,24 +471,17 @@ public enum SidebarGCCLIParser {
             }
             req.limit = n
         }
-        var stateDirPath: String?
-        if let rawDir = parsed.last("--state-dir") {
-            let clean = rawDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        func requireNonEmptyPath(_ flag: String, label: String) throws -> String? {
+            guard let raw = parsed.last(flag) else { return nil }
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else {
-                throw CommandParseError.invalidInput("Option '--state-dir' requires a non-empty directory path.")
+                throw CommandParseError.invalidInput("Option '\(flag)' requires a non-empty \(label) path.")
             }
-            stateDirPath = clean
-        }
-        var socketPath: String?
-        if let rawSock = parsed.last("--socket") {
-            let clean = rawSock.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else {
-                throw CommandParseError.invalidInput("Option '--socket' requires a non-empty socket path.")
-            }
-            socketPath = clean
+            return clean
         }
         return ParsedOptions(
             request: req, json: parsed.has("--json"), help: false,
-            stateDirPath: stateDirPath, socketPath: socketPath)
+            stateDirPath: try requireNonEmptyPath("--state-dir", label: "directory"),
+            socketPath: try requireNonEmptyPath("--socket", label: "socket"))
     }
 }

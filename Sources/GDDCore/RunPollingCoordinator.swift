@@ -460,14 +460,38 @@ extension ExecutionPipeline {
                             active, beaconMarkdown: validBeacon?.summary ?? markdown, verifyProfile: verifyProfile,
                             wallElapsed: wallElapsed, autoDrain: autoDrain)
                     }
+                    func staleOrTerminalLive() -> RunRecord? {
+                        guard let live = ledger.getRun(active.runId),
+                            live.status.isTerminal || live.createdAt != active.createdAt
+                                || live.runNonce != active.runNonce
+                        else { return nil }
+                        return live
+                    }
+                    func completeNonSlotRun(_ applySpecific: (inout RunRecord) -> Void) async throws -> RunRecord {
+                        let done = try ledger.mutateRun(active.runId) {
+                            guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
+                                $0.runNonce == active.runNonce
+                            else { return }
+                            $0.status = .done
+                            $0.deliveryState = .pendingDelivery
+                            $0.markdown = cleaned
+                            $0.steps = steps
+                            $0.elapsedSeconds = wallElapsed
+                            $0.lastProgressAt = now
+                            $0.ignoredDomDoneCount = 0
+                            $0.approvalPrompt = nil
+                            $0.approvalButtons = []
+                            applySpecific(&$0)
+                        } ?? active
+                        if done.status == .done && done.createdAt == active.createdAt {
+                            await schedulePostCompletionSidebarCleanup(for: done)
+                            await autoDrainIfAllowed(autoDrain)
+                        }
+                        return done
+                    }
                     if active.strategy == .askImage {
                         return try await withClaimedHarvest(active) {
-                            if let live = ledger.getRun(active.runId),
-                                live.status.isTerminal || live.createdAt != active.createdAt
-                                    || live.runNonce != active.runNonce
-                            {
-                                return live
-                            }
+                            if let live = staleOrTerminalLive() { return live }
                             if imageCardCount > 0 {
                                 let explicitImageOut: String?
                                 let explicitTextOut: String?
@@ -482,8 +506,7 @@ extension ExecutionPipeline {
                                             WorkspaceEngine.isKnownBinaryExtension(explicitOut) ? nil : explicitOut
                                     }
                                 } else {
-                                    explicitImageOut = nil
-                                    explicitTextOut = nil
+                                    (explicitImageOut, explicitTextOut) = (nil, nil)
                                 }
                                 let targetPath: String
                                 if let explicitImageOut {
@@ -509,53 +532,25 @@ extension ExecutionPipeline {
                                             outputPath: targetPath,
                                             minShortEdge: 1024)
                                     }
-                                    if let live = ledger.getRun(active.runId),
-                                        live.status.isTerminal || live.createdAt != active.createdAt
-                                            || live.runNonce != active.runNonce
-                                    {
-                                        return live
-                                    }
-                                    let textSideNote: String?
-                                    if let explicitTextOut {
-                                        if !cleaned.isEmpty {
-                                            let (textSaved, textErr) = Self.writeExplicitOutputSafely(
-                                                to: explicitTextOut, existingSavedTo: nil, content: cleaned)
-                                            textSideNote = textErr
-                                                ?? textSaved.map { "text_output_saved_to:\($0)" }
-                                        } else {
-                                            textSideNote = "explicit_text_output_skipped_image_returned"
+                                    if let live = staleOrTerminalLive() { return live }
+                                    let textSideNote: String? = explicitTextOut.map { outPath in
+                                        guard !cleaned.isEmpty else {
+                                            return "explicit_text_output_skipped_image_returned"
                                         }
-                                    } else {
-                                        textSideNote = nil
+                                        let (textSaved, textErr) = Self.writeExplicitOutputSafely(
+                                            to: outPath, existingSavedTo: nil, content: cleaned)
+                                        return textErr ?? textSaved.map { "text_output_saved_to:\($0)" }
+                                            ?? "explicit_text_output_skipped_image_returned"
                                     }
-                                    let completedImg = try ledger.mutateRun(active.runId) {
-                                        guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
-                                            $0.runNonce == active.runNonce
-                                        else { return }
-                                        $0.status = .done
-                                        $0.deliveryState = .pendingDelivery
-                                        $0.markdown = cleaned
-                                        $0.steps = steps
+                                    return try await completeNonSlotRun {
                                         $0.savedTo = extracted.savedTo
                                         $0.imageGenerated = true
                                         $0.imageWidth = extracted.width
                                         $0.imageHeight = extracted.height
                                         $0.imageByteCount = extracted.byteCount
                                         $0.imageSha256Prefix = extracted.sha256Prefix
-                                        if let textSideNote {
-                                            $0.note = Self.joinNotes($0.note, textSideNote)
-                                        }
-                                        $0.elapsedSeconds = wallElapsed
-                                        $0.lastProgressAt = now
-                                        $0.ignoredDomDoneCount = 0
-                                        $0.approvalPrompt = nil
-                                        $0.approvalButtons = []
-                                    } ?? active
-                                    if completedImg.status == .done && completedImg.createdAt == active.createdAt {
-                                        await schedulePostCompletionSidebarCleanup(for: completedImg)
-                                        await autoDrainIfAllowed(autoDrain)
+                                        if let textSideNote { $0.note = Self.joinNotes($0.note, textSideNote) }
                                     }
-                                    return completedImg
                                 } catch let err as DriverError where err.isRecoverableTransient {
                                     let nextNote = "transient_retry: \(err.localizedDescription)"
                                     return try ledger.mutateRun(active.runId) {
@@ -567,54 +562,33 @@ extension ExecutionPipeline {
                                         $0.note = nextNote
                                     } ?? active
                                 } catch {
-                                    let errDetail = Security.scrubSecrets(error.localizedDescription)
                                     return try await failNonSlotRun(
                                         active,
-                                        reason: "image_extract_failed: \(errDetail)",
+                                        reason: "image_extract_failed: \(Security.scrubSecrets(error.localizedDescription))",
                                         wallElapsed: wallElapsed,
                                         autoDrain: autoDrain)
                                 }
                             }
                             if cleaned.isEmpty && steps.isEmpty {
-                                let emptyMsg =
-                                    "empty_response_after_completion: Gemini.app finished with no image or text output."
                                 return try await failNonSlotRun(
                                     active,
-                                    reason: emptyMsg,
+                                    reason:
+                                        "empty_response_after_completion: Gemini.app finished with no image or text output.",
                                     wallElapsed: wallElapsed,
                                     autoDrain: autoDrain)
                             }
-                            let (textSavedTo, textWriteErr): (String?, String?)
-                            if let explicitOut = active.outputFile,
-                                !WorkspaceEngine.isKnownBinaryExtension(explicitOut)
-                            {
-                                (textSavedTo, textWriteErr) = Self.writeExplicitOutputSafely(
-                                    to: explicitOut, existingSavedTo: active.savedTo, content: cleaned)
-                            } else {
-                                (textSavedTo, textWriteErr) = (nil, nil)
-                            }
-                            let textOnlyImg = try ledger.mutateRun(active.runId) {
-                                guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
-                                    $0.runNonce == active.runNonce
-                                else { return }
-                                $0.status = .done
-                                $0.deliveryState = .pendingDelivery
-                                $0.markdown = cleaned
-                                $0.steps = steps
+                            let (textSavedTo, textWriteErr): (String?, String?) =
+                                if let explicitOut = active.outputFile,
+                                    !WorkspaceEngine.isKnownBinaryExtension(explicitOut)
+                                {
+                                    Self.writeExplicitOutputSafely(
+                                        to: explicitOut, existingSavedTo: active.savedTo, content: cleaned)
+                                } else { (nil, nil) }
+                            return try await completeNonSlotRun {
                                 $0.savedTo = textSavedTo
                                 $0.imageGenerated = false
                                 $0.note = Self.joinNotes($0.note, "text_only_no_image_card", textWriteErr)
-                                $0.elapsedSeconds = wallElapsed
-                                $0.lastProgressAt = now
-                                $0.ignoredDomDoneCount = 0
-                                $0.approvalPrompt = nil
-                                $0.approvalButtons = []
-                            } ?? active
-                            if textOnlyImg.status == .done && textOnlyImg.createdAt == active.createdAt {
-                                await schedulePostCompletionSidebarCleanup(for: textOnlyImg)
-                                await autoDrainIfAllowed(autoDrain)
                             }
-                            return textOnlyImg
                         }
                     }
                     if cleaned.isEmpty && steps.isEmpty {
@@ -624,38 +598,16 @@ extension ExecutionPipeline {
                                 "empty_response_after_completion: Gemini.app finished with no readable output (retry safe).",
                             wallElapsed: wallElapsed)
                     }
-                    if let live = ledger.getRun(active.runId),
-                        live.status.isTerminal || live.createdAt != active.createdAt || live.runNonce != active.runNonce
-                    {
-                        return live
-                    }
+                    if let live = staleOrTerminalLive() { return live }
                     let (savedTo, writeErr) = Self.writeExplicitOutputSafely(
                         to: active.outputFile, existingSavedTo: active.savedTo, content: cleaned)
-                    let completedAsk =
-                        try ledger.mutateRun(active.runId) {
-                            guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
-                                $0.runNonce == active.runNonce
-                            else { return }
-                            $0.status = .done
-                            $0.deliveryState = .pendingDelivery
-                            $0.markdown = cleaned
-                            $0.steps = steps
-                            $0.savedTo = savedTo
-                            $0.elapsedSeconds = wallElapsed
-                            $0.lastProgressAt = now
-                            $0.ignoredDomDoneCount = 0
-                            $0.approvalPrompt = nil
-                            $0.approvalButtons = []
-                            if let writeErr {
-                                $0.errorReason = writeErr
-                                $0.note = Self.joinNotes($0.note, writeErr)
-                            }
-                        } ?? active
-                    if completedAsk.status == .done && completedAsk.createdAt == active.createdAt {
-                        await schedulePostCompletionSidebarCleanup(for: completedAsk)
-                        await autoDrainIfAllowed(autoDrain)
+                    return try await completeNonSlotRun {
+                        $0.savedTo = savedTo
+                        if let writeErr {
+                            $0.errorReason = writeErr
+                            $0.note = Self.joinNotes($0.note, writeErr)
+                        }
                     }
-                    return completedAsk
                 }
             }()
             if wasNeedsApproval && updated.status != .needsApproval {

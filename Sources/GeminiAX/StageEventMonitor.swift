@@ -492,12 +492,14 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         return false
     }
 
+    private nonisolated static func defaultBundleIdentifier(for pid: pid_t) -> String? {
+        pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
+    }
+
     internal nonisolated static func isCursorOverGeminiDockItem(
         at point: StagePoint,
         windowList: [[String: Any]]? = nil,
-        bundleIdentifierForPID: (pid_t) -> String? = { pid in
-            pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
-        }
+        bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
         guard isCursorOverSystemSurface(
             at: point, allowedBundleIdentifiers: ["com.apple.dock"], windowList: windowList,
@@ -536,9 +538,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     internal nonisolated static func isCursorOverDockOrNotificationWindow(
         at point: StagePoint,
         windowList: [[String: Any]]? = nil,
-        bundleIdentifierForPID: (pid_t) -> String? = { pid in
-            pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
-        }
+        bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
         isCursorOverSystemSurface(
             at: point, allowedBundleIdentifiers: systemSummonSurfaceBundleIdentifiers, windowList: windowList,
@@ -549,9 +549,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         at point: StagePoint,
         allowedBundleIdentifiers: Set<String>,
         windowList: [[String: Any]]? = nil,
-        bundleIdentifierForPID: (pid_t) -> String? = { pid in
-            pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
-        }
+        bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
         let entries =
             windowList

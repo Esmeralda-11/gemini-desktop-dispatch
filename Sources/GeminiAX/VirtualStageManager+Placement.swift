@@ -99,10 +99,7 @@ extension VirtualStageManager {
         else { return nil }
         let onStage = Self.isParked(winFrame, on: stageDisp) || stageDisp.frame.contains(winFrame.center)
         guard onStage else { return nil }
-        if let existingHold = recallHoldReason {
-            return await recallGeminiWindow(reason: existingHold)
-        }
-        return await summonToMainDisplay(source: source)
+        return await summonToMainDisplayPreservingRecallHold(source: source)
     }
 
     public func releaseRecallHold(reason: String? = nil) -> StageOutcome {
@@ -115,6 +112,13 @@ extension VirtualStageManager {
             "Released primary-display recall hold.",
             state: statusSnapshot(daemonRunning: daemonPID != nil).isGeminiParked
                 ? .cloakedOnStage : resolvedUnparkedState())
+    }
+
+    private func nonOwnedPhysicalDisplays(in displays: [DisplayInfo], excludingPrimaryID: UInt32) -> [DisplayInfo] {
+        displays.filter {
+            $0.id != excludingPrimaryID && $0.id != activeStageDisplayID && $0.id != ownedStageAllocation?.displayID
+                && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0)
+        }
     }
 
     @discardableResult public func reconcileTopologyAfterSystemEvent(reason: String) async -> StageOutcome {
@@ -132,8 +136,7 @@ extension VirtualStageManager {
                 setStage(mainID: pDisp.id, degraded: .stageBecameMainDisplay)
             } else {
                 await teardownOwned(
-                    mainID: expectedMainDisplayID,
-                    preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
+                    mainID: expectedMainDisplayID, preserveOwnedPrimary: shouldPreserveOwnedPrimary(in: displays))
             }
             actions = ["invalidated_offline_stage"]
             displays = displayController.onlineDisplays()
@@ -149,11 +152,7 @@ extension VirtualStageManager {
             displays = displayController.onlineDisplays()
         }
         if let ownedPrimary = ownedPrimaryAllocation {
-            let physicalOthers = displays.filter {
-                $0.id != ownedPrimary.displayID && $0.id != activeStageDisplayID
-                    && $0.id != ownedStageAllocation?.displayID
-                    && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0)
-            }
+            let physicalOthers = nonOwnedPhysicalDisplays(in: displays, excludingPrimaryID: ownedPrimary.displayID)
             if let preferredPhysical = physicalOthers.first(where: \.isMain) ?? physicalOthers.first(where: \.isBuiltin)
                 ?? physicalOthers.first
             {
@@ -186,11 +185,8 @@ extension VirtualStageManager {
                 let liveMainID = displayController.mainDisplayID()
                 if liveMainID != ownedPrimary.displayID {
                     let postDisplays = displayController.onlineDisplays()
-                    let refreshedPhysical = postDisplays.filter {
-                        $0.id != ownedPrimary.displayID && $0.id != activeStageDisplayID
-                            && $0.id != ownedStageAllocation?.displayID
-                            && !StageTopologyPlanner.isHeadlessPlaceholderDisplay($0)
-                    }
+                    let refreshedPhysical = nonOwnedPhysicalDisplays(
+                        in: postDisplays, excludingPrimaryID: ownedPrimary.displayID)
                     if let curWin = windowPositioner.readGeminiWindowFrame() ?? winBeforePromote,
                         (wasOnOwnedPrimary
                             || (postDisplays.first(where: { $0.id == ownedPrimary.displayID }).map {
@@ -229,19 +225,7 @@ extension VirtualStageManager {
 
             if let ownedStage = ownedStageAllocation, ownedStage.displayID == stageID {
                 let targetWinSize = winBefore?.size ?? StageDisplayConstants.defaultWindowSize
-                let nonOwned = displays.filter {
-                    $0.id != stageID && $0.id != ownedPrimaryAllocation?.displayID
-                }
-                let placementHosts: [DisplayInfo] =
-                    if hasUsableNonOwnedDisplay(in: nonOwned) {
-                        nonOwned
-                    } else if let primaryAlloc = ownedPrimaryAllocation,
-                        let primaryDisp = displays.first(where: { $0.id == primaryAlloc.displayID })
-                    {
-                        [primaryDisp]
-                    } else {
-                        nonOwned
-                    }
+                let placementHosts = resolvePlacementHosts(in: displays, excludingStageID: stageID)
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
                     displays: placementHosts, windowSize: targetWinSize, preferReuseExternal: false,
                     virtualDisplayAvailable: true,
@@ -278,16 +262,13 @@ extension VirtualStageManager {
                                 await teardownOwned(
                                     mainID: expectedMainDisplayID, degraded: fail.0,
                                     rescue: (onStage, winBefore, others), settle: true,
-                                    preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays)
-                                        && ownedPrimaryAllocation != nil)
+                                    preserveOwnedPrimary: shouldPreserveOwnedPrimary(in: displays))
                                 actions.append(
                                     fail.0 == .usurpedMainDisplayRollback
                                         ? "destroyed_usurping_stage" : "destroyed_unrelocatable_stage")
                             }
                         } else {
-                            lastAttachedEdge = desiredPlacement.attachedEdge
-                            lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mt.mainID
-                            lastCornerMargins = desiredPlacement.cornerMargins
+                            recordPlacementMetadata(desiredPlacement, fallbackHostID: mt.mainID)
                             let syncedEdge = lastAttachedEdge
                             let syncedHost = lastHostDisplayID
                             cursorFenceSync.withLock {
@@ -299,25 +280,17 @@ extension VirtualStageManager {
                             if wasParked, let rel = activeStage(in: displayController.onlineDisplays()),
                                 let w = windowPositioner.readGeminiWindowFrame() ?? winBefore
                             {
-                                let moved = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
-                                if moved {
-                                    windowState = .cloakedOnStage
-                                } else {
-                                    degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
-                                    windowState = .degradedKeepBehind
-                                }
+                                _ = await relocateParkedWindow(from: w, toStageFrame: rel.frame)
                             }
                         }
                     } else {
-                        lastAttachedEdge = desiredPlacement.attachedEdge
-                        lastHostDisplayID = desiredPlacement.hostDisplay?.id ?? mt.mainID
-                        lastCornerMargins = desiredPlacement.cornerMargins
+                        recordPlacementMetadata(desiredPlacement, fallbackHostID: mt.mainID)
                     }
                 } else if isOverlapping {
                     await teardownOwned(
                         mainID: expectedMainDisplayID, degraded: .displayConfigurationFailed,
                         rescue: (onStage, winBefore, others), settle: true,
-                        preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil)
+                        preserveOwnedPrimary: shouldPreserveOwnedPrimary(in: displays))
                     actions.append("destroyed_unrelocatable_stage")
                 }
             } else if isOverlapping {

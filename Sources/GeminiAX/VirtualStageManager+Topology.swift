@@ -149,26 +149,20 @@ extension VirtualStageManager {
         let resolved = StageTopologyPlanner.resolvePlacement(
             displays: [primaryDisp], windowSize: targetSize, preferReuseExternal: false,
             virtualDisplayAvailable: true, context: currentPlacementContext(for: [primaryDisp]))
-        let stageSize: StageSize
-        let stageOrigin: StagePoint
-        let attachedEdge: StageAttachedEdge
-        let cornerMargins: StageCornerMargins
-        switch resolved.action {
-        case .createSingleStage(_, let sz, let orig):
-            (stageSize, stageOrigin) = (sz, orig)
-            attachedEdge = resolved.attachedEdge ?? .diagonalCorner
-            cornerMargins = resolved.cornerMargins ?? StageCornerMargins()
-        case .createHeadlessPair(_, let sz, let orig):
-            (stageSize, stageOrigin) = (sz, orig)
-            attachedEdge = resolved.attachedEdge ?? .diagonalCorner
-            cornerMargins = resolved.cornerMargins ?? StageCornerMargins()
-        default:
-            stageSize = StageTopologyPlanner.computeStageSize(windowSize: targetSize)
-            stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
-                avoiding: [primaryDisp], fallbackMain: primaryDisp.frame)
-            attachedEdge = .diagonalCorner
-            cornerMargins = StageCornerMargins()
-        }
+        let (stageSize, stageOrigin, attachedEdge, cornerMargins): (
+            StageSize, StagePoint, StageAttachedEdge, StageCornerMargins
+        ) =
+            switch resolved.action {
+            case .createSingleStage(_, let sz, let orig), .createHeadlessPair(_, let sz, let orig):
+                (sz, orig, resolved.attachedEdge ?? .diagonalCorner, resolved.cornerMargins ?? StageCornerMargins())
+            default:
+                (
+                    StageTopologyPlanner.computeStageSize(windowSize: targetSize),
+                    StageTopologyPlanner.computeDiagonalStageOrigin(
+                        avoiding: [primaryDisp], fallbackMain: primaryDisp.frame),
+                    .diagonalCorner, StageCornerMargins()
+                )
+            }
         let stageSerial =
             (primaryDisp.serialNumber == StageDisplayConstants.gddStageSerialNumber)
             ? (StageDisplayConstants.gddStageSerialNumber &+ 1) : StageDisplayConstants.gddStageSerialNumber
@@ -204,13 +198,7 @@ extension VirtualStageManager {
             if wasParked, let newStage = isolatedStage(in: displayController.onlineDisplays()),
                 let curWin = windowPositioner.readGeminiWindowFrame() ?? winBefore
             {
-                let moved = await relocateWindow(initialFrame: curWin, stageFrame: newStage.frame)
-                if moved {
-                    windowState = .cloakedOnStage
-                } else {
-                    degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
-                    windowState = .degradedKeepBehind
-                }
+                let moved = await relocateParkedWindow(from: curWin, toStageFrame: newStage.frame)
                 return (
                     true,
                     outcome(
@@ -300,31 +288,27 @@ extension VirtualStageManager {
             [(targetMain.id, StagePoint(x: 0, y: 0)), (stageDisp.id, stageOrigin)], mainID: targetMain.id,
             mainOrigin: StagePoint(x: 0, y: 0), stageID: stageDisp.id, stageOrigin: stageOrigin) == nil
         {
-            lastAttachedEdge = placement.attachedEdge
-            lastHostDisplayID = placement.hostDisplay?.id ?? targetMain.id
-            lastCornerMargins = placement.cornerMargins
+            recordPlacementMetadata(placement, fallbackHostID: targetMain.id)
             var res = setStage(
                 id: stageDisp.id, mainID: targetMain.id, reused: reusedExternalDisplay,
                 msg: "Restored primary display and kept virtual stage isolated.")
             if wasParked, let newStage = isolatedStage(in: displayController.onlineDisplays()),
                 let curWin = windowPositioner.readGeminiWindowFrame() ?? winBefore
             {
-                let moved = await relocateWindow(initialFrame: curWin, stageFrame: newStage.frame)
-                if !moved { degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue }
+                let moved = await relocateParkedWindow(from: curWin, toStageFrame: newStage.frame)
                 res = outcome(
                     ok: moved,
                     moved
                         ? "Restored primary display and kept Gemini window parked on virtual stage."
                         : "Restored primary display, but Gemini window move onto virtual stage failed verification.",
-                    code: moved ? nil : degradedReason, state: moved ? .cloakedOnStage : .degradedKeepBehind)
+                    code: moved ? nil : degradedReason)
             }
             return ("restored_non_stage_main_display", res)
         }
         if ownedStageAllocation?.displayID == stageDisp.id {
             let out = await teardownOwned(
                 mainID: targetMain.id, degraded: .usurpedMainDisplayRollback, rescue: (wasParked, winBefore, others),
-                settle: true,
-                preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays) && ownedPrimaryAllocation != nil,
+                settle: true, preserveOwnedPrimary: shouldPreserveOwnedPrimary(in: displays),
                 msg: "Stage usurped main display and could not restore primary; rolled back owned stage.")
             return ("destroyed_usurping_stage", out)
         }

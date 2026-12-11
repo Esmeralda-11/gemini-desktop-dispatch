@@ -335,11 +335,8 @@ public struct ToolExecutor: Sendable {
             if let rawTasks = args["tasks"]?.arrayValue, !rawTasks.isEmpty {
                 guard rawTasks.count <= 12 else { return .error("Maximum 12 parallel tasks allowed.") }
                 explicitTrackInputs = try rawTasks.enumerated().map { idx, item in
+                    let autoOut = Self.defaultBatchImageOutputPath(outputDir: outputDir, ordinal: idx + 1)
                     if let s = trim(item) {
-                        let autoOut = outputDir.map {
-                            URL(fileURLWithPath: $0, isDirectory: true)
-                                .appendingPathComponent(String(format: "cand-%02d.png", idx + 1)).path
-                        }
                         return ExplicitTrackInput(prompt: s, outputFile: autoOut)
                     }
                     guard let o = item.objectValue, let p = trim(o["prompt"]) else {
@@ -349,11 +346,7 @@ public struct ToolExecutor: Sendable {
                     let rawTaskOut = trim(o["output_file"])
                     let taskOut = (isDesktopImageCmd
                         ? try validateDesktopImageOutputPath(rawTaskOut)
-                        : try rawTaskOut.map(Security.validateOutputPath))
-                        ?? outputDir.map {
-                            URL(fileURLWithPath: $0, isDirectory: true)
-                                .appendingPathComponent(String(format: "cand-%02d.png", idx + 1)).path
-                        }
+                        : try rawTaskOut.map(Security.validateOutputPath)) ?? autoOut
                     let taskRatio = trim(o["aspect_ratio"])
                     if taskRatio != nil && !isDesktopImageCmd {
                         throw CommandParseError.invalidInput(
@@ -399,9 +392,7 @@ public struct ToolExecutor: Sendable {
                 return .error("Tool 'dispatch' requires a non-empty 'prompt' or 'tasks' array (1-12 items).")
             }
 
-            let effectiveSingleOut = outputFile ?? outputDir.map {
-                URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("cand-01.png").path
-            }
+            let effectiveSingleOut = outputFile ?? Self.defaultBatchImageOutputPath(outputDir: outputDir, ordinal: 1)
             let hasBinaryFiles = files.contains { WorkspaceEngine.isBinaryFile(atPath: $0.path) }
             let est = WorkspaceEngine.estimateContext(files: files, repoDir: repoDir ?? sourceRepo)
             let authFolders = await pipeline.currentAuthorizedFolders()
@@ -440,9 +431,8 @@ public struct ToolExecutor: Sendable {
                 for i in tracksToLaunch.indices {
                     tracksToLaunch[i].batchOutputDir = outputDir
                     if tracksToLaunch[i].strategy == .askImage, tracksToLaunch[i].outputFile == nil {
-                        let ordinal = tracksToLaunch[i].trackIndex ?? (i + 1)
-                        tracksToLaunch[i].outputFile = URL(fileURLWithPath: outputDir, isDirectory: true)
-                            .appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
+                        tracksToLaunch[i].outputFile = Self.defaultBatchImageOutputPath(
+                            outputDir: outputDir, ordinal: tracksToLaunch[i].trackIndex ?? (i + 1))
                     }
                 }
             }
@@ -981,6 +971,13 @@ public struct ToolExecutor: Sendable {
             "branch": foreign ? .null : (s.branch.map(JSONValue.string) ?? .null),
             "run_id": foreign ? .null : (s.runId.map(JSONValue.string) ?? .null),
         ])
+    }
+
+    private static func defaultBatchImageOutputPath(outputDir: String?, ordinal: Int) -> String? {
+        outputDir.map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+                .appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
+        }
     }
 
     private func trim(_ val: JSONValue?) -> String? {

@@ -526,26 +526,6 @@ public enum StageTopologyPlanner {
         return buildDiagonalFallback()
     }
 
-    public static func planTopology(
-        displays: [DisplayInfo], windowSize: StageSize = StageDisplayConstants.defaultWindowSize,
-        preferReuseExternal: Bool = true, virtualDisplayAvailable: Bool
-    ) -> StageTopologyAction {
-        planTopology(
-            displays: displays, windowSize: windowSize, preferReuseExternal: preferReuseExternal,
-            virtualDisplayAvailable: virtualDisplayAvailable, context: StagePlacementContext())
-    }
-
-    public static func planTopology(
-        displays: [DisplayInfo], windowSize: StageSize = StageDisplayConstants.defaultWindowSize,
-        preferReuseExternal: Bool = true, virtualDisplayAvailable: Bool,
-        context: StagePlacementContext
-    ) -> StageTopologyAction {
-        resolvePlacement(
-            displays: displays, windowSize: windowSize, preferReuseExternal: preferReuseExternal,
-            virtualDisplayAvailable: virtualDisplayAvailable, context: context
-        ).action
-    }
-
     public static func clampFrame(_ frame: StageRect, toVisibleMain vm: StageRect) -> StageRect {
         guard vm.isValidPositive else { return frame }
         let w = min(

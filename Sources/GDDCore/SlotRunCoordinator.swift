@@ -189,25 +189,15 @@ extension ExecutionPipeline {
         let slotURL = URL(fileURLWithPath: slotPath, isDirectory: true)
         let ws = slotURL.appendingPathComponent("workspace", isDirectory: true)
         guard WorkspaceEngine.isValidIsolatedGitWorktreeRoot(ws, expectedParent: slotURL) else { return false }
-        let gitEnv = [
-            "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0",
-            "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-        ]
-        let baseArgs = [
-            "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c",
-            "core.quotepath=false",
-        ]
         if let base = baseCommit?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty,
-            let headRes = try? await SubprocessRunner.run(
-                executable: "/usr/bin/git", arguments: baseArgs + ["rev-parse", "HEAD"], currentDirectory: ws,
-                environment: gitEnv, timeoutSeconds: 10), headRes.exitCode == 0
+            let headRes = try? await WorkspaceEngine.runGitAsync(cwd: ws, args: ["rev-parse", "HEAD"], timeout: 10),
+            headRes.exitCode == 0
         {
             let head = headRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
             if !head.isEmpty && head != base { return true }
         }
-        let statusRes = try? await SubprocessRunner.run(
-            executable: "/usr/bin/git", arguments: baseArgs + ["status", "--porcelain=v1", "-unormal"],
-            currentDirectory: ws, environment: gitEnv, timeoutSeconds: 10)
+        let statusRes = try? await WorkspaceEngine.runGitAsync(
+            cwd: ws, args: ["status", "--porcelain=v1", "-unormal"], timeout: 10)
         return statusRes?.exitCode == 0
             && !(statusRes?.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }

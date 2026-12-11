@@ -731,12 +731,7 @@ public struct WorkspaceEngine: Sendable {
             var usedNames = Set(stagedInputs.map { URL(fileURLWithPath: $0).lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
                 let valid = try Security.validateInputFile(item.path)
-                let preferredName: String
-                if let rawAlias = item.asName {
-                    preferredName = try Self.validateSafeInputAlias(rawAlias)
-                } else {
-                    preferredName = URL(fileURLWithPath: valid).lastPathComponent
-                }
+                let preferredName = try Self.resolveInputFileName(item, validatedPath: valid)
                 let dstName = usedNames.contains(preferredName) ? "\(idx + 1)-\(preferredName)" : preferredName
                 usedNames.insert(dstName)
                 let dst = inputsDir.appendingPathComponent(dstName)
@@ -789,7 +784,7 @@ public struct WorkspaceEngine: Sendable {
                 in ((try? FileManager.default.contentsOfDirectory(
                     at: URL(fileURLWithPath: snapshotPath, isDirectory: true), includingPropertiesForKeys: nil)) ?? [])
             where item.lastPathComponent != "STATUS.json" && !Security.isSymlink(item.path) {
-                try await Self.copyCoW(
+                try Self.copyCoWSync(
                     from: item.path, to: reserved.slotDir.appendingPathComponent(item.lastPathComponent).path)
             }
             for sub in ["inputs", "outputs"] {
@@ -893,6 +888,18 @@ public struct WorkspaceEngine: Sendable {
         return trimmed
     }
 
+    internal static func resolveInputFileName(
+        _ item: ContextFileSpec, validatedPath: String, validateFallback: Bool = false
+    ) throws -> String {
+        if let rawAlias = item.asName,
+            !validateFallback || !rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return try validateSafeInputAlias(rawAlias)
+        }
+        let fallback = URL(fileURLWithPath: validatedPath).lastPathComponent
+        return validateFallback ? try validateSafeInputAlias(fallback) : fallback
+    }
+
     public static func copyCoWSync(from src: String, to dst: String) throws {
         let cloned = src.withCString { sPtr in
             dst.withCString { dPtr in posixClonefile(sPtr, dPtr, posixCloneNoFollow) }
@@ -903,15 +910,6 @@ public struct WorkspaceEngine: Sendable {
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: dst, isDirectory: &isDir), !isDir.boolValue {
             _ = Darwin.chmod(dst, 0o600)
-        }
-    }
-
-    private static func copyCoW(from src: String, to dst: String) async throws {
-        if (try? copyCoWSync(from: src, to: dst)) != nil { return }
-        if (try await SubprocessRunner.run(executable: "/bin/cp", arguments: ["-cR", src, dst], timeoutSeconds: 30))
-            .exitCode != 0
-        {
-            try FileManager.default.copyItem(atPath: src, toPath: dst)
         }
     }
 
@@ -936,7 +934,7 @@ public struct WorkspaceEngine: Sendable {
 
     public func snapshotStage(slotPath: String, runId: String, stage: String) async throws -> String {
         let dest = try prepareSnapshotDest(runId: runId, subdir: stage)
-        try await Self.copyCoW(from: slotPath, to: dest.path)
+        try Self.copyCoWSync(from: slotPath, to: dest.path)
         return dest.path
     }
 
@@ -1268,12 +1266,7 @@ public struct WorkspaceEngine: Sendable {
         var used = 0
         for item in files {
             let valid = try Security.validateInputFile(item.path)
-            let name: String
-            if let rawAlias = item.asName {
-                name = try Self.validateSafeInputAlias(rawAlias)
-            } else {
-                name = URL(fileURLWithPath: valid).lastPathComponent
-            }
+            let name = try Self.resolveInputFileName(item, validatedPath: valid)
             let data = try Data(contentsOf: URL(fileURLWithPath: valid))
             if data.prefix(4096).contains(0) { throw SecurityError.binaryFileRejected(name) }
             let text = Security.scrubSecrets(
@@ -1401,7 +1394,7 @@ public struct WorkspaceEngine: Sendable {
             "# GDD v\(Tools.version) Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
     }
 
-    private static func runGitAsync(
+    internal static func runGitAsync(
         cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024
     ) async throws -> SubprocessResult {
         try await SubprocessRunner.run(

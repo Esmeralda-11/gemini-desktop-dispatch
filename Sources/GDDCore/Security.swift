@@ -692,6 +692,11 @@ public enum SubprocessRunner {
         return 128 + termSig
     }
 
+    private static func closePair(_ pair: (readFD: Int32, writeFD: Int32)) {
+        _ = Darwin.close(pair.readFD)
+        _ = Darwin.close(pair.writeFD)
+    }
+
     public static func run(
         executable: String, arguments: [String], currentDirectory: URL? = nil, environment: [String: String]? = nil,
         stdinData: Data? = nil, timeoutSeconds: TimeInterval = 60.0, maxStdoutBytes: Int = 16 * 1024 * 1024,
@@ -704,8 +709,7 @@ public enum SubprocessRunner {
         do {
             errPair = try makePipePair()
         } catch {
-            _ = Darwin.close(outPair.readFD)
-            _ = Darwin.close(outPair.writeFD)
+            closePair(outPair)
             throw error
         }
         let inPair: (readFD: Int32, writeFD: Int32)?
@@ -713,10 +717,8 @@ public enum SubprocessRunner {
             do {
                 inPair = try makePipePair()
             } catch {
-                _ = Darwin.close(outPair.readFD)
-                _ = Darwin.close(outPair.writeFD)
-                _ = Darwin.close(errPair.readFD)
-                _ = Darwin.close(errPair.writeFD)
+                closePair(outPair)
+                closePair(errPair)
                 throw error
             }
         } else {
@@ -725,14 +727,9 @@ public enum SubprocessRunner {
 
         let state = State()
         let closeAllPipes: @Sendable () -> Void = {
-            _ = Darwin.close(outPair.readFD)
-            _ = Darwin.close(outPair.writeFD)
-            _ = Darwin.close(errPair.readFD)
-            _ = Darwin.close(errPair.writeFD)
-            if let inPair {
-                _ = Darwin.close(inPair.readFD)
-                _ = Darwin.close(inPair.writeFD)
-            }
+            closePair(outPair)
+            closePair(errPair)
+            if let inPair { closePair(inPair) }
         }
 
         @Sendable func isProcessGroupAlive(_ pgid: pid_t) -> Bool {
@@ -841,10 +838,8 @@ public enum SubprocessRunner {
                 _ = Darwin.close(errPair.writeFD)
                 if let inPair { _ = Darwin.close(inPair.readFD) }
 
-                let outFlags = Darwin.fcntl(outPair.readFD, F_GETFL)
-                if outFlags >= 0 { _ = Darwin.fcntl(outPair.readFD, F_SETFL, outFlags | O_NONBLOCK) }
-                let errFlags = Darwin.fcntl(errPair.readFD, F_GETFL)
-                if errFlags >= 0 { _ = Darwin.fcntl(errPair.readFD, F_SETFL, errFlags | O_NONBLOCK) }
+                UnixSocketIO.setNonBlocking(outPair.readFD)
+                UnixSocketIO.setNonBlocking(errPair.readFD)
 
                 let inSrc: (any DispatchSourceWrite)?
                 if let data = stdinData, let inPair {
@@ -853,8 +848,7 @@ public enum SubprocessRunner {
                         inSrc = nil
                     } else {
                         let writeFD = inPair.writeFD
-                        let inFlags = Darwin.fcntl(writeFD, F_GETFL)
-                        if inFlags >= 0 { _ = Darwin.fcntl(writeFD, F_SETFL, inFlags | O_NONBLOCK) }
+                        UnixSocketIO.setNonBlocking(writeFD)
                         let src = DispatchSource.makeWriteSource(fileDescriptor: writeFD, queue: ioQueue)
                         src.setEventHandler {
                             data.withUnsafeBytes { rawBuf in

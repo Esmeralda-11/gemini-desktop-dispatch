@@ -287,27 +287,9 @@ extension GeminiDriver {
         let compHandle = AXElementHandle(composer)
         do {
             _ = try await clipboardGuard.withUploadClipboard(imagePath: imagePath, skipIdleWait: true) {
-                let selection = try await self.driveFolderPopupSelection(
-                    initialButton: compHandle,
-                    refreshButton: { compHandle },
-                    openMenu: { handle in
-                        _ = axClient.setFocused(handle.element)
-                        return axClient.showMenuAsync(handle.element, timeout: 1.2)
-                    },
-                    pollMenu: { handle in
-                        let menus = axClient.findOpenPopupMenus(
-                            appEl: appHandle.element, window: winHandle.element, anchor: handle.element)
-                        let item = axClient.findPopupMenuItems(in: menus, requirePathValue: false).first {
-                            GeminiSelectors.isPasteMenuItem($0.node)
-                        }.map { AXElementHandle($0.element) }
-                        return (menus.count, item)
-                    },
-                    cleanupFailedAttempt: { handle, _ in
-                        axClient.dismissMenuSafely(
-                            appEl: appHandle.element, window: winHandle.element, anchor: handle.element,
-                            pid: pid, alwaysSendEscapeFallback: true)
-                    }
-                )
+                let selection = try await self.selectContextMenuItem(
+                    anchor: compHandle, app: appHandle, window: winHandle, pid: pid,
+                    timeout: 1.2, focusBeforeOpen: true, match: GeminiSelectors.isPasteMenuItem)
                 if let pasteHandle = selection.matchedItem {
                     axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
                     _ = axClient.press(pasteHandle.element)
@@ -360,10 +342,7 @@ extension GeminiDriver {
             await state.setCachedWindow(AXElementHandle(window), pid: pid)
             try await ensureConversationSelected(conv.id, in: window, pid: pid)
             let rightPane = ax.findRightPaneElement(in: window) ?? window
-            let msgRoot = ax.findAllElements(
-                in: rightPane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: { $0.role == "AXScrollArea" }
-            ).last ?? rightPane
+            let msgRoot = messageRootElement(in: rightPane)
             let meta = await state.meta(for: conv.id)
             if beforeCardCount > 0 {
                 guard let trailingSnap = try? await snapshotLatestMessageWindow(in: msgRoot, window: window)
@@ -394,24 +373,9 @@ extension GeminiDriver {
                         minShortEdge: minShortEdge,
                         skipIdleWait: true
                     ) {
-                        let selection = try await self.driveFolderPopupSelection(
-                            initialButton: cardHandle,
-                            refreshButton: { cardHandle },
-                            openMenu: { handle in axClient.showMenuAsync(handle.element, timeout: 1.5) },
-                            pollMenu: { handle in
-                                let menus = axClient.findOpenPopupMenus(
-                                    appEl: appHandle.element, window: winHandle.element, anchor: handle.element)
-                                let item = axClient.findPopupMenuItems(in: menus, requirePathValue: false).first {
-                                    GeminiSelectors.isCopyImageMenuItem($0.node)
-                                }.map { AXElementHandle($0.element) }
-                                return (menus.count, item)
-                            },
-                            cleanupFailedAttempt: { handle, _ in
-                                axClient.dismissMenuSafely(
-                                    appEl: appHandle.element, window: winHandle.element,
-                                    anchor: handle.element, pid: pid, alwaysSendEscapeFallback: true)
-                            }
-                        )
+                        let selection = try await self.selectContextMenuItem(
+                            anchor: cardHandle, app: appHandle, window: winHandle, pid: pid,
+                            timeout: 1.5, focusBeforeOpen: false, match: GeminiSelectors.isCopyImageMenuItem)
                         guard let copyItemHandle = selection.matchedItem else {
                             axClient.dismissMenuSafely(
                                 appEl: appHandle.element, window: winHandle.element,
@@ -453,5 +417,34 @@ extension GeminiDriver {
                 matching: GeminiSelectors.isRichImageCard))
         }
         return cards.last
+    }
+
+    private func selectContextMenuItem(
+        anchor: AXElementHandle, app: AXElementHandle, window: AXElementHandle, pid: pid_t,
+        timeout: Float, focusBeforeOpen: Bool, match: @escaping @Sendable (AXNode) -> Bool
+    ) async throws -> (matchedItem: AXElementHandle?, finalToken: AXAsyncPressToken?) {
+        let axClient = self.ax
+        let sel = try await driveFolderPopupSelection(
+            initialButton: anchor,
+            refreshButton: { anchor },
+            openMenu: { handle in
+                if focusBeforeOpen { _ = axClient.setFocused(handle.element) }
+                return axClient.showMenuAsync(handle.element, timeout: timeout)
+            },
+            pollMenu: { handle in
+                let menus = axClient.findOpenPopupMenus(
+                    appEl: app.element, window: window.element, anchor: handle.element)
+                let item = axClient.findPopupMenuItems(in: menus, requirePathValue: false).first {
+                    match($0.node)
+                }.map { AXElementHandle($0.element) }
+                return (menus.count, item)
+            },
+            cleanupFailedAttempt: { handle, _ in
+                axClient.dismissMenuSafely(
+                    appEl: app.element, window: window.element, anchor: handle.element,
+                    pid: pid, alwaysSendEscapeFallback: true)
+            }
+        )
+        return (sel.matchedItem, sel.finalToken)
     }
 }

@@ -190,12 +190,9 @@ public enum DaemonTransportError: Error, Sendable, Equatable, LocalizedError {
     case bootstrapFailed(String)
     case invalidResponse(String)
     public var isBootstrapEligible: Bool {
-        if case .socketAbsent = self {
-            return true
-        } else if case .connectionRefused = self {
-            return true
-        } else {
-            return false
+        switch self {
+        case .socketAbsent, .connectionRefused: return true
+        default: return false
         }
     }
     public var isTimeout: Bool { if case .timeout = self { return true } else { return false } }
@@ -551,13 +548,17 @@ public struct DaemonClient: Sendable {
             case .failure(.socketAbsent), .failure(.connectionRefused):
                 return runOfflineDryRun()
             case .failure(let err):
-                return .error(
-                    "Daemon error: \(err.localizedDescription)",
-                    errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
-                    recoverable: err.isTransientReconnectable)
+                return Self.transportErrorOutcome(err)
             }
         }
         return await callToolOutcome(req, timeoutOverrideMs: effMs, emptyMessage: "Empty gc payload.")
+    }
+
+    private static func transportErrorOutcome(_ err: DaemonTransportError) -> ToolCallOutcome {
+        .error(
+            "Daemon error: \(err.localizedDescription)",
+            errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
+            recoverable: err.isTransientReconnectable)
     }
 
     public func executeTool(name: String, arguments: JSONValue, timeoutOverrideMs: Int32? = nil) async
@@ -584,10 +585,7 @@ public struct DaemonClient: Sendable {
                 resp.errorMessage ?? emptyMessage, errorCode: resp.errorCode ?? "daemon_rpc_failed",
                 recoverable: resp.errorCode == GDDEngine.drainingErrorCode)
         } catch let err as DaemonTransportError {
-            return .error(
-                "Daemon error: \(err.localizedDescription)",
-                errorCode: err.isTimeout ? "daemon_timeout" : "daemon_unavailable",
-                recoverable: err.isTransientReconnectable)
+            return Self.transportErrorOutcome(err)
         } catch {
             return .error(
                 "Daemon error: \(error.localizedDescription)", errorCode: "daemon_unavailable", recoverable: false)
@@ -767,10 +765,6 @@ public struct DaemonClient: Sendable {
     public static func sendOverFilesystemSocketAsync(
         _ request: DaemonRPCRequest, socketPath: String, timeoutMilliseconds: Int32
     ) async -> Result<DaemonRPCResponse, DaemonTransportError> {
-        var preSt = Darwin.stat()
-        if Darwin.lstat(socketPath, &preSt) != 0 && errno == ENOENT {
-            return .failure(.socketAbsent("Socket absent at '\(socketPath)'."))
-        }
         let box = OSAllocatedUnfairLock<(fd: Int32, cancelled: Bool)>(initialState: (-1, false))
         return await withTaskCancellationHandler {
             let started = startConnect(socketPath, cancelBox: box)

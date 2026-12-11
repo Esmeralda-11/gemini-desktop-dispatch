@@ -191,27 +191,7 @@ public enum BookmarkReader {
     public static func normalizePath(_ rawPath: String) -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let standardized = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
-        var out = standardized
-        var current = URL(fileURLWithPath: standardized)
-        var missingTail: [String] = []
-        while true {
-            if let ptr = current.path.withCString({ Darwin.realpath($0, nil) }) {
-                defer { Darwin.free(ptr) }
-                let base = String(cString: ptr)
-                out =
-                    missingTail.isEmpty
-                    ? base
-                    : missingTail.reversed().reduce(URL(fileURLWithPath: base)) { $0.appendingPathComponent($1) }
-                        .standardizedFileURL.path
-                break
-            }
-            let comp = current.lastPathComponent
-            let parent = current.deletingLastPathComponent()
-            if current.path == "/" || comp.isEmpty || comp == "/" || parent.path == current.path { break }
-            missingTail.append(comp)
-            current = parent
-        }
+        var out = Security.canonicalizePath(trimmed)
         while out.count > 1 && out.hasSuffix("/") { out.removeLast() }
         return out
     }
