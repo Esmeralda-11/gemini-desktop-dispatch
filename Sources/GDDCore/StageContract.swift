@@ -64,6 +64,7 @@ public final class StageAutomationState: Sendable {
         var latestHumanSummonMs: Int64?
         var backgroundPreemptGeneration: UInt64 = 0
         var backgroundCancelHandlers: [UUID: @Sendable () -> Void] = [:]
+        var idleReleaseHandlers: [UUID: @Sendable () -> Void] = [:]
     }
     private let lock = OSAllocatedUnfairLock<Inner>(initialState: Inner())
     public init() {}
@@ -84,13 +85,26 @@ public final class StageAutomationState: Sendable {
     public func end(
         nowMs: Int64 = StageAutomationState.currentEpochMs(), isBackgroundMaintenance: Bool = false
     ) {
-        lock.withLock {
-            $0.activeDepth = max(0, $0.activeDepth - 1)
+        let releaseHandlers: [@Sendable () -> Void] = lock.withLock { s in
+            let wasActive = s.activeDepth > 0
+            s.activeDepth = max(0, s.activeDepth - 1)
             if isBackgroundMaintenance {
-                $0.backgroundMaintenanceDepth = max(0, $0.backgroundMaintenanceDepth - 1)
+                s.backgroundMaintenanceDepth = max(0, s.backgroundMaintenanceDepth - 1)
             }
-            $0.lastReleasedMs = nowMs
+            s.lastReleasedMs = nowMs
+            return (wasActive && s.activeDepth == 0) ? Array(s.idleReleaseHandlers.values) : []
         }
+        for notify in releaseHandlers { notify() }
+    }
+
+    public func registerIdleReleaseHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        lock.withLock { $0.idleReleaseHandlers[id] = handler }
+        return id
+    }
+
+    public func unregisterIdleReleaseHandler(_ id: UUID) {
+        _ = lock.withLock { $0.idleReleaseHandlers.removeValue(forKey: id) }
     }
 
     public func withAutomation<T>(

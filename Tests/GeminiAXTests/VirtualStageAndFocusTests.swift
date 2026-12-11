@@ -2843,4 +2843,169 @@ struct VirtualStageAndFocusTests {
         #expect(hCorner.status?.stageDisplay?.frame.x == 1920)
         #expect(hCorner.status?.stageDisplay?.frame.y == 1080)
     }
+
+    @Test("Dock/NotificationCenter bundle ID matching is locale-independent and foreground/re-click fallbacks recall parked Gemini")
+    @MainActor
+    func bundleIDSurfaceMatchingAndForegroundReclickRecallFallbacks() async throws {
+        // 1. Bundle ID matching works on localized Chinese macOS ("程序坞" / "通知中心") and rejects spoofed layer-0 "Dock".
+        let dockBounds: [String: Any] = ["X": 0.0, "Y": 0.0, "Width": 1920.0, "Height": 1080.0]
+        let bannerBounds: [String: Any] = ["X": 1580.0, "Y": 32.0, "Width": 330.0, "Height": 96.0]
+        let fakeAppBounds: [String: Any] = ["X": 0.0, "Y": 980.0, "Width": 1920.0, "Height": 100.0]
+
+        let chineseDockList: [[String: Any]] = [[
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowBounds as String: dockBounds,
+            kCGWindowOwnerName as String: "程序坞",
+            kCGWindowOwnerPID as String: NSNumber(value: 1001),
+            kCGWindowLayer as String: NSNumber(value: 20),
+        ]]
+        #expect(
+            StageEventMonitor.isCursorOverDockOrNotificationWindow(
+                at: StagePoint(x: 960, y: 1050),
+                windowList: chineseDockList,
+                bundleIdentifierForPID: { $0 == 1001 ? "com.apple.dock" : nil }
+            ) == true
+        )
+
+        let chineseNotificationList: [[String: Any]] = [[
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowBounds as String: bannerBounds,
+            kCGWindowOwnerName as String: "通知中心",
+            kCGWindowOwnerPID as String: NSNumber(value: 1002),
+            kCGWindowLayer as String: NSNumber(value: 25),
+        ]]
+        #expect(
+            StageEventMonitor.isCursorOverDockOrNotificationWindow(
+                at: StagePoint(x: 1740, y: 72),
+                windowList: chineseNotificationList,
+                bundleIdentifierForPID: { $0 == 1002 ? "com.apple.notificationcenterui" : nil }
+            ) == true
+        )
+
+        let spoofedDockList: [[String: Any]] = [[
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowBounds as String: fakeAppBounds,
+            kCGWindowOwnerName as String: "Dock",
+            kCGWindowOwnerPID as String: NSNumber(value: 2001),
+            kCGWindowLayer as String: NSNumber(value: 0),
+        ]]
+        #expect(
+            StageEventMonitor.isCursorOverDockOrNotificationWindow(
+                at: StagePoint(x: 960, y: 1050),
+                windowList: spoofedDockList,
+                bundleIdentifierForPID: { $0 == 2001 ? "com.example.spoofed" : nil }
+            ) == false
+        )
+
+        // Layer-0 normal app covering a point above Dock/NotificationCenter blocks match.
+        let coveredByNormalAppList: [[String: Any]] = [
+            [
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: fakeAppBounds,
+                kCGWindowOwnerName as String: "App",
+                kCGWindowOwnerPID as String: NSNumber(value: 2002),
+                kCGWindowLayer as String: NSNumber(value: 0),
+            ],
+            [
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: dockBounds,
+                kCGWindowOwnerName as String: "程序坞",
+                kCGWindowOwnerPID as String: NSNumber(value: 1001),
+                kCGWindowLayer as String: NSNumber(value: 20),
+            ],
+        ]
+        #expect(
+            StageEventMonitor.isCursorOverDockOrNotificationWindow(
+                at: StagePoint(x: 960, y: 1050),
+                windowList: coveredByNormalAppList,
+                bundleIdentifierForPID: { pid in
+                    if pid == 2002 { return "com.example.normalapp" }
+                    if pid == 1001 { return "com.apple.dock" }
+                    return nil
+                }
+            ) == false
+        )
+
+        // 2. Re-clicking Dock while Gemini is ALREADY frontmost & parked recalls window even under active automation.
+        let mainDisplay = makePrimaryMacBookDisplay()
+        let rememberedFrame = StageRect(x: 160, y: 90, width: 1280, height: 800)
+        let harness = MockStageHarness(displays: [mainDisplay], mainID: 1, windowFrame: rememberedFrame)
+        harness.state.withLock { $0.visibleMainFrame = StageRect(x: 0, y: 38, width: 1920, height: 972) }
+        let gate = StageAutomationState()
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            automationState: gate,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 7171
+        )
+        _ = await manager.parkGeminiWindow()
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
+
+        let monitor = StageEventMonitor(
+            manager: manager,
+            automationState: gate,
+            displayController: harness,
+            windowPositioner: harness,
+            dockReclickSettleNanoseconds: 15_000_000,
+            idleFallbackDelayNanoseconds: 20_000_000,
+            systemSummonSurfaceResolver: { pt in pt.y >= 1010 }
+        )
+        monitor.start()
+        defer { monitor.stop() }
+
+        // 2a. User clicks another app in Dock -> Gemini deactivates before settle -> must NOT summon Gemini.
+        gate.begin()
+        harness.state.withLock { $0.isFrontmost = true }
+        monitor.handleGlobalLeftMouseUp(cursorLocationOverride: StagePoint(x: 960, y: 1050))
+        harness.state.withLock { $0.isFrontmost = false }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
+
+        // 2b. User re-clicks Gemini in Dock -> Gemini stays frontmost through settle -> summons immediately.
+        harness.state.withLock { $0.isFrontmost = true }
+        monitor.handleGlobalLeftMouseUp(cursorLocationOverride: StagePoint(x: 960, y: 1050))
+        for _ in 0..<30 {
+            if await manager.statusSnapshot().isGeminiParked == false { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await manager.statusSnapshot().isGeminiParked == false)
+        #expect(await manager.statusSnapshot().windowState == .foregroundMain)
+        #expect(gate.latestHumanSummonMs() != nil)
+        gate.end(nowMs: StageAutomationState.currentEpochMs() - 1_000)
+
+        // 3. Automation ends while Gemini is already frontmost & parked -> idle-release fallback recalls window.
+        harness.state.withLock { $0.isFrontmost = false }
+        _ = await manager.parkGeminiWindow()
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
+
+        gate.begin()
+        harness.state.withLock { $0.isFrontmost = true }
+        // While automation is active, idle-only keeper fallback must NOT touch the window.
+        let skippedWhileActive = await manager.summonIfFrontmostAndParkedWhileIdle()
+        #expect(skippedWhileActive == nil)
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
+
+        // Once automation ends cleanly (past tail debounce), registered idleReleaseHandler triggers fallback summon.
+        gate.end(nowMs: StageAutomationState.currentEpochMs() - 1_000)
+        for _ in 0..<30 {
+            if await manager.statusSnapshot().isGeminiParked == false { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await manager.statusSnapshot().isGeminiParked == false)
+        #expect(await manager.statusSnapshot().windowState == .foregroundMain)
+
+        // 4. Direct keeper fallback recalls frontmost+parked Gemini when idle, and preserves non-frontmost parked state.
+        harness.state.withLock { $0.isFrontmost = false }
+        _ = await manager.parkGeminiWindow()
+        #expect(await manager.summonIfFrontmostAndParkedWhileIdle() == nil)
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
+
+        harness.state.withLock { $0.isFrontmost = true }
+        let recalled = await manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_keeper")
+        #expect(recalled?.ok == true)
+        #expect(await manager.statusSnapshot().isGeminiParked == false)
+        #expect(await manager.statusSnapshot().windowState == .foregroundMain)
+    }
 }

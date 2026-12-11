@@ -20,7 +20,8 @@ public final class GDDDaemon: Sendable {
     public static let defaultUpgradeCheckIntervalNanoseconds: UInt64 = DaemonUpgradeWatcher
         .defaultCheckIntervalNanoseconds
 
-    public let stateDir: URL?, socketPath: String, lockPath: String, manager: VirtualStageManager, engine: GDDEngine
+    public let stateDir: URL?, socketPath: String, lockPath: String, manager: VirtualStageManager, engine: GDDEngine,
+        automationState: StageAutomationState
     public let enableBackgroundKeeper, autoEnsureOnStart, recoverOnStart: Bool
     public let keeperIntervalNanoseconds, upgradeCheckIntervalNanoseconds, upgradeDrainTimeoutNanoseconds: UInt64
 
@@ -48,12 +49,14 @@ public final class GDDDaemon: Sendable {
         self.stateDir = stateDir
         self.socketPath = socketPath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         self.lockPath = lockPath ?? GDDPaths.daemonLockPath(stateDir: stateDir)
+        self.automationState = automationState
         let stagePrefsStore = StageUserPrefsStore(stateDir: stateDir)
         let mgr =
             manager
             ?? VirtualStageManager(
                 prefsStore: StageWindowPrefsStore(stateDir: stateDir),
                 stagePrefsStore: stagePrefsStore,
+                automationState: automationState,
                 daemonPID: Darwin.getpid())
         self.manager = mgr
         if let engine {
@@ -133,6 +136,7 @@ public final class GDDDaemon: Sendable {
             enableBackgroundKeeper
             ? spawnPeriodicTask(intervalNs: keeperIntervalNanoseconds) { d in
                 _ = await d.engine.tickBackgroundKeeper()
+                _ = await d.manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_keeper")
                 return false
             } : nil
         let drainNs = upgradeDrainTimeoutNanoseconds
@@ -201,12 +205,13 @@ public final class GDDDaemon: Sendable {
         }
         state.withLock { $0.serveTask = serveTask }
         let mgr = manager
+        let autoState = automationState
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             _ = app.setActivationPolicy(.accessory)
             LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
             LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
-            let monitor = StageEventMonitor(manager: mgr)
+            let monitor = StageEventMonitor(manager: mgr, automationState: autoState)
             monitor.start()
             DispatchQueue.main.async { [self] in if self.state.withLock({ $0.stopRequested }) { self.requestStop() } }
             if self.state.withLock({ s -> Bool in
