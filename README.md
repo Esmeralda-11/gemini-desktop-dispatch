@@ -1,6 +1,6 @@
-# 桌面派单插件 Gemini Desktop Dispatch（主程序 `gdd` v5.3.0）
+# 桌面派单插件 Gemini Desktop Dispatch（主程序 `gdd` v5.4.0）
 
-桌面派单主程序 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单引擎常驻守护进程与模型上下文协议（MCP）插件（可执行文件 `./bin/gdd`，版本 `v5.3.0`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端应用 `Gemini.app` 并发与自动排队执行。
+桌面派单主程序 `gdd` 是一个面向 macOS 的纯原生 Swift 6 单引擎常驻守护进程与模型上下文协议（MCP）插件（可执行文件 `./bin/gdd`，版本 `v5.4.0`），用于将 Antigravity、Codex、Claude Desktop、Cursor 等宿主客户端的重活任务，直接派发给本机桌面端应用 `Gemini.app` 并发与自动排队执行。
 
 零 Python、零 Node、零外部运行时依赖。通过单实例常驻引擎命令 `gdd daemon`（运行于后台辅助进程激活策略 `.accessory`，绑定私有 `0600` 权限本地套接字 `gdd.sock`）、3 个紧凑派单工具（派发工具 `dispatch` / 续等与审批工具 `continue` / 状态检查工具 `inspect`）、顶层虚拟舞台快捷命令 `gdd stage`、全链路统一的普通持久化侧边栏会话（问答与任务模式均绑定原生会话唯一编号 `c_...` 严格防串台，完工后按 5 护栏自动消未读小蓝点）、跨客户端共享的本地关系型账本（SQLite WAL 账本）与先进先出（FIFO）自动排队队列、原生生命周期钩子配置文件 `hooks.json`、全机型自适应避角虚拟舞台与会话层光标空气墙（虚拟舞台管理器 `VirtualStageManager` + 光标空气墙控制器 `CursorWallController` + 批量焦点守卫 `FocusGuard`）、6 个隔离工作槽位（槽位根目录 `~/gemini-slots/slot-1..6`，动态识别已授权槽位）以及 2 次分层自动续跑 + 苹果文件系统（APFS）半成品快照保底，无感地在后台完成长文本分析、多视角比稿、全仓盲审与隔离代码改造。
 
@@ -10,7 +10,7 @@ Antigravity / Codex / Claude Desktop / Cursor
    ▼
 ./bin/gdd  (macOS Swift 6 单引擎常驻守护进程 gdd daemon · SQLite3 WAL 跨端共享账本 + FIFO 自动排队)
    ├─ 轻量问答 / 追问 ──▶ Gemini.app Ask 持久化会话（侧边栏 c_... 防串台，模型 + 思考深度，完工 5 护栏自动消未读蓝点）
-   ├─ 并发桌面生图 / 追改 ──▶ Gemini.app Ask 原生生图池（1..6 路并发 + ClipboardGuard 剪贴板守护 + 无损原图/manifest.json）
+   ├─ 并发桌面生图 / 追改 ──▶ Gemini.app Ask 原生生图池（1..12 路统一 FIFO 队列 / 6 路并发 + ClipboardGuard 剪贴板守护 + 无损原图/manifest.json）
    ├─ 隔离编码 / 视觉评审 ─▶ ~/gemini-slots/slot-1..6（git / 二进制 pack 零拷贝文件总线 + as_name 别名 + DispatchSource 唤醒）
    │                      ├─ 满槽自动入队（单批最多 12 路任务，释槽按 FIFO 自动补位点火）
    │                      ├─ 2 次分层自动续跑（原对话续跑 / 新窗接力）+ APFS partial 快照保底 + continue(resume)
@@ -22,10 +22,10 @@ Antigravity / Codex / Claude Desktop / Cursor
 
 ## 设计要点
 
-- **并发桌面对话生图池、看图问答 + 二进制文件总线（v5.3.0）**：`dispatch({ command: "image", ... })` 在默认 `desktop_first` 策略下直接驱动桌面端 Ask 模式原生「生成图片」并发出图（单批最多 6 路，不静默回退付费 API），通过原子剪贴板守护 `ClipboardGuard` 无损保存 `≥1024px` 原图（`.png`/`.jpg`/`.tiff`）并写出批量清单 `manifest.json`；普通文字 Ask 亦支持直接传本地图片 `input_files` 及原对话 `continue(action: "reply", input_files)` 贴参考图发问（不开生图芯片、纯文本回传）；`slot_mode: "pack"` 原生支持通过 APFS 写时复制将图片等二进制素材按稳定别名 `as_name` 零拷贝送入 `inputs/`，实现“多路生图 → 任务模式对比评分/下一步规划 → 原对话精修”完整闭环。
-- **6 物理槽位 + 动态授权过滤 + SQLite WAL 满槽自动排队**：物理槽位默认升级至 `slot-1..6`（`power` 档默认并发 `6`，单次 `tasks` / `@g compare` 上限 `12`）。引擎自动按 `Gemini.app` 书签过滤已授权槽位——若尚未补授权 `slot-5`/`slot-6`，平稳调度 `slot-1..4` 绝不报错，补授权后立即解锁 6 槽并发。所需槽位超过空闲槽位时，前 K 个立即入槽执行，超出任务以 `status: "queued"` 原子写入 SQLite WAL，任一槽位释放时按 FIFO 自动弹出顶上。
-- **统一持久化侧边栏会话 + 全自动无感回收（磁盘快照 + 侧栏空闲低速流控）**：Ask 与 Task 全链路走普通持久化会话并绑定侧边栏唯一编号 `c_...`。① **磁盘快照自动回收**（纯文件、零界面、每 10 分钟）：永久保留轻量化报告 `outputs/` 与 `changes.patch` 及运行中/待审批任务，自动淘汰超期已完结全量副本（≥24h）、失败断点快照（≥72h）并维持总容量 ≤4 GB（支持 `GDD_SNAPSHOT_GC=0` / `GDD_SNAPSHOT_MAX_BYTES`）。② **侧栏对话全自动低速流控**：零水位线统一规则、严格基于账本 `c_...` 白名单绝不触碰个人对话；消蓝点要求全局键鼠空闲 ≥10 秒（`GDD_UNREAD_CLEAR_IDLE_SECONDS`）；过期删单（普通任务/问答 ≥30m、生图 ≥24h 且永保最新 15 条）要求键鼠完全空闲 ≥5 分钟（`GDD_AUTO_GC_IDLE_SECONDS`）、每轮最多 1 条且强制冷却 60 秒（`GDD_AUTO_GC_COOLDOWN_SECONDS`），用户点击程序坞或移动键鼠毫秒级中止放锁且切走后延迟至下次派单再停泊；亦可随时运行应急命令 `gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit N] [--json]`。
-- **全机型自适应避角虚拟舞台与会话层零黏滞光标空气墙（v5.2.0）**：所有客户端共用单实例常驻守护进程 `gdd daemon`（采用无程序坞图标且稳定接收系统事件的辅助进程策略 `.accessory`）。虚拟舞台管理器 `VirtualStageManager` 按宿主屏高度（`1280x800` 至 `2560x1440+`，以及低分缩放屏 `1024x640` 三级平滑降级）以 `1x` 非高分屏低显存模式生成 `16px` 对齐虚拟副屏，自动避开程序坞方向与多物理屏内部拼接边，在挂载边上下各留纯物理硬角墙保住系统触发角；专用高优交互线程 `.userInteractive` 上的光标空气墙控制器 `CursorWallController`（基于会话层事件拦截器 `CGEventTap`）仅拦截 4 类鼠标移动与拖拽事件，按单轴贴缝顺滑钳制防误入虚拟屏，支持穿透热键（默认组合键 `ctrl+opt`）、自动化事件魔数 `gddAutomationEventMagic` 放行、超时自愈与 10 秒超 5 次熔断保护（无权限时自动优雅降级至全局事件监听 `nsevent_fallback`）；所有偏好持久化于 `0600` 权限虚拟舞台配置文件 `stage_prefs.json`（执行关闭命令 `gdd stage off` 后重启亦不自动复活），无虚拟舞台环境平滑退化为底层常驻策略 `keep_behind`（或开启后台隐藏环境变量 `GDD_BACKGROUND_HIDE=1`）。
+- **并发桌面对话生图池、看图问答 + 二进制文件总线（v5.4.0）**：`dispatch({ command: "image", ... })` 在默认 `desktop_first` 策略下直接驱动桌面端 Ask 模式原生「生成图片」并发出图（单批支持 `1..12` 路统一 FIFO 队列，最多 6 路同时生成、超出自动入账本 `.queued` 队列补位，不静默回退付费 API），通过原子剪贴板守护 `ClipboardGuard`（锁外键鼠空闲等待与超大/延迟剪贴板项安全避让）无损保存 `≥1024px` 原图（`.png`/`.jpg`/`.tiff`）并写出批量清单 `manifest.json`；普通文字 Ask 亦支持直接传本地图片 `input_files` 及原对话 `continue(action: "reply", input_files)` 贴参考图发问（不开生图芯片、纯文本回传）；`slot_mode: "pack"` 原生支持通过 APFS 写时复制将图片等二进制素材按稳定别名 `as_name` 零拷贝送入 `inputs/`，实现“多路生图 → 任务模式对比评分/下一步规划 → 原对话精修”完整闭环。
+- **6 物理槽位 + 动态授权过滤 + SQLite WAL 满槽自动排队**：物理槽位默认升级至 `slot-1..6`（`power` 档默认并发 `6`，单次 `tasks` / `@g compare` 上限 `12`）。引擎自动按 `Gemini.app` 书签过滤已授权槽位——若尚未补授权 `slot-5`/`slot-6`，平稳调度 `slot-1..4` 绝不报错，补授权后立即解锁 6 槽并发。所需槽位或生图并发超过当前空闲容量时，超出任务以 `status: "queued"` 原子写入 SQLite WAL（多路问答/生图开启 `detach: true` 时预写入队列并亚秒级返回全部 `job_ids`），任一并发槽释放时按 FIFO 自动弹出顶上。
+- **统一持久化侧边栏会话 + 全自动无感回收 + 单一热加载配置 `config.json`**：Ask 与 Task 全链路走普通持久化会话并绑定侧边栏唯一编号 `c_...`，钩子与运行态统一以单一 `0600` 权限 SQLite WAL 为真相源。① **单一配置文件 `config.json`**：将路由档位、虚拟舞台偏好、侧边栏回收参数与磁盘快照回收参数统一收敛到 `<stateDir>/config.json`（按文件修改时间热加载生效，启动时自动无损迁移旧版 `profile.json` / `stage_prefs.json`），进程环境变量收敛为仅 4 个引导定位变量（`GDD_STATE_DIR`、`GDD_SLOTS_ROOT`、`GDD_CLIENT_KIND`、`GDD_SESSION_ID`），并在 `gdd doctor` 中回显生效配置快照与来源。② **磁盘快照自动回收**（纯文件、零界面、每 10 分钟）：永久保留轻量化报告 `outputs/` 与 `changes.patch` 及运行中/待审批任务，自动淘汰超期已完结全量副本（≥24h）、失败断点快照（≥72h）并维持总容量 ≤4 GB。③ **侧栏对话全自动低速流控**：严格基于账本 `c_...` 白名单绝不触碰个人对话；消蓝点要求全局键鼠空闲 ≥10 秒；过期删单（普通任务/问答 ≥30m、生图 ≥24h 且永保最新 15 条）要求键鼠完全空闲 ≥5 分钟、每轮最多 1 条且强制冷却 60 秒，用户点击程序坞或移动键鼠毫秒级中止放锁且切走后延迟至下次派单再停泊；亦可随时运行应急命令 `gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit N] [--json]`。
+- **全机型自适应避角虚拟舞台与会话层零黏滞光标空气墙**：所有客户端共用单实例常驻守护进程 `gdd daemon`（采用无程序坞图标且稳定接收系统事件的辅助进程策略 `.accessory`）。虚拟舞台管理器 `VirtualStageManager` 按宿主屏高度（`1280x800` 至 `2560x1440+`，以及低分缩放屏 `1024x640` 三级平滑降级）以 `1x` 非高分屏低显存模式生成 `16px` 对齐虚拟副屏，自动避开程序坞方向与多物理屏内部拼接边，在挂载边上下各留纯物理硬角墙保住系统触发角；专用高优交互线程 `.userInteractive` 上的光标空气墙控制器 `CursorWallController`（基于会话层事件拦截器 `CGEventTap`）仅拦截 4 类鼠标移动与拖拽事件，按单轴贴缝顺滑钳制并内置 `8ms` / `≥2pt` 跃迁节流防高回报率鼠标触发系统熔断，支持穿透热键（默认组合键 `ctrl+opt`）、自动化事件魔数 `gddAutomationEventMagic` 放行、超时自愈、10 秒超 5 次熔断保护以及辅助功能权限恢复后自动从 `nsevent_fallback` 热升级回 `cgeventtap`；所有舞台偏好统一持久化于 `<stateDir>/config.json`（执行关闭命令 `gdd stage off` 后重启亦不自动复活），无虚拟舞台环境平滑退化为底层常驻策略 `keep_behind`。
 - **中途停止预防 + 2 次分层自动续跑 + APFS 半成品快照保底**：
   - **预防**：`BRIEF.md` 内置 20 分钟阶段落盘契约；`inspect summary` 与 `continue(tick)` 自动巡检并归档超过 1 小时失联的非槽位 `Ask` 僵尸单。
   - **分层自动续跑（最多 2 次）**：槽位遇非限流中断（`TurnState.failed` / `conversationNotFound` / `emptyResponse`）时保留原槽位文件不清空，先通过 APFS `/bin/cp -cR` 留存 `partial-attempt-<n>` 快照并轮换 `run_nonce`，优先在原对话断点续跑，若原对话丢失则新开挂接同一槽位目录的 Task 对话接力；遇限流/额度告警则写入 `tierCooldowns` 冷却并保存快照后立即释槽，不死磕重试；遇 `needs_approval` 严守人工审批硬停红线，绝不自动点击、绝不释槽。
@@ -88,7 +88,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
 ## 路由档位与 Ask / Task 边界
 
-优先级：`GDD_PROFILE` 环境变量 > 本地配置 `profile.json` > 默认 `balanced`。
+配置真相源：`<stateDir>/config.json`（热加载生效，默认 `balanced`，可通过 `gdd profile <balanced|power|fast>` 修改）。
 
 | 配置档 | 默认并发 | `quick` | `deep` | `brainstorm` | `review` | `build`（Task 模式，不传 `level`） |
 |---|---|---|---|---|---|---|
@@ -148,10 +148,7 @@ tool_timeout_sec = 1800
   "mcpServers": {
     "gdd": {
       "command": "/Users/<you>/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd",
-      "args": ["mcp"],
-      "env": {
-        "GDD_PROFILE": "balanced"
-      }
+      "args": ["mcp"]
     }
   }
 }
@@ -179,7 +176,7 @@ tool_timeout_sec = 1800
 - **凭据隔离与脱敏**：拦截 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥与真实 `.env*` 文件（仅放行 `.env.example` / `.env.sample` / `.env.template`）；出站补丁与本地 `0600` 状态日志自动脱敏密钥为 `[REDACTED]`。
 - **宿主机校验边界说明**：闭集验证拒绝自定义命令与可执行路径，执行前会剥离宿主机密钥环境变量并检查构建/依赖清单是否被篡改；注意 `build` / `test` 仍在宿主机用户态运行（非系统沙盒），若处理完全不可信的第三方仓库，建议先人工审阅补丁后再执行宿主机测试。
 - **主分支只读隔离**：代码槽位通过独立 `git clone` 在 `~/gemini-slots/slot-1..6` 的 `gemini/slot-<n>-<slug>` 分支工作，不直接改动源仓库当前工作区或主分支。
-- **批量焦点守卫与底层常驻策略（`FocusGuard` / `withBatchFocusScope`）**：多路派单共用单次焦点守卫作用域，默认采用 `keepBehind` 底层常驻策略（不反复 `hide()` / `unhide()`），仅在检测到抢占焦点或 `Gemini.app` 主窗层级浮出用户窗口上方时无感压回；如需旧版自动隐藏回退，可显式设置 `GDD_BACKGROUND_HIDE=1`。
+- **批量焦点守卫与底层常驻策略（`FocusGuard` / `withBatchFocusScope`）**：多路派单共用单次焦点守卫作用域，无虚拟舞台时自动采用 `keepBehind` 底层常驻策略（不反复 `hide()` / `unhide()`），仅在检测到抢占焦点或 `Gemini.app` 主窗层级浮出用户窗口上方时无感压回。
 
 ---
 

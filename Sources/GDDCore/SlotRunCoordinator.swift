@@ -1,0 +1,623 @@
+import Darwin
+import Foundation
+import os
+
+extension ExecutionPipeline {
+    internal func failAndReleaseSlot(
+        _ current: RunRecord, reason: String, snapshotTag: String, fallbackSnapshot: String? = nil, note: String?,
+        wallElapsed: Double, autoDrain: Bool, extraMutation: ((inout RunRecord) -> Void)? = nil
+    ) async throws -> RunRecord {
+        var snap = fallbackSnapshot ?? current.partialSnapshotPath
+        if let slotPath = current.folder {
+            snap =
+                (try? await workspace.snapshotPartial(slotPath: slotPath, runId: current.runId, tag: snapshotTag))
+                ?? snap
+        }
+        let safeReason = FailureReasonSanitizer.sanitize(
+            reason, stage: current.stage, runId: current.runId, slotId: current.slotId,
+            conversationId: current.conversationId)
+        let failedRec =
+            try ledger.mutateRun(current.runId) { rec in
+                (
+                    rec.status, rec.errorReason, rec.elapsedSeconds, rec.partialSnapshotPath, rec.approvalPrompt,
+                    rec.approvalButtons
+                ) = (.failed, safeReason, wallElapsed, snap ?? rec.partialSnapshotPath, nil, [])
+                if let note { rec.note = note }
+                extraMutation?(&rec)
+            } ?? current
+        if let lease = current.leaseId {
+            _ = try? workspace.releaseSlot(lease, force: true)
+        } else if let sid = current.slotId, let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            Self.slotOwnsRun(slot, current)
+        {
+            _ = try? workspace.releaseSlot(slot.leaseId ?? sid, force: true)
+        }
+        await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
+        await autoDrainIfAllowed(autoDrain)
+        return failedRec
+    }
+
+    internal func failSlotOnQuotaCooldown(
+        _ current: RunRecord, reason: String, wallElapsed: Double, autoDrain: Bool = true
+    ) async throws -> RunRecord {
+        try await withClaimedHarvest(current) {
+            ledger.setTierCooldown(tier: current.model, durationSeconds: 900, reason: reason)
+            return try await failAndReleaseSlot(
+                current, reason: reason, snapshotTag: "quota",
+                note: "quota_or_rate_limit_cooldown (partial snapshot saved)", wallElapsed: wallElapsed,
+                autoDrain: autoDrain)
+        }
+    }
+
+    internal static func isRetryableRelaySubmitError(_ error: Error) -> Bool {
+        if error is CancellationError || error is SecurityError || error is PresetError { return false }
+        if let drvErr = error as? DriverError, case .unauthorizedFolder = drvErr { return false }
+        return !isQuotaOrRateLimitError(error.localizedDescription)
+    }
+
+    internal func handleSlotInterruptionFailure(
+        _ current: RunRecord, reason: String, forceNewConversation: Bool, wallElapsed: Double, autoDrain: Bool = true
+    ) async throws -> RunRecord {
+        let normalizedReason = FailureReasonSanitizer.sanitize(
+            reason, stage: current.stage, runId: current.runId, slotId: current.slotId,
+            conversationId: current.conversationId)
+        guard let slotPath = current.folder, let slotId = current.slotId else {
+            return try await failNonSlotRun(current, reason: normalizedReason, wallElapsed: wallElapsed)
+        }
+        return try await withClaimedHarvest(current) {
+            let maxAllowed = max(0, current.maxAutoResume)
+            let exhaustedNote =
+                "auto_resume_exhausted (\(current.autoResumeCount)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover."
+            guard current.autoResumeCount < maxAllowed else {
+                return try await failAndReleaseSlot(
+                    current, reason: normalizedReason, snapshotTag: "final", note: exhaustedNote,
+                    wallElapsed: wallElapsed, autoDrain: autoDrain)
+            }
+            let attempt = current.autoResumeCount + 1
+            let snap = try? await workspace.snapshotPartial(
+                slotPath: slotPath, runId: current.runId, tag: "attempt-\(attempt)")
+            workspace.renewSlotLease(slotId: slotId, restoreLeased: true)
+            workspace.removeStaleBeacon(slotPath: slotPath)
+            let newNonce = UUID().uuidString.lowercased()
+            let cleanReason = Security.scrubSecrets(normalizedReason)
+            workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
+            var nonceSettled = false
+            var resumedSub: SubmitResult?
+            var didRetryRelay = false
+            defer {
+                if !nonceSettled {
+                    workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                }
+            }
+            if !forceNewConversation && !current.conversationId.isEmpty {
+                let samePrompt =
+                    "上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。"
+                let sameReq = SubmitRequest(
+                    prompt: samePrompt, mode: .task, model: current.model, level: nil, folder: nil,
+                    conversation: current.conversationRef)
+                resumedSub = try? await uiActor.withSerialUI { try await driver.submit(sameReq) }
+            }
+            if resumedSub == nil {
+                let relayPrompt =
+                    "请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(newNonce)`）。\n上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查 `outputs/` 与 `workspace/` 中已有文件直接从断点继续，切勿重头重做，完成后务必更新含新 `run_nonce`（`\(newNonce)`）的 `STATUS.json`。"
+                let relayReq = SubmitRequest(
+                    prompt: relayPrompt, mode: .task, model: current.model, level: nil, folder: slotPath,
+                    conversation: nil)
+                var lastRelayError: Error?
+                do { resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId) } catch {
+                    lastRelayError = error
+                    if Self.isRetryableRelaySubmitError(error) {
+                        if relayRetryDelayNanoseconds > 0 {
+                            try await Task.sleep(nanoseconds: relayRetryDelayNanoseconds)
+                        }
+                        try Task.checkCancellation()
+                        didRetryRelay = true
+                        do {
+                            resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
+                            lastRelayError = nil
+                        } catch { lastRelayError = error }
+                    }
+                }
+                if resumedSub == nil, let relayError = lastRelayError {
+                    workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                    nonceSettled = true
+                    let doc = await driver.doctor(includeModels: false, includeFolders: false)
+                    let docNotes =
+                        doc.notes.isEmpty ? "none" : Security.scrubSecrets(doc.notes.joined(separator: " | "))
+                    let safeSubmitErr = Security.scrubSecrets(
+                        FailureReasonSanitizer.sanitize(
+                            relayError.localizedDescription, stage: "auto_resume_relay_submit", runId: current.runId,
+                            slotId: slotId, conversationId: current.conversationId))
+                    let diag =
+                        "slot=\(slotId), attempt=\(attempt)/\(maxAllowed), prev_conv=\(current.conversationId.isEmpty ? "none" : current.conversationId), force_new=\(forceNewConversation), retried=\(didRetryRelay), app_running=\(doc.appRunning), ax_trusted=\(doc.axTrusted), doctor_notes=\(docNotes)"
+                    return try await failAndReleaseSlot(
+                        current,
+                        reason: "auto_resume_submit_failed: \(safeSubmitErr) (cause: \(cleanReason); diag: \(diag))",
+                        snapshotTag: "final", fallbackSnapshot: snap,
+                        note:
+                            "auto_resume_relay_failed (\(attempt)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover.",
+                        wallElapsed: wallElapsed, autoDrain: autoDrain)
+                }
+            }
+            guard let sub = resumedSub else {
+                workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                nonceSettled = true
+                return try await failAndReleaseSlot(
+                    current, reason: normalizedReason, snapshotTag: "final", note: exhaustedNote,
+                    wallElapsed: wallElapsed, autoDrain: autoDrain)
+            }
+            let now = Date().timeIntervalSince1970
+            if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
+                workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+            }
+            let updated =
+                try ledger.mutateRun(current.runId) {
+                    $0.status = .running
+                    $0.deliveryState = .running
+                    $0.conversationId = sub.conversation.id
+                    $0.runNonce = newNonce
+                    $0.autoResumeCount = attempt
+                    $0.ignoredDomDoneCount = 0
+                    $0.lastProgressAt = now
+                    $0.errorReason = nil
+                    $0.elapsedSeconds = wallElapsed
+                    $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
+                    $0.note =
+                        didRetryRelay
+                        ? "auto_resume \(attempt)/\(maxAllowed) (relay_retried)"
+                        : "auto_resume \(attempt)/\(maxAllowed)"
+                } ?? current
+            nonceSettled = true
+            return updated
+        }
+    }
+
+    internal func submitBoundOrThrow(_ req: SubmitRequest, slotId: String) async throws -> SubmitResult {
+        let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
+        workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+        return sub
+    }
+
+    internal static func slotOutputsContainAnyFile(slotPath: String) -> Bool {
+        ((try? FileManager.default.contentsOfDirectory(
+            atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent(
+                "outputs", isDirectory: true
+            ).path)) ?? []).contains { !$0.hasPrefix(".") }
+    }
+
+    internal static func slotGitHasAnyChanges(slotPath: String, baseCommit: String?) async -> Bool {
+        let slotURL = URL(fileURLWithPath: slotPath, isDirectory: true)
+        let ws = slotURL.appendingPathComponent("workspace", isDirectory: true)
+        guard WorkspaceEngine.isValidIsolatedGitWorktreeRoot(ws, expectedParent: slotURL) else { return false }
+        let gitEnv = [
+            "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        ]
+        let baseArgs = [
+            "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c",
+            "core.quotepath=false",
+        ]
+        if let base = baseCommit?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty,
+            let headRes = try? await SubprocessRunner.run(
+                executable: "/usr/bin/git", arguments: baseArgs + ["rev-parse", "HEAD"], currentDirectory: ws,
+                environment: gitEnv, timeoutSeconds: 10), headRes.exitCode == 0
+        {
+            let head = headRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty && head != base { return true }
+        }
+        let statusRes = try? await SubprocessRunner.run(
+            executable: "/usr/bin/git", arguments: baseArgs + ["status", "--porcelain=v1", "-unormal"],
+            currentDirectory: ws, environment: gitEnv, timeoutSeconds: 10)
+        return statusRes?.exitCode == 0
+            && !(statusRes?.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    public static func hasMismatchedBeaconOnDisk(slotPath: String, expectedNonce: String) -> Bool {
+        let url = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
+        guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
+            let diskNonce = (try? JSONDecoder().decode(StatusBeacon.self, from: data))?.runNonce?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !diskNonce.isEmpty
+        else { return false }
+        return diskNonce.lowercased() != expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public static func containsMismatchedRunNonce(in text: String, expectedNonce: String) -> Bool {
+        let cleanExpected = expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerText = text.lowercased()
+        guard !cleanExpected.isEmpty, !lowerText.contains(cleanExpected) else { return false }
+        let uuidPat = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        let nsRange = NSRange(lowerText.startIndex..<lowerText.endIndex, in: lowerText)
+        var extracted: Set<String> = []
+        for pattern in ["run_nonce[`\"'\\s:=]+[`\"']?(\(uuidPat))", "\\\"run_nonce\\\"\\s*:\\s*\\\"(\(uuidPat))\\\""] {
+            for match in (try? NSRegularExpression(pattern: pattern))?.matches(in: lowerText, range: nsRange) ?? []
+            where match.numberOfRanges >= 2 {
+                if let r = Range(match.range(at: 1), in: lowerText) { extracted.insert(String(lowerText[r])) }
+            }
+        }
+        return !extracted.isEmpty && !extracted.contains(cleanExpected)
+    }
+
+    /// Atomically harvests a completed slot, snapshots the stage, runs closed-set verification, and commits `.done`.
+    ///
+    /// Security invariant (fail-closed): for `.slotGit` runs requiring host build/test verification (`.auto`, `.build`, `.test`),
+    /// the isolated `snapshotDir/workspace` MUST pass real-directory integrity checks and `git reset --hard && git clean -fdx`
+    /// before `VerifyGate.run` executes; snapshot or sanitization failure fails closed (`nonReworkable: true`) and never
+    /// falls back to `VerifyProfile.auto`'s permissive HTML check.
+    internal func finalizeSlotRun(
+        _ current: RunRecord, beaconMarkdown: String?, verifyProfile: VerifyProfile, wallElapsed: Double,
+        autoDrain: Bool = true
+    ) async throws -> RunRecord {
+        try await uiActor.runNonCancellableAtomicWrite {
+            guard let slotPath = current.folder, let slotId = current.slotId else {
+                let doneRec =
+                    try ledger.mutateRun(current.runId) {
+                        $0.status = .done
+                        $0.deliveryState = .pendingDelivery
+                        $0.markdown = beaconMarkdown
+                        $0.elapsedSeconds = wallElapsed
+                    } ?? current
+                await schedulePostCompletionSidebarCleanup(for: doneRec)
+                return doneRec
+            }
+            if let latest = ledger.getRun(current.runId), latest.deliveryState != .running { return latest }
+            return try await withClaimedHarvest(current) {
+                if let latest = ledger.getRun(current.runId), latest.deliveryState != .running { return latest }
+                let previousStage = current.stage
+                let slotBaseCommit =
+                    workspace.slotStatus().first(where: { $0.slotId == slotId })?.baseCommit ?? current.baseCommit
+                let harvest: HarvestReport
+                do {
+                    harvest = try await workspace.harvest(
+                        slotPath: slotPath, slotId: slotId, mode: Self.slotMode(for: current.strategy),
+                        sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
+                        runId: current.runId, expectedNonce: current.runNonce)
+                } catch {
+                    return try await failAndReleaseSlot(
+                        current, reason: "harvest_failed: \(Security.scrubSecrets(error.localizedDescription))",
+                        snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain)
+                }
+                let primaryMd =
+                    harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId)."
+                let snapshotDir = try? await workspace.snapshotStage(
+                    slotPath: slotPath, runId: current.runId, stage: previousStage)
+                let storedVerify =
+                    current.requestedVerifyProfile.flatMap(VerifyProfile.init(rawValue:))
+                    ?? current.verifyJSON?.data(using: .utf8).flatMap {
+                        (try? JSONDecoder().decode(JSONValue.self, from: $0))?["requested"]?.stringValue
+                    }.flatMap(VerifyProfile.init(rawValue:))
+                let effVerify: VerifyProfile =
+                    verifyProfile != .none
+                    ? verifyProfile
+                    : (storedVerify ?? ((current.reviewGate && current.strategy == .slotGit) ? .auto : .none))
+                let verifyDir =
+                    snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
+                let verifyOut: VerifyOutcome
+                if current.strategy == .slotGit && effVerify != .none && effVerify != .htmlCheck {
+                    let sanitized: Bool =
+                        if let snap = snapshotDir, let vd = verifyDir {
+                            await workspace.sanitizeIsolatedGitWorktree(at: vd, expectedParent: snap)
+                        } else { false }
+                    if sanitized {
+                        verifyOut = await VerifyGate.run(
+                            profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
+                            inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: true
+                        )
+                    } else {
+                        verifyOut = VerifyOutcome(
+                            profile: effVerify.rawValue, passed: false,
+                            summary:
+                                "Security redline: failed to snapshot or sanitize isolated git worktree before host verification.",
+                            command: nil, exitCode: nil, outputTail: nil,
+                            issues: ["Failed to snapshot or sanitize isolated git worktree."], nonReworkable: true,
+                            durationSec: 0)
+                    }
+                } else {
+                    verifyOut = await VerifyGate.run(
+                        profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
+                        inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: false)
+                }
+                let harvestStr = harvest.toJSON().prettyPrintedJSONString()
+                let verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
+                if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
+                    let nextRound = current.reworkCount + 1
+                    let newNonce = UUID().uuidString.lowercased()
+                    workspace.removeStaleBeacon(slotPath: slotPath)
+                    workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
+                    let reworkMsg =
+                        "宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：\n- 校验项：\(verifyOut.profile)\n- 摘要：\(verifyOut.summary)\n- 问题列表：\(verifyOut.issues.joined(separator: "; "))\n- 输出尾部：\n\(verifyOut.outputTail ?? "(none)")\n\n修完后请重新落盘产物，并写入包含新令牌 `run_nonce`: `\(newNonce)` 的 `STATUS.json`。"
+                    let req = SubmitRequest(
+                        prompt: reworkMsg, mode: .task, model: current.model, level: nil, folder: slotPath,
+                        conversation: current.conversationRef)
+                    do {
+                        let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
+                        if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
+                            workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                        }
+                        workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
+                        return try ledger.mutateRun(current.runId) {
+                            $0.stage = previousStage
+                            $0.status = .running
+                            $0.deliveryState = .running
+                            $0.reworkCount = nextRound
+                            $0.runNonce = newNonce
+                            $0.conversationId = sub.conversation.id
+                            $0.savedTo = nil
+                            $0.ignoredDomDoneCount = 0
+                            ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) =
+                                (
+                                    effVerify.rawValue, verifyStr,
+                                    "auto_rework_verify round \(nextRound)/\(current.maxRework)", wallElapsed,
+                                    Date().timeIntervalSince1970
+                                )
+                        } ?? current
+                    } catch {
+                        workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                        return try await failAndReleaseSlot(
+                            current,
+                            reason:
+                                "verify_rework_submit_failed: \(error.localizedDescription) (verify: \(verifyOut.summary))",
+                            snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
+                        ) { ($0.markdown, $0.harvestJSON, $0.verifyJSON) = (primaryMd, harvestStr, verifyStr) }
+                    }
+                }
+                if effVerify != .none && !verifyOut.passed {
+                    return try await failAndReleaseSlot(
+                        current, reason: "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)",
+                        snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
+                    ) {
+                        $0.markdown = primaryMd
+                        $0.harvestJSON = harvestStr
+                        $0.verifyJSON = verifyStr
+                        $0.approvalPrompt = nil
+                        $0.approvalButtons = []
+                    }
+                }
+                let matchedBinaryPath: String? = current.outputFile.flatMap { outPath in
+                    guard let matched = Self.resolveExplicitSlotOutputPath(targetPath: outPath, harvest: harvest),
+                        WorkspaceEngine.isBinaryFile(atPath: matched)
+                    else { return nil }
+                    return matched
+                }
+                let (savedTo, writeErr): (String?, String?)
+                if let outPath = current.outputFile, let binSrc = matchedBinaryPath {
+                    (savedTo, writeErr) = Self.copyExplicitBinaryOutputSafely(
+                        from: binSrc, to: outPath, existingSavedTo: current.savedTo)
+                } else if let outPath = current.outputFile, WorkspaceEngine.isKnownBinaryExtension(outPath) {
+                    (savedTo, writeErr) = (
+                        current.savedTo,
+                        "output_file_binary_missing: expected binary artifact for '\(outPath)' "
+                            + "was not produced in slot outputs."
+                    )
+                } else {
+                    let explicitBody =
+                        current.outputFile.map {
+                            Self.resolveExplicitSlotOutputContent(
+                                targetPath: $0, harvest: harvest, fallbackMarkdown: primaryMd)
+                        } ?? primaryMd
+                    (savedTo, writeErr) = Self.writeExplicitOutputSafely(
+                        to: current.outputFile, existingSavedTo: current.savedTo, content: explicitBody)
+                }
+                var committed =
+                    try ledger.mutateRun(current.runId) {
+                        $0.stage = previousStage
+                        $0.status = .done
+                        $0.deliveryState = .pendingDelivery
+                        $0.markdown = primaryMd
+                        $0.savedTo = savedTo
+                        $0.harvestJSON = harvestStr
+                        $0.verifyJSON = verifyStr
+                        $0.elapsedSeconds = wallElapsed
+                        $0.lastProgressAt = Date().timeIntervalSince1970
+                        $0.approvalPrompt = nil
+                        $0.approvalButtons = []
+                        if let writeErr { ($0.errorReason, $0.note) = (writeErr, Self.joinNotes($0.note, writeErr)) }
+                    } ?? current
+                if let lease = current.leaseId ?? current.slotId { _ = try? workspace.releaseSlot(lease, force: true) }
+                await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
+                await schedulePostCompletionSidebarCleanup(for: committed)
+                await autoDrainIfAllowed(autoDrain)
+                if current.reviewGate && previousStage == "build" && verifyOut.passed {
+                    let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
+                    let patchText =
+                        harvest.patchPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map {
+                            Security.scrubSecrets(String(decoding: $0.prefix(40_000), as: UTF8.self))
+                        } ?? ""
+                    let reviewPrompt =
+                        "【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。\n请严格在结尾输出 JSON 块：`{\"verdict\":\"pass|blocker\",\"blocking_issues\":[...]}`（仅命名或风格建议勿列入 blocking_issues）。\n\n### 宿主机验证结果\n\(verifyOut.summary)\n\n### 代码变更补丁\n```diff\n\(patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText)\n```"
+                    let reviewSummaryJSON: String
+                    do {
+                        let sub = try await uiActor.withSerialUI {
+                            try await driver.submit(
+                                SubmitRequest(
+                                    prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
+                        }
+                        let revRec = try upsertAndReturn(
+                            RunRecord(
+                                conversationId: sub.conversation.id, sessionId: current.sessionId,
+                                title: "Independent Blind Review (\(current.runId))", mode: .ask,
+                                strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
+                                status: .running, deliveryState: .running, stage: "blind_review",
+                                ownerClientKind: current.ownerClientKind,
+                                ownerClientPID: current.ownerClientPID))
+                        reviewSummaryJSON = JSONValue.object([
+                            "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
+                            "status": .string("dispatched"),
+                            "next_action": .string(
+                                "Call continue(wait, job_id: \"\(revRec.runId)\") or gdd wait --job-id \(revRec.runId) to collect blind review verdict."
+                            ),
+                        ]).prettyPrintedJSONString()
+                    } catch {
+                        reviewSummaryJSON = JSONValue.object([
+                            "review_model": .string(reviewModel), "status": .string("dispatch_failed"),
+                            "error": .string(Security.scrubSecrets(error.localizedDescription)),
+                        ]).prettyPrintedJSONString()
+                    }
+                    if let updated = try? ledger.mutateRun(current.runId, { $0.reviewJSON = reviewSummaryJSON }) {
+                        committed = updated
+                    }
+                }
+                return committed
+            }
+        }
+    }
+
+    public func resumeRun(
+        runId: String, prompt: String? = nil, outputFile: String? = nil, waitSeconds: Int = 100, noWait: Bool = false
+    ) async throws -> RunRecord {
+        let validatedOut = try Self.validateOptionalOutputFile(outputFile)
+        let valid = try Security.validateJobId(runId)
+        guard await uiActor.tryClaimHarvest(valid) else {
+            throw SecurityError.invalidPath("Job '\(valid)' is currently busy in harvest or resume; retry shortly.")
+        }
+        let targetRun: RunRecord
+        do {
+            defer { uiActor.releaseHarvestSync(valid) }
+            guard let existing = ledger.getRun(valid) else {
+                throw SecurityError.invalidPath("Job '\(valid)' not found.")
+            }
+            guard existing.strategy.usesSlot else {
+                throw SecurityError.invalidPath(
+                    "Action 'resume' applies to isolated slot runs; use action='reply' for Ask conversations.")
+            }
+            guard existing.status == .failed || existing.status == .cancelled else {
+                throw SecurityError.invalidPath(
+                    "Job '\(valid)' currently has status '\(existing.status.rawValue)'; "
+                        + "only failed or cancelled slot runs can be resumed.")
+            }
+            guard let snapPath = existing.partialSnapshotPath, FileManager.default.fileExists(atPath: snapPath) else {
+                throw SecurityError.invalidPath(
+                    "Job '\(valid)' has no saved partial_snapshot_path on disk to resume from.")
+            }
+            let slotMode = Self.slotMode(for: existing.strategy)
+            let extraInstruction = prompt.map {
+                Security.scrubSecrets($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            let authFolders = await currentAuthorizedFolders()
+            let newNonce = UUID().uuidString.lowercased()
+            if let acq = try await tryAcquireIfIdle(
+                sessionId: existing.sessionId, authorizedFolders: authFolders,
+                { pref in
+                    try await workspace.acquireSlotFromPartialSnapshot(
+                        snapshotPath: snapPath, mode: slotMode, runId: existing.runId, oldNonce: existing.runNonce,
+                        newNonce: newNonce,
+                        fallbackBrief: extraInstruction ?? "Continue interrupted task from restored files.",
+                        sourceRepo: existing.sourceRepo, baseCommit: existing.baseCommit, branch: existing.branch,
+                        preferredSlot: pref, authorizedFolders: authFolders)
+                })
+            {
+                let req = SubmitRequest(
+                    prompt: Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction),
+                    mode: .task, model: existing.model, level: nil, folder: acq.slotPath)
+                await parkStageUnlessApprovalPending()
+                targetRun = try await driver.withBatchFocusScope {
+                    try await submitBoundSlotRequest(req, workspace: acq) { sub in
+                        let now = Date().timeIntervalSince1970
+                        return try ledger.mutateRun(existing.runId) { rec in
+                            Self.activateSlotRun(
+                                &rec, acq: acq, sub: sub, nonce: newNonce, startedAt: now,
+                                note: "manual_resume restored into \(acq.slotId)")
+                            rec.autoResumeCount = 0
+                            rec.reworkCount = 0
+                            rec.savedTo = nil
+                            if let validatedOut { rec.outputFile = validatedOut }
+                        } ?? existing
+                    }
+                }
+            } else {
+                let spec = QueuedTaskSpec(
+                    prompt: extraInstruction ?? "", files: [], repoDir: existing.sourceRepo,
+                    sourceRepo: existing.sourceRepo, diff: nil, slotMode: slotMode,
+                    verifyProfile: existing.requestedVerifyProfile ?? "none",
+                    reviewGate: existing.reviewGate, roleLabel: existing.roleLabel, attachDiff: false,
+                    model: existing.model, mode: .task, strategy: existing.strategy,
+                    outputFile: validatedOut ?? existing.outputFile,
+                    note: "manual_resume_from_snapshot", restoreSnapshotPath: snapPath)
+                let specJSON = try Self.encodeSpec(spec)
+                let now = Date().timeIntervalSince1970
+                targetRun =
+                    try ledger.mutateRun(existing.runId) { rec in
+                        rec.status = .queued
+                        rec.deliveryState = .running
+                        rec.slotId = nil
+                        rec.leaseId = nil
+                        rec.folder = nil
+                        rec.workDir = nil
+                        rec.autoResumeCount = 0
+                        rec.reworkCount = 0
+                        rec.ignoredDomDoneCount = 0
+                        rec.errorReason = nil
+                        rec.queuedSpecJSON = specJSON
+                        rec.createdAt = now
+                        rec.lastProgressAt = now
+                        rec.elapsedSeconds = 0
+                        rec.note = "manual_resume_queued (waiting for idle slot)"
+                        rec.savedTo = nil
+                        if let validatedOut { rec.outputFile = validatedOut }
+                    } ?? existing
+            }
+        }
+        return try await finishOrAwait(targetRun, noWait: noWait, waitSeconds: waitSeconds)
+    }
+
+    public func cancelRun(_ runId: String) throws -> RunRecord {
+        let valid = try Security.validateJobId(runId)
+        guard let initial = ledger.getRun(valid) else { throw SecurityError.invalidPath("Run '\(valid)' not found.") }
+        if initial.status.isTerminal { return initial }
+        guard uiActor.tryClaimHarvestSync(valid) else { return ledger.getRun(valid) ?? initial }
+        defer { uiActor.releaseHarvestSync(valid) }
+        guard let existing = ledger.getRun(valid) else { throw SecurityError.invalidPath("Run '\(valid)' not found.") }
+        if existing.status.isTerminal { return existing }
+        var snap = existing.partialSnapshotPath
+        var releaseKey: String? = nil
+        if existing.strategy.usesSlot, let sid = existing.slotId, sid != "claiming",
+            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }), slot.status != "idle",
+            Self.slotOwnsRun(slot, existing)
+        {
+            let slotPath = existing.folder ?? slot.path
+            let hasWS = FileManager.default.fileExists(
+                atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent(
+                    "workspace", isDirectory: true
+                ).path)
+            if hasWS || Self.slotOutputsContainAnyFile(slotPath: slotPath) {
+                snap =
+                    (try? workspace.snapshotPartialSync(slotPath: slotPath, runId: existing.runId, tag: "cancelled"))
+                    ?? snap
+            }
+            releaseKey = slot.leaseId ?? existing.leaseId
+        }
+        let cancelled =
+            try ledger.mutateRun(valid) {
+                guard !$0.status.isTerminal else { return }
+                $0.status = .cancelled
+                $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
+                $0.errorReason = "Cancelled by user."
+                $0.queuedSpecJSON = nil
+                $0.approvalPrompt = nil
+                $0.approvalButtons = []
+            } ?? existing
+        if cancelled.status == .cancelled, let releaseKey { _ = try? workspace.releaseSlot(releaseKey, force: true) }
+        return cancelled
+    }
+
+    public func cancelRunAndDrain(_ runId: String) async throws -> RunRecord {
+        let valid = try Security.validateJobId(runId)
+        for _ in 0..<40 where await uiActor.isHarvestInFlight(valid) { await sleepNs(10_000_000) }
+        let wasNeedsApproval = (ledger.getRun(valid)?.status == .needsApproval)
+        let cancelled = try cancelRun(valid)
+        if cancelled.status == .cancelled {
+            await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
+            await autoDrainIfAllowed()
+        }
+        return cancelled
+    }
+
+    internal static func buildSlotIgnitionPrompt(nonce: String) -> String {
+        "请读取当前关联文件夹根目录的 `BRIEF.md`，严格按其中要求在隔离目录内完成任务（运行校验令牌 `run_nonce`: `\(nonce)`）。\n长任务请按阶段及时将已完成进展写入 `outputs/` 或 `workspace/`（20 分钟内完成阶段落盘）；所有交付产物请写入 `outputs/`（代码改动直接提交/写入 `workspace/`），最后一步务必原子写入包含相同 `run_nonce` 的 `STATUS.json`。"
+    }
+
+    internal static func buildPartialRestoreIgnitionPrompt(nonce: String, extraPrompt: String?) -> String {
+        let extra = extraPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return
+            "请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(nonce)`）。\n注意：当前槽位已从上次中断保存的半成品快照完整恢复，请先检查 `outputs/` 与 `workspace/` 中已有进度直接从断点接力完成，切勿重头重做！\(extra.isEmpty ? "" : "\n补充续跑要求：\(extra)")\n完成后最后一步务必在槽位根目录原子写入包含最新 `run_nonce`（`\(nonce)`）的 `STATUS.json`。"
+    }
+}

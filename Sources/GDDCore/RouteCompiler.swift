@@ -461,15 +461,25 @@ public enum RouteCompiler {
                 explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             }
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
-        let resolvedIntent =
-            requestedIntent == .auto
-            ? classifyIntent(
-                prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff,
-                hasFiles: hasFiles) : requestedIntent
-        let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
-        let useGit = repoDir != nil && isGitRepoDir
         let lowerEngine = engine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerApiCmd = apiCommand?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerSlotMode = slotMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedIntent: DispatchIntent
+        if requestedIntent != .auto {
+            resolvedIntent = requestedIntent
+        } else if lowerApiCmd == "image" {
+            resolvedIntent = .quick
+        } else if !hasDiff
+            && (explicitFolder != nil || sourceRepo != nil || explicitMode == .task || lowerSlotMode == "git")
+        {
+            resolvedIntent = .build
+        } else {
+            resolvedIntent = classifyIntent(
+                prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff,
+                hasFiles: hasFiles)
+        }
+        let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
+        let useGit = repoDir != nil && isGitRepoDir
         var strategy: RunStrategyKind = .ask
         var resolvedSourceRepo = sourceRepo
         var escalated = false
