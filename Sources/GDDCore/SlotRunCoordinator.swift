@@ -554,6 +554,7 @@ extension ExecutionPipeline {
                         rec.savedTo = nil
                         if let validatedOut { rec.outputFile = validatedOut }
                     } ?? existing
+                notifyQueueEnqueued()
             }
         }
         return try await finishOrAwait(targetRun, noWait: noWait, waitSeconds: waitSeconds)

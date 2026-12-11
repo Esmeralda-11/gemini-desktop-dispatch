@@ -455,30 +455,48 @@ public struct AXClient: Sendable {
     public struct TrailingMessageRowsSnapshot: Sendable {
         public let totalRowCount: Int
         public let trailingRows: [AXNode]
+        public let lastUserRowIndex: Int?
 
-        public init(totalRowCount: Int, trailingRows: [AXNode]) {
+        public init(totalRowCount: Int, trailingRows: [AXNode], lastUserRowIndex: Int? = nil) {
             self.totalRowCount = totalRowCount
             self.trailingRows = trailingRows
+            self.lastUserRowIndex = lastUserRowIndex
         }
     }
 
-    /// Shallow-counts total `AXRow` children and returns the trailing `trailingCount` row elements
-    /// without recursing into historical message rows.
-    public func countAndFindTrailingMessageRowElements(
-        in messageRoot: AXUIElement, trailingCount: Int = 8
-    ) -> (totalRowCount: Int, elements: [AXUIElement]) {
-        guard trailingCount > 0,
-            let rows = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
-        else { return (0, []) }
-        var totalRows = 0
-        var trailing: [AXUIElement] = []
-        trailing.reserveCapacity(trailingCount)
-        for child in rows where readRole(child) == "AXRow" {
-            totalRows += 1
-            if trailing.count == trailingCount { trailing.removeFirst() }
-            trailing.append(child)
+    /// Shallow bounded check for a user-prompt `AXHeading` descendant inside a message `AXRow`.
+    private func rowContainsHeading(_ element: AXUIElement, depth: Int = 0, maxDepth: Int = 4) -> Bool {
+        if readRole(element) == "AXHeading" { return true }
+        guard depth < maxDepth else { return false }
+        for child in copyChildren(element) {
+            if rowContainsHeading(child, depth: depth + 1, maxDepth: maxDepth) { return true }
         }
-        return (totalRows, trailing)
+        return false
+    }
+
+    /// Shallow-counts total `AXRow` children and returns the trailing row elements covering at least
+    /// `trailingCount` rows AND expanding dynamically backward (up to `maxExpandedCount`) when needed
+    /// to include the latest user prompt row so long multi-row replies are never silently truncated.
+    public func countAndFindTrailingMessageRowElements(
+        in messageRoot: AXUIElement, trailingCount: Int = 8, maxExpandedCount: Int = 48
+    ) -> (totalRowCount: Int, elements: [AXUIElement], lastUserRowIndex: Int?) {
+        guard trailingCount > 0,
+            let rawChildren = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
+        else { return (0, [], nil) }
+        let allRows = rawChildren.filter { readRole($0) == "AXRow" }
+        guard !allRows.isEmpty else { return (0, [], nil) }
+        let cap = max(trailingCount, maxExpandedCount)
+        let scanFloor = max(0, allRows.count - cap)
+        var lastUserIdx: Int?
+        for idx in stride(from: allRows.count - 1, through: scanFloor, by: -1) {
+            if rowContainsHeading(allRows[idx]) {
+                lastUserIdx = idx
+                break
+            }
+        }
+        let defaultStart = max(0, allRows.count - trailingCount)
+        let sliceStart = lastUserIdx.map { min(defaultStart, $0) } ?? defaultStart
+        return (allRows.count, Array(allRows[sliceStart..<allRows.count]), lastUserIdx)
     }
 
     public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
@@ -497,24 +515,29 @@ public struct AXClient: Sendable {
         in messageRoot: AXUIElement, trailingCount: Int = 8, maxDepth: Int = 20
     ) -> TrailingMessageRowsSnapshot {
         guard trailingCount > 0, maxDepth > 0 else {
-            return TrailingMessageRowsSnapshot(totalRowCount: 0, trailingRows: [])
+            return TrailingMessageRowsSnapshot(totalRowCount: 0, trailingRows: [], lastUserRowIndex: nil)
         }
-        let (total, elements) = countAndFindTrailingMessageRowElements(
+        let (total, elements, lastUserIdx) = countAndFindTrailingMessageRowElements(
             in: messageRoot, trailingCount: trailingCount)
         let nodes = elements.compactMap {
             buildNode($0, depth: 0, maxDepth: maxDepth, outlineRowLimit: 1, skipMessageListRows: false)
         }
-        return TrailingMessageRowsSnapshot(totalRowCount: total, trailingRows: nodes)
+        return TrailingMessageRowsSnapshot(
+            totalRowCount: total, trailingRows: nodes, lastUserRowIndex: lastUserIdx)
     }
 
     private func findMessageRowContainerChildren(in element: AXUIElement, depth: Int, maxSearchDepth: Int)
         -> [AXUIElement]?
     {
         let role = readRole(element)
-        if role == kAXOutlineRole || role == "AXScrollBar" || Self.menuBarRoles.contains(role) { return nil }
+        if role == kAXOutlineRole || role == kAXTableRole || role == "AXRow" || role == "AXScrollBar"
+            || Self.menuBarRoles.contains(role)
+        {
+            return nil
+        }
         let rawChildren = copyChildren(element)
         guard !rawChildren.isEmpty else { return nil }
-        if firstChildIsAXRow(rawChildren) { return rawChildren }
+        if rawChildren.prefix(8).contains(where: { readRole($0) == "AXRow" }) { return rawChildren }
         guard depth < maxSearchDepth else { return nil }
         return rawChildren.lazy.compactMap {
             findMessageRowContainerChildren(in: $0, depth: depth + 1, maxSearchDepth: maxSearchDepth)

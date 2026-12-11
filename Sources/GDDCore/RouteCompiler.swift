@@ -463,15 +463,12 @@ public enum RouteCompiler {
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
         let lowerEngine = engine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerApiCmd = apiCommand?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let lowerSlotMode = slotMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedIntent: DispatchIntent
         if requestedIntent != .auto {
             resolvedIntent = requestedIntent
         } else if lowerApiCmd == "image" {
             resolvedIntent = .quick
-        } else if !hasDiff
-            && (explicitFolder != nil || sourceRepo != nil || explicitMode == .task || lowerSlotMode == "git")
-        {
+        } else if !hasDiff && (explicitFolder != nil || sourceRepo != nil) {
             resolvedIntent = .build
         } else {
             resolvedIntent = classifyIntent(

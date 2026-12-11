@@ -490,6 +490,7 @@ public struct GeminiDriver: GeminiDriving {
                 role: "AXGroup",
                 identifier: "gdd.trailingRowsWindow",
                 value: "\(trailing.totalRowCount)",
+                help: trailing.lastUserRowIndex.map { "lastUserRowIndex=\($0)" },
                 children: trailing.trailingRows)
         }
         do {

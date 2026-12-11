@@ -53,8 +53,15 @@ public enum CLIParser {
         var out = ParsedCLIArgs()
         let suffix = commandLabel.map { " for \($0)" } ?? ""
         var i = 0
+        let knownOptionTokens: Set<String> = valued.union(allowedFlags ?? []).union(helpTokens)
         while i < args.count {
             let arg = args[i]
+            if arg == "--" {
+                if i + 1 < args.count {
+                    out.positional.append(contentsOf: args[(i + 1)...])
+                }
+                break
+            }
             if helpTokens.contains(arg) {
                 out.helpRequested = true
                 return out
@@ -70,7 +77,11 @@ public enum CLIParser {
                 guard i + 1 < args.count else {
                     throw CommandParseError.invalidInput("Missing value for \(arg).")
                 }
-                out.values[arg, default: []].append(args[i + 1])
+                let nextVal = args[i + 1]
+                if nextVal == "--" || (nextVal.hasPrefix("-") && knownOptionTokens.contains(nextVal)) {
+                    throw CommandParseError.invalidInput("Missing value for \(arg) (got option '\(nextVal)').")
+                }
+                out.values[arg, default: []].append(nextVal)
                 i += 1
             } else if arg.hasPrefix("-") {
                 if let allowedFlags, !allowedFlags.contains(arg) {

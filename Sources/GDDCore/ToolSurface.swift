@@ -716,7 +716,12 @@ public struct ToolExecutor: Sendable {
                 return formatRunsOutcome(
                     launched, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId)
             }
-            let defWait = (plan.tracks.contains(where: \.strategy.usesSlot) || reviewGate) ? 1_800 : 100
+            let isMultiWaveImageBatch =
+                plan.tracks.contains(where: { $0.strategy == .askImage })
+                && plan.tracks.count > ExecutionPipeline.maxConcurrentDesktopImageRuns
+            let defWait =
+                (plan.tracks.contains(where: \.strategy.usesSlot) || reviewGate)
+                ? 1_800 : (isMultiWaveImageBatch ? 600 : 100)
             let waited = try await pipeline.awaitRuns(
                 runIds: launched.map(\.runId), waitMode: "all",
                 waitSeconds: min(

@@ -285,43 +285,49 @@ extension GeminiDriver {
         let winHandle = AXElementHandle(window)
         let appHandle = AXElementHandle(appEl)
         let compHandle = AXElementHandle(composer)
-        _ = try await clipboardGuard.withUploadClipboard(imagePath: imagePath, skipIdleWait: true) {
-            let selection = try await self.driveFolderPopupSelection(
-                initialButton: compHandle,
-                refreshButton: { compHandle },
-                openMenu: { handle in
-                    _ = axClient.setFocused(handle.element)
-                    return axClient.showMenuAsync(handle.element, timeout: 1.2)
-                },
-                pollMenu: { handle in
-                    let menus = axClient.findOpenPopupMenus(
-                        appEl: appHandle.element, window: winHandle.element, anchor: handle.element)
-                    let item = axClient.findPopupMenuItems(in: menus, requirePathValue: false).first {
-                        GeminiSelectors.isPasteMenuItem($0.node)
-                    }.map { AXElementHandle($0.element) }
-                    return (menus.count, item)
-                },
-                cleanupFailedAttempt: { handle, _ in
-                    axClient.dismissMenuSafely(
-                        appEl: appHandle.element, window: winHandle.element, anchor: handle.element,
-                        pid: pid, alwaysSendEscapeFallback: true)
+        do {
+            _ = try await clipboardGuard.withUploadClipboard(imagePath: imagePath, skipIdleWait: true) {
+                let selection = try await self.driveFolderPopupSelection(
+                    initialButton: compHandle,
+                    refreshButton: { compHandle },
+                    openMenu: { handle in
+                        _ = axClient.setFocused(handle.element)
+                        return axClient.showMenuAsync(handle.element, timeout: 1.2)
+                    },
+                    pollMenu: { handle in
+                        let menus = axClient.findOpenPopupMenus(
+                            appEl: appHandle.element, window: winHandle.element, anchor: handle.element)
+                        let item = axClient.findPopupMenuItems(in: menus, requirePathValue: false).first {
+                            GeminiSelectors.isPasteMenuItem($0.node)
+                        }.map { AXElementHandle($0.element) }
+                        return (menus.count, item)
+                    },
+                    cleanupFailedAttempt: { handle, _ in
+                        axClient.dismissMenuSafely(
+                            appEl: appHandle.element, window: winHandle.element, anchor: handle.element,
+                            pid: pid, alwaysSendEscapeFallback: true)
+                    }
+                )
+                if let pasteHandle = selection.matchedItem {
+                    axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
+                    _ = axClient.press(pasteHandle.element)
+                } else {
+                    await axClient.dismissMenuSafelyAsync(
+                        appEl: appHandle.element, window: winHandle.element, anchor: compHandle.element,
+                        pid: pid, alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    _ = axClient.setFocused(compHandle.element)
+                    await axClient.postPasteShortcutToPidAsync(pid)
                 }
+                _ = try? await Self.awaitCondition(timeout: 1.5, pollNanoseconds: 60_000_000) { () -> Bool? in
+                    await self.hasComposerUploadingOrNewAttachment(in: winHandle.element, beforeCount: beforeCount)
+                        ? true : nil
+                }
+            }
+        } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
+            throw DriverError.transientWindowLost(
+                "User clipboard holds a large or promised item (>16MB); deferring reference image paste to protect clipboard."
             )
-            if let pasteHandle = selection.matchedItem {
-                axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
-                _ = axClient.press(pasteHandle.element)
-            } else {
-                await axClient.dismissMenuSafelyAsync(
-                    appEl: appHandle.element, window: winHandle.element, anchor: compHandle.element,
-                    pid: pid, alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
-                try? await Task.sleep(nanoseconds: 60_000_000)
-                _ = axClient.setFocused(compHandle.element)
-                await axClient.postPasteShortcutToPidAsync(pid)
-            }
-            _ = try? await Self.awaitCondition(timeout: 1.5, pollNanoseconds: 60_000_000) { () -> Bool? in
-                await self.hasComposerUploadingOrNewAttachment(in: winHandle.element, beforeCount: beforeCount)
-                    ? true : nil
-            }
         }
         let attached = try await Self.awaitCondition(timeout: 4.0, pollNanoseconds: 100_000_000) { () -> Bool? in
             let nowCount = await self.countComposerAttachments(in: window)

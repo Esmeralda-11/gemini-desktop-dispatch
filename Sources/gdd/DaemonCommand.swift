@@ -88,14 +88,12 @@ enum DaemonCommand {
         let stateDir = opts.resolvedStateDirURL
         let sock = opts.socketPath.map { NSString(string: $0).expandingTildeInPath }
         let lock = opts.lockPath.map { NSString(string: $0).expandingTildeInPath }
-        let canonical =
+        let standardInstance =
             (sock == nil || sock == GDDPaths.daemonSocketPath(stateDir: stateDir))
             && (lock == nil || lock == GDDPaths.daemonLockPath(stateDir: stateDir))
-            && (stateDir == nil
-                || stateDir?.standardizedFileURL.path == GDDPaths.stateDirectoryURL.standardizedFileURL.path)
         return try GDDDaemon(
             stateDir: stateDir, socketPath: sock, lockPath: lock,
-            enableBackgroundKeeper: canonical && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
+            enableBackgroundKeeper: standardInstance && !opts.noBackgroundKeeper, autoEnsureOnStart: opts.autoEnsure)
     }
 
     private static func emitError(_ message: String, outputJSON: Bool) -> Int32 {

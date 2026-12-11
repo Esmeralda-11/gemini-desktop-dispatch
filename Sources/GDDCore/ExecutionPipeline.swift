@@ -14,6 +14,7 @@ public struct ExecutionPipeline: Sendable {
     public let nowProvider: @Sendable () -> Double
     public let hidIdleSecondsProvider: (@Sendable () async -> Double?)?
     public static let maxConcurrentDesktopImageRuns = 6
+    public static let maxConcurrentDesktopAskRuns = 6
     internal struct AutoDrainGateState: Sendable {
         var provider: @Sendable () -> Bool
         var onQueueEnqueued: (@Sendable () -> Void)? = nil
@@ -300,6 +301,23 @@ public struct ExecutionPipeline: Sendable {
             "artifacts": .array(artifacts),
         ])
         return try? Security.writeExplicitOutput(to: manifestPath, content: manifest.prettyPrintedJSONString() + "\n")
+    }
+
+    /// Writes combined Markdown `batchOutputFile` when all sibling `.ask` tracks in a detached batch finish.
+    internal func writeAskBatchOutputIfReady(for run: RunRecord) {
+        guard run.strategy == .ask, let batchId = run.batchId, !batchId.isEmpty,
+            let batchOut = run.batchOutputFile, !batchOut.isEmpty,
+            !WorkspaceEngine.isKnownBinaryExtension(batchOut)
+        else { return }
+        let peers = ledger.findRuns(byBatchId: batchId)
+        guard peers.count > 1, peers.allSatisfy({ $0.status.isTerminal }) else { return }
+        let combined = peers.enumerated().map { idx, r in
+            let heading = r.roleLabel ?? r.title ?? "Track \(idx + 1)"
+            let body = (r.markdown?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? r.errorReason ?? "(no output)"
+            return "## \(heading)\n\n\(body)"
+        }.joined(separator: "\n\n---\n\n")
+        _ = Self.writeExplicitOutputSafely(to: batchOut, existingSavedTo: nil, content: combined)
     }
 
     internal static func writeExplicitOutputSafely(to rawPath: String?, existingSavedTo: String?, content: String) -> (

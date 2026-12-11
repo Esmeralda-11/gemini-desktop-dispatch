@@ -51,7 +51,6 @@ extension ExecutionPipeline {
             var launched: [RunRecord] = []
             var warnings: [String] = []
             var queuedCountInBatch = 0
-            var activeImageCount = purelyDeferredDetached ? 0 : self.ledger.listActiveImageRuns().count
             let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
             let batchOut: String? = tracks.count > 1 ? validatedOut : nil
             let baseNow = Date().timeIntervalSince1970
@@ -134,7 +133,9 @@ extension ExecutionPipeline {
                         let trackImgs = track.inputFiles ?? []
                         let resolvedTrackIdx = track.trackIndex ?? (idx + 1)
                         let shouldQueueImage =
-                            (detach && tracks.count > 1) || activeImageCount >= Self.maxConcurrentDesktopImageRuns
+                            (detach && tracks.count > 1)
+                            || self.ledger.activeAndClaimingCount(strategy: .askImage)
+                                >= Self.maxConcurrentDesktopImageRuns
                         if shouldQueueImage {
                             let spec = QueuedTaskSpec(
                                 prompt: Security.scrubSecrets(track.prompt), slotMode: "none",
@@ -192,7 +193,6 @@ extension ExecutionPipeline {
                                         aspectRatio: track.aspectRatio,
                                         beforeImageCardCount: sub.beforeImageCardCount ?? 0))
                             }
-                            activeImageCount += 1
                             if tracks.count > 1, idx + 1 < tracks.count, rec.conversationId.hasPrefix("pending-") {
                                 rec = await self.convergePendingConversationBeforeNextTrack(rec)
                             }
@@ -347,8 +347,10 @@ extension ExecutionPipeline {
             }
         }
         let canDrainSlot = hasQueuedSlot && workspace.idleSlotCount(authorizedFolders: authFolders) > 0
-        let canDrainImage = hasQueuedImage && ledger.listActiveImageRuns().count < Self.maxConcurrentDesktopImageRuns
-        let canDrainAsk = hasQueuedAsk
+        let canDrainImage =
+            hasQueuedImage && ledger.activeAndClaimingCount(strategy: .askImage) < Self.maxConcurrentDesktopImageRuns
+        let canDrainAsk =
+            hasQueuedAsk && ledger.activeAndClaimingCount(strategy: .ask) < Self.maxConcurrentDesktopAskRuns
         guard shouldAutoDrainProvider(), !hasPendingApprovalRuns(),
             !(await driver.isUserActivelyUsingGeminiForeground()),
             ledger.queuedRunCount() > 0, (canDrainSlot || canDrainImage || canDrainAsk)
@@ -383,6 +385,8 @@ extension ExecutionPipeline {
     }
 
     internal func drainQueueCore(authorizedFolders: [AuthorizedFolderEntry]) async -> [RunRecord] {
+        guard uiActor.tryBeginDrain() else { return [] }
+        defer { uiActor.endDrain() }
         let candidates = ledger.listQueuedRuns(limit: 32)
         guard !candidates.isEmpty else { return [] }
         let now = Date().timeIntervalSince1970
@@ -396,27 +400,38 @@ extension ExecutionPipeline {
         var started: [RunRecord] = []
         var slotPoolBlocked = false
         var imagePoolBlocked = false
-        var activeImageCount = ledger.listActiveImageRuns().count
-        for (idx, candidate) in candidates.enumerated() {
+        var askPoolBlocked = false
+        for candidate in candidates {
             if Task.isCancelled { break }
+            let claimedSpec: QueuedTaskSpec?
             if candidate.strategy.usesSlot {
                 if slotPoolBlocked || workspace.idleSlotCount(authorizedFolders: authorizedFolders) == 0 {
                     slotPoolBlocked = true
                     continue
                 }
-            } else if candidate.strategy == .askImage {
-                if imagePoolBlocked || activeImageCount >= Self.maxConcurrentDesktopImageRuns {
-                    imagePoolBlocked = true
-                    continue
+                var slotSpec: QueuedTaskSpec?
+                _ = try? ledger.mutateRun(candidate.runId) { rec in
+                    guard rec.status == .queued, rec.slotId == nil, let data = rec.queuedSpecJSON?.data(using: .utf8),
+                        let decoded = try? JSONDecoder().decode(QueuedTaskSpec.self, from: data)
+                    else { return }
+                    rec.slotId = "claiming"
+                    slotSpec = decoded
                 }
-            }
-            var claimedSpec: QueuedTaskSpec?
-            _ = try? ledger.mutateRun(candidate.runId) { rec in
-                guard rec.status == .queued, rec.slotId == nil, let data = rec.queuedSpecJSON?.data(using: .utf8),
-                    let decoded = try? JSONDecoder().decode(QueuedTaskSpec.self, from: data)
-                else { return }
-                rec.slotId = "claiming"
-                claimedSpec = decoded
+                claimedSpec = slotSpec
+            } else if candidate.strategy == .askImage {
+                if imagePoolBlocked { continue }
+                claimedSpec = ledger.tryClaimQueuedNonSlotRun(
+                    runId: candidate.runId, strategy: .askImage, maxConcurrent: Self.maxConcurrentDesktopImageRuns)
+                if claimedSpec == nil && ledger.activeAndClaimingCount(strategy: .askImage) >= Self.maxConcurrentDesktopImageRuns {
+                    imagePoolBlocked = true
+                }
+            } else {
+                if askPoolBlocked { continue }
+                claimedSpec = ledger.tryClaimQueuedNonSlotRun(
+                    runId: candidate.runId, strategy: .ask, maxConcurrent: Self.maxConcurrentDesktopAskRuns)
+                if claimedSpec == nil && ledger.activeAndClaimingCount(strategy: .ask) >= Self.maxConcurrentDesktopAskRuns {
+                    askPoolBlocked = true
+                }
             }
             guard let spec = claimedSpec else { continue }
 
@@ -550,7 +565,7 @@ extension ExecutionPipeline {
                             return cancelledMidDequeue ? nil : mutated
                         }
                         return .started(updated)
-                    } catch is CancellationError {
+                    } catch where error is CancellationError || (error as? DriverError)?.isRecoverableTransient == true {
                         _ = try? self.ledger.mutateRun(candidate.runId) {
                             if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
                         }
@@ -572,13 +587,12 @@ extension ExecutionPipeline {
                     }
                 }
                 if case .started(var updated?) = outcome {
-                    if isImage { activeImageCount += 1 }
-                    if idx + 1 < candidates.count, updated.conversationId.hasPrefix("pending-") {
+                    if updated.conversationId.hasPrefix("pending-") {
                         updated = await convergePendingConversationBeforeNextTrack(updated)
                     }
                     started.append(updated)
                 } else if case .retryLater = outcome {
-                    if isImage { imagePoolBlocked = true } else { break }
+                    if isImage { imagePoolBlocked = true } else { askPoolBlocked = true }
                 }
             }
         }

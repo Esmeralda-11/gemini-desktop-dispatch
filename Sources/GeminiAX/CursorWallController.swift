@@ -209,9 +209,9 @@ public final class CursorWallController: Sendable {
     private struct RuntimeState: @unchecked Sendable {
         var started = false
         var stopRequested = false
-        var tapInstallTimedOut = false
         var upgradingToTap = false
         var sessionGeneration: UInt64 = 0
+        var tapInstallGeneration: UInt64 = 0
         var backend: CursorWallBackend = .disabled
         var tapPort: CFMachPort?
         var tapSource: CFRunLoopSource?
@@ -330,7 +330,11 @@ public final class CursorWallController: Sendable {
     private func installSessionEventTapThread(generation gen: UInt64) -> Bool {
         CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0.0
         let box = WeakControllerBox(self)
-        runtimeLock.withLockUnchecked { $0.callbackBox = box }
+        let attemptGen: UInt64 = runtimeLock.withLockUnchecked { s in
+            s.callbackBox = box
+            s.tapInstallGeneration &+= 1
+            return s.tapInstallGeneration
+        }
         let retainedPtr = Unmanaged.passRetained(box).toOpaque()
         let pointerValue = UInt(bitPattern: retainedPtr)
         let readyGate = DispatchSemaphore(value: 0)
@@ -359,7 +363,11 @@ public final class CursorWallController: Sendable {
             }
             CFRunLoopAddSource(loop, source, .commonModes)
             let shouldRun = runtimeLock.withLockUnchecked { s -> Bool in
-                if s.stopRequested || s.tapInstallTimedOut || s.sessionGeneration != gen { return false }
+                if s.stopRequested || s.sessionGeneration != gen
+                    || s.tapInstallGeneration != attemptGen || s.tapPort != nil
+                {
+                    return false
+                }
                 s.tapPort = port
                 s.tapSource = source
                 s.tapRunLoop = loop
@@ -383,7 +391,9 @@ public final class CursorWallController: Sendable {
         return runtimeLock.withLock { s -> Bool in
             guard s.sessionGeneration == gen else { return false }
             if s.tapPort != nil { return true }
-            s.tapInstallTimedOut = true
+            if s.tapInstallGeneration == attemptGen {
+                s.tapInstallGeneration &+= 1
+            }
             return false
         }
     }
@@ -393,7 +403,6 @@ public final class CursorWallController: Sendable {
             if s.started { return nil }
             s.started = true
             s.stopRequested = false
-            s.tapInstallTimedOut = false
             s.upgradingToTap = false
             s.sessionGeneration &+= 1
             return s.sessionGeneration
@@ -421,7 +430,7 @@ public final class CursorWallController: Sendable {
                     _ = self?.evaluateFallbackMonitorTick()
                 }
                 self.runtimeLock.withLockUnchecked {
-                    if $0.started && !$0.stopRequested && $0.sessionGeneration == gen {
+                    if $0.started && !$0.stopRequested && $0.sessionGeneration == gen && $0.tapPort == nil {
                         $0.globalMouseMonitorToken = tok
                         $0.backend = .nseventFallback
                     } else if let tok {
@@ -437,7 +446,7 @@ public final class CursorWallController: Sendable {
             }
         } else {
             runtimeLock.withLockUnchecked {
-                if $0.sessionGeneration == gen { $0.backend = .disabled }
+                if $0.sessionGeneration == gen && $0.tapPort == nil { $0.backend = .disabled }
             }
             publishDiagnostics()
         }
@@ -452,7 +461,7 @@ public final class CursorWallController: Sendable {
                 return nil
             }
             s.upgradingToTap = true
-            s.tapInstallTimedOut = false
+            s.sessionGeneration &+= 1
             return s.sessionGeneration
         }
         guard let gen else { return false }

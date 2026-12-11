@@ -1303,4 +1303,89 @@ struct StageContractTests {
         #expect(resolvedTier2.attachedEdge == .top)
         #expect(resolvedTier2.stageFrame?.height == 720)
     }
+
+    @Test("v5.4 blind-review regressions: StageUserPrefs dual keys, malformed config.json refusal, CLIParser --, RouteCompiler git review fan-out, and DaemonClient lstat/stateDir")
+    func v54BlindReviewConfigCLIParserRouteCompilerAndDaemonClient() throws {
+        let dir = URL(fileURLWithPath: "/tmp/gdd-v54-br-stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // 1. R-06: StageUserPrefs decodes both snake_case and legacy camelCase and encodes canonical snake_case.
+        let snakeJSON = Data(#"{"backend":"none","edge":"left","cursor_wall":false,"passthrough_hotkey":"opt","updated_at_ms":42}"#.utf8)
+        let decodedSnake = try JSONDecoder().decode(StageUserPrefs.self, from: snakeJSON)
+        #expect(decodedSnake == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 42))
+        let camelJSON = Data(#"{"backend":"auto","edge":"top","cursorWall":false,"passthroughHotkey":"none","updatedAtMs":99}"#.utf8)
+        let decodedCamel = try JSONDecoder().decode(StageUserPrefs.self, from: camelJSON)
+        #expect(decodedCamel == StageUserPrefs(backend: .auto, edge: .top, cursorWall: false, passthroughHotkey: StagePassthroughHotkey.none, updatedAtMs: 99))
+        let encodedSnake = String(decoding: try JSONEncoder().encode(decodedSnake), as: UTF8.self)
+        #expect(encodedSnake.contains("\"cursor_wall\":false"))
+        #expect(encodedSnake.contains("\"passthrough_hotkey\":\"opt\""))
+
+        // 2. R-06: Malformed non-empty config.json returns .parseErrorFallback and refuses destructive update overwrite.
+        let cfgURL = GDDPaths.configFileURL(stateDir: dir)
+        let badRaw = "{ invalid json !!"
+        try GDDPaths.atomicWritePrivate(Data(badRaw.utf8), to: cfgURL)
+        let badSnap = GDDConfigStore.loadSnapshot(stateDir: dir)
+        #expect(badSnap.source == .parseErrorFallback)
+        #expect(throws: CommandParseError.self) {
+            _ = try GDDConfigStore.update(stateDir: dir) { $0.profile = .fast }
+        }
+        #expect(try String(contentsOf: cfgURL, encoding: .utf8) == badRaw)
+
+        // 3. R-06: toJSON() echoes preview_url and sidebar_gc.max_per_tick.
+        var fullCfg = GDDConfig()
+        fullCfg.previewURL = "http://127.0.0.1:18890"
+        fullCfg.sidebarGC.backgroundMaxDeletesPerTick = 3
+        let jsonObj = GDDConfigSnapshot(config: fullCfg, fileURL: cfgURL, source: .configFile).toJSON()
+        #expect(jsonObj["preview_url"]?.stringValue == "http://127.0.0.1:18890")
+        #expect(jsonObj["sidebar_gc"]?["max_per_tick"]?.intValue == 3)
+
+        // 4. R-12: CLIParser enforces `--` terminator and refuses swallowing known flags as option values.
+        #expect(throws: CommandParseError.self) {
+            _ = try CLIParser.parse(
+                ["--state-dir", "--json"],
+                valued: ["--state-dir"],
+                allowedFlags: ["--json"]
+            )
+        }
+        let afterTerm = try CLIParser.parse(
+            ["--json", "--", "--not-a-flag"],
+            valued: ["--state-dir"],
+            allowedFlags: ["--json"]
+        )
+        #expect(afterTerm.has("--json"))
+        #expect(afterTerm.positional == ["--not-a-flag"])
+
+        // 5. R-08: RouteCompiler keeps review fan-out + attachDiff when explicit slot_mode == "git" or mode == .task.
+        let revPlan = try RouteCompiler.compile(
+            prompt: "请对本次改动做全面代码审查并找出潜在 bug",
+            requestedIntent: .auto,
+            profile: .power,
+            explicitMode: .task,
+            repoDir: dir.path,
+            slotMode: "git",
+            isGitRepoDir: true
+        )
+        #expect(revPlan.resolvedIntent == .review)
+        #expect(revPlan.tracks.count >= 2)
+        #expect(revPlan.tracks.allSatisfy { $0.attachDiff })
+
+        // 6. R-04: DaemonClient.isRegularNonSymlinkExecutable rejects dirs & symlinks, and bootstrap env carries stateDir.
+        let subDir = dir.appendingPathComponent("dir-not-exec", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let realExec = dir.appendingPathComponent("real-gdd")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: realExec)
+        _ = Darwin.chmod(realExec.path, 0o755)
+        let symExec = dir.appendingPathComponent("sym-gdd")
+        try FileManager.default.createSymbolicLink(at: symExec, withDestinationURL: realExec)
+        #expect(DaemonClient.isRegularNonSymlinkExecutable(realExec.path) == true)
+        #expect(DaemonClient.isRegularNonSymlinkExecutable(subDir.path) == false)
+        #expect(DaemonClient.isRegularNonSymlinkExecutable(symExec.path) == false)
+
+        let explicitEnv = DaemonClient.bootstrapLaunchEnvironment(
+            from: ["PATH": "/usr/bin"],
+            stateDir: dir
+        )
+        #expect(explicitEnv["GDD_STATE_DIR"] == dir.path)
+    }
 }

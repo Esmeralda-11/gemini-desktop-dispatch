@@ -2,11 +2,15 @@ import Darwin
 import Foundation
 import os
 
+@_silgen_name("flock")
+private func configPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 /// Source classification reported by `GDDConfigStore` and echoed in `gdd doctor`.
 public enum GDDConfigSource: String, Codable, Sendable, Equatable {
     case configFile = "config.json"
     case migratedLegacy = "migrated_legacy"
     case defaults = "defaults"
+    case parseErrorFallback = "parse_error_fallback"
 }
 
 /// Unified, strongly typed persistent runtime configuration stored in `0600` `<stateDir>/config.json`.
@@ -95,6 +99,7 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
             "profile": .string(config.profile.rawValue),
             "proactive_hook": .bool(config.effectiveProactiveHook),
             "keep_unread_dot": .bool(config.keepUnreadDot),
+            "preview_url": config.previewURL.map(JSONValue.string) ?? .null,
             "stage": .object([
                 "backend": .string(config.stage.backend.rawValue),
                 "edge": .string(config.stage.edge.rawValue),
@@ -109,6 +114,7 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
                 "image_min_keep": .int(config.sidebarGC.imageMinKeepCount),
                 "idle_seconds": .double(config.sidebarGC.backgroundIdleSeconds),
                 "cooldown_seconds": .double(config.sidebarGC.backgroundCooldownSeconds),
+                "max_per_tick": .int(config.sidebarGC.backgroundMaxDeletesPerTick),
                 "unread_clear_idle_seconds": .double(config.sidebarGC.unreadClearIdleSeconds),
             ]),
             "snapshot_gc": .object([
@@ -141,7 +147,32 @@ public enum GDDConfigStore {
     }
 
     private static let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
+    private static let writeLock = NSLock()
     private static let maxCachedPaths = 32
+
+    private static func configLockFileURL(stateDir: URL?) -> URL {
+        (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL.appendingPathComponent(".config.lock")
+    }
+
+    private static func withConfigWriteLock<T>(stateDir: URL?, _ body: () throws -> T) throws -> T {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        let dir = (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL
+        try GDDPaths.ensurePrivateDirectory(dir)
+        let lockURL = configLockFileURL(stateDir: stateDir)
+        if Security.isSymlink(lockURL.path) { throw SecurityError.symlinkRejected(lockURL.path) }
+        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        if fd >= 0 {
+            _ = Darwin.fchmod(fd, 0o600)
+            _ = configPosixFlock(fd, LOCK_EX)
+            defer {
+                _ = configPosixFlock(fd, LOCK_UN)
+                _ = Darwin.close(fd)
+            }
+            return try body()
+        }
+        return try body()
+    }
 
     public static func configFileURL(stateDir: URL? = nil) -> URL {
         GDDPaths.configFileURL(stateDir: stateDir)
@@ -168,7 +199,7 @@ public enum GDDConfigStore {
     }
 
     private static func decodeLegacyProfile(at url: URL) -> RoutingProfile? {
-        guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty else {
+        guard let data = GDDPaths.readPrivateRegularFile(atPath: url.path), !data.isEmpty else {
             return nil
         }
         struct LegacyProfileObj: Decodable { var profile: RoutingProfile }
@@ -185,7 +216,7 @@ public enum GDDConfigStore {
     }
 
     private static func decodeLegacyStagePrefs(at url: URL) -> StageUserPrefs? {
-        guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty else {
+        guard let data = GDDPaths.readPrivateRegularFile(atPath: url.path), !data.isEmpty else {
             return nil
         }
         return try? JSONDecoder().decode(StageUserPrefs.self, from: data)
@@ -196,7 +227,7 @@ public enum GDDConfigStore {
     public static func loadSnapshot(stateDir: URL? = nil) -> GDDConfigSnapshot {
         let url = configFileURL(stateDir: stateDir)
         let path = url.path
-        if Security.isSymlink(path) {
+        if Security.isSymlink(url.deletingLastPathComponent().path) || Security.isSymlink(path) {
             return GDDConfigSnapshot(config: GDDConfig(), fileURL: url, source: .defaults)
         }
         if let fp = readFingerprint(path: path) {
@@ -209,19 +240,26 @@ public enum GDDConfigStore {
             if let cached {
                 return GDDConfigSnapshot(config: cached, fileURL: url, source: .configFile)
             }
-            if let data = try? Data(contentsOf: url), !data.isEmpty,
-                let decoded = try? JSONDecoder().decode(GDDConfig.self, from: data)
-            {
-                let now = Date().timeIntervalSince1970
-                cacheLock.withLock { map in
-                    if map[path] == nil && map.count >= maxCachedPaths,
-                        let oldest = map.min(by: { $0.value.accessedAt < $1.value.accessedAt })?.key
-                    {
-                        map.removeValue(forKey: oldest)
+            if let data = GDDPaths.readPrivateRegularFile(atPath: path), !data.isEmpty {
+                do {
+                    let decoded = try JSONDecoder().decode(GDDConfig.self, from: data)
+                    let now = Date().timeIntervalSince1970
+                    cacheLock.withLock { map in
+                        if map[path] == nil && map.count >= maxCachedPaths,
+                            let oldest = map.min(by: { $0.value.accessedAt < $1.value.accessedAt })?.key
+                        {
+                            map.removeValue(forKey: oldest)
+                        }
+                        map[path] = CacheEntry(fingerprint: fp, config: decoded, accessedAt: now)
                     }
-                    map[path] = CacheEntry(fingerprint: fp, config: decoded, accessedAt: now)
+                    return GDDConfigSnapshot(config: decoded, fileURL: url, source: .configFile)
+                } catch {
+                    cacheLock.withLock { _ = $0.removeValue(forKey: path) }
+                    StderrLog.write(
+                        "Warning: failed to parse config.json at '\(path)' (\(error.localizedDescription)); using defaults without overwriting file."
+                    )
+                    return GDDConfigSnapshot(config: GDDConfig(), fileURL: url, source: .parseErrorFallback)
                 }
-                return GDDConfigSnapshot(config: decoded, fileURL: url, source: .configFile)
             }
         }
         cacheLock.withLock { _ = $0.removeValue(forKey: path) }
@@ -266,24 +304,35 @@ public enum GDDConfigStore {
         nowMs: Int64 = StageAutomationState.currentEpochMs(),
         _ transform: (inout GDDConfig) -> Void
     ) throws -> GDDConfig {
-        var cur = load(stateDir: stateDir)
-        transform(&cur)
-        cur.updatedAtMs = nowMs
-        try save(cur, stateDir: stateDir)
-        return cur
+        try withConfigWriteLock(stateDir: stateDir) {
+            let snap = loadSnapshot(stateDir: stateDir)
+            if snap.source == .parseErrorFallback {
+                throw CommandParseError.invalidInput(
+                    "Refusing to overwrite malformed config file '\(snap.fileURL.path)'; fix or remove it first."
+                )
+            }
+            var cur = snap.config
+            transform(&cur)
+            cur.updatedAtMs = nowMs
+            try save(cur, stateDir: stateDir)
+            return cur
+        }
     }
 
     /// One-time daemon startup migration: promotes legacy `profile.json` / `stage_prefs.json`
     /// into unified `0600` `config.json` and removes the superseded legacy files.
     @discardableResult
     public static func migrateLegacyFilesIfNeeded(stateDir: URL? = nil) -> Bool {
-        let snap = loadSnapshot(stateDir: stateDir)
-        guard snap.source == .migratedLegacy else { return false }
-        var toWrite = snap.config
-        if toWrite.updatedAtMs == 0 {
-            toWrite.updatedAtMs = StageAutomationState.currentEpochMs()
-        }
-        return (try? save(toWrite, stateDir: stateDir)) != nil
+        (try? withConfigWriteLock(stateDir: stateDir) {
+            let snap = loadSnapshot(stateDir: stateDir)
+            guard snap.source == .migratedLegacy else { return false }
+            var toWrite = snap.config
+            if toWrite.updatedAtMs == 0 {
+                toWrite.updatedAtMs = StageAutomationState.currentEpochMs()
+            }
+            try save(toWrite, stateDir: stateDir)
+            return true
+        }) ?? false
     }
 
     private static func cleanupLegacyFiles(stateDir: URL?) {

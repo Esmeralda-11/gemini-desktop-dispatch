@@ -885,4 +885,73 @@ struct LedgerAndHookTests {
         #expect(rwLedger.getRun("job-old-managed") != nil)
         #expect(rwLedger.getRun("job-old-cleaned") == nil)
     }
+
+    @Test("v5.4 blind-review R-05: HookEngine migrates legacy hook_state.json before Stop/PreInvocation reads and LedgerStore blocks symlinked -wal/-shm in RO & RW modes")
+    func v54BlindReviewHookMigrationBeforeReadAndWalSymlinkGuard() throws {
+        let dir = try makeTempDir("gdd-v54-br-r05")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateDir = dir.appendingPathComponent("state", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(stateDir)
+        let now = Date().timeIntervalSince1970
+
+        // 1. Seed SQLite with an existing pendingDelivery run and a legacy hook_state.json holding stickyActive + lastStopDigest.
+        do {
+            let db = try LedgerStore.persistent(stateDir: stateDir)
+            try db.upsertRun(RunRecord(
+                runId: "job-legacy-stop",
+                sessionId: "sess-leg-1",
+                mode: .task,
+                strategy: .slotPack,
+                model: "carbon",
+                status: .done,
+                deliveryState: .pendingDelivery,
+                createdAt: now - 30,
+                updatedAt: now - 10
+            ))
+        }
+        let legacyURL = stateDir.appendingPathComponent("hook_state.json")
+        let legacyObj: [String: JSONValue] = [
+            "stickySessions": .object([
+                "sess-leg-1": .object([
+                    "conversationId": .string("sess-leg-1"),
+                    "stickyActive": .bool(true),
+                    "lastDigest": .string("preserved-pre-digest"),
+                    "lastStopDigest": .string("preserved-stop-digest"),
+                    "updatedAt": .double(now),
+                ])
+            ])
+        ]
+        try JSONEncoder().encode(JSONValue.object(legacyObj)).write(to: legacyURL)
+
+        // Calling PreInvocation (invocationNum == 0) MUST migrate legacy hook_state.json BEFORE reading so
+        // stickyActive & lastStopDigest survive intact instead of being clobbered with empty defaults!
+        let preData = Data(#"{"hookEventName":"PreInvocation","conversationId":"sess-leg-1","invocationNum":0,"lastUserInput":"继续排查模块改动"}"#.utf8)
+        _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preData, stateDir: stateDir)
+        #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
+        let verifyLedger = try LedgerStore.persistent(stateDir: stateDir)
+        let sticky = try #require(verifyLedger.getStickySession("sess-leg-1"))
+        #expect(sticky.stickyActive == true)
+        #expect(sticky.lastStopDigest == "preserved-stop-digest")
+
+        // 2. Symlinked -wal or -shm MUST be rejected in BOTH read-write and read-only LedgerStore opens.
+        let symDir = dir.appendingPathComponent("sym-wal-state", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(symDir)
+        let dbURL = symDir.appendingPathComponent("gdd.sqlite3")
+        do {
+            let seed = try LedgerStore(databaseURL: dbURL)
+            try seed.upsertRun(RunRecord(runId: "job-seed", status: .done))
+        }
+        let decoy = dir.appendingPathComponent("decoy-wal")
+        try Data("decoy".utf8).write(to: decoy)
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        try? FileManager.default.removeItem(at: walURL)
+        try FileManager.default.createSymbolicLink(at: walURL, withDestinationURL: decoy)
+
+        #expect(throws: SecurityError.symlinkRejected(walURL.path)) {
+            _ = try LedgerStore(databaseURL: dbURL, readOnly: false)
+        }
+        #expect(throws: SecurityError.symlinkRejected(walURL.path)) {
+            _ = try LedgerStore(databaseURL: dbURL, readOnly: true)
+        }
+    }
 }

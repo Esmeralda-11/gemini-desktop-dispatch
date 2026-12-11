@@ -369,8 +369,19 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
 }
 
 private struct LegacyHookStatePayload: Decodable {
-    var turnIntents: [String: TurnIntentRecord] = [:]
-    var stickySessions: [String: SessionStickyRecord] = [:]
+    var turnIntents: [String: TurnIntentRecord]
+    var stickySessions: [String: SessionStickyRecord]
+
+    enum CodingKeys: String, CodingKey {
+        case turnIntents, stickySessions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.turnIntents = (try? c.decodeIfPresent([String: TurnIntentRecord].self, forKey: .turnIntents)) ?? [:]
+        self.stickySessions =
+            (try? c.decodeIfPresent([String: SessionStickyRecord].self, forKey: .stickySessions)) ?? [:]
+    }
 }
 
 public struct LedgerSummary: Sendable, Equatable {
@@ -452,8 +463,7 @@ public final class LedgerStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 5
     public let databaseURL: URL, isReadOnly: Bool
     private let lock = NSLock()
-    private var db: OpaquePointer?, walPermissionsTightened = false,
-        shmPermissionsTightened = false
+    private var db: OpaquePointer?
     private var siblingStateDir: URL { databaseURL.deletingLastPathComponent() }
 
     public init(
@@ -461,19 +471,28 @@ public final class LedgerStore: @unchecked Sendable {
     ) throws {
         self.databaseURL = databaseURL
         self.isReadOnly = readOnly
+        let parentDir = databaseURL.deletingLastPathComponent()
+        for protectedPath in [
+            parentDir.path, databaseURL.path, databaseURL.path + "-wal", databaseURL.path + "-shm",
+        ] where Security.isSymlink(protectedPath) {
+            throw SecurityError.symlinkRejected(protectedPath)
+        }
         if !readOnly {
-            let parentDir = databaseURL.deletingLastPathComponent()
-            if Security.isSymlink(parentDir.path) {
-                throw SecurityError.symlinkRejected(parentDir.path)
-            }
-            if Security.isSymlink(databaseURL.path) {
-                throw SecurityError.symlinkRejected(databaseURL.path)
-            }
             var dirSt = Darwin.stat()
             if Darwin.lstat(parentDir.path, &dirSt) != 0
                 || (dirSt.st_mode & S_IFMT) != S_IFDIR || (dirSt.st_mode & 0o777) != 0o700
             {
                 try GDDPaths.ensurePrivateDirectory(parentDir)
+            }
+            var dbSt = Darwin.stat()
+            if Darwin.lstat(databaseURL.path, &dbSt) != 0 {
+                let preFD = Darwin.open(databaseURL.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+                if preFD >= 0 {
+                    _ = Darwin.fchmod(preFD, 0o600)
+                    _ = Darwin.close(preFD)
+                } else if errno == ELOOP {
+                    throw SecurityError.symlinkRejected(databaseURL.path)
+                }
             }
         }
         var handle: OpaquePointer?
@@ -631,13 +650,9 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     private func tightenSidecarPermissions() {
-        guard !isReadOnly, !(walPermissionsTightened && shmPermissionsTightened) else { return }
-        if !walPermissionsTightened, Self.tightenFileModeIfNeeded(path: databaseURL.path + "-wal", targetMode: 0o600) {
-            walPermissionsTightened = true
-        }
-        if !shmPermissionsTightened, Self.tightenFileModeIfNeeded(path: databaseURL.path + "-shm", targetMode: 0o600) {
-            shmPermissionsTightened = true
-        }
+        guard !isReadOnly else { return }
+        _ = Self.tightenFileModeIfNeeded(path: databaseURL.path + "-wal", targetMode: 0o600)
+        _ = Self.tightenFileModeIfNeeded(path: databaseURL.path + "-shm", targetMode: 0o600)
     }
 
     public static func persistent(stateDir: URL? = nil, busyTimeoutMs: Int32 = 5_000) throws -> LedgerStore {
@@ -668,8 +683,8 @@ public final class LedgerStore: @unchecked Sendable {
         let hasStateFile = fm.fileExists(atPath: legacyURL.path)
         let hasLockFile = fm.fileExists(atPath: legacyLockURL.path)
         guard hasStateFile || hasLockFile else { return }
-        if hasStateFile, !Security.isSymlink(legacyURL.path),
-            let data = try? Data(contentsOf: legacyURL), !data.isEmpty,
+        if hasStateFile,
+            let data = GDDPaths.readPrivateRegularFile(atPath: legacyURL.path), !data.isEmpty,
             let decoded = try? JSONDecoder().decode(LegacyHookStatePayload.self, from: data)
         {
             let now = Date().timeIntervalSince1970
@@ -715,8 +730,8 @@ public final class LedgerStore: @unchecked Sendable {
                 }
             }
         }
-        if hasStateFile, !Security.isSymlink(legacyURL.path) { try? fm.removeItem(at: legacyURL) }
-        if hasLockFile, !Security.isSymlink(legacyLockURL.path) { try? fm.removeItem(at: legacyLockURL) }
+        if hasStateFile, !Security.isSymlink(legacyURL.path) { _ = Darwin.unlink(legacyURL.path) }
+        if hasLockFile, !Security.isSymlink(legacyLockURL.path) { _ = Darwin.unlink(legacyLockURL.path) }
     }
 
     public func setBusyTimeoutMs(_ ms: Int32) { lock.withLock { if let db { sqlite3_busy_timeout(db, ms) } } }
@@ -992,6 +1007,53 @@ public final class LedgerStore: @unchecked Sendable {
         queryRuns(
             "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask_image' "
                 + "ORDER BY updated_at DESC, rowid DESC")
+    }
+
+    public func listActiveAskRuns() -> [RunRecord] {
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask' "
+                + "ORDER BY updated_at DESC, rowid DESC")
+    }
+
+    /// Counts active runs plus in-flight `claiming` queued runs for a non-slot desktop pool (`ask` / `ask_image`).
+    public func activeAndClaimingCount(strategy: RunStrategyKind) -> Int {
+        (try? withDB { handle in
+            let rows: [RunRecord] = queryJSONUnlocked(
+                handle,
+                "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'queued')",
+                [strategy.rawValue])
+            return rows.reduce(into: 0) { count, r in
+                if r.status == .running || (r.status == .queued && r.slotId == "claiming") { count += 1 }
+            }
+        }) ?? 0
+    }
+
+    /// Atomically verifies pool concurrency (`running + claiming < maxConcurrent`) and claims a queued non-slot run
+    /// inside a single `BEGIN IMMEDIATE` transaction so concurrent callers can never exceed the concurrency cap.
+    public func tryClaimQueuedNonSlotRun(
+        runId: String, strategy: RunStrategyKind, maxConcurrent: Int
+    ) -> QueuedTaskSpec? {
+        (try? withTransaction { handle -> QueuedTaskSpec? in
+            let poolRows: [RunRecord] = queryJSONUnlocked(
+                handle,
+                "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'queued')",
+                [strategy.rawValue])
+            let activeOrClaiming = poolRows.reduce(into: 0) { count, r in
+                if r.status == .running || (r.status == .queued && r.slotId == "claiming") { count += 1 }
+            }
+            guard activeOrClaiming < maxConcurrent else { return nil }
+            guard var rec: RunRecord = queryJSONUnlocked(
+                handle, "SELECT payload_json FROM runs WHERE run_id = ? LIMIT 1", [runId]
+            ).first,
+                rec.status == .queued, rec.slotId == nil, rec.strategy == strategy,
+                let data = rec.queuedSpecJSON?.data(using: .utf8),
+                let decoded = try? JSONDecoder().decode(QueuedTaskSpec.self, from: data)
+            else { return nil }
+            rec.slotId = "claiming"
+            rec.updatedAt = Date().timeIntervalSince1970
+            try writeRunUnlocked(handle, Self.sanitizedForPersistence(rec))
+            return decoded
+        }) ?? nil
     }
 
     @discardableResult

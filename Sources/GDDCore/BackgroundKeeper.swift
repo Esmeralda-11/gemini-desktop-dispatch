@@ -548,24 +548,29 @@ extension ExecutionPipeline {
                 report.reapedOrphanIds.append(run.runId)
             }
         }
+        if !Task.isCancelled {
+            report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
+        }
         if !Task.isCancelled && ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
             report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
         }
-        var hasActiveImageRun = false
+        var hasActiveSidebarRun = false
         if !Task.isCancelled {
             let activeImgRuns = ledger.listActiveImageRuns()
-            hasActiveImageRun = !activeImgRuns.isEmpty
-            if !activeImgRuns.isEmpty {
+            let activeAskRuns = ledger.listActiveAskRuns().filter(\.detach)
+            let sidebarRuns = activeImgRuns + activeAskRuns
+            hasActiveSidebarRun = !sidebarRuns.isEmpty
+            if !sidebarRuns.isEmpty {
                 let snap = (try? await uiActor.withSerialUI {
                     await driver.readSidebarReadySnapshot()
                 }) ?? SidebarReadySnapshot()
-                for run in activeImgRuns {
+                for run in sidebarRuns {
                     if Task.isCancelled { break }
                     guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
                     let convId = run.conversationId
                     let isPending = convId.isEmpty || convId.hasPrefix("pending-")
                     let staleSeconds = now - (run.lastProgressAt ?? run.updatedAt)
-                    let isStaleFallback = staleSeconds >= 30.0
+                    let isStaleFallback = staleSeconds >= 30.0 && (now - run.createdAt) < 3600.0
                     let shouldPoll = isPending
                         || snap.readyIds.contains(convId)
                         || snap.selectedId == convId
@@ -578,7 +583,11 @@ extension ExecutionPipeline {
                             _ = try? ledger.mutateRun(run.runId) { $0.lastProgressAt = now }
                         }
                         if u.status.isTerminal {
-                            _ = writeImageBatchManifestIfReady(runs: [u], outputDir: u.batchOutputDir)
+                            if u.strategy == .askImage {
+                                _ = writeImageBatchManifestIfReady(runs: [u], outputDir: u.batchOutputDir)
+                            } else if u.strategy == .ask {
+                                writeAskBatchOutputIfReady(for: u)
+                            }
                         }
                         if u.status == .done && u.deliveryState == .pendingDelivery {
                             report.harvestedIds.append(run.runId)
@@ -592,11 +601,10 @@ extension ExecutionPipeline {
             }
         }
         if !Task.isCancelled {
-            report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
             if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
                 report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
             }
-            if !hasActiveImageRun,
+            if !hasActiveSidebarRun,
                 await uiActor.hasPendingUnreadClears(),
                 !(await shouldYieldSidebarCleanup(
                     isBackgroundAuto: true, requiredIdleSeconds: gcConfig.unreadClearIdleSeconds,

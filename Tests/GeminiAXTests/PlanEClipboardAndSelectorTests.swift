@@ -42,7 +42,10 @@ struct PlanEClipboardAndSelectorTests {
                 for item in s.items {
                     var pairs: [(String, Data)] = []
                     for (rawType, data) in item.typesAndData {
-                        if SystemPasteboardAccess.shouldSkipType(rawType) {
+                        if SystemPasteboardAccess.isBenignDynamicType(rawType) {
+                            continue
+                        }
+                        if SystemPasteboardAccess.isPromisedType(rawType) {
                             hadSkipped = true
                             continue
                         }
@@ -177,14 +180,33 @@ struct PlanEClipboardAndSelectorTests {
             sleepFn: { _ in }
         )
 
-        // 1. Untouched clipboard during paste -> restores filtered snapshot (respecting 1KB cap).
+        // 1. Mixed clipboard with oversized blob (> maxSnapshotBytes) + plain-text fallback MUST abort without
+        //    clearing/overwriting the user's clipboard (P0-1 blind-review protection!).
+        do {
+            _ = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {}
+            Issue.record("Expected clipboardProtectedByLargeOrPromisedItem for mixed oversized clipboard")
+        } catch let err as ClipboardGuardError {
+            #expect(err == .clipboardProtectedByLargeOrPromisedItem)
+        }
+        #expect(mock.state.withLock { $0.clearCalls } == 0)
+        #expect(mock.state.withLock { $0.writeCalls } == 0)
+        #expect(mock.state.withLock { $0.items } == initialItems)
+
+        // 1b. Normal clipboard containing benign `dyn.*` + plain text (within cap) uploads cleanly and restores text.
+        let normalItems = [
+            PasteboardItemSnapshot(typesAndData: [
+                ("dyn.deferred.item", Data("skip".utf8)),
+                ("public.utf8-plain-text", userText),
+            ])
+        ]
+        mock.state.withLock { $0.items = normalItems }
         let restored1 = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {
             #expect(mock.readImageData() == Data([0x89, 0x50, 0x4E, 0x47]))
         }
         #expect(restored1 == true)
         let stateAfter1 = mock.state.withLock { $0 }
         #expect(stateAfter1.restoreCalls == 1)
-        #expect(stateAfter1.lastRestored?.truncated == true)
+        #expect(stateAfter1.lastRestored?.truncated == false)
         #expect(stateAfter1.lastRestored?.items.first?.typesAndData.map(\.type) == ["public.utf8-plain-text"])
 
         // 2. User copies new content while paste runs -> changeCount mismatch MUST abort restore!
@@ -891,5 +913,64 @@ struct PlanEClipboardAndSelectorTests {
         cancellable.cancel()
         await cancellable.value
         #expect(TurnObserver.sharedThreadSpawnCountForTesting <= 1)
+    }
+
+    @Test("v5.4 blind-review R-03 & R-07: repeated heading followup mounts via lastUserRowIndex and any GeminiDriving dispatches withBatchFocusScope dynamically")
+    func v54BlindReviewLastUserRowIndexAndDynamicBatchFocusScope() async throws {
+        // 1. R-07: Repeated identical heading ("continue") with unchanged total row count (e.g. disclaimer collapse)
+        //    still mounts promptly because `help: "lastUserRowIndex=N"` advances from 7 -> 8!
+        let beforeRepeat = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "10",
+            help: "lastUserRowIndex=7",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "continue")]),
+                AXNode(role: "AXRow", children: [
+                    AXNode(role: "AXStaticText", value: "Previous turn output"),
+                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+            ]
+        )
+        let repeatGate = try #require(GeminiSelectors.makeFollowupMountGate(from: beforeRepeat))
+        #expect(repeatGate.previousLastUserRowIndex == 7)
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: beforeRepeat, gate: repeatGate) == false)
+
+        let afterRepeat = AXNode(
+            role: "AXGroup",
+            identifier: "gdd.trailingRowsWindow",
+            value: "10",
+            help: "lastUserRowIndex=8",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "continue")]),
+                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Next turn streaming...")]),
+            ]
+        )
+        #expect(GeminiSelectors.hasFollowupTurnMounted(in: afterRepeat, gate: repeatGate) == true)
+
+        // 2. R-03: Protocol requirement `withBatchFocusScope` dispatches dynamically through `any GeminiDriving`.
+        actor BatchFocusSpyDriver: GeminiDriving {
+            var scopeCount = 0
+            func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+                DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true, focusPreserved: true)
+            }
+            func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+                SubmitResult(
+                    conversation: ConversationRef(id: "c_spy"),
+                    appliedModel: request.model, appliedLevel: request.level, appliedMode: request.mode)
+            }
+            func read(_ conversation: ConversationRef) async throws -> TurnState {
+                .done(markdown: "ok", steps: [])
+            }
+            func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+                scopeCount += 1
+                return try await body()
+            }
+        }
+        let spy = BatchFocusSpyDriver()
+        let existential: any GeminiDriving = spy
+        let val = try await existential.withBatchFocusScope { 42 }
+        #expect(val == 42)
+        #expect(await spy.scopeCount == 1)
     }
 }

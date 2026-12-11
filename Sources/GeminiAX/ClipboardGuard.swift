@@ -86,12 +86,19 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     public init() {}
 
-    public static func shouldSkipType(_ rawType: String) -> Bool {
+    public static func isBenignDynamicType(_ rawType: String) -> Bool {
+        rawType.lowercased().hasPrefix("dyn.")
+    }
+
+    public static func isPromisedType(_ rawType: String) -> Bool {
         let lower = rawType.lowercased()
-        if lower.hasPrefix("dyn.") { return true }
         if lower.contains("promised") { return true }
         if lower.contains("promise") && lower.contains("file") { return true }
         return false
+    }
+
+    public static func shouldSkipType(_ rawType: String) -> Bool {
+        isBenignDynamicType(rawType) || isPromisedType(rawType)
     }
 
     public var changeCount: Int {
@@ -113,7 +120,10 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                 var pairs: [(String, Data)] = []
                 for pbType in item.types {
                     let raw = pbType.rawValue
-                    if Self.shouldSkipType(raw) {
+                    if Self.isBenignDynamicType(raw) {
+                        continue
+                    }
+                    if Self.isPromisedType(raw) {
                         hadSkipped = true
                         continue
                     }
@@ -165,7 +175,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     @discardableResult
     public func restore(_ snapshot: PasteboardSnapshot) -> Bool {
-        if snapshot.items.isEmpty && snapshot.hadSkippedLargeOrPromised {
+        if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
             Self.logger.warning(
                 "Clipboard snapshot skipped oversized or promised items; skipping destructive clear during restore."
             )
@@ -335,7 +345,7 @@ public actor ClipboardGuard {
         if !skipIdleWait { try await waitForUserIdleIfNeeded() }
         return try await withClipboardLock {
             let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
-            if snapshot.hadSkippedLargeOrPromised && snapshot.items.isEmpty {
+            if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
                 throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
             }
             let expectedCount = pasteboard.writePNGData(pngData)
@@ -382,7 +392,7 @@ public actor ClipboardGuard {
         return try await withClipboardLock {
             try await waitForHarvestBreathingGapIfNeeded()
             let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
-            if snapshot.hadSkippedLargeOrPromised && snapshot.items.isEmpty {
+            if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
                 throw ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem
             }
             let preCopyCount = pasteboard.clearContents()

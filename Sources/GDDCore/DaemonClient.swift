@@ -343,16 +343,26 @@ public struct DaemonClient: Sendable {
     /// Builds a sanitized bootstrap environment carrying only base POSIX keys and the 4 process
     /// bootstrap locators (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, `GDD_CLIENT_KIND`, `GDD_SESSION_ID`).
     public static func bootstrapLaunchEnvironment(
-        from base: [String: String] = ProcessInfo.processInfo.environment
+        from base: [String: String] = ProcessInfo.processInfo.environment,
+        stateDir: URL? = nil
     ) -> [String: String] {
         var out: [String: String] = [:]
         for (k, v) in base where bootstrapEnvWhitelist.contains(k) {
             out[k] = v
         }
+        if let stateDir {
+            out["GDD_STATE_DIR"] = stateDir.standardizedFileURL.path
+        }
         if out["PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
             out["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         }
         return out
+    }
+
+    internal static func isRegularNonSymlinkExecutable(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return Darwin.access(path, X_OK) == 0
     }
 
     /// Resolves the direct executable path and arguments for launching `gdd daemon`, bypassing
@@ -365,9 +375,13 @@ public struct DaemonClient: Sendable {
     ) throws -> (executablePath: String, arguments: [String]) {
         let daemonArgs = buildBootstrapDaemonArguments(stateDir: stateDir, socketPath: socketPath)
         let appExec = appBundleURL.appendingPathComponent("Contents/MacOS/gdd").path
-        let hasApp = FileManager.default.isExecutableFile(atPath: appExec)
+        let hasApp =
+            !Security.isSymlink(appBundleURL.path)
+            && !Security.isSymlink(appBundleURL.appendingPathComponent("Contents").path)
+            && !Security.isSymlink(appBundleURL.appendingPathComponent("Contents/MacOS").path)
+            && isRegularNonSymlinkExecutable(appExec)
         let curExec = currentExecutablePath.flatMap {
-            URL(fileURLWithPath: $0).lastPathComponent == "gdd" && FileManager.default.isExecutableFile(atPath: $0)
+            URL(fileURLWithPath: $0).lastPathComponent == "gdd" && isRegularNonSymlinkExecutable($0)
                 ? $0 : nil
         }
         let useApp =
@@ -383,14 +397,47 @@ public struct DaemonClient: Sendable {
 
     public static func defaultBootstrapLaunch(stateDir: URL? = nil, socketPath: String? = nil) throws {
         let spec = try resolveBootstrapLaunchSpec(stateDir: stateDir, socketPath: socketPath)
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: spec.executablePath)
-        proc.arguments = spec.arguments
-        proc.environment = bootstrapLaunchEnvironment()
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
+        let envDict = bootstrapLaunchEnvironment(stateDir: stateDir)
+        let argvStrings = [spec.executablePath] + spec.arguments
+        let envStrings = envDict.map { "\($0.key)=\($0.value)" }
+        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        var cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for p in cArgv { if let p { free(p) } }
+            for p in cEnvp { if let p { free(p) } }
+        }
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw DaemonTransportError.bootstrapFailed("posix_spawnattr_init failed (errno=\(errno)).")
+        }
+        defer { _ = posix_spawnattr_destroy(&attr) }
+        // Detach daemon into its own session/process group so caller Ctrl+C / SIGHUP / host kill(-pgid)
+        // can never terminate the shared resident daemon.
+        _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            throw DaemonTransportError.bootstrapFailed("posix_spawn_file_actions_init failed (errno=\(errno)).")
+        }
+        defer { _ = posix_spawn_file_actions_destroy(&actions) }
+        _ = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        _ = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        _ = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        var childPID: pid_t = 0
+        let rc = spec.executablePath.withCString { execPtr in
+            posix_spawn(&childPID, execPtr, &actions, &attr, &cArgv, &cEnvp)
+        }
+        guard rc == 0 else {
+            throw DaemonTransportError.bootstrapFailed(
+                "Failed to spawn resident gdd daemon '\(spec.executablePath)' (errno=\(rc)).")
+        }
+        // Reap spawned child asynchronously so long-lived MCP shells never accumulate zombie (`Z`) processes.
+        if childPID > 0 {
+            let pidToReap = childPID
+            DispatchQueue.global(qos: .background).async {
+                var status: Int32 = 0
+                while Darwin.waitpid(pidToReap, &status, 0) < 0 && errno == EINTR {}
+            }
+        }
     }
 
     public func ping() async throws -> DaemonHealthSnapshot {

@@ -503,7 +503,7 @@ public enum GDDPaths {
             try? FileManager.default.removeItem(at: tmp)
             throw error
         }
-        _ = Darwin.close(fd)
+        guard Darwin.close(fd) == 0 else { throw fail(errno != 0 ? errno : EIO, "close") }
         if Security.isSymlink(parent.path) {
             try? FileManager.default.removeItem(at: tmp)
             throw SecurityError.symlinkRejected(parent.path)
@@ -529,6 +529,34 @@ public enum GDDPaths {
                     userInfo: [NSLocalizedDescriptionKey: "Atomic write failed for \(targetPath): errno \(code)"])
             }
         }
+    }
+
+    /// Reads a regular non-symlink file via `O_RDONLY | O_CLOEXEC | O_NOFOLLOW` + `fstat(S_IFREG)`,
+    /// avoiding `lstat` -> `Data(contentsOf:)` TOCTOU windows. Returns `nil` on missing, symlink, or oversized file.
+    public static func readPrivateRegularFile(atPath path: String, maxBytes: Int = 2 * 1024 * 1024) -> Data? {
+        let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        if Security.isSymlink(parentPath) { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        if st.st_size < 0 || Int64(st.st_size) > Int64(maxBytes) { return nil }
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n > 0 {
+                if data.count + n > maxBytes { return nil }
+                data.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else if errno != EINTR {
+                return nil
+            }
+        }
+        return data
     }
 
     public static func atomicWritePrivate(

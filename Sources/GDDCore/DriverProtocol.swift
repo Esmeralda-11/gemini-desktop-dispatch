@@ -235,6 +235,7 @@ public protocol GeminiDriving: Sendable {
     func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws
         -> ConversationRef?
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
+    func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T
     func currentAttachedFolderHint() async -> String?
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool

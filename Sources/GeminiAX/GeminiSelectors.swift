@@ -48,15 +48,17 @@ public struct FollowupMountGate: Sendable, Equatable {
     public let minUserRowCount: Int
     public let previousLastUserHeading: String?
     public let previousTrailingWasAssistant: Bool
+    public let previousLastUserRowIndex: Int?
 
     public init(
         minRowCount: Int, minUserRowCount: Int, previousLastUserHeading: String?,
-        previousTrailingWasAssistant: Bool
+        previousTrailingWasAssistant: Bool, previousLastUserRowIndex: Int? = nil
     ) {
         self.minRowCount = minRowCount
         self.minUserRowCount = minUserRowCount
         self.previousLastUserHeading = previousLastUserHeading
         self.previousTrailingWasAssistant = previousTrailingWasAssistant
+        self.previousLastUserRowIndex = previousLastUserRowIndex
     }
 }
 
@@ -805,6 +807,14 @@ public enum GeminiSelectors {
         return nonEmptyRows.count
     }
 
+    private static func encodedLastUserRowIndex(in root: AXNode) -> Int? {
+        guard root.identifier == "gdd.trailingRowsWindow",
+            let help = root.help, help.hasPrefix("lastUserRowIndex="),
+            let idx = Int(help.dropFirst("lastUserRowIndex=".count)), idx >= 0
+        else { return nil }
+        return idx
+    }
+
     public static func makeFollowupMountGate(from preSendSnapshot: AXNode) -> FollowupMountGate? {
         let rows = collectMessageRows(from: preSendSnapshot).filter { !isDisclaimerOrEmptyRow($0) }
         guard !rows.isEmpty else { return nil }
@@ -814,7 +824,8 @@ public enum GeminiSelectors {
         return FollowupMountGate(
             minRowCount: effectiveCount + 1, minUserRowCount: userCount + 1,
             previousLastUserHeading: lastUserMessageHeading(in: rows),
-            previousTrailingWasAssistant: lastRowIsAssistant)
+            previousTrailingWasAssistant: lastRowIsAssistant,
+            previousLastUserRowIndex: encodedLastUserRowIndex(in: preSendSnapshot))
     }
 
     public static func hasFollowupTurnMounted(in root: AXNode, gate: FollowupMountGate) -> Bool {
@@ -823,6 +834,12 @@ public enum GeminiSelectors {
         let effectiveCount = effectiveMessageRowCount(in: root, nonEmptyRows: rows)
         let userCount = rows.filter(isUserMessageRow).count
         if effectiveCount >= gate.minRowCount { return true }
+        if let prevUserIdx = gate.previousLastUserRowIndex,
+            let curUserIdx = encodedLastUserRowIndex(in: root),
+            curUserIdx > prevUserIdx
+        {
+            return true
+        }
         // In a fixed-size trailing window (`gdd.trailingRowsWindow`), local `userCount` stays bounded;
         // check `userCount >= gate.minUserRowCount` only for full-tree snapshots.
         if root.identifier != "gdd.trailingRowsWindow" && userCount >= gate.minUserRowCount { return true }

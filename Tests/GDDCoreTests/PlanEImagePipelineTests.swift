@@ -12,13 +12,21 @@ private actor PlanEMockDriver: GeminiDriving {
     var turnStatesByConvId: [String: [TurnState]] = [:]
     var readySidebarIds: Set<String> = []
     var listReadyCalls: Int = 0
+    var readCalls: Int = 0
     var submitErrorAtIndex: [Int: Error] = [:]
+    var submitErrorOnce: Error?
     var beforeCardCountForFollowup: Int = 1
     var onSubmit: (@Sendable (SubmitRequest) -> Void)?
     var extractErrorOnceByConvId: [String: Error] = [:]
     var prepareClipboardCalls: Int = 0
     var onPrepareClipboard: (@Sendable () async throws -> Void)?
     private var nextId = 0
+
+    func setSubmitErrorOnce(_ error: Error?) {
+        submitErrorOnce = error
+    }
+
+    func getReadCalls() -> Int { readCalls }
 
     func setExtractErrorOnce(for convId: String, error: Error) {
         extractErrorOnceByConvId[convId] = error
@@ -77,6 +85,10 @@ private actor PlanEMockDriver: GeminiDriving {
     }
 
     func submit(_ request: SubmitRequest) async throws -> SubmitResult {
+        if let err = submitErrorOnce {
+            submitErrorOnce = nil
+            throw err
+        }
         let currentIdx = nextId
         nextId += 1
         if let err = submitErrorAtIndex[currentIdx] {
@@ -97,6 +109,7 @@ private actor PlanEMockDriver: GeminiDriving {
     }
 
     func read(_ conversation: ConversationRef) async throws -> TurnState {
+        readCalls += 1
         if var seq = turnStatesByConvId[conversation.id], !seq.isEmpty {
             let next = seq.removeFirst()
             if !seq.isEmpty {
@@ -1680,5 +1693,125 @@ struct PlanEImagePipelineTests {
         #expect(refDispatch.isError == false)
         #expect(await driver.getPrepareClipboardCalls() > prepBefore)
         #expect(uiWasFreeDuringPrepare.withLock { $0 } == true)
+    }
+
+    @Test("v5.4 blind-review regressions: detached ask batch polling, atomic claim cap, transient paste retry, and poll #0 STATUS.json harvest")
+    func v54BlindReviewDetachedAskAtomicClaimTransientPasteAndImmediateBeacon() async throws {
+        let root = try makeTempDir("gdd-v54-br-core")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PlanEMockDriver()
+        let exec = try ToolExecutor(
+            driver: driver,
+            pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+
+        // 1. R-02: Detached multi-track `.ask` batch polls via BackgroundKeeper & writes combined batchOutputFile.
+        let batchOut = root.appendingPathComponent("ask-batch.md")
+        await driver.setResponses(for: "conv-img-1", states: [.done(markdown: "Track 1 answer", steps: [])])
+        await driver.setResponses(for: "conv-img-2", states: [.done(markdown: "Track 2 answer", steps: [])])
+        let askLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "mode": .string("ask"),
+                "slot_mode": .string("none"),
+                "detach": .bool(true),
+                "output_file": .string(batchOut.path),
+                "tasks": .array([
+                    .object(["prompt": .string("Analyze A"), "role": .string("track-a")]),
+                    .object(["prompt": .string("Analyze B"), "role": .string("track-b")]),
+                ]),
+            ])
+        )
+        #expect(askLaunch.isError == false)
+        let askIds = try #require(askLaunch.payload["job_ids"]?.arrayValue).compactMap(\.stringValue)
+        #expect(askIds.count == 2)
+        // Drain starts both queued tracks; BackgroundKeeper polls them via readSidebarReadySnapshot and writes output.
+        let startedAsk = await exec.pipeline.drainQueueIfPossible()
+        #expect(startedAsk.count == 2)
+        await driver.setReadySidebarIds(["conv-img-1", "conv-img-2"])
+        let askTick = await exec.pipeline.tickBackgroundKeeper()
+        #expect(Set(askTick.harvestedIds) == Set(askIds))
+        #expect(exec.pipeline.ledger.getRun(askIds[0])?.status == .done)
+        #expect(exec.pipeline.ledger.getRun(askIds[1])?.status == .done)
+        #expect(FileManager.default.fileExists(atPath: batchOut.path))
+        let combinedMd = try String(contentsOf: batchOut, encoding: .utf8)
+        #expect(combinedMd.contains("Track 1 answer"))
+        #expect(combinedMd.contains("Track 2 answer"))
+
+        // 2. R-01/R-10: Transient DriverError on queued non-slot paste retries later (keeps .queued & slotId == nil),
+        //    and atomic tryClaimQueuedNonSlotRun enforces maxConcurrent == 6 including "claiming" rows.
+        let transientLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "command": .string("image"),
+                "detach": .bool(true),
+                "tasks": .array([.string("Retry paste A"), .string("Retry paste B")]),
+            ])
+        )
+        let transIds = try #require(transientLaunch.payload["job_ids"]?.arrayValue).compactMap(\.stringValue)
+        await driver.setSubmitErrorOnce(
+            DriverError.transientWindowLost("User clipboard holds a large or promised item"))
+        let afterTransientDrain = await exec.pipeline.drainQueueIfPossible()
+        #expect(afterTransientDrain.isEmpty)
+        let keptQueued = try #require(exec.pipeline.ledger.getRun(transIds[0]))
+        #expect(keptQueued.status == .queued)
+        #expect(keptQueued.slotId == nil)
+
+        // Seed 6 claiming/running ask_image rows and verify atomic claim refuses a 7th.
+        let claimLedger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("claim-state", isDirectory: true))
+        for i in 1...6 {
+            try claimLedger.upsertRun(RunRecord(
+                runId: "job-img-cap-\(i)",
+                mode: .ask,
+                strategy: .askImage,
+                model: "neon",
+                status: i <= 5 ? .running : .queued,
+                slotId: i == 6 ? "claiming" : nil
+            ))
+        }
+        let capSpecJSON = String(
+            decoding: try JSONEncoder().encode(QueuedTaskSpec(prompt: "Cap test 7")), as: UTF8.self)
+        try claimLedger.upsertRun(RunRecord(
+            runId: "job-img-cap-7", mode: .ask, strategy: .askImage, model: "neon",
+            status: .queued, queuedSpecJSON: capSpecJSON))
+        #expect(claimLedger.activeAndClaimingCount(strategy: .askImage) == 6)
+        #expect(claimLedger.tryClaimQueuedNonSlotRun(
+            runId: "job-img-cap-7", strategy: .askImage, maxConcurrent: 6) == nil)
+        // Freeing one slot allows the 7th to be claimed atomically with slotId == "claiming".
+        _ = try claimLedger.mutateRun("job-img-cap-1") { $0.status = .done }
+        let claimed7 = claimLedger.tryClaimQueuedNonSlotRun(
+            runId: "job-img-cap-7", strategy: .askImage, maxConcurrent: 6)
+        #expect(claimed7?.prompt == "Cap test 7")
+        #expect(claimLedger.getRun("job-img-cap-7")?.slotId == "claiming")
+
+        // 3. R-11: Slot run with pre-written STATUS.json is harvested on poll #0 in awaitRuns with ZERO AX read() calls.
+        let slotLaunch = await exec.execute(
+            name: "dispatch",
+            arguments: .object([
+                "prompt": .string("Fast beacon build"),
+                "slot_mode": .string("pack"),
+                "detach": .bool(true),
+            ])
+        )
+        let slotId = try #require(slotLaunch.payload["job_id"]?.stringValue)
+        let slotRec = try #require(exec.pipeline.ledger.getRun(slotId))
+        let slotFolder = try #require(slotRec.folder)
+        let doneBeacon = """
+        {"schema":"gdd-slot-pack/v1","run_nonce":"\(slotRec.runNonce)","status":"done","summary":"Instant done","outputs":[]}
+        """
+        try doneBeacon.write(
+            to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
+            atomically: true, encoding: .utf8)
+        let readsBeforeWait = await driver.getReadCalls()
+        let waitSlot = await exec.execute(
+            name: "continue",
+            arguments: .object(["action": .string("wait"), "job_id": .string(slotId)])
+        )
+        #expect(waitSlot.isError == false)
+        #expect(waitSlot.payload["status"]?.stringValue == "done")
+        #expect(await driver.getReadCalls() == readsBeforeWait)
     }
 }

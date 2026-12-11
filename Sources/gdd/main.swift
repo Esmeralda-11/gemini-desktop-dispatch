@@ -44,7 +44,7 @@ func emitCLIError(_ msg: String, json: Bool) -> Int32 {
 
 struct DaemonBackedDoctorDriver: GeminiDriving {
     let client: DaemonClient
-    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+    func doctorWithConfig(includeModels: Bool, includeFolders: Bool) async -> (report: DoctorReport, remoteConfig: JSONValue?) {
         let out = await client.executeTool(
             name: "inspect",
             arguments: .object([
@@ -64,7 +64,7 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
                 : (obj["authorized_folders"]?.arrayValue ?? []).compactMap { item in
                     item["path"]?.stringValue.map { AuthorizedFolderEntry(path: $0, name: item["name"]?.stringValue) }
                 }
-            return DoctorReport(
+            let report = DoctorReport(
                 ok: obj["ok"]?.boolValue ?? false, version: obj["version"]?.stringValue ?? Tools.version,
                 appInstalled: obj["app_installed"]?.boolValue ?? false,
                 appRunning: obj["app_running"]?.boolValue ?? false, axTrusted: obj["ax_trusted"]?.boolValue ?? false,
@@ -72,10 +72,15 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
                 availableModels: (obj["available_models"]?.arrayValue ?? []).compactMap(\.stringValue),
                 availableLevelsByModel: levels, authorizedFolders: folders,
                 notes: (obj["notes"]?.arrayValue ?? []).compactMap(\.stringValue))
+            return (report, obj["config"])
         }
         var fb = await GeminiDriver().doctor(includeModels: includeModels, includeFolders: includeFolders)
         fb.notes.append("daemon_unreachable_local_readonly_fallback")
-        return fb
+        return (fb, nil)
+    }
+
+    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+        await doctorWithConfig(includeModels: includeModels, includeFolders: includeFolders).report
     }
 
     func submit(_ req: SubmitRequest) async throws -> SubmitResult {
@@ -187,12 +192,42 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
 }
 
 func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
-    let incM = args.contains("--models") || args.contains("--include-models")
-    let incPriv = args.contains("--include-private-folders")
-    let listF = args.contains("--list-folders") || incPriv
-    let json = args.contains("--json")
-    let driver = DaemonBackedDoctorDriver(client: client)
-    if args.contains("--self-test") {
+    let wantJSON = args.contains("--json")
+    let parsed: ParsedCLIArgs
+    do {
+        parsed = try CLIParser.parse(
+            args,
+            valued: ["--state-dir", "--socket"],
+            allowedFlags: [
+                "--models", "--include-models", "--list-folders", "--include-private-folders",
+                "--self-test", "--json",
+            ],
+            helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd doctor`"
+        )
+    } catch {
+        return emitCLIError(error.localizedDescription, json: wantJSON)
+    }
+    if parsed.helpRequested {
+        printUsage()
+        return 0
+    }
+    guard parsed.positional.isEmpty else {
+        return emitCLIError("Unexpected argument '\(parsed.positional[0])' for `gdd doctor`.", json: wantJSON)
+    }
+    let incM = parsed.has("--models") || parsed.has("--include-models")
+    let incPriv = parsed.has("--include-private-folders")
+    let listF = parsed.has("--list-folders") || incPriv
+    let json = parsed.has("--json")
+    let customStateDir = GDDPaths.resolveStateDirURL(
+        stateDirPath: parsed.expandedPath("--state-dir"), socketPath: parsed.expandedPath("--socket"))
+    let customSocket = parsed.expandedPath("--socket")
+    let effectiveClient: DaemonClient =
+        (customStateDir != nil || customSocket != nil)
+        ? DaemonClient(stateDir: customStateDir, socketPath: customSocket, identity: client.identity)
+        : client
+    let driver = DaemonBackedDoctorDriver(client: effectiveClient)
+    if parsed.has("--self-test") {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(
             "gdd-selftest-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -244,9 +279,10 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         )
         return ok ? 0 : 1
     }
-    let r = await driver.doctor(includeModels: incM, includeFolders: listF)
+    let (r, remoteConfig) = await driver.doctorWithConfig(includeModels: incM, includeFolders: listF)
     let shown = incPriv ? r.authorizedFolders : r.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
-    let cfgSnap = GDDConfigStore.loadSnapshot()
+    let localSnap = GDDConfigStore.loadSnapshot(stateDir: customStateDir)
+    let effectiveConfigJSON = remoteConfig ?? localSnap.toJSON()
     if json {
         let mode = r.notes.contains("daemon_unreachable_local_readonly_fallback") ? "local_fallback" : "daemon"
         print(
@@ -255,7 +291,7 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
                 "execution_mode": .string(mode), "app_installed": .bool(r.appInstalled),
                 "app_running": .bool(r.appRunning), "ax_trusted": .bool(r.axTrusted),
                 "focus_preserved": .bool(r.focusPreserved),
-                "config": cfgSnap.toJSON(),
+                "config": effectiveConfigJSON,
                 "available_models": .array(r.availableModels.map(JSONValue.string)),
                 "available_levels_by_model": .object(
                     r.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
@@ -264,9 +300,16 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
                 "notes": .array(r.notes.map { .string(Security.scrubSecrets($0)) }),
             ]).prettyPrintedJSONString())
     } else {
-        let cfg = cfgSnap.config
+        let cfgSrc = effectiveConfigJSON["source"]?.stringValue ?? localSnap.source.rawValue
+        let cfgFile = effectiveConfigJSON["file"]?.stringValue ?? localSnap.fileURL.path
+        let cfgProf = effectiveConfigJSON["profile"]?.stringValue ?? localSnap.config.profile.rawValue
+        let cfgStageBackend = effectiveConfigJSON["stage"]?["backend"]?.stringValue ?? localSnap.config.stage.backend.rawValue
+        let cfgStageEdge = effectiveConfigJSON["stage"]?["edge"]?.stringValue ?? localSnap.config.stage.edge.rawValue
+        let cfgWall = (effectiveConfigJSON["stage"]?["cursor_wall"]?.boolValue ?? localSnap.config.stage.cursorWall) ? "on" : "off"
+        let cfgSidebarGC = (effectiveConfigJSON["sidebar_gc"]?["enabled"]?.boolValue ?? localSnap.config.sidebarGC.enabled) ? "on" : "off"
+        let cfgSnapshotGC = (effectiveConfigJSON["snapshot_gc"]?["enabled"]?.boolValue ?? localSnap.config.snapshotGC.enabled) ? "on" : "off"
         print(
-            "Gemini Desktop Dispatch Doctor (v\(r.version))\n  ok: \(r.ok)  app_installed: \(r.appInstalled)  app_running: \(r.appRunning)  ax_trusted: \(r.axTrusted)  focus_preserved: \(r.focusPreserved)\n  config(\(cfgSnap.source.rawValue)): \(cfgSnap.fileURL.path) | profile=\(cfg.profile.rawValue), stage=\(cfg.stage.backend.rawValue)/\(cfg.stage.edge.rawValue), wall=\(cfg.stage.cursorWall ? "on" : "off"), sidebar_gc=\(cfg.sidebarGC.enabled ? "on" : "off"), snapshot_gc=\(cfg.snapshotGC.enabled ? "on" : "off")"
+            "Gemini Desktop Dispatch Doctor (v\(r.version))\n  ok: \(r.ok)  app_installed: \(r.appInstalled)  app_running: \(r.appRunning)  ax_trusted: \(r.axTrusted)  focus_preserved: \(r.focusPreserved)\n  config(\(cfgSrc)): \(cfgFile) | profile=\(cfgProf), stage=\(cfgStageBackend)/\(cfgStageEdge), wall=\(cfgWall), sidebar_gc=\(cfgSidebarGC), snapshot_gc=\(cfgSnapshotGC)"
         )
         if incM {
             for m in r.availableModels {

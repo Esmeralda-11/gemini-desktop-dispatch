@@ -54,8 +54,11 @@ extension ExecutionPipeline {
                 } else if current.status == .queued {
                     allSettled = false
                 } else {
+                    let shouldPollNow: Bool
                     let shouldCheckAX: Bool
                     if current.strategy.usesSlot {
+                        // Slot runs ALWAYS check lock-free STATUS.json on every wakeup; AX fallback runs every 6th poll.
+                        shouldPollNow = true
                         shouldCheckAX = polls > 0 && (polls + idx) % 6 == 0
                     } else if hasMultiSidebarAskRunning
                         && (current.strategy == .ask || current.strategy == .askImage)
@@ -65,13 +68,15 @@ extension ExecutionPipeline {
                             || liveSelectedId == current.conversationId
                         let sinceLast = Date().timeIntervalSince(lastImagePollAt[id] ?? waitStartedAt)
                         shouldCheckAX = isReady || sinceLast >= sidebarFallbackInterval
+                        shouldPollNow = shouldCheckAX
                         if shouldCheckAX { lastImagePollAt[id] = Date() }
                     } else {
+                        shouldPollNow = true
                         shouldCheckAX = true
                     }
-                    if shouldCheckAX {
+                    if shouldPollNow {
                         let updated = try await pollSingleRunOnce(
-                            current, verifyProfile: verifyProfile, checkAXNow: true)
+                            current, verifyProfile: verifyProfile, checkAXNow: shouldCheckAX)
                         states[id] = updated
                         if !current.strategy.usesSlot, !updated.conversationId.isEmpty,
                             !updated.conversationId.hasPrefix("pending-")
@@ -213,7 +218,7 @@ extension ExecutionPipeline {
         } ?? run
         if failed.status == .failed && failed.createdAt == run.createdAt {
             await schedulePostCompletionSidebarCleanup(for: failed)
-            if failed.strategy == .askImage {
+            if failed.strategy == .askImage || failed.strategy == .ask {
                 await autoDrainIfAllowed(autoDrain)
             }
         }
@@ -648,6 +653,7 @@ extension ExecutionPipeline {
                         } ?? active
                     if completedAsk.status == .done && completedAsk.createdAt == active.createdAt {
                         await schedulePostCompletionSidebarCleanup(for: completedAsk)
+                        await autoDrainIfAllowed(autoDrain)
                     }
                     return completedAsk
                 }

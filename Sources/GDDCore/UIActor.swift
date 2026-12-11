@@ -38,6 +38,7 @@ public actor UIActor {
     private var isBusy = false, isFlushingUnread = false,
         waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     private nonisolated let harvestLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+    private nonisolated let drainInFlightLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private nonisolated let uiApprovalTimestamps = OSAllocatedUnfairLock<[String: Double]>(initialState: [:])
     private struct WriteGuardHooksState: Sendable {
         var begin: (@Sendable () -> Void)?
@@ -113,6 +114,16 @@ public actor UIActor {
     public func isHarvestInFlight(_ runId: String) -> Bool { harvestLock.withLock { $0.contains(runId) } }
 
     public nonisolated func inFlightHarvestRunIds() -> Set<String> { harvestLock.withLock { $0 } }
+
+    public nonisolated func tryBeginDrain() -> Bool {
+        drainInFlightLock.withLock { active in
+            if active { return false }
+            active = true
+            return true
+        }
+    }
+
+    public nonisolated func endDrain() { drainInFlightLock.withLock { $0 = false } }
 
     public nonisolated func recordUIApprovalSync(runId: String, at timestamp: Double) {
         uiApprovalTimestamps.withLock { map in

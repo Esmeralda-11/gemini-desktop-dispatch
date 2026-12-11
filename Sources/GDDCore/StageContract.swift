@@ -329,17 +329,33 @@ public struct StageUserPrefs: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case backend, edge, cursorWall, passthroughHotkey, updatedAtMs
+        case backend, edge
+        case cursorWall = "cursor_wall"
+        case passthroughHotkey = "passthrough_hotkey"
+        case updatedAtMs = "updated_at_ms"
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case cursorWall, passthroughHotkey, updatedAtMs
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         self.backend = (try? c.decodeIfPresent(StageBackendPreference.self, forKey: .backend)) ?? .auto
         self.edge = (try? c.decodeIfPresent(StageEdgePreference.self, forKey: .edge)) ?? .auto
-        self.cursorWall = (try? c.decodeIfPresent(Bool.self, forKey: .cursorWall)) ?? true
+        self.cursorWall =
+            (try? c.decodeIfPresent(Bool.self, forKey: .cursorWall))
+            ?? (try? legacy.decodeIfPresent(Bool.self, forKey: .cursorWall))
+            ?? true
         self.passthroughHotkey =
-            (try? c.decodeIfPresent(StagePassthroughHotkey.self, forKey: .passthroughHotkey)) ?? .ctrlOpt
-        self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
+            (try? c.decodeIfPresent(StagePassthroughHotkey.self, forKey: .passthroughHotkey))
+            ?? (try? legacy.decodeIfPresent(StagePassthroughHotkey.self, forKey: .passthroughHotkey))
+            ?? .ctrlOpt
+        self.updatedAtMs =
+            (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs))
+            ?? (try? legacy.decodeIfPresent(Int64.self, forKey: .updatedAtMs))
+            ?? 0
     }
 }
 
