@@ -39,9 +39,12 @@ public actor UIActor {
         waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     private nonisolated let harvestLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
     private nonisolated let uiApprovalTimestamps = OSAllocatedUnfairLock<[String: Double]>(initialState: [:])
-    private nonisolated let writeGuardHooks = OSAllocatedUnfairLock<
-        (begin: (@Sendable () -> Void)?, end: (@Sendable () -> Void)?)
-    >(initialState: (nil, nil))
+    private struct WriteGuardHooksState: Sendable {
+        var begin: (@Sendable () -> Void)?
+        var end: (@Sendable () -> Void)?
+    }
+    private nonisolated let writeGuardHooks = OSAllocatedUnfairLock<WriteGuardHooksState>(
+        initialState: WriteGuardHooksState())
     private var pendingUnreadConvIds: [String] = [], pendingAutoDeleteAskConvIds: Set<String> = []
     private var lastUnreadReconcileAt: Double?
     private var lastBackgroundSidebarGCAt: Double?
@@ -52,7 +55,7 @@ public actor UIActor {
 
     public nonisolated func installAtomicWriteHooks(
         begin: @escaping @Sendable () -> Void, end: @escaping @Sendable () -> Void
-    ) { writeGuardHooks.withLock { $0 = (begin, end) } }
+    ) { writeGuardHooks.withLock { $0 = WriteGuardHooksState(begin: begin, end: end) } }
 
     public nonisolated func runNonCancellableAtomicWrite<T: Sendable>(
         _ operation: @escaping @Sendable () async throws -> T
@@ -255,16 +258,19 @@ public struct ExecutionPipeline: Sendable {
     public let environmentProvider: @Sendable () -> [String: String]
     public let nowProvider: @Sendable () -> Double
     public let hidIdleSecondsProvider: (@Sendable () async -> Double?)?
-    private let autoDrainGate: OSAllocatedUnfairLock<@Sendable () -> Bool>
+    private struct AutoDrainGateState: Sendable {
+        var provider: @Sendable () -> Bool
+    }
+    private let autoDrainGate: OSAllocatedUnfairLock<AutoDrainGateState>
     private static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
     @TaskLocal private static var currentPollApprovalReleaseFlag: OSAllocatedUnfairLock<Bool>? = nil
     public var shouldAutoDrainProvider: @Sendable () -> Bool {
-        get { autoDrainGate.withLock { $0 } }
-        nonmutating set { autoDrainGate.withLock { $0 = newValue } }
+        get { autoDrainGate.withLock { $0.provider } }
+        nonmutating set { autoDrainGate.withLock { $0.provider = newValue } }
     }
 
     public func setShouldAutoDrainProvider(_ provider: @escaping @Sendable () -> Bool) {
-        autoDrainGate.withLock { $0 = provider }
+        autoDrainGate.withLock { $0.provider = provider }
     }
 
     public init(
@@ -297,7 +303,7 @@ public struct ExecutionPipeline: Sendable {
         self.hidIdleSecondsProvider = hidIdleSecondsProvider
         self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
         self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
-        self.autoDrainGate = OSAllocatedUnfairLock(initialState: shouldAutoDrainProvider)
+        self.autoDrainGate = OSAllocatedUnfairLock(initialState: AutoDrainGateState(provider: shouldAutoDrainProvider))
     }
 
     public func currentAuthorizedFolders() async -> [AuthorizedFolderEntry] {

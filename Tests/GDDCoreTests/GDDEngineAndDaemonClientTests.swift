@@ -1848,4 +1848,36 @@ struct GDDEngineAndDaemonClientTests {
         #expect(outLines.contains { $0.contains("-32700") } == false)
         #expect(outLines.contains { $0.contains(#""id":3"#) && $0.contains(#""result":{}"#) } == true)
     }
+
+    @Test("v5.3.0 SIGBUS crash regression: 50,000 reads of shouldAutoDrainProvider & UIActor atomic write hooks keep constant O(1) stack depth (no Swift inout re-abstraction thunk chain)")
+    func autoDrainProviderConstantStackDepthRegression() async throws {
+        let root = try makeTempDir("gdd-thunk-stack")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try LedgerStore.persistent(stateDir: root.appendingPathComponent("state", isDirectory: true))
+        let engine = try GDDEngine(
+            driver: V5MockDriver(),
+            ledger: ledger,
+            profileStateDir: root.appendingPathComponent("state", isDirectory: true),
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true)
+        )
+        let pipeline = engine.executor.pipeline
+        var allowedCount = 0
+        for _ in 0..<50_000 {
+            if pipeline.shouldAutoDrainProvider() {
+                allowedCount += 1
+            }
+        }
+        #expect(allowedCount == 50_000)
+
+        let counter = OSAllocatedUnfairLock(initialState: 0)
+        pipeline.uiActor.installAtomicWriteHooks(
+            begin: { counter.withLock { $0 += 1 } },
+            end: { counter.withLock { $0 += 1 } }
+        )
+        for _ in 0..<500 {
+            let v = try await pipeline.uiActor.runNonCancellableAtomicWrite { 1 }
+            #expect(v == 1)
+        }
+        #expect(counter.withLock { $0 } == 1_000)
+    }
 }
