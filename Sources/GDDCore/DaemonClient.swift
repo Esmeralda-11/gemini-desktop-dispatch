@@ -433,16 +433,23 @@ public struct DaemonClient: Sendable {
             let plan = SidebarGCPlanner.selectCandidates(
                 runs: runs, now: now, config: config, request: request,
                 isBackgroundAuto: false)
-            let runsDir = stateDir?.appendingPathComponent("runs", isDirectory: true)
-                ?? GDDPaths.defaultRunsDirectoryURL
-            let allRuns = roLedger?.listRuns(limit: 10_000) ?? []
-            let runsById = Dictionary(uniqueKeysWithValues: allRuns.map { ($0.runId, $0) })
-            let activeLeased = Set((roLedger?.loadAllSlots() ?? []).compactMap {
-                $0.status != "idle" ? $0.runId : nil
-            })
-            let diskRes = RunSnapshotGC.execute(
-                runsRoot: runsDir, runsById: runsById, activeLeasedRunIds: activeLeased,
-                now: now, config: RunSnapshotGCConfig.fromEnvironment(env), dryRun: true)
+            let snapshotConfig = RunSnapshotGCConfig.fromEnvironment(env)
+            let diskRes: RunSnapshotGCResult?
+            if snapshotConfig.enabled {
+                let runsDir = stateDir?.appendingPathComponent("runs", isDirectory: true)
+                    ?? GDDPaths.defaultRunsDirectoryURL
+                var runsById: [String: RunRecord] = [:]
+                for r in roLedger?.listRuns(limit: 10_000) ?? [] { runsById[r.runId] = r }
+                for r in roLedger?.listRuns(limit: 10_000, activeOnly: true) ?? [] { runsById[r.runId] = r }
+                let activeLeased = Set((roLedger?.loadAllSlots() ?? []).compactMap {
+                    $0.status != "idle" ? $0.runId : nil
+                })
+                diskRes = RunSnapshotGC.execute(
+                    runsRoot: runsDir, runsById: runsById, activeLeasedRunIds: activeLeased,
+                    now: now, config: snapshotConfig, dryRun: true)
+            } else {
+                diskRes = nil
+            }
             let res = SidebarGCResult(
                 dryRun: true,
                 candidates: plan.candidates,
@@ -465,7 +472,7 @@ public struct DaemonClient: Sendable {
         if request.dryRun && transportOverride == nil {
             guard FileManager.default.fileExists(atPath: socketPath) else { return runOfflineDryRun() }
             let probe = await Self.sendOverFilesystemSocketAsync(
-                req, socketPath: socketPath, timeoutMilliseconds: min(effMs, 15_000))
+                req, socketPath: socketPath, timeoutMilliseconds: effMs)
             switch probe {
             case .success(let resp):
                 if let payload = resp.toolPayload {

@@ -677,9 +677,10 @@ public struct AXClient: Sendable {
 
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = true
+        alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
     ) {
         let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        guard allowEscapeFallback else { return }
         if (!cancelled && alwaysSendEscapeFallback)
             || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
         {
@@ -689,9 +690,10 @@ public struct AXClient: Sendable {
 
     public func dismissMenuSafelyAsync(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = true
+        alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
     ) async {
         let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        guard allowEscapeFallback else { return }
         if (!cancelled && alwaysSendEscapeFallback)
             || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
         {

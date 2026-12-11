@@ -41,6 +41,10 @@ private actor GCMockDriver: GeminiDriving {
         sidebarDescriptions[convId]
     }
 
+    func listUnreadSidebarConversationIds() async -> [String] {
+        sidebarDescriptions.filter { UnreadSidebarInspector.hasUnreadReadySuffix($0.value) }.map(\.key).sorted()
+    }
+
     func markSidebarConversationAsRead(_ convId: String) async -> Bool {
         await markSidebarConversationAsRead(convId, shouldAbort: nil)
     }
@@ -594,5 +598,85 @@ struct SidebarGCTests {
         #expect(tick3.gcDeletedIds == ["c_term_1"])
         let tick4 = await pipeline.tickBackgroundKeeper(now: now + 195)
         #expect(tick4.shortCircuited == true)
+    }
+
+    @Test("R9 closures: unparked-main GC yield, TOCTOU preserve, gen race, bg-only flag, snapshot off, and reconcile")
+    func r9BlindReviewRegressions() async throws {
+        let root = try makeTempDir("gdd-r9-closures")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+        let driver = GCMockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(ledger: ledger, slotsRoot: slotsRoot, runsRoot: runsRoot)
+        let autoState = StageAutomationState()
+        let now: Double = 1_800_000_000
+
+        // 1. [R9 P1-1] Unparked main-screen Gemini window defers background sidebar auto-GC even at HID idle >= 300s!
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-r9-main", conversationId: "c_r9_main",
+                mode: .task, strategy: .slotPack, status: .done, deliveryState: .delivered,
+                createdAt: now - 5000, updatedAt: now - 5000))
+        let pipe = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws, automationState: autoState,
+            unreadVerifyDelayNanoseconds: 0)
+        await driver.setHIDIdleSeconds(600.0)
+        await driver.setUnparkedOnMainWithStage(true)
+        let unparkedTick = await pipe.tickBackgroundKeeper(now: now)
+        #expect(unparkedTick.gcDeletedIds.isEmpty)
+        #expect(await driver.recordedDeleteCalls().isEmpty)
+
+        // 2. [R9 P1-2] Live TOCTOU re-check preserves snapshot if run becomes busy right before deletion,
+        //    and orphan partial-* stays in 72h resumablePartial bucket!
+        let toctouDir = runsRoot.appendingPathComponent("job-toctou/partial-attempt-1", isDirectory: true)
+        try writeSizedDir(at: toctouDir, bytes: 8192, mtime: now - 300_000)
+        let orphanPartial48h = runsRoot.appendingPathComponent("job-orphan/partial-attempt-1", isDirectory: true)
+        try writeSizedDir(at: orphanPartial48h, bytes: 8192, mtime: now - 172_800)
+        #expect(RunSnapshotGC.classifyBucket(subdirName: "partial-attempt-1", run: nil) == .resumablePartial)
+        let toctouRes = RunSnapshotGC.execute(
+            runsRoot: runsRoot, runsById: [:], now: now,
+            config: RunSnapshotGCConfig(), dryRun: false,
+            shouldPreserveRunNow: { $0 == "job-toctou" })
+        #expect(toctouRes.deletedCount == 0)
+        #expect(FileManager.default.fileExists(atPath: toctouDir.path))
+        #expect(FileManager.default.fileExists(atPath: orphanPartial48h.path))
+
+        // 3. [R9 P2-2] GDD_SNAPSHOT_GC=0 skips disk snapshot GC even on manual runSidebarGC!
+        let disabledSnapPipe = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws, automationState: autoState,
+            environmentProvider: { ["GDD_SNAPSHOT_GC": "0"] })
+        let manualWithSnapOff = await disabledSnapPipe.runSidebarGC(
+            SidebarGCRequest(dryRun: true), now: now, isBackgroundAuto: false)
+        #expect(manualWithSnapOff.diskSnapshots == nil)
+
+        // 4. [R9 P1-3] Generation-guarded registration rejects stale generation atomically, and
+        //    isOnlyBackgroundMaintenanceActive separates background cleanup from foreground dispatches!
+        let genBefore = autoState.currentBackgroundPreemptGeneration()
+        autoState.recordHumanSummon()
+        #expect(autoState.latestHumanSummonMs() != nil)
+        let rejectedReg = autoState.registerBackgroundCleanupCancelHandler(expectedGeneration: genBefore) {}
+        #expect(rejectedReg == nil)
+        autoState.begin(isBackgroundMaintenance: true)
+        #expect(autoState.isOnlyBackgroundMaintenanceActive() == true)
+        autoState.begin(isBackgroundMaintenance: false)
+        #expect(autoState.isOnlyBackgroundMaintenanceActive() == false)
+        autoState.end(isBackgroundMaintenance: false)
+        #expect(autoState.isOnlyBackgroundMaintenanceActive() == true)
+        autoState.end(isBackgroundMaintenance: true)
+        #expect(autoState.isOnlyBackgroundMaintenanceActive() == false)
+
+        // 5. [R9 P2-1] Empty in-memory queue still triggers periodic unread reconcile on keeper tick once idle >= 10s!
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-r9-reconcile", conversationId: "c_r9_reconcile",
+                mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered,
+                createdAt: now - 100, updatedAt: now - 100))
+        await driver.setSidebarDescriptions(["c_r9_reconcile": "Restarted Chat，准备就绪"])
+        await driver.setUnparkedOnMainWithStage(false)
+        await driver.setHIDIdleSeconds(15.0)
+        _ = await pipe.tickBackgroundKeeper(now: now + 10)
+        #expect(await driver.recordedMarkReadCalls() == ["c_r9_reconcile"])
     }
 }

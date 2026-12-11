@@ -213,8 +213,9 @@ public enum RunSnapshotGC {
     }
 
     public static func classifyBucket(subdirName: String, run: RunRecord?) -> RunSnapshotBucket {
-        if subdirName.hasPrefix("partial-"), let run, run.status == .failed || run.status == .cancelled {
-            return .resumablePartial
+        if subdirName.hasPrefix("partial-") {
+            guard let run else { return .resumablePartial }
+            if run.status == .failed || run.status == .cancelled { return .resumablePartial }
         }
         return .completedSnapshot
     }
@@ -270,9 +271,10 @@ public enum RunSnapshotGC {
         activeLeasedRunIds: Set<String> = [],
         inFlightHarvestRunIds: Set<String> = [],
         now: Double = Date().timeIntervalSince1970,
-        config: RunSnapshotGCConfig = RunSnapshotGCConfig()
+        config: RunSnapshotGCConfig = RunSnapshotGCConfig(),
+        isCancelled: @Sendable () -> Bool = { false }
     ) -> RunSnapshotGCPlan {
-        guard isRealDirectory(runsRoot.path) else { return RunSnapshotGCPlan() }
+        guard !isCancelled(), isRealDirectory(runsRoot.path) else { return RunSnapshotGCPlan() }
         let canonRoot = Security.canonicalizePath(runsRoot.path)
         guard
             let runEntries = try? FileManager.default.contentsOfDirectory(
@@ -284,6 +286,7 @@ public enum RunSnapshotGC {
         var totalBytesBefore: UInt64 = 0
 
         for runDir in runEntries {
+            if isCancelled() { return RunSnapshotGCPlan() }
             guard isRealDirectory(runDir.path), isStrictlyInsideCanonicalRoot(runDir.path, canonicalRoot: canonRoot)
             else { continue }
             let runId = runDir.lastPathComponent
@@ -395,11 +398,14 @@ public enum RunSnapshotGC {
         inFlightHarvestRunIds: Set<String> = [],
         now: Double = Date().timeIntervalSince1970,
         config: RunSnapshotGCConfig = RunSnapshotGCConfig(),
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        shouldPreserveRunNow: (@Sendable (String) -> Bool)? = nil,
+        isCancelled: @Sendable () -> Bool = { false }
     ) -> RunSnapshotGCResult {
+        guard !isCancelled() else { return RunSnapshotGCResult(dryRun: dryRun) }
         let planned = plan(
             runsRoot: runsRoot, runsById: runsById, activeLeasedRunIds: activeLeasedRunIds,
-            inFlightHarvestRunIds: inFlightHarvestRunIds, now: now, config: config)
+            inFlightHarvestRunIds: inFlightHarvestRunIds, now: now, config: config, isCancelled: isCancelled)
         let ttlCount = planned.candidates.filter { $0.reason == .ttlExpired }.count
         let capCount = planned.candidates.filter { $0.reason == .capacityCap }.count
         if dryRun {
@@ -412,10 +418,16 @@ public enum RunSnapshotGC {
         let canonRoot = Security.canonicalizePath(runsRoot.path)
         var deletedCount = 0
         var failedCount = 0
+        var protectedNowCount = planned.protectedActiveCount
         var reclaimed: UInt64 = 0
         var deletedRunIds: [String] = []
         var seenRuns: Set<String> = []
         for cand in planned.candidates {
+            if isCancelled() { break }
+            if let shouldPreserveRunNow, shouldPreserveRunNow(cand.runId) {
+                protectedNowCount += 1
+                continue
+            }
             guard isManagedHeavySnapshotSubdirName(cand.subdirName),
                 isRealDirectory(cand.path),
                 isStrictlyInsideCanonicalRoot(cand.path, canonicalRoot: canonRoot)
@@ -436,7 +448,7 @@ public enum RunSnapshotGC {
         return RunSnapshotGCResult(
             dryRun: false, scannedCount: planned.scannedCount, candidateCount: planned.candidates.count,
             deletedCount: deletedCount, failedCount: failedCount, ttlExpiredCount: ttlCount,
-            capacityCapCount: capCount, protectedActiveCount: planned.protectedActiveCount,
+            capacityCapCount: capCount, protectedActiveCount: protectedNowCount,
             reclaimedBytes: reclaimed, remainingBytes: remaining, deletedRunIds: deletedRunIds,
             candidates: planned.candidates)
     }

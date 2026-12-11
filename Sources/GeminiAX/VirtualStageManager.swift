@@ -2242,8 +2242,12 @@ public actor VirtualStageManager: StageControlling {
     }
 
     private func bringWindowToMain(summonSource: String?, reason: String?) async -> StageOutcome {
-        automationState.preemptBackgroundCleanup()
         let isSummon = (summonSource != nil)
+        if isSummon {
+            automationState.recordHumanSummon()
+        } else {
+            automationState.preemptBackgroundCleanup()
+        }
         let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let tag = summonSource ?? reason ?? "manual"
         let endState: StageWindowState = isSummon ? .foregroundMain : .pinnedForHuman
@@ -2799,6 +2803,21 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             (displayController.onlineDisplays().first(where: \.isMain) ?? displayController.onlineDisplays().first)?
             .frame
         setTask(.recheck)
+        if automationState.isOnlyBackgroundMaintenanceActive() {
+            let keyAge = min(
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged))
+            let recentHumanInput =
+                (clickAge.isFinite && clickAge >= 0 && clickAge <= 1.5)
+                || (keyAge.isFinite && keyAge >= 0 && keyAge <= 1.5)
+            if recentHumanInput {
+                automationState.recordHumanSummon()
+                Task.detached(priority: .userInitiated) { [manager] in
+                    _ = await manager.summonToMainDisplay(source: "preempt_bg_cleanup")
+                }
+                return
+            }
+        }
         switch StageActivationClassifier.classify(
             gateState: automationState.probeState(), secondsSinceLastLeftClick: clickAge, cursorLocation: cursor,
             mainFrame: mainFrame, mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,

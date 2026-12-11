@@ -363,9 +363,11 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
-    internal func withAutomationCriticalSection<T>(op: String, _ body: () async throws -> T) async rethrows -> T {
+    internal func withAutomationCriticalSection<T>(
+        op: String, isBackgroundMaintenance: Bool = false, _ body: () async throws -> T
+    ) async rethrows -> T {
         _ = op
-        return try await automationState.withAutomation(body)
+        return try await automationState.withAutomation(isBackgroundMaintenance: isBackgroundMaintenance, body)
     }
 
     public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
@@ -531,14 +533,25 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     private func withBackgroundSidebarWindow<T>(op: String, _ action: (AXUIElement, pid_t) async -> T?) async -> T? {
-        guard ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
+        guard !Task.isCancelled, ax.isAXTrusted(), let running = ax.runningApp(), !FocusGuard.isAppHidden(running),
             !windowPositioner.isGeminiFrontmost()
         else { return nil }
-        return await withAutomationCriticalSection(op: op) {
+        let startGen = automationState.currentBackgroundPreemptGeneration()
+        return await withAutomationCriticalSection(op: op, isBackgroundMaintenance: true) {
             let focusSnap = FocusGuard.capture(geminiApp: running)
-            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+            defer {
+                let userActivated =
+                    Task.isCancelled
+                    || automationState.currentBackgroundPreemptGeneration() != startGen
+                    || (windowPositioner.isGeminiFrontmost()
+                        && (Self.liveHIDIdleSecondsOrNil() ?? 0.0) < 3.0)
+                if !userActivated {
+                    FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
+                }
+            }
             let pid = running.processIdentifier
-            guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false),
+            guard !Task.isCancelled,
+                let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false),
                 await canPerformBackgroundSidebarCleanupLocked(in: window)
             else { return nil }
             _ = try? await ensureSidebarExpandedIfNeeded(in: window)
@@ -632,9 +645,11 @@ public struct GeminiDriver: GeminiDriving {
                 }?.element
             }
             if await shouldAbortSidebarCleanup(shouldAbort) {
+                let allowEsc = !windowPositioner.isGeminiFrontmost()
                 ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
+                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
+                    allowEscapeFallback: allowEsc)
                 return false
             }
             if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
@@ -642,9 +657,11 @@ public struct GeminiDriver: GeminiDriving {
                 if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                 }
+                let allowEsc = !windowPositioner.isGeminiFrontmost()
                 ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
+                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
+                    allowEscapeFallback: allowEsc)
                 return false
             }
             return await afterPress(appEl, window, btn, pid)
@@ -669,7 +686,8 @@ public struct GeminiDriver: GeminiDriving {
             }
             if !ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn).isEmpty {
                 ax.dismissMenuSafely(
-                    appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: false)
+                    appEl: appEl, window: window, anchor: btn, pid: pid,
+                    alwaysSendEscapeFallback: false, allowEscapeFallback: !windowPositioner.isGeminiFrontmost())
             }
             return true
         }
@@ -720,9 +738,11 @@ public struct GeminiDriver: GeminiDriving {
                 }?.element
             }
             if await shouldAbortSidebarCleanup(shouldAbort) {
+                let allowEsc = !windowPositioner.isGeminiFrontmost()
                 ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
+                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
+                    allowEscapeFallback: allowEsc)
                 return .yieldedOrFailed
             }
             if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
@@ -730,9 +750,11 @@ public struct GeminiDriver: GeminiDriving {
                 if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                 }
+                let allowEsc = !windowPositioner.isGeminiFrontmost()
                 ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid,
-                    alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost() && !menuToken.isFinished)
+                    alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished,
+                    allowEscapeFallback: allowEsc)
                 return .yieldedOrFailed
             }
             let confirmLabels: Set<String> = [
@@ -768,7 +790,8 @@ public struct GeminiDriver: GeminiDriving {
                 _ = try? await Self.awaitCondition(
                     timeout: 2.5, pollNanoseconds: 80_000_000, evaluateFirst: true
                 ) { () -> Bool? in
-                    findSidebarConversationButton(clean, in: window) == nil ? true : nil
+                    if Task.isCancelled || windowPositioner.isGeminiFrontmost() { throw CancellationError() }
+                    return findSidebarConversationButton(clean, in: window) == nil ? true : nil
                 }
                 if findSidebarConversationButton(clean, in: window) == nil {
                     return .deleted
@@ -789,9 +812,10 @@ public struct GeminiDriver: GeminiDriving {
                     _ = ax.press(cancelBtn)
                 }
             }
+            let allowEsc = !windowPositioner.isGeminiFrontmost()
             ax.dismissMenuSafely(
                 appEl: appEl, window: window, anchor: btn, pid: pid,
-                alwaysSendEscapeFallback: !windowPositioner.isGeminiFrontmost())
+                alwaysSendEscapeFallback: allowEsc, allowEscapeFallback: allowEsc)
             return .yieldedOrFailed
         } ?? .yieldedOrFailed
     }

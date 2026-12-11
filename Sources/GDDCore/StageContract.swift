@@ -59,6 +59,7 @@ public final class StageAutomationState: Sendable {
 
     private struct Inner: Sendable {
         var activeDepth = 0
+        var backgroundMaintenanceDepth = 0
         var lastReleasedMs: Int64?
         var latestHumanSummonMs: Int64?
         var backgroundPreemptGeneration: UInt64 = 0
@@ -69,21 +70,39 @@ public final class StageAutomationState: Sendable {
 
     public static func currentEpochMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1_000.0).rounded()) }
 
-    public func begin(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
-        lock.withLock { if nowMs != .min { $0.activeDepth += 1 } }
+    public func begin(
+        nowMs: Int64 = StageAutomationState.currentEpochMs(), isBackgroundMaintenance: Bool = false
+    ) {
+        lock.withLock {
+            if nowMs != .min {
+                $0.activeDepth += 1
+                if isBackgroundMaintenance { $0.backgroundMaintenanceDepth += 1 }
+            }
+        }
     }
 
-    public func end(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
+    public func end(
+        nowMs: Int64 = StageAutomationState.currentEpochMs(), isBackgroundMaintenance: Bool = false
+    ) {
         lock.withLock {
             $0.activeDepth = max(0, $0.activeDepth - 1)
+            if isBackgroundMaintenance {
+                $0.backgroundMaintenanceDepth = max(0, $0.backgroundMaintenanceDepth - 1)
+            }
             $0.lastReleasedMs = nowMs
         }
     }
 
-    public func withAutomation<T>(_ body: () async throws -> T) async rethrows -> T {
-        begin()
-        defer { end() }
+    public func withAutomation<T>(
+        isBackgroundMaintenance: Bool = false, _ body: () async throws -> T
+    ) async rethrows -> T {
+        begin(isBackgroundMaintenance: isBackgroundMaintenance)
+        defer { end(isBackgroundMaintenance: isBackgroundMaintenance) }
         return try await body()
+    }
+
+    public func isOnlyBackgroundMaintenanceActive() -> Bool {
+        lock.withLock { $0.activeDepth > 0 && $0.activeDepth == $0.backgroundMaintenanceDepth }
     }
 
     public func probeState(
@@ -103,10 +122,16 @@ public final class StageAutomationState: Sendable {
         lock.withLock { $0.backgroundPreemptGeneration }
     }
 
-    public func registerBackgroundCleanupCancelHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
+    public func registerBackgroundCleanupCancelHandler(
+        expectedGeneration: UInt64? = nil, _ handler: @escaping @Sendable () -> Void
+    ) -> UUID? {
         let id = UUID()
-        lock.withLock { $0.backgroundCancelHandlers[id] = handler }
-        return id
+        let registered: Bool = lock.withLock { s in
+            if let exp = expectedGeneration, s.backgroundPreemptGeneration != exp { return false }
+            s.backgroundCancelHandlers[id] = handler
+            return true
+        }
+        return registered ? id : nil
     }
 
     public func unregisterBackgroundCleanupCancelHandler(_ id: UUID) {

@@ -223,6 +223,12 @@ public actor UIActor {
 
     public func hasPendingUnreadClears() -> Bool { !pendingUnreadConvIds.isEmpty }
 
+    public func isUnreadReconcileDue(now: Double, intervalSeconds: TimeInterval) -> Bool {
+        guard !isFlushingUnread else { return false }
+        guard let last = lastUnreadReconcileAt else { return true }
+        return (now - last) >= intervalSeconds || (last - now) >= 60.0
+    }
+
     public func canRunBackgroundSidebarGC(now: Double, cooldownSeconds: TimeInterval) -> Bool {
         guard cooldownSeconds > 0, let last = lastBackgroundSidebarGCAt else { return true }
         return (now - last) >= cooldownSeconds || (last - now) >= 60.0
@@ -250,6 +256,7 @@ public struct ExecutionPipeline: Sendable {
     public let nowProvider: @Sendable () -> Double
     public let hidIdleSecondsProvider: (@Sendable () async -> Double?)?
     private let autoDrainGate: OSAllocatedUnfairLock<@Sendable () -> Bool>
+    private static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
     @TaskLocal private static var currentPollApprovalReleaseFlag: OSAllocatedUnfairLock<Bool>? = nil
     public var shouldAutoDrainProvider: @Sendable () -> Bool {
         get { autoDrainGate.withLock { $0 } }
@@ -394,10 +401,19 @@ public struct ExecutionPipeline: Sendable {
     }
 
     private func withPreemptibleBackgroundTask<T: Sendable>(
+        expectedGeneration: UInt64,
         _ operation: @escaping @Sendable () async -> T
     ) async -> T? {
+        guard automationState.currentBackgroundPreemptGeneration() == expectedGeneration else { return nil }
         let worker = Task(priority: .utility) { await operation() }
-        let regId = automationState.registerBackgroundCleanupCancelHandler { worker.cancel() }
+        guard
+            let regId = automationState.registerBackgroundCleanupCancelHandler(
+                expectedGeneration: expectedGeneration, { worker.cancel() })
+        else {
+            worker.cancel()
+            _ = await worker.value
+            return nil
+        }
         defer { automationState.unregisterBackgroundCleanupCancelHandler(regId) }
         return await withTaskCancellationHandler {
             let value = await worker.value
@@ -484,12 +500,14 @@ public struct ExecutionPipeline: Sendable {
         let begin = await uiActor.tryBeginUnreadFlush(
             now: tickNow, reconcileIntervalSeconds: unreadReconcileIntervalSeconds, includeReconcile: !keepUnread)
         guard begin.started else { return }
+        let preemptGen = automationState.currentBackgroundPreemptGeneration()
         let shouldYieldNow: @Sendable () async -> Bool = { [self] in
-            await self.shouldYieldSidebarCleanup(
+            if self.automationState.currentBackgroundPreemptGeneration() != preemptGen { return true }
+            return await self.shouldYieldSidebarCleanup(
                 isBackgroundAuto: true, requiredIdleSeconds: requiredIdle, deferIfUnparkedOnMain: true)
         }
         if !(await shouldYieldNow()) {
-            _ = await withPreemptibleBackgroundTask { [self] in
+            _ = await withPreemptibleBackgroundTask(expectedGeneration: preemptGen) { [self] in
                 try? await self.uiActor.withSerialUI {
                     var didReconcile = false
                     func yieldRequeue(_ items: [(convId: String, autoDeleteAsk: Bool)]) async -> Bool {
@@ -572,20 +590,43 @@ public struct ExecutionPipeline: Sendable {
         await uiActor.endUnreadFlush()
     }
 
-    public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async -> RunSnapshotGCResult {
+    public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async -> RunSnapshotGCResult? {
         let tickNow = now ?? nowProvider()
         let config = RunSnapshotGCConfig.fromEnvironment(environmentProvider())
-        let runsById = Dictionary(uniqueKeysWithValues: ledger.listRuns(limit: 10_000).map { ($0.runId, $0) })
+        guard config.enabled else { return nil }
+        var runsById: [String: RunRecord] = [:]
+        for r in ledger.listRuns(limit: 10_000) { runsById[r.runId] = r }
+        for r in ledger.listRuns(limit: 10_000, activeOnly: true) { runsById[r.runId] = r }
         let activeLeased = Set(ledger.loadAllSlots().compactMap { $0.status != "idle" ? $0.runId : nil })
         let inFlightHarvest = uiActor.inFlightHarvestRunIds()
-        return RunSnapshotGC.execute(
-            runsRoot: workspace.runsRoot,
-            runsById: runsById,
-            activeLeasedRunIds: activeLeased,
-            inFlightHarvestRunIds: inFlightHarvest,
-            now: tickNow,
-            config: config,
-            dryRun: dryRun)
+        let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: Task.isCancelled)
+        let runsRoot = workspace.runsRoot
+        let ledgerRef = ledger
+        let uiRef = uiActor
+        let snapshotRunsById = runsById
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<RunSnapshotGCResult, Never>) in
+                Self.snapshotGCQueue.async {
+                    let res = RunSnapshotGC.execute(
+                        runsRoot: runsRoot,
+                        runsById: snapshotRunsById,
+                        activeLeasedRunIds: activeLeased,
+                        inFlightHarvestRunIds: inFlightHarvest,
+                        now: tickNow,
+                        config: config,
+                        dryRun: dryRun,
+                        shouldPreserveRunNow: { rid in
+                            if uiRef.inFlightHarvestRunIds().contains(rid) { return true }
+                            if ledgerRef.getRun(rid)?.status.isTerminal == false { return true }
+                            return ledgerRef.loadAllSlots().contains { $0.status != "idle" && $0.runId == rid }
+                        },
+                        isCancelled: { cancelledFlag.withLock { $0 } })
+                    cont.resume(returning: res)
+                }
+            }
+        } onCancel: {
+            cancelledFlag.withLock { $0 = true }
+        }
     }
 
     public func runSidebarGC(
@@ -622,8 +663,11 @@ public struct ExecutionPipeline: Sendable {
         )
         guard !request.dryRun, !plan.candidates.isEmpty else { return result }
         let bgIdleSec = config.backgroundIdleSeconds
+        let preemptGen = automationState.currentBackgroundPreemptGeneration()
         let shouldYieldBG: @Sendable () async -> Bool = { [self] in
-            await self.shouldYieldSidebarCleanup(isBackgroundAuto: true, requiredIdleSeconds: bgIdleSec)
+            if self.automationState.currentBackgroundPreemptGeneration() != preemptGen { return true }
+            return await self.shouldYieldSidebarCleanup(
+                isBackgroundAuto: true, requiredIdleSeconds: bgIdleSec, deferIfUnparkedOnMain: true)
         }
         if isBackgroundAuto, await shouldYieldBG() {
             result.failedOrYieldedIds = plan.candidates.map(\.conversationId)
@@ -655,29 +699,30 @@ public struct ExecutionPipeline: Sendable {
                     }
                     let step = await self.driver.deleteManagedConversationDetailed(
                         cid, shouldAbort: isBackgroundAuto ? shouldYieldBG : nil)
+                    let doneAt = now ?? self.nowProvider()
                     if isBackgroundAuto && step != .yieldedOrFailed {
-                        await self.uiActor.recordBackgroundSidebarGCAttempt(at: tickNow)
+                        await self.uiActor.recordBackgroundSidebarGCAttempt(at: doneAt)
                     }
                     switch step {
                     case .deleted:
-                        self.ledger.markConversationSidebarCleaned(cid, state: "deleted", at: tickNow)
+                        self.ledger.markConversationSidebarCleaned(cid, state: "deleted", at: doneAt)
                         await self.uiActor.clearUnreadClearAttempts(convId: cid)
                         await self.uiActor.clearGCBackoff(convId: cid)
                         deleted.append(cid)
                     case .absentFromFullSidebar:
-                        self.ledger.markConversationSidebarCleaned(cid, state: "missing", at: tickNow)
+                        self.ledger.markConversationSidebarCleaned(cid, state: "missing", at: doneAt)
                         await self.uiActor.clearUnreadClearAttempts(convId: cid)
                         await self.uiActor.clearGCBackoff(convId: cid)
                         missing.append(cid)
                     case .notVisibleInSidebar:
                         if isBackgroundAuto {
-                            await self.uiActor.recordGCBackoff(convId: cid, until: tickNow + 900)
+                            await self.uiActor.recordGCBackoff(convId: cid, until: doneAt + 900)
                         }
                         notVisible.append(cid)
                     case .yieldedOrFailed:
                         if isBackgroundAuto, !Task.isCancelled, !(await shouldYieldBG()) {
-                            await self.uiActor.recordGCBackoff(convId: cid, until: tickNow + 120)
-                            await self.uiActor.recordBackgroundSidebarGCAttempt(at: tickNow)
+                            await self.uiActor.recordGCBackoff(convId: cid, until: doneAt + 120)
+                            await self.uiActor.recordBackgroundSidebarGCAttempt(at: doneAt)
                         }
                         yielded.append(cid)
                     }
@@ -687,7 +732,7 @@ public struct ExecutionPipeline: Sendable {
         }
         let outcome: ([String], [String], [String], [String])? =
             if isBackgroundAuto {
-                await withPreemptibleBackgroundTask { await runBody() } ?? nil
+                await withPreemptibleBackgroundTask(expectedGeneration: preemptGen) { await runBody() } ?? nil
             } else {
                 await runBody()
             }
@@ -784,26 +829,33 @@ public struct ExecutionPipeline: Sendable {
             await uiActor.canRunDiskSnapshotGC(now: now, intervalSeconds: snapshotConfig.backgroundIntervalSeconds)
         {
             await uiActor.recordDiskSnapshotGCCompleted(at: now)
-            let snapRes = await runDiskSnapshotGC(now: now, dryRun: false)
-            diskDeletedCount = snapRes.deletedCount
-            diskReclaimedBytes = snapRes.reclaimedBytes
+            if let snapRes = await runDiskSnapshotGC(now: now, dryRun: false) {
+                diskDeletedCount = snapRes.deletedCount
+                diskReclaimedBytes = snapRes.reclaimedBytes
+            }
         }
+        let gcConfig = SidebarGCConfig.fromEnvironment(env)
         if counts.running == 0 && counts.queued == 0 {
-            let gcConfig = SidebarGCConfig.fromEnvironment(env)
             var didWork = diskDeletedCount > 0
-            if await uiActor.hasPendingUnreadClears(),
+            let hadPending = await uiActor.hasPendingUnreadClears()
+            let reconcileDue =
+                isKeepUnreadDotEnabled
+                ? false
+                : await uiActor.isUnreadReconcileDue(now: now, intervalSeconds: unreadReconcileIntervalSeconds)
+            if hadPending || reconcileDue,
                 !(await shouldYieldSidebarCleanup(
                     isBackgroundAuto: true, requiredIdleSeconds: gcConfig.unreadClearIdleSeconds,
                     deferIfUnparkedOnMain: true))
             {
                 await flushPendingUnreadDotsIfIdle(now: now)
-                didWork = true
+                if hadPending { didWork = true }
             }
             if gcConfig.enabled,
                 await uiActor.canRunBackgroundSidebarGC(
                     now: now, cooldownSeconds: gcConfig.backgroundCooldownSeconds),
                 !(await shouldYieldSidebarCleanup(
-                    isBackgroundAuto: true, requiredIdleSeconds: gcConfig.backgroundIdleSeconds))
+                    isBackgroundAuto: true, requiredIdleSeconds: gcConfig.backgroundIdleSeconds,
+                    deferIfUnparkedOnMain: true))
             {
                 let excluded = await uiActor.activeGCBackoffIds(now: now)
                 let preview = SidebarGCPlanner.selectCandidates(
@@ -903,10 +955,12 @@ public struct ExecutionPipeline: Sendable {
                 report.reapedOrphanIds.append(run.runId)
             }
         }
+        var hasActiveImageRun = false
         if !Task.isCancelled {
             let activeImgRuns = ledger.listRuns(limit: 100, activeOnly: true).filter {
                 $0.strategy == .askImage && $0.status == .running
             }
+            hasActiveImageRun = !activeImgRuns.isEmpty
             if !activeImgRuns.isEmpty {
                 let snap = (try? await uiActor.withSerialUI {
                     await driver.readSidebarReadySnapshot()
@@ -941,6 +995,14 @@ public struct ExecutionPipeline: Sendable {
             report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
             if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
                 report.dequeuedIds = (await drainQueueIfPossible()).map(\.runId)
+            }
+            if !hasActiveImageRun,
+                await uiActor.hasPendingUnreadClears(),
+                !(await shouldYieldSidebarCleanup(
+                    isBackgroundAuto: true, requiredIdleSeconds: gcConfig.unreadClearIdleSeconds,
+                    deferIfUnparkedOnMain: true))
+            {
+                await flushPendingUnreadDotsIfIdle(now: now)
             }
         }
         return report
@@ -2603,83 +2665,97 @@ public struct ExecutionPipeline: Sendable {
     ) async throws -> RunRecord {
         let validatedOut = try Self.validateOptionalOutputFile(outputFile)
         let valid = try Security.validateJobId(runId)
-        guard let existing = ledger.getRun(valid) else { throw SecurityError.invalidPath("Job '\(valid)' not found.") }
-        guard existing.strategy.usesSlot else {
-            throw SecurityError.invalidPath(
-                "Action 'resume' applies to isolated slot runs; use action='reply' for Ask conversations.")
+        guard await uiActor.tryClaimHarvest(valid) else {
+            throw SecurityError.invalidPath("Job '\(valid)' is currently busy in harvest or resume; retry shortly.")
         }
-        guard existing.status == .failed || existing.status == .cancelled else {
-            throw SecurityError.invalidPath(
-                "Job '\(valid)' currently has status '\(existing.status.rawValue)'; only failed or cancelled slot runs can be resumed."
-            )
-        }
-        guard let snapPath = existing.partialSnapshotPath, FileManager.default.fileExists(atPath: snapPath) else {
-            throw SecurityError.invalidPath("Job '\(valid)' has no saved partial_snapshot_path on disk to resume from.")
-        }
-        let slotMode = Self.slotMode(for: existing.strategy)
-        let extraInstruction = prompt.map { Security.scrubSecrets($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        let authFolders = await currentAuthorizedFolders()
-        let newNonce = UUID().uuidString.lowercased()
-        if let acq = try await tryAcquireIfIdle(
-            sessionId: existing.sessionId, authorizedFolders: authFolders,
-            { pref in
-                try await workspace.acquireSlotFromPartialSnapshot(
-                    snapshotPath: snapPath, mode: slotMode, runId: existing.runId, oldNonce: existing.runNonce,
-                    newNonce: newNonce,
-                    fallbackBrief: extraInstruction ?? "Continue interrupted task from restored files.",
-                    sourceRepo: existing.sourceRepo, baseCommit: existing.baseCommit, branch: existing.branch,
-                    preferredSlot: pref, authorizedFolders: authFolders)
-            })
-        {
-            let req = SubmitRequest(
-                prompt: Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction),
-                mode: .task, model: existing.model, level: nil, folder: acq.slotPath)
-            await parkStageUnlessApprovalPending()
-            let resumed = try await driver.withBatchFocusScope {
-                try await submitBoundSlotRequest(req, workspace: acq) { sub in
-                    let now = Date().timeIntervalSince1970
-                    return try ledger.mutateRun(existing.runId) { rec in
-                        Self.activateSlotRun(
-                            &rec, acq: acq, sub: sub, nonce: newNonce, startedAt: now,
-                            note: "manual_resume restored into \(acq.slotId)")
+        let targetRun: RunRecord
+        do {
+            defer { uiActor.releaseHarvestSync(valid) }
+            guard let existing = ledger.getRun(valid) else {
+                throw SecurityError.invalidPath("Job '\(valid)' not found.")
+            }
+            guard existing.strategy.usesSlot else {
+                throw SecurityError.invalidPath(
+                    "Action 'resume' applies to isolated slot runs; use action='reply' for Ask conversations.")
+            }
+            guard existing.status == .failed || existing.status == .cancelled else {
+                throw SecurityError.invalidPath(
+                    "Job '\(valid)' currently has status '\(existing.status.rawValue)'; "
+                        + "only failed or cancelled slot runs can be resumed.")
+            }
+            guard let snapPath = existing.partialSnapshotPath, FileManager.default.fileExists(atPath: snapPath) else {
+                throw SecurityError.invalidPath(
+                    "Job '\(valid)' has no saved partial_snapshot_path on disk to resume from.")
+            }
+            let slotMode = Self.slotMode(for: existing.strategy)
+            let extraInstruction = prompt.map {
+                Security.scrubSecrets($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            let authFolders = await currentAuthorizedFolders()
+            let newNonce = UUID().uuidString.lowercased()
+            if let acq = try await tryAcquireIfIdle(
+                sessionId: existing.sessionId, authorizedFolders: authFolders,
+                { pref in
+                    try await workspace.acquireSlotFromPartialSnapshot(
+                        snapshotPath: snapPath, mode: slotMode, runId: existing.runId, oldNonce: existing.runNonce,
+                        newNonce: newNonce,
+                        fallbackBrief: extraInstruction ?? "Continue interrupted task from restored files.",
+                        sourceRepo: existing.sourceRepo, baseCommit: existing.baseCommit, branch: existing.branch,
+                        preferredSlot: pref, authorizedFolders: authFolders)
+                })
+            {
+                let req = SubmitRequest(
+                    prompt: Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction),
+                    mode: .task, model: existing.model, level: nil, folder: acq.slotPath)
+                await parkStageUnlessApprovalPending()
+                targetRun = try await driver.withBatchFocusScope {
+                    try await submitBoundSlotRequest(req, workspace: acq) { sub in
+                        let now = Date().timeIntervalSince1970
+                        return try ledger.mutateRun(existing.runId) { rec in
+                            Self.activateSlotRun(
+                                &rec, acq: acq, sub: sub, nonce: newNonce, startedAt: now,
+                                note: "manual_resume restored into \(acq.slotId)")
+                            rec.autoResumeCount = 0
+                            rec.reworkCount = 0
+                            rec.savedTo = nil
+                            if let validatedOut { rec.outputFile = validatedOut }
+                        } ?? existing
+                    }
+                }
+            } else {
+                let spec = QueuedTaskSpec(
+                    prompt: extraInstruction ?? "", files: [], repoDir: existing.sourceRepo,
+                    sourceRepo: existing.sourceRepo, diff: nil, slotMode: slotMode,
+                    verifyProfile: existing.requestedVerifyProfile ?? "none",
+                    reviewGate: existing.reviewGate, roleLabel: existing.roleLabel, attachDiff: false,
+                    model: existing.model, mode: .task, strategy: existing.strategy,
+                    outputFile: validatedOut ?? existing.outputFile,
+                    note: "manual_resume_from_snapshot", restoreSnapshotPath: snapPath)
+                let specJSON = try Self.encodeSpec(spec)
+                let now = Date().timeIntervalSince1970
+                targetRun =
+                    try ledger.mutateRun(existing.runId) { rec in
+                        rec.status = .queued
+                        rec.deliveryState = .running
+                        rec.slotId = nil
+                        rec.leaseId = nil
+                        rec.folder = nil
+                        rec.workDir = nil
                         rec.autoResumeCount = 0
                         rec.reworkCount = 0
+                        rec.ignoredDomDoneCount = 0
+                        rec.errorReason = nil
+                        rec.queuedSpecJSON = specJSON
+                        rec.createdAt = now
+                        rec.lastProgressAt = now
+                        rec.elapsedSeconds = 0
+                        rec.note = "manual_resume_queued (waiting for idle slot)"
                         rec.savedTo = nil
                         if let validatedOut { rec.outputFile = validatedOut }
                     } ?? existing
-                }
             }
-            return try await finishOrAwait(resumed, noWait: noWait, waitSeconds: waitSeconds)
         }
-        let spec = QueuedTaskSpec(
-            prompt: extraInstruction ?? "", files: [], repoDir: existing.sourceRepo, sourceRepo: existing.sourceRepo,
-            diff: nil, slotMode: slotMode, verifyProfile: existing.requestedVerifyProfile ?? "none",
-            reviewGate: existing.reviewGate, roleLabel: existing.roleLabel, attachDiff: false, model: existing.model,
-            mode: .task, strategy: existing.strategy, outputFile: validatedOut ?? existing.outputFile,
-            note: "manual_resume_from_snapshot", restoreSnapshotPath: snapPath)
-        let specJSON = try Self.encodeSpec(spec)
-        let now = Date().timeIntervalSince1970
-        let queued =
-            try ledger.mutateRun(existing.runId) { rec in
-                rec.status = .queued
-                rec.deliveryState = .running
-                rec.slotId = nil
-                rec.leaseId = nil
-                rec.folder = nil
-                rec.workDir = nil
-                rec.autoResumeCount = 0
-                rec.reworkCount = 0
-                rec.ignoredDomDoneCount = 0
-                rec.errorReason = nil
-                rec.queuedSpecJSON = specJSON
-                rec.createdAt = now
-                rec.lastProgressAt = now
-                rec.elapsedSeconds = 0
-                rec.note = "manual_resume_queued (waiting for idle slot)"
-                rec.savedTo = nil
-                if let validatedOut { rec.outputFile = validatedOut }
-            } ?? existing
-        return try await finishOrAwait(queued, noWait: noWait, waitSeconds: waitSeconds)
+        return try await finishOrAwait(targetRun, noWait: noWait, waitSeconds: waitSeconds)
     }
 
     /// Sends a follow-up prompt or human approval decision to an existing conversation or active slot.
