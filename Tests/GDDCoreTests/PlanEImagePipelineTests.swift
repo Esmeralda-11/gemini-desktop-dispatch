@@ -335,6 +335,7 @@ struct PlanEImagePipelineTests {
             mode: .ask,
             strategy: .askImage,
             status: .done,
+            deliveryState: .delivered,
             imageGenerated: true,
             imageWidth: 1408,
             imageHeight: 1024,
@@ -344,7 +345,7 @@ struct PlanEImagePipelineTests {
             beforeImageCardCount: 0
         )
         try ledger.upsertRun(imgRun)
-        #expect(ledger.isManagedCompletedConversation("c_img_keep") == true)
+        #expect(ledger.isManagedConversationSafeForGC("c_img_keep") == true)
 
         let loaded = try #require(ledger.getRun("job-img-keep"))
         #expect(loaded.strategy == .askImage)
@@ -1615,7 +1616,7 @@ struct PlanEImagePipelineTests {
         // 2. First drain starts strictly the first 6 tracks FIFO; tracks 7 & 8 stay .queued until capacity frees!
         let firstWave = await exec.pipeline.drainQueueIfPossible()
         #expect(firstWave.map(\.runId) == Array(jobIds.prefix(6)))
-        #expect(exec.pipeline.ledger.listActiveImageRuns().count == 6)
+        #expect(exec.pipeline.ledger.listActiveRuns(strategy: .askImage).count == 6)
         #expect(exec.pipeline.ledger.getRun(jobIds[6])?.status == .queued)
         #expect(exec.pipeline.ledger.getRun(jobIds[7])?.status == .queued)
 

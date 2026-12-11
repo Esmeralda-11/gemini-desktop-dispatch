@@ -361,7 +361,7 @@ struct HookReconnectTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let ledger = try LedgerStore.persistent(stateDir: dir)
-        try ProfileStore.save(.power, stateDir: dir)
+        _ = try GDDConfigStore.update(stateDir: dir) { $0.profile = .power }
         let now = Date().timeIntervalSince1970
 
         // 1. Stale (>24h) NULL-session pending_delivery row MUST NOT pollute scoped quickAttentionSummary!

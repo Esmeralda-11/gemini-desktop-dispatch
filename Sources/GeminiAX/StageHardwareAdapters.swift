@@ -36,7 +36,6 @@ extension StageRect {
             x: Double(rect.origin.x), y: Double(rect.origin.y), width: Double(rect.size.width),
             height: Double(rect.size.height))
     }
-    public var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
 
 public struct VirtualDisplaySpec: Sendable, Equatable {

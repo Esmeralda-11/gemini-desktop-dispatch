@@ -445,10 +445,6 @@ public final class GDDEngine: Sendable {
     public var activeWaiterCount: Int { state.withLock { $0.waiterTasks.count } }
     public var isDrainingForUpgrade: Bool { state.withLock { $0.lifecycle == .drainingForUpgrade } }
 
-    public func activeSessions() -> [SessionNamespaceRecord] {
-        state.withLock { Array($0.sessions.values).sorted { $0.sessionId < $1.sessionId } }
-    }
-
     private func adjustInFlight(_ delta: Int) {
         state.withLock { $0.atomicWriteInFlight = max(0, $0.atomicWriteInFlight + delta) }
     }

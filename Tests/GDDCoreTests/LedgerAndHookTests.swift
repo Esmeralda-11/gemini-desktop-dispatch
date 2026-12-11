@@ -182,7 +182,7 @@ struct LedgerAndHookTests {
         #expect(balancedOut["injectSteps"] == nil)
 
         // 2b. Under `power` profile, non-@g composite heavy prompts trigger proactive escalation while short lookups stay silent.
-        try ProfileStore.save(.power, stateDir: dir)
+        _ = try GDDConfigStore.update(stateDir: dir) { $0.profile = .power }
         let heavyPowerReq = Data(#"{"hookEventName":"PreInvocation","conversationId":"c-heavy","invocationNum":0,"lastUserInput":"帮我整体优化一下全局规则，先出一个方案分析一下怎么提速。"}"#.utf8)
         let heavyOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "PreInvocation", stdinData: heavyPowerReq, stateDir: dir, slotsRoot: slots))
         let heavyMsg = heavyOut["injectSteps"]?.arrayValue?.first?["systemMessage"]?["systemMessage"]?.stringValue ?? ""
@@ -555,7 +555,7 @@ struct LedgerAndHookTests {
         #expect(allKnown.count >= 111)
         #expect(allKnown.contains("c_scale_0"))
         #expect(allKnown.contains("c_scale_109"))
-        let activeImages = ledger.listActiveImageRuns()
+        let activeImages = ledger.listActiveRuns(strategy: .askImage)
         #expect(activeImages.map(\.runId) == ["job-scale-0"])
     }
 

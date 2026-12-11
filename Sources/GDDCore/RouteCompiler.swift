@@ -9,23 +9,6 @@ public enum RoutingProfile: String, Codable, Sendable, CaseIterable, Equatable {
     public var defaultDesktopModel: String { self == .fast ? "hydrogen" : "carbon" }
 }
 
-public enum QuotaPolicy: String, Codable, Sendable, CaseIterable, Equatable { case desktopFirst = "desktop_first" }
-
-/// Thin facade over unified `GDDConfigStore` (`config.json`) for reading and updating `RoutingProfile`.
-public enum ProfileStore {
-    public static func profileFileURL(stateDir: URL? = nil) -> URL {
-        GDDConfigStore.configFileURL(stateDir: stateDir)
-    }
-
-    public static func load(stateDir: URL? = nil) -> RoutingProfile {
-        GDDConfigStore.load(stateDir: stateDir).profile
-    }
-
-    public static func save(_ profile: RoutingProfile, stateDir: URL? = nil) throws {
-        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = profile }
-    }
-}
-
 public enum DispatchIntent: String, Codable, Sendable, CaseIterable, Equatable {
     case auto, quick, deep, brainstorm, review, build
     public static func parse(_ raw: String) -> DispatchIntent? {
@@ -335,15 +318,14 @@ public struct CompiledTrack: Sendable, Equatable {
 }
 
 public struct CompiledPlan: Sendable, Equatable {
-    public var resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy,
+    public var resolvedIntent: DispatchIntent, profile: RoutingProfile,
         tracks: [CompiledTrack], escalatedToSlot: Bool, escalationReason: String?
     public init(
-        resolvedIntent: DispatchIntent, profile: RoutingProfile, quotaPolicy: QuotaPolicy, tracks: [CompiledTrack],
+        resolvedIntent: DispatchIntent, profile: RoutingProfile, tracks: [CompiledTrack],
         escalatedToSlot: Bool, escalationReason: String? = nil
     ) {
         self.resolvedIntent = resolvedIntent
         self.profile = profile
-        self.quotaPolicy = quotaPolicy
         self.tracks = tracks
         self.escalatedToSlot = escalatedToSlot
         self.escalationReason = escalationReason
@@ -435,7 +417,7 @@ public enum RouteCompiler {
 
     public static func compile(
         prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
-        quotaPolicy: QuotaPolicy = .desktopFirst, explicitMode: GeminiMode? = nil,
+        explicitMode: GeminiMode? = nil,
         explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false,
         bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil,
         parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil,
@@ -653,7 +635,7 @@ public enum RouteCompiler {
                 aspectRatio: resolvedRatio, inputFiles: resolvedInputs)
         }
         return CompiledPlan(
-            resolvedIntent: resolvedIntent, profile: profile, quotaPolicy: quotaPolicy, tracks: tracks,
+            resolvedIntent: resolvedIntent, profile: profile, tracks: tracks,
             escalatedToSlot: escalated, escalationReason: escalationReason)
     }
 

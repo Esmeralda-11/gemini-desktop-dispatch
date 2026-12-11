@@ -414,7 +414,7 @@ public struct ToolExecutor: Sendable {
                 explicitScope ?? sessionId ?? (boundIdentity?.isGlobalAdminScope == true ? "global" : nil)
             let plan = try RouteCompiler.compile(
                 prompt: cleanedPrompt, requestedIntent: effIntent,
-                profile: ProfileStore.load(stateDir: profileStateDir), quotaPolicy: .desktopFirst,
+                profile: GDDConfigStore.load(stateDir: profileStateDir).profile,
                 explicitMode: explicitMode, explicitModel: effModel, explicitLevel: effLevel,
                 fromBracketOverride: fromBracket, bracketModel: bModel, bracketLevel: bLevel,
                 humanTurnIntent: pipeline.ledger.latestActiveTurnIntent(conversationId: intentConvId),
@@ -659,7 +659,7 @@ public struct ToolExecutor: Sendable {
         switch scope {
         case "summary":
             _ = pipeline.reapStaleRuns()
-            let profile = ProfileStore.load(stateDir: profileStateDir)
+            let profile = GDDConfigStore.load(stateDir: profileStateDir).profile
             let sum = pipeline.ledger.summary(limit: 20, sessionId: scopedSid)
             var obj: [String: JSONValue] = [
                 "ok": .bool(true), "version": .string(Tools.version), "scope": .string(scope),
@@ -767,12 +767,14 @@ public struct ToolExecutor: Sendable {
             } catch { return .fromError(error) }
         case "profile":
             var updated = false
-            var cur = ProfileStore.load(stateDir: profileStateDir)
+            var cur = GDDConfigStore.load(stateDir: profileStateDir).profile
             if let rawNew = trim(args["set_profile"]) {
                 guard let p = RoutingProfile.parse(rawNew) else {
                     return .error("Invalid profile '\(rawNew)'. Expected: balanced, power, or fast.")
                 }
-                do { try ProfileStore.save(p, stateDir: profileStateDir) } catch { return .fromError(error) }
+                do { _ = try GDDConfigStore.update(stateDir: profileStateDir) { $0.profile = p } } catch {
+                    return .fromError(error)
+                }
                 cur = p
                 updated = true
             }
@@ -813,16 +815,6 @@ public struct ToolExecutor: Sendable {
         return formatRunsOutcome(updated, routing: nil, outputFile: outputFile)
     }
 
-    private func buildImageArtifactJSON(_ r: RunRecord, index: Int) -> JSONValue {
-        ExecutionPipeline.buildImageArtifactJSON(r, index: index)
-    }
-
-    private func writeImageBatchManifestIfReady(
-        runs: [RunRecord], outputDir: String?
-    ) -> String? {
-        pipeline.writeImageBatchManifestIfReady(runs: runs, outputDir: outputDir)
-    }
-
     private func formatRunsOutcome(
         _ runs: [RunRecord], routing: JSONValue?, outputFile: String?,
         outputDir: String? = nil, sessionId: String? = nil
@@ -842,9 +834,9 @@ public struct ToolExecutor: Sendable {
             var obj = runToDict(r, summaryOnly: false)
             if let sid = sessionId ?? r.sessionId { obj["session_id"] = .string(sid) }
             if isImageBatch {
-                let artifacts = [buildImageArtifactJSON(r, index: 0)]
+                let artifacts = [ExecutionPipeline.buildImageArtifactJSON(r, index: 0)]
                 obj["artifacts"] = .array(artifacts)
-                if let manifestPath = writeImageBatchManifestIfReady(
+                if let manifestPath = pipeline.writeImageBatchManifestIfReady(
                     runs: [r], outputDir: effectiveOutputDir)
                 {
                     obj["manifest_path"] = .string(manifestPath)
@@ -893,13 +885,13 @@ public struct ToolExecutor: Sendable {
         ]
         if let sid = sessionId ?? runs.compactMap(\.sessionId).first { obj["session_id"] = .string(sid) }
         if isImageBatch {
-            let artifacts = runs.enumerated().map { buildImageArtifactJSON($1, index: $0) }
+            let artifacts = runs.enumerated().map { ExecutionPipeline.buildImageArtifactJSON($1, index: $0) }
             obj["artifacts"] = .array(artifacts)
             obj["succeeded_count"] = .int(succeededCount)
             obj["generated_count"] = .int(generatedCount)
             obj["refused_count"] = .int(refusedCount)
             if anyFailed && succeededCount > 0 { obj["partial_failure"] = .bool(true) }
-            if let manifestPath = writeImageBatchManifestIfReady(
+            if let manifestPath = pipeline.writeImageBatchManifestIfReady(
                 runs: runs, outputDir: effectiveOutputDir)
             {
                 obj["manifest_path"] = .string(manifestPath)
@@ -915,7 +907,7 @@ public struct ToolExecutor: Sendable {
     private func routingJSON(plan: CompiledPlan, warnings: [String]) -> JSONValue {
         var obj: [String: JSONValue] = [
             "intent": .string(plan.resolvedIntent.rawValue), "profile": .string(plan.profile.rawValue),
-            "quota_policy": .string(plan.quotaPolicy.rawValue),
+            "quota_policy": .string("desktop_first"),
             "mode": .string(plan.tracks.first?.mode.rawValue ?? "ask"),
             "strategy": .string(plan.tracks.first?.strategy.rawValue ?? "ask"), "track_count": .int(plan.tracks.count),
             "roles": .array(plan.tracks.compactMap { $0.roleLabel.map(JSONValue.string) }),

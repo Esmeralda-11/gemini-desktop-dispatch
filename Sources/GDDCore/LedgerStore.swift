@@ -10,7 +10,6 @@ public enum RunStatus: String, Codable, Sendable, Equatable {
     case needsApproval = "needs_approval"
     case done, failed, cancelled
     public var isTerminal: Bool { self == .done || self == .failed || self == .cancelled }
-    public var isInFlight: Bool { self == .running || self == .needsApproval }
 }
 
 public enum DeliveryState: String, Codable, Sendable, Equatable {
@@ -841,34 +840,25 @@ public final class LedgerStore: @unchecked Sendable {
             .first
     }
 
-    private func conversationRowsForCleanup(_ convId: String, requireLatestDone: Bool) -> [RunRecord]? {
-        let t = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !t.hasPrefix("pending-") else { return nil }
-        return
+    public func isManagedConversationSafeForGC(_ convId: String) -> Bool {
+        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return false }
+        let rows: [RunRecord]? =
             (try? withDB { handle -> [RunRecord]? in
                 guard
                     queryIntUnlocked(
                         handle,
                         "SELECT COUNT(*) FROM runs WHERE conversation_id = ? "
                             + "AND status IN ('queued','running','needs_approval')",
-                        [t]) == 0
+                        [clean]) == 0
                 else { return nil }
-                let rows: [RunRecord] = queryJSONUnlocked(
+                let found: [RunRecord] = queryJSONUnlocked(
                     handle,
-                    "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC", [t])
-                guard !rows.isEmpty else { return nil }
-                return requireLatestDone ? (rows.first?.status == .done ? rows : nil) : rows
+                    "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC",
+                    [clean])
+                return found.isEmpty ? nil : found
             }) ?? nil
-    }
-
-    public func isManagedCompletedConversation(_ convId: String) -> Bool {
-        conversationRowsForCleanup(convId, requireLatestDone: true) != nil
-    }
-
-    public func isManagedConversationSafeForGC(_ convId: String) -> Bool {
-        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return false }
-        guard let rows = conversationRowsForCleanup(clean, requireLatestDone: false) else { return false }
+        guard let rows else { return false }
         return rows.allSatisfy {
             $0.status.isTerminal && !($0.status == .done && $0.deliveryState == .pendingDelivery)
         }
@@ -900,16 +890,11 @@ public final class LedgerStore: @unchecked Sendable {
         return Set(rows)
     }
 
-    public func listActiveImageRuns() -> [RunRecord] {
+    public func listActiveRuns(strategy: RunStrategyKind) -> [RunRecord] {
         queryRuns(
-            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask_image' "
-                + "ORDER BY updated_at DESC, rowid DESC")
-    }
-
-    public func listActiveAskRuns() -> [RunRecord] {
-        queryRuns(
-            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = 'ask' "
-                + "ORDER BY updated_at DESC, rowid DESC")
+            "SELECT payload_json FROM runs WHERE status = 'running' AND strategy = ? "
+                + "ORDER BY updated_at DESC, rowid DESC",
+            [strategy.rawValue])
     }
 
     /// Counts active runs plus in-flight `claiming` queued runs for a non-slot desktop pool (`ask` / `ask_image`).
@@ -1000,10 +985,6 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func queuedRunCount() -> Int { queryInt("SELECT COUNT(*) FROM runs WHERE status = 'queued'") }
-
-    public func hasAnyActiveRuns() -> Bool {
-        queryInt("SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','needs_approval')") > 0
-    }
 
     public func hasPendingApprovalRuns() -> Bool {
         queryInt("SELECT 1 FROM runs WHERE status = 'needs_approval' LIMIT 1") > 0
@@ -1174,14 +1155,6 @@ public final class LedgerStore: @unchecked Sendable {
     }
     private static let slotUpsertSQL =
         "INSERT INTO slot_leases(slot_id, status, lease_id, run_id, updated_at, payload_json) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(slot_id) DO UPDATE SET status=excluded.status, lease_id=excluded.lease_id, run_id=excluded.run_id, updated_at=excluded.updated_at, payload_json=excluded.payload_json"
-    public func saveSlot(_ rec: SlotLeaseRecord) throws {
-        try writeStep(
-            Self.slotUpsertSQL,
-            [
-                rec.slotId, rec.status, rec.leaseId, rec.runId, Date().timeIntervalSince1970,
-                String(decoding: try JSONEncoder().encode(rec), as: UTF8.self),
-            ])
-    }
 
     public func withSlotTransaction<T>(_ body: (inout [String: SlotLeaseRecord]) throws -> T) throws -> T {
         try withTransaction { handle in

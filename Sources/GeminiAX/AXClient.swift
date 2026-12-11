@@ -58,8 +58,6 @@ public struct AXNode: Codable, Sendable, Equatable {
     public var primaryLabel: String? { Self.trimmed([description, title, value]).first }
 }
 
-public typealias AXSnapshot = AXNode
-
 public struct AXElementHandle: @unchecked Sendable, Equatable {
     public let element: AXUIElement
     public init(_ element: AXUIElement) { self.element = element }
@@ -80,8 +78,6 @@ public final class AXAsyncPressToken: Sendable {
 
     internal func complete(with error: AXError) { state.withLock { $0 = (true, error) } }
 }
-
-public typealias AsyncPressToken = AXAsyncPressToken
 
 private func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIElement]) {
     if !list.contains(where: { CFEqual($0, element) }) { list.append(element) }
@@ -718,20 +714,27 @@ public struct AXClient: Sendable {
 
     public func postNewChatShortcutToPid(_ pid: pid_t) { postKey(31, flags: [.maskCommand, .maskShift], to: pid) }
 
-    public func postPasteShortcutToPid(_ pid: pid_t) { postKey(9, flags: [.maskCommand], to: pid) }
-
     public func postPasteShortcutToPidAsync(_ pid: pid_t) async {
         await postKeyAsync(9, flags: [.maskCommand], to: pid)
+    }
+
+    private func shouldSendEscapeAfterCancel(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement?,
+        alwaysSendEscapeFallback: Bool, allowEscapeFallback: Bool
+    ) -> Bool {
+        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        guard allowEscapeFallback else { return false }
+        return (!cancelled && alwaysSendEscapeFallback)
+            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
     }
 
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
         alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
     ) {
-        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
-        guard allowEscapeFallback else { return }
-        if (!cancelled && alwaysSendEscapeFallback)
-            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+        if shouldSendEscapeAfterCancel(
+            appEl: appEl, window: window, anchor: anchor,
+            alwaysSendEscapeFallback: alwaysSendEscapeFallback, allowEscapeFallback: allowEscapeFallback)
         {
             postEscapeToPid(pid)
         }
@@ -741,10 +744,9 @@ public struct AXClient: Sendable {
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
         alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
     ) async {
-        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
-        guard allowEscapeFallback else { return }
-        if (!cancelled && alwaysSendEscapeFallback)
-            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+        if shouldSendEscapeAfterCancel(
+            appEl: appEl, window: window, anchor: anchor,
+            alwaysSendEscapeFallback: alwaysSendEscapeFallback, allowEscapeFallback: allowEscapeFallback)
         {
             await postEscapeToPidAsync(pid)
         }
@@ -1095,6 +1097,4 @@ public enum TurnObserver {
             session.requestCancel()
         }
     }
-
-    public static func backoffDuration(attempt: Int) -> TimeInterval { 0.2 * pow(2.0, Double(max(0, min(attempt, 3)))) }
 }

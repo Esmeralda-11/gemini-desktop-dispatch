@@ -430,7 +430,7 @@ struct GDDEngineAndDaemonClientTests {
             method: .ping,
             identity: DaemonClientIdentity(clientKind: .cli, sessionId: "cli-sec")
         )
-        let missingRes = DaemonClient.sendOverFilesystemSocket(probeReq, socketPath: missingPath, timeoutMilliseconds: 100)
+        let missingRes = await DaemonClient.sendOverFilesystemSocketAsync(probeReq, socketPath: missingPath, timeoutMilliseconds: 100)
         if case .failure(.socketAbsent) = missingRes {} else {
             Issue.record("Expected .socketAbsent for missing socket path, got \(missingRes)")
         }
@@ -438,7 +438,7 @@ struct GDDEngineAndDaemonClientTests {
         let fakeRegularFile = root.appendingPathComponent("not-a-socket.sock")
         try Data("x".utf8).write(to: fakeRegularFile)
         _ = Darwin.chmod(fakeRegularFile.path, 0o600)
-        let nonSockRes = DaemonClient.sendOverFilesystemSocket(probeReq, socketPath: fakeRegularFile.path, timeoutMilliseconds: 100)
+        let nonSockRes = await DaemonClient.sendOverFilesystemSocketAsync(probeReq, socketPath: fakeRegularFile.path, timeoutMilliseconds: 100)
         if case .failure(.securityViolation) = nonSockRes {} else {
             Issue.record("Expected .securityViolation for regular file masquerading as socket, got \(nonSockRes)")
         }
@@ -458,7 +458,7 @@ struct GDDEngineAndDaemonClientTests {
                 }
                 if bindRC == 0 && Darwin.listen(listenFD, 4) == 0 {
                     _ = Darwin.chmod(realSockPath, 0o644)
-                    let insecureRes = DaemonClient.sendOverFilesystemSocket(probeReq, socketPath: realSockPath, timeoutMilliseconds: 100)
+                    let insecureRes = await DaemonClient.sendOverFilesystemSocketAsync(probeReq, socketPath: realSockPath, timeoutMilliseconds: 100)
                     if case .failure(.securityViolation(let msg)) = insecureRes {
                         #expect(msg.contains("0600"))
                     } else {
@@ -484,15 +484,23 @@ struct GDDEngineAndDaemonClientTests {
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
         let clientFD = fds[0]
         let serverFD = fds[1]
+        let ioQ = DispatchQueue(label: "test.daemon-client.pair")
         let serverTask = Task.detached {
             defer { _ = Darwin.close(serverFD) }
             UnixSocketIO.setNonBlocking(serverFD)
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            let reqSlice = DaemonClient.readLargeLineFrame(from: serverFD, deadlineNs: deadline) ?? Data()
+            let reqSlice: Data
+            if case .frame(let data) = await UnixSocketIO.readLineFrameAsync(
+                from: serverFD, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 2_000, queue: ioQ)
+            {
+                reqSlice = data
+            } else {
+                reqSlice = Data()
+            }
             let (respData, _) = await engine.handleWireFrame(reqSlice)
-            _ = UnixSocketIO.writeLineFrame(respData, to: serverFD, deadlineNs: deadline)
+            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            _ = await UnixSocketIO.writeLineFrameAsync(respData, to: serverFD, deadlineNs: deadline, queue: ioQ)
         }
-        let pairExchange = DaemonClient.exchange(probeReq, overConnectedFD: clientFD, timeoutMilliseconds: 2_000)
+        let pairExchange = await DaemonClient.exchangeAsync(probeReq, overConnectedFD: clientFD, timeoutMilliseconds: 2_000)
         _ = Darwin.close(clientFD)
         await serverTask.value
         let pairResp = try pairExchange.get()
@@ -1161,7 +1169,7 @@ struct GDDEngineAndDaemonClientTests {
         #expect(midTurnRec.markdown == nil)
         #expect(midTurnRec.steps.isEmpty)
         #expect(midTurnRec.savedTo == nil)
-        #expect(ledger.isManagedCompletedConversation("c_sess_persist") == false)
+        #expect(ledger.isManagedConversationSafeForGC("c_sess_persist") == false)
 
         // Complete Turn 2 via wait, then run a synchronous Turn 3 follow-up on the `.done` Ask and verify fresh answer & rewritten outputFile!
         await driver.setTurnState(.done(markdown: "Turn 2 fresh answer", steps: ["Step 2"]), for: "c_sess_persist")
@@ -1390,13 +1398,13 @@ struct GDDEngineAndDaemonClientTests {
         let notifiedRec = try JSONDecoder().decode(RunRecord.self, from: notifiedJSON)
         #expect(notifiedRec.deliveryState == .delivered)
 
-        // 3. [Neon P0-3] `isManagedCompletedConversation` rejects conversations with ANY active follow-up run:
-        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .done, deliveryState: .pendingDelivery))
-        #expect(ledger.isManagedCompletedConversation("c_active_followup") == true)
+        // 3. [Neon P0-3] `isManagedConversationSafeForGC` rejects conversations with ANY active follow-up run or pendingDelivery:
+        try ledger.upsertRun(RunRecord(runId: "job-c1-r1", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .done, deliveryState: .delivered))
+        #expect(ledger.isManagedConversationSafeForGC("c_active_followup") == true)
         try ledger.upsertRun(RunRecord(runId: "job-c1-r2", conversationId: "c_active_followup", mode: .ask, strategy: .ask, status: .running, deliveryState: .running))
-        #expect(ledger.isManagedCompletedConversation("c_active_followup") == false)
+        #expect(ledger.isManagedConversationSafeForGC("c_active_followup") == false)
         try ledger.upsertRun(RunRecord(runId: "job-c2-slot", conversationId: "c_slot_conv", mode: .task, strategy: .slotPack, status: .done, deliveryState: .pendingDelivery))
-        #expect(ledger.isManagedCompletedConversation("c_slot_conv") == true)
+        #expect(ledger.isManagedConversationSafeForGC("c_slot_conv") == false)
         #expect(ledger.hasPendingApprovalRuns() == false)
         try ledger.upsertRun(RunRecord(runId: "job-appr", conversationId: "c_appr_only", mode: .task, strategy: .slotPack, status: .needsApproval, deliveryState: .running))
         #expect(ledger.hasPendingApprovalRuns() == true)
@@ -1658,7 +1666,7 @@ struct GDDEngineAndDaemonClientTests {
 
         // 2C. Bracket override in `ToolSurface` beats outer tool `model`/`level` AND `@g[high]` blocks outer `hydrogen` downgrade,
         //     plus unknown `slot_action` is rejected:
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
         let bracketPriorityDisp = await engine.handleRPC(DaemonRPCRequest(
             method: .dispatch,
             identity: cxSynth,
@@ -1689,7 +1697,7 @@ struct GDDEngineAndDaemonClientTests {
         expiredLease.status = "leased"
         expiredLease.runId = "job-stuck-claiming"
         expiredLease.expiresAt = Date().timeIntervalSince1970 - 60
-        try ledger.saveSlot(expiredLease)
+        try ledger.withSlotTransaction { $0[expiredLease.slotId] = expiredLease }
         try ledger.upsertRun(RunRecord(
             runId: "job-stuck-claiming",
             mode: .task,

@@ -55,27 +55,6 @@ public struct RunSnapshotGCConfig: Codable, Sendable, Equatable {
                 ?? Self.defaultBackgroundIntervalSeconds
         )
     }
-
-    public static func parseByteSize(_ raw: String) -> UInt64? {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !clean.isEmpty else { return nil }
-        if let direct = UInt64(clean) { return direct }
-        let suffixes: [(String, Double)] = [
-            ("gb", 1_073_741_824), ("g", 1_073_741_824),
-            ("mb", 1_048_576), ("m", 1_048_576),
-            ("kb", 1_024), ("k", 1_024),
-            ("b", 1),
-        ]
-        for (suffix, mult) in suffixes where clean.hasSuffix(suffix) {
-            let numStr = String(clean.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let val = Double(numStr), val.isFinite, val >= 0 {
-                let prod = (val * mult).rounded()
-                if prod <= Double(UInt64.max) { return UInt64(prod) }
-            }
-            return nil
-        }
-        return nil
-    }
 }
 
 public enum RunSnapshotBucket: String, Codable, Sendable, Equatable {

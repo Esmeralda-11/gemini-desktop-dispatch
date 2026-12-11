@@ -36,8 +36,7 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
         self.passthroughHotkey = passthroughHotkey
         self.automationMagic = automationMagic
         guard cursorWallEnabled, let g = geometry,
-            g.stageFrame.width > 0, g.stageFrame.height > 0,
-            g.mainFrame.width > 0, g.mainFrame.height > 0
+            g.stageFrame.isValidPositive, g.mainFrame.isValidPositive
         else {
             self.isEnabled = false
             return
@@ -48,7 +47,7 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
         self.stageMaxX = g.stageFrame.maxX
         self.stageMaxY = g.stageFrame.maxY
         self.mainFrame = g.mainFrame
-        let others = g.otherPhysicalFrames.filter { $0.width > 0 && $0.height > 0 }
+        let others = g.otherPhysicalFrames.filter(\.isValidPositive)
         self.otherPhysicalCount = min(4, others.count)
         if others.count > 0 { self.otherPhysical0 = others[0] }
         if others.count > 1 { self.otherPhysical1 = others[1] }
@@ -74,7 +73,7 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
 
     @inline(__always)
     public func evaluatePoint(x: Double, y: Double, flagsRaw: UInt64, userData: Int64) -> StagePoint? {
-        guard isEnabled else { return nil }
+        guard isEnabled, x.isFinite, y.isFinite else { return nil }
         // 99.9% hot path: 4 float comparisons -> immediate pass-through!
         if x < stageMinX || x >= stageMaxX || y < stageMinY || y >= stageMaxY {
             return nil

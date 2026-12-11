@@ -7,8 +7,7 @@ import GDDCore
 import os
 
 extension VirtualStageManager {
-    public func parkGeminiWindow(respectRecallHold: Bool = false, visibleAreaRatio: Double? = nil) async -> StageOutcome
-    {
+    public func parkGeminiWindow(respectRecallHold: Bool = false) async -> StageOutcome {
         let prefs = reloadStagePrefsIfStored()
         let initialFrame = windowPositioner.readGeminiWindowFrame()
         if let initialFrame { _ = recordMainScreenWindowFrameIfValid(initialFrame) }
@@ -37,14 +36,6 @@ extension VirtualStageManager {
                     "Skipped automatic park because Gemini.app is currently frontmost.",
                     state: Self.isParked(initialFrame, on: isolatedStage(in: displayController.onlineDisplays()))
                         ? .cloakedOnStage : .foregroundMain)
-            }
-            if let ratio = visibleAreaRatio, ratio >= Self.sideBySideVisibleRatioThreshold, let cur = initialFrame,
-                primaryOrRecallMain(in: displayController.onlineDisplays())?.frame.contains(cur.center) == true
-            {
-                return outcome(
-                    String(
-                        format: "Skipped automatic park for side-by-side reference (visibleAreaRatio=%.2f >= %.2f).",
-                        ratio, Self.sideBySideVisibleRatioThreshold), state: .backgroundMain)
             }
         }
         recallHoldReason = nil
@@ -330,43 +321,10 @@ extension VirtualStageManager {
                     actions.append("destroyed_unrelocatable_stage")
                 }
             } else if isOverlapping {
-                if ownedStageAllocation?.displayID == stageID,
-                    let mainDisp = others.first(where: \.isMain) ?? others.first
-                {
-                    let newOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(
-                        avoiding: others, fallbackMain: mainDisp.frame)
-                    if let fail = await configureAndProtectMain(
-                        [(mainDisp.id, mainDisp.frame.origin), (stageID, newOrigin)], mainID: mainDisp.id,
-                        mainOrigin: mainDisp.frame.origin, stageID: stageID, stageOrigin: newOrigin)
-                    {
-                        await teardownOwned(
-                            mainID: expectedMainDisplayID, degraded: fail.0, rescue: (onStage, winBefore, others),
-                            settle: true,
-                            preserveOwnedPrimary: !hasUsableNonOwnedDisplay(in: displays)
-                                && ownedPrimaryAllocation != nil)
-                        actions.append(
-                            fail.0 == .usurpedMainDisplayRollback
-                                ? "destroyed_usurping_stage" : "destroyed_unrelocatable_stage")
-                    } else {
-                        actions.append("relocated_overlapping_stage")
-                        if wasParked, let rel = activeStage(in: displayController.onlineDisplays()),
-                            let w = windowPositioner.readGeminiWindowFrame()
-                        {
-                            let moved = await relocateWindow(initialFrame: w, stageFrame: rel.frame)
-                            if moved {
-                                windowState = .cloakedOnStage
-                            } else {
-                                degradedReason = StageFallbackReason.windowParkVerificationFailed.rawValue
-                                windowState = .degradedKeepBehind
-                            }
-                        }
-                    }
-                } else {
-                    setStage(mainID: expectedMainDisplayID)
-                    actions.append("detached_overlapping_external_stage")
-                    if onStage, await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) != nil {
-                        actions.append("rescued_from_overlapping_external_stage")
-                    }
+                setStage(mainID: expectedMainDisplayID)
+                actions.append("detached_overlapping_external_stage")
+                if onStage, await rescueToMainIfPossible(winBefore, from: others, excludingOwned: false) != nil {
+                    actions.append("rescued_from_overlapping_external_stage")
                 }
             }
             displays = displayController.onlineDisplays()

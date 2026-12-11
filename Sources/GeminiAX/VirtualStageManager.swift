@@ -9,8 +9,6 @@ import os
 /// Manages the adaptive corner-avoiding virtual stage display (`GDD Virtual Stage`), headless primary display pair,
 /// anti-usurpation main-display protection, 30ms verified window parking, and `CGEventTap` cursor air-wall.
 public actor VirtualStageManager: StageControlling {
-    public static let sideBySideVisibleRatioThreshold: Double = 0.40
-
     internal struct CursorFenceSyncState: Sendable {
         var activeMode: StageMode = .keepBehind, reusedExternalDisplay = false, stageDisplayID: UInt32?,
             ownedPrimaryDisplayID: UInt32?, expectedMainDisplayID: UInt32?, generation: UInt64 = 0,
@@ -114,8 +112,7 @@ public actor VirtualStageManager: StageControlling {
         case .status: return outcome()
         case .ensure: return await ensureStage(requestedWindowSize: directive.windowSize)
         case .park:
-            return await parkGeminiWindow(
-                respectRecallHold: directive.respectRecallHold ?? false, visibleAreaRatio: directive.visibleAreaRatio)
+            return await parkGeminiWindow(respectRecallHold: directive.respectRecallHold ?? false)
         case .recall: return await recallGeminiWindow(reason: directive.reason)
         case .releaseHold: return releaseRecallHold(reason: directive.reason)
         case .summon: return await summonToMainDisplay(source: directive.source ?? directive.reason ?? "ipc_summon")

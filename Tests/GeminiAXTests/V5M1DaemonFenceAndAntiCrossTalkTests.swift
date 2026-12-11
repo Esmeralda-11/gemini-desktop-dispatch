@@ -202,18 +202,26 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         )
 
         // 1. Test `GDDDaemon.handleClientConnection` over real kernel `AF_UNIX` `socketpair` for unified `DaemonRPCRequest(.stage)`.
-        func roundTrip(_ writeClient: (Int32) -> Void) async -> Data {
+        let ioQ = DispatchQueue(label: "test.v5m1.roundtrip")
+        func roundTrip(_ payload: Data) async -> Data {
             var pair: [Int32] = [-1, -1]
             _ = Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
             let cfd = pair[0], sfd = pair[1]
             let serverTask = Task {
                 await daemon.handleClientConnection(clientFD: sfd)
             }
-            UnixSocketIO.configureNoSigPipe(cfd)
-            writeClient(cfd)
+            UnixSocketIO.setNonBlocking(cfd)
+            _ = await UnixSocketIO.writeLineFrameAsync(
+                payload, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000, queue: ioQ)
             _ = Darwin.shutdown(cfd, SHUT_WR)
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            let out = DaemonClient.readLargeLineFrame(from: cfd, deadlineNs: deadline) ?? Data()
+            let out: Data
+            if case .frame(let data) = await UnixSocketIO.readLineFrameAsync(
+                from: cfd, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 2_000, queue: ioQ)
+            {
+                out = data
+            } else {
+                out = Data()
+            }
             _ = Darwin.close(cfd)
             await serverTask.value
             return out
@@ -224,9 +232,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-stage-1"),
             stageDirective: .ensure(windowSize: StageSize(width: 1280, height: 760))
         ))
-        let ensureRaw = await roundTrip { fd in
-            _ = UnixSocketIO.writeLineFrame(ensureRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
-        }
+        let ensureRaw = await roundTrip(ensureRPC)
         let ensureResp = try JSONDecoder().decode(DaemonRPCResponse.self, from: ensureRaw)
         #expect(ensureResp.ok == true)
         #expect(ensureResp.stageOutcome?.status?.activeMode == .virtualStage)
@@ -236,9 +242,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
             identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-stage-1"),
             stageDirective: .park(respectRecallHold: false)
         ))
-        let parkRaw = await roundTrip { fd in
-            _ = UnixSocketIO.writeLineFrame(parkRPC, to: fd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000)
-        }
+        let parkRaw = await roundTrip(parkRPC)
         let parkResp = try JSONDecoder().decode(DaemonRPCResponse.self, from: parkRaw)
         #expect(parkResp.ok == true)
         #expect(parkResp.stageOutcome?.status?.isGeminiParked == true)

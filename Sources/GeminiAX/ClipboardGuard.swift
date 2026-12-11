@@ -97,10 +97,6 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return false
     }
 
-    public static func shouldSkipType(_ rawType: String) -> Bool {
-        isBenignDynamicType(rawType) || isPromisedType(rawType)
-    }
-
     public var changeCount: Int {
         NSPasteboard.general.changeCount
     }

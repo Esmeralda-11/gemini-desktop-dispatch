@@ -263,7 +263,7 @@ struct V5BlindReview11GroupsTests {
         let customExpiry = Date().timeIntervalSince1970 + 900
         if var slotRec = ledger.loadAllSlots().first(where: { $0.slotId == packRun.slotId }) {
             slotRec.expiresAt = customExpiry
-            try ledger.saveSlot(slotRec)
+            try ledger.withSlotTransaction { $0[slotRec.slotId] = slotRec }
         }
         await driver.setTurnState(.done(markdown: "Chat-only answer that forgot STATUS.json and outputs/", steps: []), for: packRun.conversationId)
 
@@ -385,7 +385,7 @@ struct V5BlindReview11GroupsTests {
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
         let cfd = pair[0], sfd = pair[1]
         let pingReq = DaemonRPCRequest(method: .ping, identity: DaemonClientIdentity(clientKind: .cli, sessionId: "global"))
-        let timeoutRes = DaemonClient.exchange(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 60)
+        let timeoutRes = await DaemonClient.exchangeAsync(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 60)
         _ = Darwin.close(cfd)
         _ = Darwin.close(sfd)
         if case .failure(.timeout) = timeoutRes {} else {
@@ -443,25 +443,28 @@ struct V5BlindReview11GroupsTests {
         )
         #expect(floatWaitTimeout == 1_560_000)
 
-        // 8B. $O(N)$ `readLargeLineFrame`: multi-MB frame succeeds quickly, while truncated EOF without `0x0A` returns `nil`!
+        // 8B. $O(N)$ async `readLineFrameAsync`: multi-MB frame succeeds quickly, while truncated EOF without `0x0A` returns `.malformedOrOversized`!
         let largePayload = Data(repeating: 0x41, count: 2 * 1024 * 1024) // 2 MB
         var largePair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &largePair) == 0)
         let rFD = largePair[0], wFD = largePair[1]
         UnixSocketIO.setNonBlocking(rFD)
         UnixSocketIO.setNonBlocking(wFD)
+        let ioQ = DispatchQueue(label: "test.v5-blind-review.io")
         let writerTask = Task.detached {
             let dl = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-            _ = UnixSocketIO.writeLineFrame(largePayload, to: wFD, deadlineNs: dl)
+            _ = await UnixSocketIO.writeLineFrameAsync(largePayload, to: wFD, deadlineNs: dl, queue: ioQ)
             _ = Darwin.close(wFD)
         }
-        let readSlice = DaemonClient.readLargeLineFrame(
-            from: rFD,
-            deadlineNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-        )
+        let readOutcome = await UnixSocketIO.readLineFrameAsync(
+            from: rFD, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 5_000, queue: ioQ)
         _ = Darwin.close(rFD)
         await writerTask.value
-        #expect(readSlice?.count == largePayload.count)
+        if case .frame(let readSlice) = readOutcome {
+            #expect(readSlice.count == largePayload.count)
+        } else {
+            Issue.record("Expected .frame for 2MB payload, got \(readOutcome)")
+        }
 
         var truncPair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &truncPair) == 0)
@@ -469,13 +472,13 @@ struct V5BlindReview11GroupsTests {
         let partialBytes = Array(#"{"request_id":"partial-no-newline""#.utf8)
         _ = partialBytes.withUnsafeBytes { Darwin.write(twFD, $0.baseAddress!, $0.count) }
         _ = Darwin.close(twFD)
-        _ = Darwin.fcntl(trFD, F_SETFL, Darwin.fcntl(trFD, F_GETFL, 0) | O_NONBLOCK)
-        let truncatedOut = DaemonClient.readLargeLineFrame(
-            from: trFD,
-            deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        )
+        UnixSocketIO.setNonBlocking(trFD)
+        let truncatedOut = await UnixSocketIO.readLineFrameAsync(
+            from: trFD, maxBytes: DaemonClient.maxPayloadBytes, timeoutMilliseconds: 1_000, queue: ioQ)
         _ = Darwin.close(trFD)
-        #expect(truncatedOut == nil)
+        if case .malformedOrOversized = truncatedOut {} else {
+            Issue.record("Expected .malformedOrOversized for truncated EOF without newline, got \(truncatedOut)")
+        }
     }
 
     // MARK: - Group 3 (Engine) & Group 7 (Stage Off & Zombie Stage Fallback)

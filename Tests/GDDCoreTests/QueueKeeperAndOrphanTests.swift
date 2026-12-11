@@ -88,7 +88,7 @@ struct QueueKeeperAndOrphanTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
-        try ProfileStore.save(.power, stateDir: stateDir)
+        _ = try GDDConfigStore.update(stateDir: stateDir) { $0.profile = .power }
 
         let driver = KeeperMockDriver()
         let exec = try ToolExecutor(

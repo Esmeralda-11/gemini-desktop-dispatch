@@ -237,11 +237,6 @@ struct SidebarGCTests {
         #expect(SidebarGCPlanner.parseDuration("abc") == nil)
         #expect(SidebarGCPlanner.parseDuration("10w") == nil)
 
-        #expect(RunSnapshotGCConfig.parseByteSize("4GB") == 4_294_967_296)
-        #expect(RunSnapshotGCConfig.parseByteSize("512MB") == 536_870_912)
-        #expect(RunSnapshotGCConfig.parseByteSize("2048") == 2048)
-        #expect(RunSnapshotGCConfig.parseByteSize("bad") == nil)
-
         let parsed = try SidebarGCCLIParser.parse(args: [
             "--dry-run", "--older-than", "2h", "--include-images", "--limit=12",
             "--state-dir=/tmp/gdd-custom", "--socket", "/tmp/gdd-custom.sock", "--json",

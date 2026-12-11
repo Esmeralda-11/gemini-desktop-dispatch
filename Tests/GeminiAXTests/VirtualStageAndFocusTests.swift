@@ -364,9 +364,7 @@ struct VirtualStageAndFocusTests {
 
         let rpc = DaemonRPCRequest(method: .stage, identity: .resolved(), stageDirective: directive)
         async let serverDone: Void = daemon.handleClientConnection(clientFD: serverFD)
-        let clientResult = await Task.detached(priority: .userInitiated) {
-            DaemonClient.exchange(rpc, overConnectedFD: clientFD, timeoutMilliseconds: 1_500)
-        }.value
+        let clientResult = await DaemonClient.exchangeAsync(rpc, overConnectedFD: clientFD, timeoutMilliseconds: 1_500)
         await serverDone
         let resp = try clientResult.get()
         return try #require(resp.stageOutcome)
@@ -1108,7 +1106,7 @@ struct VirtualStageAndFocusTests {
         #expect(initSnap.windowState == .backgroundMain)
 
         harness.state.withLock { $0.isFrontmost = true }
-        let antiStealResp = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 1.0)
+        let antiStealResp = await manager.parkGeminiWindow(respectRecallHold: true)
         #expect(antiStealResp.ok == true)
         #expect(antiStealResp.status?.isGeminiParked == false)
         #expect(antiStealResp.status?.windowState == .foregroundMain)
@@ -1117,18 +1115,7 @@ struct VirtualStageAndFocusTests {
         #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
 
         harness.state.withLock { $0.isFrontmost = false }
-        let sideBySide70 = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.70)
-        #expect(sideBySide70.ok == true)
-        #expect(sideBySide70.status?.isGeminiParked == false)
-        #expect(sideBySide70.status?.windowState == .backgroundMain)
-
-        let sideBySide40 = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.40)
-        #expect(sideBySide40.ok == true)
-        #expect(sideBySide40.status?.isGeminiParked == false)
-        #expect(sideBySide40.status?.windowState == .backgroundMain)
-        #expect(harness.state.withLock { $0.setOriginCallCount } == 0)
-
-        let parkedResp = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: 0.15)
+        let parkedResp = await manager.parkGeminiWindow(respectRecallHold: true)
         #expect(parkedResp.ok == true)
         #expect(parkedResp.status?.isGeminiParked == true)
         #expect(parkedResp.status?.windowState == .cloakedOnStage)
@@ -1291,26 +1278,9 @@ struct VirtualStageAndFocusTests {
         }
     }
 
-    @Test("StageTopologyPlanner.computeVisibleAreaRatio computes 70% vs 15% exposure and VirtualStageManager + GeminiDriver preserve side-by-side & approval hold semantics")
-    func visibleAreaRatio70Vs15AndGeminiDriverParkLinkage() async throws {
-        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+    @Test("VirtualStageManager + GeminiDriver preserve park & approval hold semantics")
+    func geminiDriverParkAndApprovalHoldLinkage() async throws {
         let geminiRect = StageRect(x: 660, y: 100, width: 1000, height: 800)
-        let sideBySideIDE = StageRect(x: 0, y: 0, width: 960, height: 1080)
-        let coveringIDE = StageRect(x: 0, y: 0, width: 1510, height: 1080)
-
-        let ratio70 = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: geminiRect,
-            occludersAbove: [sideBySideIDE],
-            within: mainRect
-        )
-        #expect(abs(ratio70 - 0.70) < 0.0001)
-
-        let ratio15 = StageTopologyPlanner.computeVisibleAreaRatio(
-            target: geminiRect,
-            occludersAbove: [coveringIDE],
-            within: mainRect
-        )
-        #expect(abs(ratio15 - 0.15) < 0.0001)
 
         let harness = MockStageHarness(
             displays: [makePrimaryMacBookDisplay()],
@@ -1325,11 +1295,6 @@ struct VirtualStageAndFocusTests {
             daemonPID: 9191
         )
         _ = await manager.ensureStage()
-
-        _ = await manager.parkGeminiWindow(respectRecallHold: true, visibleAreaRatio: ratio70)
-        let snap70 = await manager.statusSnapshot()
-        #expect(snap70.isGeminiParked == false)
-        #expect(snap70.windowState == .backgroundMain)
 
         let driver = GeminiDriver(
             displayController: harness,
@@ -3131,5 +3096,44 @@ struct VirtualStageAndFocusTests {
         #expect(ctrl.diagnosticState.backend == .cgeventtap)
         #expect(await manager.statusSnapshot().cursorWallBackend == CursorWallBackend.cgeventtap)
         ctrl.stop()
+    }
+
+    @Test("CursorWallFastSnapshot.evaluatePoint enforces single-axis seams, diagonal nearest-display clamp, hot corners, and NaN/Infinity guards")
+    func cursorWallFastSnapshotSeamDiagonalHotCornersAndNaNGuards() {
+        let host = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        func makeSnap(stage: StageRect, main: StageRect = host, others: [StageRect] = [], edge: StageAttachedEdge? = nil, hostFrame: StageRect? = nil) -> CursorWallFastSnapshot {
+            CursorWallFastSnapshot(
+                geometry: CursorFenceGeometry(
+                    stageFrame: stage, mainFrame: main, otherPhysicalFrames: others,
+                    attachedEdge: edge, hostFrame: hostFrame),
+                cursorWallEnabled: true, passthroughHotkey: .ctrlOpt)
+        }
+        // Right, left, top single-axis seams preserve glide axis.
+        let rightSnap = makeSnap(stage: StageRect(x: 1920, y: 108, width: 1360, height: 864))
+        #expect(rightSnap.evaluatePoint(x: 1942, y: 315, flagsRaw: 0, userData: 0) == StagePoint(x: 1919, y: 315))
+        let leftSnap = makeSnap(stage: StageRect(x: -1360, y: 108, width: 1360, height: 864))
+        #expect(leftSnap.evaluatePoint(x: -30, y: 612, flagsRaw: 0, userData: 0) == StagePoint(x: 0, y: 612))
+        let topSnap = makeSnap(stage: StageRect(x: 280, y: -720, width: 1360, height: 720))
+        #expect(topSnap.evaluatePoint(x: 745, y: -24, flagsRaw: 0, userData: 0) == StagePoint(x: 745, y: 0))
+
+        // Diagonal corner & all 4 macOS hot corners preserved.
+        let diagSnap = makeSnap(stage: StageRect(x: 1920, y: 1080, width: 1440, height: 900))
+        #expect(diagSnap.evaluatePoint(x: 1955, y: 1120, flagsRaw: 0, userData: 0) == StagePoint(x: 1919, y: 1079))
+        for safePt in [StagePoint(x: 0, y: 0), StagePoint(x: 1919, y: 0), StagePoint(x: 0, y: 1079), StagePoint(x: 1919, y: 1079)] {
+            #expect(diagSnap.evaluatePoint(x: safePt.x, y: safePt.y, flagsRaw: 0, userData: 0) == nil)
+        }
+
+        // Dual physical monitors: never intercepts real secondary display, clamps diagonal stage to nearest physical monitor.
+        let rightMonitor = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let dualDiagSnap = makeSnap(stage: StageRect(x: 4480, y: 1440, width: 1600, height: 1024), others: [rightMonitor])
+        #expect(dualDiagSnap.evaluatePoint(x: 2600, y: 720, flagsRaw: 0, userData: 0) == nil)
+        #expect(dualDiagSnap.evaluatePoint(x: 4484, y: 1445, flagsRaw: 0, userData: 0) == StagePoint(x: 4479, y: 1439))
+
+        // NaN / Infinity / invalid frame guards return nil.
+        #expect(diagSnap.evaluatePoint(x: .nan, y: 1085, flagsRaw: 0, userData: 0) == nil)
+        #expect(diagSnap.evaluatePoint(x: 1925, y: .infinity, flagsRaw: 0, userData: 0) == nil)
+        let invalidSnap = makeSnap(stage: StageRect(x: .nan, y: 1080, width: 1440, height: 900))
+        #expect(invalidSnap.isEnabled == false)
+        #expect(invalidSnap.evaluatePoint(x: 1925, y: 1085, flagsRaw: 0, userData: 0) == nil)
     }
 }

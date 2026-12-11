@@ -334,7 +334,6 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     nonisolated internal var cachedCursorFenceGeometryForTesting: CursorFenceGeometry? {
         cleanupState.withLock({ $0.fenceSubscriberID != nil }) ? manager.currentFenceGeometry : nil
     }
-    internal var hasAttachedAXObserverForTesting: Bool { cleanupState.withLock { $0.axObserver != nil } }
 
     private func handleWorkspaceAppEvent(_ name: Notification.Name, pid: pid_t) {
         if name == NSWorkspace.didTerminateApplicationNotification { return teardownAXObserver() }

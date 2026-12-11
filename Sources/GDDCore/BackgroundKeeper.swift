@@ -556,8 +556,8 @@ extension ExecutionPipeline {
         }
         var hasActiveSidebarRun = false
         if !Task.isCancelled {
-            let activeImgRuns = ledger.listActiveImageRuns()
-            let activeAskRuns = ledger.listActiveAskRuns().filter(\.detach)
+            let activeImgRuns = ledger.listActiveRuns(strategy: .askImage)
+            let activeAskRuns = ledger.listActiveRuns(strategy: .ask).filter(\.detach)
             let sidebarRuns = activeImgRuns + activeAskRuns
             hasActiveSidebarRun = !sidebarRuns.isEmpty
             if !sidebarRuns.isEmpty {

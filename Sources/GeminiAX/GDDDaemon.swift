@@ -89,7 +89,6 @@ public final class GDDDaemon: Sendable {
 
     deinit { cleanupDescriptors() }
     public var activeClientConnectionCount: Int { state.withLock { $0.activeClientConnections } }
-    public var activeBlockingWaitCount: Int { state.withLock { $0.activeBlockingWaits } }
     internal var unreapedServeTaskCountForTesting: Int { state.withLock { $0.unreapedServeTasks } }
 
     public func requestStop() {

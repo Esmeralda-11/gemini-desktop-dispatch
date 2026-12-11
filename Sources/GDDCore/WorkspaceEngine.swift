@@ -893,11 +893,6 @@ public struct WorkspaceEngine: Sendable {
         return trimmed
     }
 
-    public static func sanitizedInputFileName(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        return try? validateSafeInputAlias(raw)
-    }
-
     public static func copyCoWSync(from src: String, to dst: String) throws {
         let cloned = src.withCString { sPtr in
             dst.withCString { dPtr in posixClonefile(sPtr, dPtr, posixCloneNoFollow) }
@@ -1026,14 +1021,6 @@ public struct WorkspaceEngine: Sendable {
 
     private static func isTerminalOrAttentionBeacon(_ beacon: StatusBeacon) -> Bool {
         beacon.status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) } ?? false
-    }
-
-    public func waitForBeaconEvent(slotPath: String, expectedNonce: String, maxWait: TimeInterval) async
-        -> StatusBeacon?
-    {
-        guard !Task.isCancelled else { return nil }
-        await waitForAnyBeaconEvent(slots: [(slotPath, expectedNonce)], maxWait: maxWait)
-        return Task.isCancelled ? nil : readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce)
     }
 
     public func waitForAnyBeaconEvent(slots: [(slotPath: String, expectedNonce: String)], maxWait: TimeInterval) async {

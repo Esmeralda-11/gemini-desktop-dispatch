@@ -33,7 +33,7 @@ public struct StageRect: Codable, Sendable, Equatable {
     public var midX: Double { (minX + maxX) * 0.5 }
     public var midY: Double { (minY + maxY) * 0.5 }
     public var center: StagePoint { StagePoint(x: midX, y: midY) }
-    internal var isValidPositive: Bool {
+    public var isValidPositive: Bool {
         x.isFinite && y.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0 && maxX.isFinite
             && maxY.isFinite
     }
@@ -567,14 +567,13 @@ public enum StageAction: String, Codable, Sendable, Equatable {
 }
 
 public struct StageDirective: Codable, Sendable, Equatable {
-    public var action: StageAction, windowSize: StageSize?, reason: String?, respectRecallHold: Bool?,
-        visibleAreaRatio: Double?, source: String?
+    public var action: StageAction, windowSize: StageSize?, reason: String?, respectRecallHold: Bool?, source: String?
     public var backendPreference: StageBackendPreference?, edgePreference: StageEdgePreference?,
         cursorWallEnabled: Bool?, passthroughHotkey: StagePassthroughHotkey?
 
     public init(
         action: StageAction, windowSize: StageSize? = nil, reason: String? = nil, respectRecallHold: Bool? = nil,
-        visibleAreaRatio: Double? = nil, source: String? = nil,
+        source: String? = nil,
         backendPreference: StageBackendPreference? = nil, edgePreference: StageEdgePreference? = nil,
         cursorWallEnabled: Bool? = nil, passthroughHotkey: StagePassthroughHotkey? = nil
     ) {
@@ -582,7 +581,6 @@ public struct StageDirective: Codable, Sendable, Equatable {
         self.windowSize = windowSize
         self.reason = reason
         self.respectRecallHold = respectRecallHold
-        self.visibleAreaRatio = visibleAreaRatio
         self.source = source
         self.backendPreference = backendPreference
         self.edgePreference = edgePreference
@@ -595,12 +593,8 @@ public struct StageDirective: Codable, Sendable, Equatable {
         StageDirective(action: .ensure, windowSize: windowSize)
     }
 
-    public static func park(respectRecallHold: Bool, visibleAreaRatio: Double? = nil) -> StageDirective {
-        StageDirective(action: .park, respectRecallHold: respectRecallHold, visibleAreaRatio: visibleAreaRatio)
-    }
-
-    public static func park(visibleAreaRatio: Double?) -> StageDirective {
-        StageDirective(action: .park, visibleAreaRatio: visibleAreaRatio)
+    public static func park(respectRecallHold: Bool) -> StageDirective {
+        StageDirective(action: .park, respectRecallHold: respectRecallHold)
     }
 
     public static func recall(reason: String? = nil) -> StageDirective {

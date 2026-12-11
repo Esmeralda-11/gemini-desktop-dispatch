@@ -151,12 +151,12 @@ struct PlanEClipboardAndSelectorTests {
 
     @Test("SystemPasteboardAccess skips promised and dyn types while keeping standard formats")
     func pasteboardTypeFiltering() {
-        #expect(SystemPasteboardAccess.shouldSkipType("dyn.ah62d4rv4gu8y") == true)
-        #expect(SystemPasteboardAccess.shouldSkipType("com.apple.pasteboard.promised-file-url") == true)
-        #expect(SystemPasteboardAccess.shouldSkipType("NSFilesPromisePboardType") == true)
-        #expect(SystemPasteboardAccess.shouldSkipType("public.png") == false)
-        #expect(SystemPasteboardAccess.shouldSkipType("public.tiff") == false)
-        #expect(SystemPasteboardAccess.shouldSkipType("public.utf8-plain-text") == false)
+        #expect(SystemPasteboardAccess.isBenignDynamicType("dyn.ah62d4rv4gu8y") == true)
+        #expect(SystemPasteboardAccess.isPromisedType("com.apple.pasteboard.promised-file-url") == true)
+        #expect(SystemPasteboardAccess.isPromisedType("NSFilesPromisePboardType") == true)
+        #expect(SystemPasteboardAccess.isBenignDynamicType("public.png") == false)
+        #expect(SystemPasteboardAccess.isPromisedType("public.tiff") == false)
+        #expect(SystemPasteboardAccess.isPromisedType("public.utf8-plain-text") == false)
     }
 
     @Test("ClipboardGuard upload restores untouched clipboard and aborts restore on user changeCount conflict")
@@ -575,7 +575,7 @@ struct PlanEClipboardAndSelectorTests {
         )
         #expect(GeminiSelectors.hasActiveGenerateImageChip(in: welcomeWithRatioCard) == false)
         #expect(welcomeWithRatioCard.firstDescendant(where: GeminiSelectors.isAspectRatioButton) == nil)
-        #expect(GeminiSelectors.findSendButton(in: welcomeWithRatioCard) != nil)
+        #expect(GeminiSelectors.normalizeControlLabel("提交，键盘快捷键为 ⌘↩") == "提交")
 
         let activeComposer = AXNode(
             role: "AXGroup",

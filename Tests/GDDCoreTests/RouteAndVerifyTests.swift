@@ -183,8 +183,7 @@ struct RouteAndVerifyTests {
         let plan = try RouteCompiler.compile(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
-            profile: .power,
-            quotaPolicy: .desktopFirst
+            profile: .power
         )
         #expect(plan.tracks.count == 3)
         #expect(plan.tracks.allSatisfy { $0.strategy == .ask })
@@ -345,17 +344,5 @@ struct RouteAndVerifyTests {
         #expect(carbonBracketNoLevelDowngrade.tracks[0].downgradeBlocked == true)
         #expect(carbonBracketNoLevelDowngrade.tracks[0].model == "carbon")
         #expect(carbonBracketNoLevelDowngrade.tracks[0].level == "high")
-
-        // 4. [Pack2 P2] `StageTopologyPlanner.clampCursorOutOfVirtualStage` clamps to nearest secondary monitor instead of warping to main:
-        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
-        let secondaryRect = StageRect(x: 1920, y: 0, width: 2560, height: 1440)
-        let stageRect = StageRect(x: 4480, y: 1440, width: 1600, height: 1024)
-        let clamped = StageTopologyPlanner.clampCursorOutOfVirtualStage(
-            cursor: StagePoint(x: 4484, y: 1445),
-            stageFrame: stageRect,
-            mainFrame: mainRect,
-            otherPhysicalFrames: [secondaryRect]
-        )
-        #expect(clamped == StagePoint(x: 4479, y: 1439))
     }
 }

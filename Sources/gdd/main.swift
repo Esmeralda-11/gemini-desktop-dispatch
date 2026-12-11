@@ -396,7 +396,7 @@ enum SetupWizard {
         let authedSlots = slotChecks.filter(\.authed).map(\.id)
         let missingSlots = slotChecks.filter { !$0.authed }.map(\.id)
         var profileUpdated = false
-        var activeProfile = ProfileStore.load()
+        var activeProfile = GDDConfigStore.load().profile
         if reqProfile == nil && interactive {
             print(
                 "Step 4/4 — Routing Profile [balanced/power/fast] (Enter to keep '\(activeProfile.rawValue)'): ",
@@ -410,8 +410,8 @@ enum SetupWizard {
         }
         if let reqProfile {
             do {
-                try ProfileStore.save(reqProfile)
-                activeProfile = ProfileStore.load()
+                _ = try GDDConfigStore.update { $0.profile = reqProfile }
+                activeProfile = GDDConfigStore.load().profile
                 profileUpdated = true
             } catch { return emitCLIError("Failed to save routing profile: \(error.localizedDescription)", json: json) }
         }
@@ -425,7 +425,7 @@ enum SetupWizard {
                 "profile": .string(activeProfile.rawValue), "profile_updated": .bool(profileUpdated),
                 "default_concurrency": .int(activeProfile.defaultConcurrency),
                 "default_desktop_model": .string(activeProfile.defaultDesktopModel),
-                "profile_file": .string(ProfileStore.profileFileURL().path),
+                "profile_file": .string(GDDConfigStore.configFileURL().path),
                 "ledger_db": .string(GDDPaths.defaultLedgerDatabaseURL.path), "slots_initialized": .bool(slotsInitOk),
                 "slots_total": .int(slotChecks.count), "usable_slot_concurrency": .int(authedSlots.count),
                 "all_slots_authorized": .bool(!slotChecks.isEmpty && missingSlots.isEmpty),

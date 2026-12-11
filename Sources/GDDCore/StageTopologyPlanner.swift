@@ -559,36 +559,6 @@ public enum StageTopologyPlanner {
             y: min(max(frame.y.isFinite ? frame.y : vm.minY, vm.minY), max(vm.minY, vm.maxY - h)), width: w, height: h)
     }
 
-    public static func computeVisibleAreaRatio(target: StageRect, occludersAbove: [StageRect], within bounds: StageRect)
-        -> Double
-    {
-        guard target.isValidPositive, bounds.isValidPositive, let base = intersectRect(target, bounds) else {
-            return 0.0
-        }
-        let area = target.width * target.height
-        let clipped = occludersAbove.compactMap { intersectRect($0, base) }
-        if clipped.isEmpty { return min(1.0, max(0.0, (base.width * base.height) / area)) }
-        let xs = ([base.minX, base.maxX] + clipped.flatMap { [$0.minX, $0.maxX] }).sorted()
-        let ys = ([base.minY, base.maxY] + clipped.flatMap { [$0.minY, $0.maxY] }).sorted()
-        var vis = 0.0
-        for ix in 0..<(xs.count - 1) where xs[ix + 1] > xs[ix] {
-            let cw = xs[ix + 1] - xs[ix]
-            let mx = (xs[ix] + xs[ix + 1]) * 0.5
-            let act = clipped.filter { mx >= $0.minX && mx < $0.maxX }
-            if act.isEmpty {
-                vis += cw * base.height
-            } else {
-                for iy in 0..<(ys.count - 1)
-                where ys[iy + 1] > ys[iy]
-                    && !act.contains(where: {
-                        ((ys[iy] + ys[iy + 1]) * 0.5) >= $0.minY && ((ys[iy] + ys[iy + 1]) * 0.5) < $0.maxY
-                    })
-                { vis += cw * (ys[iy + 1] - ys[iy]) }
-            }
-        }
-        return min(1.0, max(0.0, vis / area))
-    }
-
     public static func isPointInSummonHotzone(_ p: StagePoint, mainFrame mf: StageRect, mainVisibleFrame vf: StageRect)
         -> Bool
     {
@@ -607,77 +577,5 @@ public enum StageTopologyPlanner {
             ? ((b > 4.0 && p.y >= mf.maxY - b) || (l > 4.0 && p.y >= topY && p.x < mf.minX + l)
                 || (r > 4.0 && p.y >= topY && p.x >= mf.maxX - r))
             : (p.y >= mf.maxY - min(64.0, mf.height) || (p.y >= topY && (p.x < mf.minX + bx || p.x >= mf.maxX - bx)))
-    }
-
-    /// Single-axis seam-hugging cursor clamping:
-    /// - `.right` seam: clamps `x` to `hostFrame.maxX - 1.0`, `y` glides freely within `[hostFrame.minY, hostFrame.maxY - 1.0]`
-    /// - `.left` seam: clamps `x` to `hostFrame.minX`, `y` glides freely within `[hostFrame.minY, hostFrame.maxY - 1.0]`
-    /// - `.top` seam: clamps `y` to `hostFrame.minY`, `x` glides freely within `[hostFrame.minX, hostFrame.maxX - 1.0]`
-    /// - `.diagonalCorner`: clamps to nearest physical screen edge pixel across all physical displays.
-    /// Never intercepts cursor movement inside or between real physical displays.
-    public static func clampCursorOutOfVirtualStage(
-        cursor: StagePoint,
-        stageFrame: StageRect,
-        mainFrame: StageRect,
-        otherPhysicalFrames: [StageRect] = [],
-        attachedEdge: StageAttachedEdge? = nil,
-        hostFrame: StageRect? = nil
-    ) -> StagePoint? {
-        guard cursor.x.isFinite, cursor.y.isFinite, stageFrame.isValidPositive, mainFrame.isValidPositive,
-            stageFrame.contains(cursor), !mainFrame.contains(cursor)
-        else { return nil }
-        let validOthers = otherPhysicalFrames.filter(\.isValidPositive)
-        guard !validOthers.contains(where: { $0.contains(cursor) }) else { return nil }
-
-        let allPhysical = [mainFrame] + validOthers
-        let resolvedEdgeAndHost: (edge: StageAttachedEdge, host: StageRect) = {
-            if let explicitEdge = attachedEdge {
-                if let explicitHost = hostFrame, explicitHost.isValidPositive {
-                    return (explicitEdge, explicitHost)
-                }
-                if let matched = inferAttachedEdge(stageFrame: stageFrame, hostFrames: allPhysical),
-                    matched.edge == explicitEdge
-                {
-                    return (explicitEdge, matched.hostFrame)
-                }
-                return (explicitEdge, mainFrame)
-            }
-            if let inferred = inferAttachedEdge(stageFrame: stageFrame, hostFrames: allPhysical) {
-                return (inferred.edge, inferred.hostFrame)
-            }
-            return (.diagonalCorner, mainFrame)
-        }()
-
-        let hf = resolvedEdgeAndHost.host
-        switch resolvedEdgeAndHost.edge {
-        case .right:
-            return StagePoint(
-                x: max(hf.minX, hf.maxX - 1.0),
-                y: min(max(cursor.y, hf.minY), max(hf.minY, hf.maxY - 1.0)))
-        case .left:
-            return StagePoint(
-                x: hf.minX,
-                y: min(max(cursor.y, hf.minY), max(hf.minY, hf.maxY - 1.0)))
-        case .top:
-            return StagePoint(
-                x: min(max(cursor.x, hf.minX), max(hf.minX, hf.maxX - 1.0)),
-                y: hf.minY)
-        case .diagonalCorner:
-            let candidates = allPhysical.map { f -> (pt: StagePoint, distSq: Double) in
-                let pt = StagePoint(
-                    x: min(max(cursor.x, f.minX), max(f.minX, f.maxX - 1.0)),
-                    y: min(max(cursor.y, f.minY), max(f.minY, f.maxY - 1.0)))
-                return (pt, (cursor.x - pt.x) * (cursor.x - pt.x) + (cursor.y - pt.y) * (cursor.y - pt.y))
-            }
-            return candidates.min { $0.distSq < $1.distSq }?.pt
-        }
-    }
-
-    private static func intersectRect(_ a: StageRect, _ b: StageRect) -> StageRect? {
-        let x0 = max(a.minX, b.minX)
-        let y0 = max(a.minY, b.minY)
-        let x1 = min(a.maxX, b.maxX)
-        let y1 = min(a.maxY, b.maxY)
-        return (x1 > x0 && y1 > y0) ? StageRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
     }
 }
