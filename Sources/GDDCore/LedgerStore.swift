@@ -210,7 +210,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.title = try opt(.title)
         self.roleLabel = try opt(.roleLabel)
         self.mode = try val(.mode, .ask)
-        self.strategy = try val(.strategy, .ask)
+        self.strategy = (try? c.decodeIfPresent(RunStrategyKind.self, forKey: .strategy)) ?? .ask
         self.model = try val(.model, "carbon")
         self.level = try opt(.level)
         self.status = st
@@ -666,7 +666,12 @@ public final class LedgerStore: @unchecked Sendable {
         }
         try execUnlocked(handle, "BEGIN IMMEDIATE")
         do {
-            if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) < Self.currentSchemaVersion {
+            let currentVer = Int32(queryIntUnlocked(handle, "PRAGMA user_version"))
+            if currentVer < Self.currentSchemaVersion {
+                if currentVer > 0 {
+                    try? execUnlocked(handle, "ALTER TABLE runs ADD COLUMN batch_id TEXT")
+                    try? execUnlocked(handle, "ALTER TABLE runs ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'running'")
+                }
                 for ddl in [
                     "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT, batch_id TEXT, status TEXT NOT NULL, delivery_state TEXT NOT NULL DEFAULT 'running', strategy TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC)",
@@ -744,18 +749,23 @@ public final class LedgerStore: @unchecked Sendable {
         let sevenDaysAgo = now - (7 * 86_400)
         let thirtyDaysAgo = now - (30 * 86_400)
         let outcome: (prunedRunIds: [String], liveRunIds: Set<String>)? = try? withTransaction { handle in
-            let expiredCandidates: [RunRecord] = queryJSONUnlocked(
+            let dec = JSONDecoder()
+            let expiredCandidates: [(runId: String, record: RunRecord?)] = queryUnlocked(
                 handle,
-                "SELECT payload_json FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?",
+                "SELECT run_id, payload_json FROM runs WHERE status IN ('done','failed','cancelled') AND updated_at < ?",
                 [sevenDaysAgo]
-            )
+            ) { row in
+                guard let rid = row.text(0) else { return nil }
+                return (rid, row.json(RunRecord.self, 1, decoder: dec))
+            }
             var prunedIds: [String] = []
-            for rec in expiredCandidates {
-                let isManagedSidebar = SidebarGCPlanner.isManagedSidebarConversationId(rec.conversationId)
-                let stillNeedsSidebarGC = isManagedSidebar && rec.sidebarCleanedAt == nil
-                if stillNeedsSidebarGC && rec.updatedAt >= thirtyDaysAgo { continue }
-                try stepDoneUnlocked(handle, "DELETE FROM runs WHERE run_id = ?", [rec.runId])
-                prunedIds.append(rec.runId)
+            for item in expiredCandidates {
+                if let rec = item.record {
+                    let isManagedSidebar = SidebarGCPlanner.isManagedSidebarConversationId(rec.conversationId)
+                    if isManagedSidebar && rec.sidebarCleanedAt == nil && rec.updatedAt >= thirtyDaysAgo { continue }
+                }
+                try stepDoneUnlocked(handle, "DELETE FROM runs WHERE run_id = ?", [item.runId])
+                prunedIds.append(item.runId)
             }
             for (sql, cutoff) in [
                 ("DELETE FROM turn_intents WHERE expires_at < ?", now - 3600),

@@ -281,7 +281,7 @@ struct SecurityTests {
         for forbidden in [
             "~/Applications/gdd.app/Contents/MacOS/gdd",
             "/Applications/Fake.app/Contents/MacOS/fake",
-            "~/.local/bin/gemini-api",
+            "~/.local/bin/gdd",
             "~/.npm/malicious.js",
             "~/.gemini/config/plugins/gemini-desktop-dispatch/hooks.json",
             "~/.codex/hooks.json",
@@ -289,7 +289,7 @@ struct SecurityTests {
             "~/.cursor/mcp.json",
             "~/Library/Application Support/Claude/claude_desktop_config.json",
             "\(stateDir)/gdd.sqlite3",
-            "\(stateDir)/stage_prefs.json",
+            "\(stateDir)/config.json",
             "/tmp/custom.app/Contents/Info.plist",
         ] {
             #expect(throws: SecurityError.self) {

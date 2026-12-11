@@ -2523,7 +2523,7 @@ struct VirtualStageAndFocusTests {
         _ = await manager.reconcileTopologyAfterSystemEvent(reason: "system_wake")
         #expect(manager.currentFastSnapshot.isEnabled == true)
 
-        // 5. Persistent `gdd stage off` (`backend = .none`) recalls window, destroys stage, persists to `stage_prefs.json`,
+        // 5. Persistent `gdd stage off` (`backend = .none`) recalls window, destroys stage, persists to `config.json`,
         //    and NEVER auto-resurrects on `parkGeminiWindow(respectRecallHold: true)`, `GeminiDriver.parkWindowOnStageIfEnabled()`,
         //    or a brand-new `VirtualStageManager` + `GDDDaemon(autoEnsureOnStart: true)` restart!
         let offOut = await manager.handle(.configure(backend: StageBackendPreference.none, reason: "cli_stage_off"))
@@ -2547,7 +2547,7 @@ struct VirtualStageAndFocusTests {
         await driver.parkWindowOnStageIfEnabled()
         #expect(await manager.statusSnapshot().stageDisplay == nil)
 
-        // Simulate daemon restart reading persisted `stage_prefs.json` (`backend == .none`):
+        // Simulate daemon restart reading persisted `config.json` (`backend == .none`):
         let restartedManager = VirtualStageManager(
             displayController: harness,
             windowPositioner: harness,

@@ -344,5 +344,10 @@ struct RouteAndVerifyTests {
         #expect(carbonBracketNoLevelDowngrade.tracks[0].downgradeBlocked == true)
         #expect(carbonBracketNoLevelDowngrade.tracks[0].model == "carbon")
         #expect(carbonBracketNoLevelDowngrade.tracks[0].level == "high")
+
+        // 4. [Carbon P1-1] Legacy `"strategy": "api"` rows decode gracefully to `.ask`:
+        let legacyJSON = Data(#"{"runId":"job-legacy-api-1","conversationId":"","mode":"ask","strategy":"api","model":"carbon","status":"done","deliveryState":"delivered","createdAt":1,"updatedAt":1,"elapsedSeconds":1}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: legacyJSON)
+        #expect(decodedLegacy.strategy == .ask)
     }
 }

@@ -257,6 +257,11 @@ public struct ToolExecutor: Sendable {
             let verifyProfile = try VerifyProfile.parse(args["verify"])
             let reviewGate = args["review_gate"]?.boolValue ?? false
             let detach = (args["detach"]?.boolValue ?? false) || (args["no_wait"]?.boolValue ?? false)
+            if trim(args["engine"])?.lowercased() == "api" || args["dry_run"]?.boolValue == true {
+                return .error(
+                    "Paid API dispatch ('engine=api' / 'dry_run') was removed in v5.4.0; gdd dispatches exclusively to desktop Gemini.app.",
+                    errorCode: "validation_error")
+            }
             let desktopCommand = trim(args["command"])?.lowercased()
             if let desktopCommand, desktopCommand != "image" {
                 return .error(

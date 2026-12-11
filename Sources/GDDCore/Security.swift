@@ -838,8 +838,8 @@ public enum SubprocessRunner {
                 _ = Darwin.close(errPair.writeFD)
                 if let inPair { _ = Darwin.close(inPair.readFD) }
 
-                UnixSocketIO.setNonBlocking(outPair.readFD)
-                UnixSocketIO.setNonBlocking(errPair.readFD)
+                UnixSocketIO.setNonBlocking(outPair.readFD, isSocket: false)
+                UnixSocketIO.setNonBlocking(errPair.readFD, isSocket: false)
 
                 let inSrc: (any DispatchSourceWrite)?
                 if let data = stdinData, let inPair {
@@ -848,7 +848,7 @@ public enum SubprocessRunner {
                         inSrc = nil
                     } else {
                         let writeFD = inPair.writeFD
-                        UnixSocketIO.setNonBlocking(writeFD)
+                        UnixSocketIO.setNonBlocking(writeFD, isSocket: false)
                         let src = DispatchSource.makeWriteSource(fileDescriptor: writeFD, queue: ioQueue)
                         src.setEventHandler {
                             data.withUnsafeBytes { rawBuf in

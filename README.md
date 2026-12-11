@@ -77,7 +77,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
 | 工具 | 常用参数 | 用途 |
 |---|---|---|
-| **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder`（日常留空）, `engine`, `verify`, `review_gate`, `detach`, `output_file`, `wait_seconds` | 统一桌面优先派单：6 槽并发 + 满槽自动入队、防擅自降档、`>16 KB` 自动入槽、2 次自动续跑、闭集校验与可选独立盲审 |
+| **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder`（日常留空）, `command` (`image`), `verify`, `review_gate`, `detach`, `output_file`, `wait_seconds` | 统一桌面优先派单：6 槽并发 + 满槽自动入队、防擅自降档、`>16 KB` 自动入槽、2 次自动续跑、闭集校验与可选独立盲审 |
 | **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `approve_button`, `output_file`, `wait_seconds` | 单路或批量事件驱动续等（自动推进 FIFO 队列）、断点半成品恢复 `resume`、原对话追问、精确匹配按钮的人工审批、回收或取消 |
 | **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action`, `slot` (`slot-1..slot-6`) | 查询 SQLite 账本与排队队列（自动回收僵尸 Ask 单）、零界面读取已授权目录、管理 6 槽位与切换档位 |
 

@@ -1557,7 +1557,7 @@ struct GDDEngineAndDaemonClientTests {
         let slots = try ws.initSlots(count: 2)
         await driver.setAuthorizedFolders(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
 
-        // Seed active Antigravity human conversation turn intent in `hook_state.json`:
+        // Seed active Antigravity human conversation turn intent in SQLite `turn_intents`:
         let preHook = Data(#"{"hookEventName":"PreInvocation","conversationId":"ag-human-conv-777","invocationNum":0,"lastUserInput":"@g check status"}"#.utf8)
         _ = HookEngine.handleEvent(eventName: "PreInvocation", stdinData: preHook, stateDir: stateDir, slotsRoot: slotsRoot)
 
@@ -1818,5 +1818,14 @@ struct GDDEngineAndDaemonClientTests {
             #expect(v == 1)
         }
         #expect(counter.withLock { $0 } == 1_000)
+
+        let apiErr = await engine.executor.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("hi"), "engine": .string("api")]))
+        #expect(apiErr.isError == true)
+        #expect(apiErr.payload["error_code"]?.stringValue == "validation_error")
+        let dryErr = await engine.executor.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("hi"), "dry_run": .bool(true)]))
+        #expect(dryErr.isError == true)
+        #expect(dryErr.payload["error_code"]?.stringValue == "validation_error")
     }
 }

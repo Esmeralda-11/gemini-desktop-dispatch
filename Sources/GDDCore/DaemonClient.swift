@@ -24,8 +24,8 @@ public enum UnixSocketIO {
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    public static func setNonBlocking(_ fd: Int32) {
-        configureNoSigPipe(fd)
+    public static func setNonBlocking(_ fd: Int32, isSocket: Bool = true) {
+        if isSocket { configureNoSigPipe(fd) }
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
     }

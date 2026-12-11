@@ -49,7 +49,7 @@ description: macOS 纯原生 Swift 6 单引擎常驻守护进程插件（可执�
   - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`（支持文本切片及 `slot_pack` 二进制图片/文档零拷贝入槽与稳定别名 `{ path, as_name }`）、`diff`
   - **桌面原生生图并发池与普通 Ask 看图问答**：`command: "image"` 默认走桌面端 Ask 模式原生「生成图片」（支持 `1..12` 路统一 FIFO 队列，最多 6 路并发、超出自动入队补位，绝不静默回退付费 API）；配合 `aspect_ratio`（`1:1` | `16:9` | `9:16` | `4:3` | `3:4`）、`input_files`（最多 6 张参考图，自动 1536px PNG 无损预处理与锁外空闲剪贴板守护）、`output_file`（单图）或 `output_dir`（批量自动输出 `cand-01.png..` + `manifest.json`）；普通文字 Ask（不传 `command: "image"`）亦支持直接传图片类 `input_files` 及原对话 `continue({ action: "reply", job_id, input_files })` 续图纯文本发问（不开生图芯片、不走提图分支，Task/槽位仍用 `files` 零拷贝入槽）。
   - `folder`（**日常留空**！仅在显式直挂已在 `Gemini.app` 手动授权的特定目录时使用；普通仓库/文件请用 `slot_mode` + `source_repo`/`repo`/`files`）
-  - `engine`（默认 `auto` = `desktop_first`）、`verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审）
+  - `verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审）
   - `detach`（`bool`：长任务推荐开启）、`output_file`、`session_id`、`wait_seconds`（Schema 上限 `15..1800`，默认 `100`；Codex 单次等齐多路推荐传 `1500`）
 
 ```json

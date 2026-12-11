@@ -14,10 +14,10 @@ public enum GDDConfigSource: String, Codable, Sendable, Equatable {
 
 /// Unified, strongly typed persistent runtime configuration stored in `0600` `<stateDir>/config.json`.
 ///
-/// Consolidates routing profile (`profile.json`), virtual stage preferences (`stage_prefs.json`),
-/// sidebar GC settings, disk snapshot GC settings, unread-dot policy, proactive hook toggle, and
-/// preview URL into one hot-reloaded file so resident `gdd daemon` changes take effect immediately
-/// without process restarts or LaunchServices-stripped environment variables.
+/// Consolidates routing profile, virtual stage preferences, sidebar GC settings, disk snapshot GC
+/// settings, unread-dot policy, proactive hook toggle, and preview URL into one hot-reloaded file
+/// so resident `gdd daemon` changes take effect immediately without process restarts or
+/// LaunchServices-stripped environment variables.
 /// High-frequency window geometry (`stage_window_prefs.json`) remains separate to avoid write amplification.
 public struct GDDConfig: Codable, Sendable, Equatable {
     public var profile: RoutingProfile
