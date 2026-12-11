@@ -365,13 +365,29 @@ public struct DaemonClient: Sendable {
         return Darwin.access(path, X_OK) == 0
     }
 
-    /// Resolves the direct executable path and arguments for launching `gdd daemon`, bypassing
-    /// `/usr/bin/open` so LaunchServices cannot strip `GDD_STATE_DIR` / `GDD_SLOTS_ROOT`.
+    /// Keys forwarded via `/usr/bin/open --env KEY=VAL` when launching `~/Applications/gdd.app` through
+    /// LaunchServices so the daemon keeps TCC attribution bound to `com.gdd.cli` while preserving GDD locators.
+    public static let launchServicesForwardedEnvKeys: [String] = [
+        "GDD_CLIENT_KIND",
+        "GDD_SESSION_ID",
+        "GDD_SLOTS_ROOT",
+        "GDD_STATE_DIR",
+        "PATH",
+    ]
+
+    /// Resolves the bootstrap launch specification for `gdd daemon`.
+    ///
+    /// Canonical app bundle launches (`~/Applications/gdd.app`) MUST go through LaunchServices
+    /// (`/usr/bin/open -n -g -j`) so macOS TCC attributes Accessibility & Input Monitoring trust to
+    /// `com.gdd.cli` rather than inheriting an unprivileged caller such as Terminal.app.
+    /// Necessary locator variables (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, etc.) are preserved via
+    /// macOS 14+ `open --env KEY=VAL`. Bare non-bundle fallback binaries spawn directly via `posix_spawn`.
     public static func resolveBootstrapLaunchSpec(
         stateDir: URL? = nil,
         socketPath: String? = nil,
         appBundleURL: URL = GDDPaths.canonicalAppBundleURL,
-        currentExecutablePath: String? = DaemonUpgradeWatcher.resolveExecutablePath()
+        currentExecutablePath: String? = DaemonUpgradeWatcher.resolveExecutablePath(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> (executablePath: String, arguments: [String]) {
         let daemonArgs = buildBootstrapDaemonArguments(stateDir: stateDir, socketPath: socketPath)
         let appExec = appBundleURL.appendingPathComponent("Contents/MacOS/gdd").path
@@ -390,7 +406,19 @@ public struct DaemonClient: Sendable {
                 && (socketPath == nil || socketPath == GDDPaths.defaultDaemonSocketFilePath
                     || socketPath.map(GDDPaths.isShortSocketFallbackPath) == true))
                 || curExec == nil)
-        if useApp { return (appExec, daemonArgs) }
+        if useApp {
+            let envDict = bootstrapLaunchEnvironment(from: environment, stateDir: stateDir)
+            var openArgs = ["-n", "-g", "-j"]
+            for key in launchServicesForwardedEnvKeys {
+                if let value = envDict[key], !value.isEmpty, !value.contains("\0") {
+                    openArgs.append(contentsOf: ["--env", "\(key)=\(value)"])
+                }
+            }
+            openArgs.append(appBundleURL.path)
+            openArgs.append("--args")
+            openArgs.append(contentsOf: daemonArgs)
+            return ("/usr/bin/open", openArgs)
+        }
         if let curExec { return (curExec, daemonArgs) }
         throw DaemonTransportError.bootstrapFailed("Unable to locate ~/Applications/gdd.app or current gdd binary.")
     }

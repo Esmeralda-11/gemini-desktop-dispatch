@@ -1199,9 +1199,40 @@ struct StageContractTests {
         try FileManager.default.createDirectory(at: fakeExec.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeExec)
         _ = Darwin.chmod(fakeExec.path, 0o755)
-        let bootSpec = try DaemonClient.resolveBootstrapLaunchSpec(appBundleURL: fakeBundle, currentExecutablePath: nil)
-        #expect(bootSpec.executablePath == fakeExec.path)
-        #expect(bootSpec.arguments == ["daemon"])
+        // Canonical app bundle MUST launch via LaunchServices (`/usr/bin/open -n -g -j`) so macOS TCC
+        // binds Accessibility trust to `com.gdd.cli` rather than an unprivileged caller like Terminal.app,
+        // while forwarding GDD locator env vars via macOS 14+ `--env`.
+        let bootSpec = try DaemonClient.resolveBootstrapLaunchSpec(
+            appBundleURL: fakeBundle,
+            currentExecutablePath: nil,
+            environment: [
+                "PATH": "/usr/bin:/opt/homebrew/bin",
+                "GDD_SLOTS_ROOT": "/tmp/custom-slots",
+                "GDD_SESSION_ID": "sess-99",
+                "AWS_SECRET_ACCESS_KEY": "must-strip",
+            ]
+        )
+        #expect(bootSpec.executablePath == "/usr/bin/open")
+        #expect(bootSpec.arguments.prefix(3) == ["-n", "-g", "-j"])
+        #expect(bootSpec.arguments.contains("GDD_SLOTS_ROOT=/tmp/custom-slots"))
+        #expect(bootSpec.arguments.contains("GDD_SESSION_ID=sess-99"))
+        #expect(bootSpec.arguments.contains("PATH=/usr/bin:/opt/homebrew/bin"))
+        #expect(!bootSpec.arguments.contains { $0.contains("AWS_SECRET_ACCESS_KEY") })
+        #expect(bootSpec.arguments.suffix(3) == [fakeBundle.path, "--args", "daemon"])
+
+        // Bare non-bundle fallback (e.g. isolated test stateDir with local binary) spawns directly via posix_spawn.
+        let bareBin = migDir.appendingPathComponent("gdd")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: bareBin)
+        _ = Darwin.chmod(bareBin.path, 0o755)
+        let bareSpec = try DaemonClient.resolveBootstrapLaunchSpec(
+            stateDir: migDir,
+            appBundleURL: fakeBundle,
+            currentExecutablePath: bareBin.path,
+            environment: ["PATH": "/usr/bin"]
+        )
+        #expect(bareSpec.executablePath == bareBin.path)
+        #expect(bareSpec.arguments.first == "daemon")
+        #expect(bareSpec.arguments.contains("--state-dir"))
 
         // 5. Legacy v5.1 `StageStatusSnapshot` payload without v5.2 optional keys decodes cleanly.
         let legacySnapshotJSON = Data(#"""
