@@ -1,105 +1,105 @@
-# Gemini Desktop Dispatch（`gdd` v5.4.0）
+# Gemini Desktop Dispatch (`gdd` v5.4.0)
 
-**简体中文** | [English](./README.en.md)
+**English** | [简体中文](./README.zh-CN.md)
 
-**把 Mac 上装好的官方 `Gemini.app` 变成 AI 编程助手的后台并发引擎。**
+**Turn your local Mac `Gemini.app` into a fast, parallel background worker for your AI coding tools.**
 
-在 Antigravity、Codex、Claude Desktop 或 Cursor 里干活时，把长文深析、多视角比稿、全仓代码盲审、隔离改代码和批量生图直接交给本机 `Gemini.app` 在后台并行跑完——**不花额外 API 费用，也不抢你的窗口和鼠标**。
+Offload deep analysis, multi-angle reviews, full-repo audits, isolated code changes, and batch image generation from **Antigravity, Codex, Claude Desktop, or Cursor** straight to your own `Gemini.app`—with **zero extra API bills** and **zero window stealing**.
 
 https://github.com/user-attachments/assets/886a368e-2fc5-4efa-b8d3-26e308f60925
 
 ```text
 Antigravity / Codex / Claude Desktop / Cursor
-   │  MCP 工具 (dispatch / continue / inspect)  +  轻量钩子 (~7–14 ms)
+   │  MCP tools (dispatch / continue / inspect)  +  fast hooks (~7–14 ms)
    ▼
-gdd（约 7 MB 原生常驻程序 · 毫秒级响应 · 本地 SQLite 队列 · 零 Python/Node 依赖）
-   ├─ 深度问答 / 追问 ──▶ Gemini.app 持久化会话（独立编号防串台，完工自动消未读蓝点）
-   ├─ 批量桌面生图 ────▶ 原生「生成图片」并发池（最多 6 路并发 / 12 路自动排队 + 高清原图保存）
-   └─ 隔离改代码 / 盲审 ▶ ~/gemini-slots/slot-1..6（独立 Git 分支或零拷贝工作包）
-                          ├─ 满槽自动按先后顺序排队补位
-                          ├─ 中途中断自动保留进度续跑（最多 2 次）+ 秒级快照兜底
-                          └─ 可选本地构建测试校验与异步独立盲审
+gdd (~7 MB native macOS daemon · millisecond latency · SQLite FIFO queue · zero Python/Node)
+   ├─ Deep Ask / Follow-ups ──▶ Persistent Gemini.app chats (ID-bound anti-cross-talk, auto unread-dot clear)
+   ├─ Batch Image Pool ───────▶ Native "Generate Image" pool (up to 6 concurrent / 12 queued + hi-res outputs)
+   └─ Isolated Code / Audits ─▶ ~/gemini-slots/slot-1..6 (isolated git clones or zero-copy pack workspaces)
+                                ├─ Automatic FIFO queueing when all slots are busy
+                                ├─ Up to 2x auto-resume + instant APFS clonefile partial snapshots
+                                └─ Optional closed-set build/test verification & async blind review
 ```
 
 ---
 
-## 为什么好用（快、稳、不打扰）
+## Why It's Fast, Reliable, and Unobtrusive
 
-- **轻量、启动快、开销极低**：编译后仅约 **7 MB** 单个 macOS 原生程序，无 Python / Node 等外部运行时；钩子触发约 **7–14 ms**，后台长驻几乎不占 CPU 与内存。
-- **真正后台静默，不抢焦点**：自动在屏幕边角建一块隐形虚拟副屏停放 `Gemini.app`，配低延迟光标空气墙护住系统触发角——你在主屏正常工作，它在后台并发执行；点击程序坞里的 Gemini 图标随时秒回主屏（无虚拟屏环境平滑退化为后台防抢焦模式 `keep_behind`）。
-- **最多 6 路并行，12 路自动排队**：支持同时跑 6 个隔离工作槽位，或 6 路并发桌面生图；单批最多塞进 12 个任务，超过空闲容量自动排队，谁先跑完立刻补位。
-- **批量桌面生图 + 看图问答 + 视觉评审闭环**：纯本机驱动桌面端原生「生成图片」（零云端 API 依赖），支持 10 种常用画幅与最多 6 张参考图（单张 `≤20MB`），剪贴板安全守护后保存短边 `≥1024px` 原图（无损 `.png`/`.tiff` 或 `0.92` 高质量 `.jpg`/`.jpeg`）与 `manifest.json`；普通问答也能直接贴参考图追问，还能把生图零拷贝送进任务槽做对比打分。
-- **不怕中途断线，自动保底续跑**：槽位任务内置 20 分钟阶段落盘约定；遇偶发中断不清空成果，先通过 APFS 秒级写时复制（`clonefile`）存下快照，再自动续跑最多 2 次（原对话接力或新窗挂接同一槽位）；遇限流自动冷却 15 分钟不死磕；极端情况也能用 `continue({ action: "resume", job_id })` 一键恢复。
-- **全自动无感打扫，绝不碰个人聊天**：所有托管任务均记录在本地 `0600` 权限 SQLite 账本中；闲置后自动消未读蓝点（键鼠空闲 ≥10 秒），按白名单低速清理过期托管对话（普通任务/问答 ≥30 分钟、生图 ≥24 小时且永远保留最近 15 条；键鼠完全空闲 ≥5 分钟、每轮最多删 1 条且冷却 60 秒）与超期磁盘大快照（保留轻量化 `outputs/` 与 `changes.patch`，总容量 ≤4 GB）。随时也可运行 `gdd gc --dry-run` 预览。
-- **多客户端共享同一套状态**：Antigravity、Codex、Claude Desktop、Cursor 共享同一常驻后台、配置与队列；所有偏好统一放在单一热加载配置文件 `config.json`，改完立即生效无需重启。
+- **Fast, lightweight, zero runtime bloat**: Compiles to a single ~7 MB native macOS app with no Python, Node, or external runtime dependencies. Lifecycle hooks finish in **~7–14 ms**, and the resident background daemon idles with minimal CPU and memory.
+- **Truly out of your way**: Automatically parks `Gemini.app` on an adaptive corner-avoiding invisible virtual display with a low-latency cursor air-wall that protects macOS hot corners. Keep working undisturbed on your main screen, or click Gemini in the Dock to bring it right back (gracefully falls back to non-intrusive `keep_behind` focus recovery if virtual displays are unavailable).
+- **Up to 6 parallel slots, 12 queued tasks**: Run up to 6 isolated coding/review slots—or 6 concurrent native image generations—at once. Submit up to 12 tasks in a single batch; overflow tasks queue cleanly in SQLite WAL and launch automatically in FIFO order as slots free up.
+- **Native desktop image pool + multimodal Ask + visual review**: Drives `Gemini.app`'s native image generation locally (no paid API dependency or fallback), supporting **10 aspect ratios** and up to **6 reference images** (`≤20 MB` each), saving full-resolution outputs (`min(w, h) >= 1024px`, lossless `.png`/`.tiff` or `0.92` quality `.jpg`/`.jpeg`) plus `manifest.json` via an atomic clipboard guard. Regular text Ask also accepts reference images (`input_files`), and `slot_mode: "pack"` zero-copies images into Task slots via APFS for multi-image scoring and follow-up edits.
+- **Resilient against mid-run drops**: Slot briefs enforce 20-minute staged checkpointing. On transient failures, `gdd` preserves all partial work via instant APFS `clonefile` snapshots and auto-resumes up to **2 times** (same conversation first, then a relay chat bound to the same slot). Rate-limit hits trigger a 15-minute `tier_cooldowns` backoff without retry storms, and exhausted runs can be recovered anytime via `continue({ action: "resume", job_id })`.
+- **Automatic background cleanup—personal chats stay untouched**: Only managed conversations recorded in the `0600` SQLite ledger are touched. Clears unread dots after ≥10s idle, slowly deletes expired managed sidebar threads (Ask/Task ≥30 min; images ≥24h while always keeping the latest 15; only when keyboard/mouse are idle ≥5 min, max 1 per tick, 60s cooldown), and prunes heavy disk snapshots every 10 min (keeping lightweight `outputs/` and `changes.patch` under a 4 GB cap). Preview anytime with `gdd gc --dry-run`.
+- **Shared state across clients**: Antigravity, Codex, Claude Desktop, and Cursor share one resident daemon, queue, and hot-reloaded `config.json`.
 
 ---
 
-## 快速开始（Apple Silicon · macOS 15+）
+## Quick Start (Apple Silicon · macOS 15+)
 
-### 准备条件
+### Prerequisites
 
-1. **Apple Silicon Mac（M1 及以上）+ macOS 15+（Sequoia 及以上）**：官方桌面端 `Gemini.app` 仅提供 `arm64` 版本且要求 macOS 15.0+，不支持 Intel Mac 和 macOS 14。
-2. 已安装并登录官方桌面端 **[Gemini.app](https://gemini.google/desktop)**。
-3. 如从源码编译，需已安装 Xcode 命令行工具（运行 `xcode-select --install` 即可；使用预编译发布包则免编译）。
-4. **授予系统隐私权限（关键步骤）**：
-   - 运行下方 `./install.sh` 后，会在 `~/Applications/` 生成唯一常驻应用 **`gdd.app`**（所有桌面读取与虚拟舞台都由它执行，不继承终端权限）。
-   - 打开 **系统设置 → 隐私与安全性 → 辅助功能**，点击左下角 **`+`** 号，按 `Cmd + Shift + G` 输入 `~/Applications/gdd.app` 添加并打开开关（后台静默运行不会自动弹窗；终端与宿主客户端可一并勾选作离线诊断兜底）。
-   - **系统版本与升级贴士**：macOS 15 勾选「辅助功能」即可；macOS 26 / 27 下若 `gdd stage doctor` 提示光标空气墙降级为 `nsevent_fallback`，请在「隐私与安全性 → 输入监控」（或新系统的输入/设备控制与数据访问分类）中同步勾选 `~/Applications/gdd.app`（授权后免重启自动热恢复）。若本机无 `Apple Development` 证书，重编升级后临时签名哈希会变动，如遇 `ax_trusted: false`，在「辅助功能」里移除并重加一次 `~/Applications/gdd.app` 即可。
+1. **Apple Silicon Mac (M1 or newer) + macOS 15+ (Sequoia or later)**: Google's official `Gemini.app` for macOS is Apple Silicon (`arm64`) only and requires macOS 15.0+. Intel Macs and macOS 14 are not supported.
+2. Official **[Gemini.app](https://gemini.google/desktop)** installed and signed in.
+3. Xcode Command Line Tools (`xcode-select --install`) if building from source (skipped when using a prebuilt release archive).
+4. **macOS Accessibility permission (important)**:
+   - Running `./install.sh` installs the canonical background app at **`~/Applications/gdd.app`**. All UI automation and virtual-stage actions run under `gdd.app`, not your terminal.
+   - Open **System Settings → Privacy & Security → Accessibility**, click **`+`**, press `Cmd + Shift + G`, enter `~/Applications/gdd.app`, and toggle it on (it runs silently without prompting; you can also enable your terminal/host client as an offline diagnostic fallback).
+   - **macOS 26/27 & Ad-hoc signing tip**: On macOS 15, Accessibility is enough. On macOS 26/27, if `gdd stage doctor` shows the cursor air-wall fell back to `nsevent_fallback`, also enable `~/Applications/gdd.app` under **Privacy & Security → Input Monitoring** (or the equivalent input/device-control privacy pane)—it hot-upgrades back to `cgeventtap` without restarting. If your Mac has no local `Apple Development` certificate, ad-hoc re-signing changes the binary hash on upgrades; if `ax_trusted` becomes `false` after upgrading, remove and re-add `~/Applications/gdd.app` in Accessibility.
 
-### 1. 安装
+### 1. Install
 
 ```bash
 git clone https://github.com/Esmeralda-11/gemini-desktop-dispatch.git
 cd gemini-desktop-dispatch
 
-./install.sh --check   # 先做环境预检，不写入任何文件
-./install.sh           # 编译安装至 ~/.gemini/config/plugins/gemini-desktop-dispatch，并自动同步 Codex 技能软链
+./install.sh --check   # Dry-run prerequisite check (writes nothing)
+./install.sh           # Build and install to ~/.gemini/config/plugins/gemini-desktop-dispatch (+ sync Codex skill symlink)
 ```
 
-也可以直接在访达（Finder）里双击 **`install-mac.command`** 安装（无论成功或报错都会停留显示日志，按回车后关闭）。  
-如需自行打包发布归档（含 `.sha256`），运行 `./build-universal.sh`（说明：双架构通用包仅用于让 Apple Silicon Mac 上的 Rosetta 2 宿主顺利拉起 `gdd`，目标应用 `Gemini.app` 仍仅支持 Apple Silicon + macOS 15+）。
+You can also double-click **`install-mac.command`** in Finder (stays open on both success and errors until you press Enter).  
+To package a release archive with `.sha256`, run `./build-universal.sh` *(note: universal `arm64 + x86_64` packaging applies only to `gdd` itself so Rosetta 2 host clients on Apple Silicon can invoke it; the controlled `Gemini.app` still requires Apple Silicon + macOS 15+)*.
 
-### 2. 首次必做：授权 6 个常驻工作槽
+### 2. First-Time Required Step: Authorize the 6 Slots in `Gemini.app`
 
-`gdd setup` 会在磁盘创建 `~/gemini-slots/slot-1` 至 `slot-6`，但系统不允许程序代点文件夹授权书签。首次跑代码或工作包任务前：
+`gdd setup` creates `~/gemini-slots/slot-1` through `slot-6` on disk, but macOS requires you to grant Security-Scoped Bookmarks inside `Gemini.app` once:
 
-1. 打开 `Gemini.app`，切到 **任务（Task）** 模式。
-2. 点击输入框下方 **文件夹 → 添加新文件夹**，把 `~/gemini-slots/slot-1` 到 `slot-6` **逐个选中添加一次**（每个子目录只点一次、以后永久复用；只选父目录 `~/gemini-slots` 无效）。
-3. 回到终端执行下方 `setup` 确认显示 `6/6 authorized`：
+1. Open `Gemini.app` and switch to **Task** mode.
+2. Click **Folder → Add New Folder** below the composer, and add `~/gemini-slots/slot-1` through `slot-6` **one by one** (once per folder, permanently reused; adding only the parent `~/gemini-slots` folder does not work).
+3. Verify `6/6 authorized` in your terminal:
 
 ```bash
 GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 
-"$GDD" setup            # 检查权限、初始化 6 个槽位并核对授权状态
-"$GDD" profile          # 查看当前档位（默认 balanced）
-"$GDD" profile power    # 切换至高并发档 power（6 并发）/ balanced / fast
-"$GDD" stage doctor     # 检查虚拟副屏、四角留白与光标空气墙状态
-"$GDD" stage edge left  # 切换虚拟副屏停靠边（auto / right / left / top / corner）
-"$GDD" stage wall on    # 开关光标空气墙（支持 gdd stage hotkey ctrl+opt|opt|none 和 gdd stage on|off）
-"$GDD" inspect summary  # 查看档位、6 槽位占用、排队队列与限流冷却
-"$GDD" gc --dry-run     # 预览可清理的过期托管对话与磁盘快照（零修改）
+"$GDD" setup            # Check permissions, initialize slot-1..6, verify authorization
+"$GDD" profile          # Show active routing profile (default: balanced)
+"$GDD" profile power    # Switch to power (6-way concurrency) / balanced / fast
+"$GDD" stage doctor     # Inspect virtual stage geometry, corner margins & cursor air-wall
+"$GDD" stage edge left  # Move virtual stage edge (auto | right | left | top | corner)
+"$GDD" stage wall on    # Toggle cursor air-wall (also: gdd stage hotkey ctrl+opt|opt|none, gdd stage on|off)
+"$GDD" inspect summary  # View profile, 6 slots, queue, cooldowns & active runs
+"$GDD" gc --dry-run     # Preview expired managed chats & disk snapshots (read-only)
 ```
 
-> 想在 `Gemini.app` 里配合本地编码护栏与槽位交付技能，请参阅 [assets/gemini-app-skills/README-SETUP.md](./assets/gemini-app-skills/README-SETUP.md)。老用户如已授权 `slot-1..4` 升级后可直接用，补授权 `slot-5`、`slot-6` 即可解锁完整 6 并发。
+> Want optional in-slot coding guardrails and delivery skills inside `Gemini.app`? See [assets/gemini-app-skills/README-SETUP.md](./assets/gemini-app-skills/README-SETUP.md). Upgrading users who already authorized `slot-1..4` can use them immediately and add `slot-5`/`slot-6` anytime for full 6-way concurrency.
 
 ---
 
-## 接入你的 AI 客户端
+## Connect Your AI Clients
 
-安装完成后，主命令软链位于 `~/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd`（指向唯一应用包 `~/Applications/gdd.app/Contents/MacOS/gdd`）。
+After running `./install.sh`, the binary symlink lives at `~/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd` (pointing to `~/Applications/gdd.app/Contents/MacOS/gdd`).
 
-> **接入前看这两句少踩坑**：
-> 1. 仓库根目录的 `mcp_config.json` 和 `hooks.json` 仅供 **Antigravity** 插件加载器读取；接入 Codex / Claude Desktop / Cursor 时请使用下方配置，并把 `/Users/<you>` 换成你**展开后的完整绝对路径**（**不要简写成 `~` 或 `$HOME`**，否则客户端直接启动进程会报找不到文件）。
-> 2. 不要删除 `~/Applications/gdd.app`，否则所有客户端软链都会失效。
+> **Setup gotchas to avoid**:
+> 1. The repo-root `mcp_config.json` and `hooks.json` are for **Antigravity**'s plugin loader only. For Codex, Claude Desktop, and Cursor, use the snippets below with your **full expanded absolute path**—**never use `~` or `$HOME`** (host clients spawn binaries directly without shell expansion and will fail with `ENOENT`).
+> 2. Keep `~/Applications/gdd.app` in place; deleting it breaks all client symlinks.
 
 ### Antigravity
 
-`./install.sh` 已自动部署全部插件文件、规则与钩子，重启 Antigravity 即可直接使用。
+`./install.sh` automatically deploys the full plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, and `SKILL.md`). Restart Antigravity to activate.
 
-### Codex CLI / App（`~/.codex/config.toml` + 可选 `~/.codex/hooks.json`）
+### Codex CLI / App (`~/.codex/config.toml` + optional `~/.codex/hooks.json`)
 
-如果本机存在 `~/.codex`，安装脚本已自动同步 `~/.codex/skills/gemini-desktop-dispatch` 软链。在 `~/.codex/config.toml` 中接入 MCP 服务并仅放宽 `gdd` 的单次工具超时：
+If `~/.codex` exists, `./install.sh` automatically links `~/.codex/skills/gemini-desktop-dispatch`. Add the MCP entry to `~/.codex/config.toml` with a generous per-server timeout for multi-track waits:
 
 ```toml
 [mcp_servers.gdd]
@@ -109,7 +109,7 @@ startup_timeout_sec = 30
 tool_timeout_sec = 1800
 ```
 
-可选：在 `~/.codex/hooks.json` 挂载轻量生命周期钩子（约 7 ms），防止多路并发只回一路时就提前收尾：
+Optional: attach fast lifecycle hooks (~7 ms) in `~/.codex/hooks.json` to bind session context and prevent early stops while parallel tracks are still running:
 
 ```json
 {
@@ -128,7 +128,7 @@ tool_timeout_sec = 1800
 }
 ```
 
-### Claude Desktop（`~/Library/Application Support/Claude/claude_desktop_config.json`）
+### Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`)
 
 ```json
 {
@@ -141,9 +141,9 @@ tool_timeout_sec = 1800
 }
 ```
 
-> 提示：Claude Desktop 默认工具调用超时约 60 秒；派发隔离槽位或多路并发/生图任务时建议传 `"detach": true`，再用 `continue({ "action": "wait", "job_ids": [...] })` 分步收取结果。
+> Note: Claude Desktop's default MCP tool timeout is ~60s. Pass `"detach": true` for slot builds or batch runs, then collect results with `continue({ "action": "wait", "job_ids": [...] })`.
 
-### Cursor（`~/.cursor/mcp.json`）
+### Cursor (`~/.cursor/mcp.json`)
 
 ```json
 {
@@ -156,74 +156,74 @@ tool_timeout_sec = 1800
 }
 ```
 
-> 提示：Cursor 默认工具调用超时同样约 60 秒，跑长任务或批量生图建议传 `"detach": true` 并配合 `continue(action: "wait")` 收取。
+> Note: Cursor's default MCP tool timeout is also ~60s—use `"detach": true` plus `continue(action: "wait")` for long-running tasks.
 
 ---
 
-## MCP 工具与路由档位
+## MCP Tools & Routing Profiles
 
-### 3 个核心工具
+### 3 Compact MCP Tools
 
-| 工具 | 常用参数 | 做什么用 |
+| Tool | Key Parameters | Purpose |
 |---|---|---|
-| **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder`（日常留空）, `command` (`image`), `aspect_ratio`, `input_files`, `verify`, `review_gate`, `detach`, `output_file`, `output_dir`, `session_id`, `wait_seconds` | 派发本机桌面任务：支持问答、批量生图（10 种画幅 + 最多 6 张参考图）、6 槽隔离开发/盲审、满槽排队、分级默认等待（`100s` / `600s` / `1800s`）、2 次自动续跑、闭集校验与可选独立盲审 |
-| **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `files`, `input_files`, `aspect_ratio`, `repo`, `diff`, `approve_button`, `output_file`, `wait_seconds`（另兼容 `detach` / `no_wait`） | 等待结果（推进队列）、原对话追问/补文件/贴图改画幅、人工审批放行、断点快照恢复 `resume`、手动回收或取消 |
-| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action`, `slot` (`slot-1..slot-6` 或 `lease_id`) | 查账本与排队队列（自动归档超 1 小时失联问答单）、读授权目录、管理槽位租约或切换路由档位 |
+| **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder` *(leave empty for slots)*, `command` (`image`), `aspect_ratio`, `input_files`, `verify`, `review_gate`, `detach`, `output_file`, `output_dir`, `session_id`, `wait_seconds` | Dispatch desktop Ask, native batch image generation (10 aspect ratios + up to 6 reference images), or isolated 6-slot git/pack tasks with FIFO queueing, tiered default waits (`100s` / `600s` / `1800s`), 2x auto-resume, closed-set verification & optional blind review |
+| **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `files`, `input_files`, `aspect_ratio`, `repo`, `diff`, `approve_button`, `output_file`, `wait_seconds` *(also accepts `detach` / `no_wait`)* | Event-driven single/batch wait (drains FIFO queue), in-thread follow-ups with files/reference images/aspect-ratio edits, exact-label approval clicks, snapshot `resume`, harvest, or cancel |
+| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action`, `slot` (`slot-1..slot-6` or `lease_id`) | Inspect SQLite ledger & queue (auto-reaps >1h stale Ask jobs), read authorized folders zero-UI, manage slot leases, or switch routing profiles |
 
-**3 条高频实用习惯**：
-- **日常留空 `folder`**：对本地代码或文档派单时传 `slot_mode: "git" | "pack"` + `source_repo`/`repo`/`files` 走已授权的 6 个常驻槽位，避免原业务目录未单独授权而报错。
-- **全仓大体积盲审显式传 `slot_mode`**：未传 `slot_mode` 时，仅在当前有空闲槽位时才会超 `16 KB` 自动升级入槽；显式传 `slot_mode: "pack"`（或 `"git"`）可确保满槽时也能进入零截断队列，不退回 `90,000` 字符截断问答。
-- **代码槽位交接合入**：`slot_mode: "git"` 会克隆源仓库最新已提交 `HEAD`（已追踪未提交改动自动带入 `inputs/WORKING_TREE.patch`，未追踪新文件请先提交或用 `files` 传入）；完工后在源仓库运行 `git merge <branch>` 或 `git apply --3way <harvest.patch_path>` 即可把改动合入工作区。
+**3 practical rules of thumb**:
+- **Leave `folder` empty by default**: Pass `slot_mode: "git" | "pack"` with `source_repo` / `repo` / `files` to use your pre-authorized `slot-1..6` pool instead of authorizing every repo individually.
+- **Pass `slot_mode` explicitly for large full-repo reviews**: Without an explicit `slot_mode`, automatic `>16 KB` slot escalation only triggers when an idle slot is immediately available; passing `slot_mode: "pack"` (or `"git"`) ensures zero-truncation queueing even when all 6 slots are busy instead of falling back to 90,000-char truncated Ask.
+- **Merging `slot_mode: "git"` changes**: Slots clone your repo's committed `HEAD` (tracked uncommitted edits are attached as `inputs/WORKING_TREE.patch`; commit untracked files first or pass them via `files`). When done, merge back in your source repo with `git merge <branch>` or `git apply --3way <harvest.patch_path>`.
 
-### 路由档位与快捷暗号
+### Routing Profiles & `@g` Shorthand
 
-配置文件位于 `~/.gemini/antigravity/plugin_data/gemini-desktop-dispatch/config.json`（可用 `GDD_STATE_DIR` 覆盖，修改即热生效），默认 `balanced`，可通过 `gdd profile <balanced|power|fast>` 一键切换：
+Config source of truth: `~/.gemini/antigravity/plugin_data/gemini-desktop-dispatch/config.json` (overridable via `GDD_STATE_DIR`, hot-reloaded on save). Default profile is `balanced`; switch anytime with `gdd profile <balanced|power|fast>`:
 
-| 档位 | 默认并发 | `quick` | `deep` | `brainstorm` | `review` | `build`（Task 模式，不传 `level`） |
+| Profile | Concurrency | `quick` | `deep` | `brainstorm` | `review` | `build` (Task mode, no `level`) |
 |---|---|---|---|---|---|---|
-| **`balanced`**（默认） | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3 路 `Neon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
-| **`power`** | `6` | `Carbon` · `medium` | `Neon` · `high` | 3 路 `Carbon` + `Neon` + `Carbon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
-| **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2 路 `Hydrogen` · `medium` | 1 路 `Carbon` · `medium` | `Hydrogen`（自动入槽） |
+| **`balanced`** *(default)* | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3x `Neon` · `high` | 2x `Carbon` + `Neon` · `high` | `Carbon` (auto-slot) |
+| **`power`** | `6` | `Carbon` · `medium` | `Neon` · `high` | 3x `Carbon` + `Neon` + `Carbon` · `high` | 2x `Carbon` + `Neon` · `high` | `Carbon` (auto-slot) |
+| **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2x `Hydrogen` · `medium` | 1x `Carbon` · `medium` | `Hydrogen` (auto-slot) |
 
-- **快捷暗号 `@g`**：在对话里加 `@g` 即可自动路由；需要手动锁模型或思考深度时写 `@g[carbon high] <内容>` 或 `@g[neon high] review staged <内容>`。未写方括号时，服务端会自动拦截非人工发起的降档。
-- **主动提醒开关**：无 `@g` 时的自动重活外包提醒和第 5 步中段提醒默认仅在 `power` 档开启；`balanced` / `fast` 档可在 `config.json` 里设置 `"proactive_hook": true` 单独打开。
-- **Ask vs Task 区别**：Ask 模式同时选模型和思考深度（`auto` 无深度）；Task 模式与隔离槽位只选模型，自动跳过 `level`。`Hydrogen` / `Neon` / `Carbon` 也支持 `fast` / `deep` / `code` 别名。
-
----
-
-## 安全与隔离边界
-
-- **绝不替你自动点审批**：`Gemini.app` 弹出工具或写入授权提示时立即硬停，把弹窗正文和按钮交给你确认后，才按完整按钮名精确点击（绝不把「允许」误点成「始终允许」）。
-- **源仓库只读隔离**：代码槽位一律独立 `git clone` 到 `~/gemini-slots/slot-1..6` 的隔离分支干活，绝不直接改你当前工作区或主分支。
-- **凭据拦截与自动脱敏**：拦截 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥与真实 `.env*`（仅放行 `.env.example` / `.env.sample` / `.env.template`）；补丁和 `0600` 本地状态日志自动将疑似密钥替换为 `[REDACTED]`。
-- **防软链与危险目录写入**：基于 `lstat` 拒绝符号链接越界、系统目录、`LaunchAgents`、Shell 启动文件以及 `Gemini.app` 沙盒默认放行的 7 个工具链目录（`~/.local`、`~/.npm`、`~/.nvm`、`~/.cache`、`~/.cargo`、`~/.bun`、`~/.deno`）。
-- **闭集校验边界**：`verify` 仅接受 `none` / `auto` / `build` / `test` / `html_check`，拒绝任意命令注入；其中宿主机编译与测试（`build` / `test`）仅限 `slot_mode: "git"` 执行（运行前自动剥离密钥环境变量并检查构建清单是否被改；不可信第三方仓库仍建议先审补丁再跑测试）。开启 `review_gate: true` 时先用快照释槽补位，再异步派发独立盲审（默认 `Neon`，限流冷却期自动切 `Carbon`），结果里返回 `blind_review.review_run_id`。
-- **环境变量精简**：守护进程仅接收 4 个 `GDD_*` 定位变量（`GDD_STATE_DIR`、`GDD_SLOTS_ROOT`、`GDD_CLIENT_KIND`、`GDD_SESSION_ID`，另自动识别 `CODEX_*` / `ANTIGRAVITY_*` 会话标识），避免敏感环境变量泄露进子进程。
+- **`@g` shorthand**: Prefix a prompt with `@g` for automatic routing, or lock a model/level explicitly with `@g[carbon high] ...` / `@g[neon high] review staged ...`. Without explicit brackets, non-human downgrade requests are blocked automatically.
+- **Proactive hooks**: Non-`@g` heavy-task reminders and mid-turn (step 5) suggestions are enabled by default in `power` profile; on `balanced` / `fast`, set `"proactive_hook": true` in `config.json` to opt in.
+- **Ask vs Task**: Ask mode selects both model and thinking level (`auto` has no level); Task mode and isolated slots select model only and always skip `level`. Aliases `fast` / `deep` / `code` map to `Hydrogen` / `Neon` / `Carbon`.
 
 ---
 
-## 停机与卸载
+## Safety & Isolation
+
+- **Human approval hard-stop**: Whenever `Gemini.app` shows a tool/write approval prompt, `gdd` pauses immediately, surfaces the prompt text and buttons, and clicks only the exact label you confirm (never clicks *"Always allow"* for *"Allow"*).
+- **Source-repo isolation**: Code slots always run inside fresh `git clone` branches under `~/gemini-slots/slot-1..6`, never touching your active working tree or `main`.
+- **Secret blocking & scrubbing**: Blocks `.ssh`, `.aws`, `.kube`, `.gcloud`, private keys, and real `.env*` files (allowing only `.env.example` / `.env.sample` / `.env.template`); scrubs detected tokens to `[REDACTED]` in patches and `0600` local logs.
+- **Symlink & sandbox path guards**: Uses `lstat` to reject symlink escapes, overlapping slot paths, system paths, `LaunchAgents`, shell startup files, and the 7 Seatbelt-exposed toolchain directories (`~/.local`, `~/.npm`, `~/.nvm`, `~/.cache`, `~/.cargo`, `~/.bun`, `~/.deno`).
+- **Closed-set verification**: `verify` accepts only `none` / `auto` / `build` / `test` / `html_check` (no arbitrary shell commands). Host `build`/`test` runs only on `slot_mode: "git"` after stripping secret env vars and verifying build manifests weren't tampered with (for untrusted third-party repos, review the patch before running host tests). With `review_gate: true`, `gdd` snapshots and frees the slot first, then dispatches an async independent blind review (`Neon`, or `Carbon` during cooldown) and exposes `blind_review.review_run_id`.
+- **Minimal environment surface**: Daemon bootstrap forwards only 4 `GDD_*` locator variables (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, `GDD_CLIENT_KIND`, `GDD_SESSION_ID`, plus host `CODEX_*` / `ANTIGRAVITY_*` session IDs).
+
+---
+
+## Stop & Uninstall
 
 ```bash
 GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 "$GDD" stage off && "$GDD" daemon stop
 rm -rf "$HOME/Applications/gdd.app" "$HOME/.gemini/config/plugins/gemini-desktop-dispatch" "$HOME/.codex/skills/gemini-desktop-dispatch"
-# 如需彻底删除本地账本配置与 6 个常驻槽位目录（谨慎执行）：
+# Optional: also wipe local SQLite ledger/config and the 6 slot directories:
 rm -rf "$HOME/.gemini/antigravity/plugin_data/gemini-desktop-dispatch" "$HOME/gemini-slots"
 ```
 
 ---
 
-## 可选配套工具
+## Optional Companion
 
-高频并发派单时，如果想顺手在 macOS 菜单栏随时查看当前账号的 Gemini 网页用量与每周额度，可搭配独立小工具：
+Want a quick glance at your Gemini web quota and weekly limits from the macOS menu bar while running parallel slots?
 
-- **[gemini-usage-menubar](https://github.com/Esmeralda-11/gemini-usage-menubar)**：轻量化 macOS 菜单栏浮层，按需读取官方用量页，支持自定义刷新间隔、60 秒防误触冷却与多账号切换（完全可选、独立安装，不影响 `gdd` 零外部依赖特性）。
+- **[gemini-usage-menubar](https://github.com/Esmeralda-11/gemini-usage-menubar)**: Lightweight macOS menu bar popover that reads your official usage page on demand with configurable intervals, 60s manual cooldown, and multi-account switching (100% optional and independent).
 
 ---
 
-## 致谢与许可证
+## Credits & License
 
-`gdd` 的 macOS 无障碍驱动与思考深度路由思路受 **[WahkoJu](https://github.com/WahkoJu)**（MIT License）开源探索的启发，特此致谢。
+`gdd`'s macOS Accessibility driver and Thinking Level routing were inspired by the MIT-licensed open-source work of **[WahkoJu](https://github.com/WahkoJu)**. Thank you!
 
-基于 [MIT](./LICENSE) 许可证开源。
+Licensed under [MIT](./LICENSE).

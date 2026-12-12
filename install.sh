@@ -284,8 +284,8 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
     cp -R "${SCRIPT_DIR}/.agents" "${STAGE_DIR}/"
   fi
   cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/"
-  if [[ -f "${SCRIPT_DIR}/README.en.md" ]]; then
-    cp "${SCRIPT_DIR}/README.en.md" "${STAGE_DIR}/README.en.md"
+  if [[ -f "${SCRIPT_DIR}/README.zh-CN.md" ]]; then
+    cp "${SCRIPT_DIR}/README.zh-CN.md" "${STAGE_DIR}/README.zh-CN.md"
   fi
   if [[ -f "${SCRIPT_DIR}/hooks.json" ]]; then
     cp "${SCRIPT_DIR}/hooks.json" "${STAGE_DIR}/hooks.json"
