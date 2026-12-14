@@ -118,8 +118,10 @@ public struct ExecutionPipeline: Sendable {
     internal func withClaimedHarvest(_ current: RunRecord, _ body: () async throws -> RunRecord) async throws
         -> RunRecord
     {
+        try Task.checkCancellation()
         guard await uiActor.tryClaimHarvest(current.runId) else { return ledger.getRun(current.runId) ?? current }
         defer { uiActor.releaseHarvestSync(current.runId) }
+        try Task.checkCancellation()
         return try await body()
     }
 

@@ -264,6 +264,91 @@ extension GeminiDriver {
             || GeminiSelectors.hasAttachmentUploadingIndicator(in: snap)
     }
 
+    internal static let defaultAttachmentMountTimeoutSeconds: TimeInterval = 6.0
+    internal static let initialAttachmentPasteProbeSeconds: TimeInterval = 1.8
+
+    internal static func isMissingCopyImageMenuItemMessage(_ message: String) -> Bool {
+        message.lowercased().contains("copy image menu item not found")
+    }
+
+    internal static func shouldRetryImageExtractionInCall(_ error: Error, attempt: Int) -> Bool {
+        if error is CancellationError { return false }
+        if case ClipboardGuardError.thumbnailTooSmall = error { return attempt < 2 }
+        if case ClipboardGuardError.emptyClipboardAfterCopy = error { return attempt == 0 }
+        if case DriverError.submissionFailed(let msg) = error, isMissingCopyImageMenuItemMessage(msg) {
+            return attempt < 2
+        }
+        return false
+    }
+
+    internal static func executeImageExtractionWithRetry<Card>(
+        retrySleepNanoseconds: UInt64 = 600_000_000,
+        resolveCard: (Int) async throws -> Card?,
+        extractWithCard: (Card, Int) async throws -> ExtractedImageResult
+    ) async throws -> ExtractedImageResult {
+        var lastError: Error?
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            guard let card = try await resolveCard(attempt) else {
+                throw lastError
+                    ?? DriverError.emptyResponse(
+                        "Generated image card ('tab_stop_rich_image_card_*') not found in latest assistant turn.")
+            }
+            do {
+                return try await extractWithCard(card, attempt)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
+                throw DriverError.transientWindowLost(
+                    "User clipboard holds a large or promised item (>16MB); "
+                        + "deferring image extraction to protect clipboard."
+                )
+            } catch {
+                lastError = error
+                guard shouldRetryImageExtractionInCall(error, attempt: attempt) else {
+                    throw error
+                }
+                if retrySleepNanoseconds > 0 {
+                    try await Task.sleep(nanoseconds: retrySleepNanoseconds)
+                }
+            }
+        }
+        throw lastError ?? DriverError.emptyResponse("Failed to extract full-resolution generated image.")
+    }
+
+    internal static func performReferencePasteWithSingleRetry(
+        beforeCount: Int,
+        initialProbeTimeoutSeconds: TimeInterval = initialAttachmentPasteProbeSeconds,
+        finalMountTimeoutSeconds: TimeInterval = defaultAttachmentMountTimeoutSeconds,
+        pollNanoseconds: UInt64 = 100_000_000,
+        executePasteAttempt: (Int) async throws -> Void,
+        countAttachments: () async -> Int,
+        hasUploadingOrNewAttachment: () async -> Bool
+    ) async throws -> Bool {
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            if attempt > 0, await countAttachments() >= beforeCount + 1 {
+                return true
+            }
+            try await executePasteAttempt(attempt)
+            if attempt == 0 {
+                let fastMounted = try await awaitCondition(
+                    timeout: initialProbeTimeoutSeconds, pollNanoseconds: pollNanoseconds
+                ) { () -> Bool? in
+                    await countAttachments() >= beforeCount + 1 ? true : nil
+                }
+                if fastMounted == true { return true }
+                if await hasUploadingOrNewAttachment() { break }
+            }
+        }
+        let finalMounted = try await awaitCondition(
+            timeout: finalMountTimeoutSeconds, pollNanoseconds: pollNanoseconds
+        ) { () -> Bool? in
+            await countAttachments() >= beforeCount + 1 ? true : nil
+        }
+        return finalMounted == true
+    }
+
     internal func pasteReferenceImage(
         atPath imagePath: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws {
@@ -271,7 +356,7 @@ extension GeminiDriver {
         defer { FocusGuard.restoreIfStolen(pasteFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
         _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
         let beforeCount = await countComposerAttachments(in: window)
-        guard let composer = try await Self.awaitCondition(
+        guard let initialComposer = try await Self.awaitCondition(
             timeout: 2.0, pollNanoseconds: 60_000_000,
             {
                 let pane = self.ax.findRightPaneElement(in: window) ?? window
@@ -280,42 +365,69 @@ extension GeminiDriver {
         else {
             throw DriverError.unavailable("Could not find Gemini composer input for reference image paste.")
         }
-        _ = ax.setFocused(composer)
         let axClient = self.ax
         let winHandle = AXElementHandle(window)
         let appHandle = AXElementHandle(appEl)
-        let compHandle = AXElementHandle(composer)
+        let initialCompHandle = AXElementHandle(initialComposer)
+        let attached: Bool
         do {
-            _ = try await clipboardGuard.withUploadClipboard(imagePath: imagePath, skipIdleWait: true) {
-                let selection = try await self.selectContextMenuItem(
-                    anchor: compHandle, app: appHandle, window: winHandle, pid: pid,
-                    timeout: 1.2, focusBeforeOpen: true, match: GeminiSelectors.isPasteMenuItem)
-                if let pasteHandle = selection.matchedItem {
-                    axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
-                    _ = axClient.press(pasteHandle.element)
-                } else {
-                    await axClient.dismissMenuSafelyAsync(
-                        appEl: appHandle.element, window: winHandle.element, anchor: compHandle.element,
-                        pid: pid, alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    _ = axClient.setFocused(compHandle.element)
-                    await axClient.postPasteShortcutToPidAsync(pid)
-                }
-                _ = try? await Self.awaitCondition(timeout: 1.5, pollNanoseconds: 60_000_000) { () -> Bool? in
+            attached = try await Self.performReferencePasteWithSingleRetry(
+                beforeCount: beforeCount,
+                executePasteAttempt: { attempt in
+                    let activeCompHandle: AXElementHandle
+                    if attempt == 0 {
+                        activeCompHandle = initialCompHandle
+                    } else {
+                        let pane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+                        let refreshed =
+                            self.findComposerLiveElement(in: pane)
+                            ?? self.findComposerLiveElement(in: winHandle.element)
+                            ?? initialCompHandle.element
+                        activeCompHandle = AXElementHandle(refreshed)
+                    }
+                    _ = axClient.setFocused(activeCompHandle.element)
+                    _ = try await self.clipboardGuard.withUploadClipboard(
+                        imagePath: imagePath, skipIdleWait: true
+                    ) {
+                        let selection = try await self.selectContextMenuItem(
+                            anchor: activeCompHandle, app: appHandle, window: winHandle, pid: pid,
+                            timeout: 1.2, focusBeforeOpen: true, match: GeminiSelectors.isPasteMenuItem)
+                        if let pasteHandle = selection.matchedItem {
+                            axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
+                            _ = axClient.press(pasteHandle.element)
+                        } else {
+                            await axClient.dismissMenuSafelyAsync(
+                                appEl: appHandle.element, window: winHandle.element,
+                                anchor: activeCompHandle.element, pid: pid,
+                                alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
+                            try? await Task.sleep(nanoseconds: 60_000_000)
+                            _ = axClient.setFocused(activeCompHandle.element)
+                            await axClient.postPasteShortcutToPidAsync(pid)
+                        }
+                        _ = try? await Self.awaitCondition(timeout: 1.2, pollNanoseconds: 60_000_000) {
+                            () -> Bool? in
+                            await self.hasComposerUploadingOrNewAttachment(
+                                in: winHandle.element, beforeCount: beforeCount)
+                                ? true : nil
+                        }
+                    }
+                },
+                countAttachments: {
+                    await self.countComposerAttachments(in: winHandle.element)
+                },
+                hasUploadingOrNewAttachment: {
                     await self.hasComposerUploadingOrNewAttachment(in: winHandle.element, beforeCount: beforeCount)
-                        ? true : nil
                 }
-            }
+            )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
             throw DriverError.transientWindowLost(
-                "User clipboard holds a large or promised item (>16MB); deferring reference image paste to protect clipboard."
+                "User clipboard holds a large or promised item (>16MB); "
+                    + "deferring reference image paste to protect clipboard."
             )
         }
-        let attached = try await Self.awaitCondition(timeout: 4.0, pollNanoseconds: 100_000_000) { () -> Bool? in
-            let nowCount = await self.countComposerAttachments(in: window)
-            return nowCount >= beforeCount + 1 ? true : nil
-        }
-        guard attached == true else {
+        guard attached else {
             throw DriverError.submissionFailed(
                 "Reference image paste did not mount an attachment chip for '\(imagePath)'.")
         }
@@ -357,29 +469,43 @@ extension GeminiDriver {
                         "No new generated image card appeared after follow-up (before=\(beforeCardCount)).")
                 }
             }
-            guard let cardEl = await findLatestImageCardElement(in: msgRoot) else {
+            guard let initialCardEl = await findLatestImageCardElement(in: msgRoot) else {
                 throw DriverError.emptyResponse(
                     "Generated image card ('tab_stop_rich_image_card_*') not found in latest assistant turn.")
             }
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
-            let cardHandle = AXElementHandle(cardEl)
+            let initialCardHandle = AXElementHandle(initialCardEl)
             let appHandle = AXElementHandle(appEl)
             let winHandle = AXElementHandle(window)
             let axClient = self.ax
-            for attempt in 0..<2 {
-                do {
-                    let extracted = try await clipboardGuard.extractImageToFile(
+            return try await Self.executeImageExtractionWithRetry(
+                resolveCard: { attempt -> AXElementHandle? in
+                    if attempt == 0 { return initialCardHandle }
+                    let refreshedPane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+                    let refreshedRoot = self.messageRootElement(in: refreshedPane)
+                    return await self.findLatestImageCardElement(in: refreshedRoot).map(AXElementHandle.init)
+                },
+                extractWithCard: { activeCardHandle, attempt in
+                    if attempt > 0 {
+                        _ = await self.clampWindowForPopupMenuIfNeeded(
+                            force: false, settleNanoseconds: 30_000_000)
+                    }
+                    axClient.setMessagingTimeout(activeCardHandle.element, seconds: 0.8)
+                    if AXUIElementPerformAction(activeCardHandle.element, "AXScrollToVisible" as CFString) == .success {
+                        try? await Task.sleep(nanoseconds: 25_000_000)
+                    }
+                    let extracted = try await self.clipboardGuard.extractImageToFile(
                         outputPath: outputPath,
                         minShortEdge: minShortEdge,
                         skipIdleWait: true
                     ) {
                         let selection = try await self.selectContextMenuItem(
-                            anchor: cardHandle, app: appHandle, window: winHandle, pid: pid,
+                            anchor: activeCardHandle, app: appHandle, window: winHandle, pid: pid,
                             timeout: 1.5, focusBeforeOpen: false, match: GeminiSelectors.isCopyImageMenuItem)
                         guard let copyItemHandle = selection.matchedItem else {
                             axClient.dismissMenuSafely(
                                 appEl: appHandle.element, window: winHandle.element,
-                                anchor: cardHandle.element, pid: pid, alwaysSendEscapeFallback: true)
+                                anchor: activeCardHandle.element, pid: pid, alwaysSendEscapeFallback: true)
                             throw DriverError.submissionFailed(
                                 "Copy image menu item not found in generated image context menu.")
                         }
@@ -391,16 +517,8 @@ extension GeminiDriver {
                         }
                     }
                     return extracted.result
-                } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
-                    throw DriverError.transientWindowLost(
-                        "User clipboard holds a large or promised item (>16MB); deferring image extraction to protect clipboard."
-                    )
-                } catch ClipboardGuardError.thumbnailTooSmall where attempt == 0 {
-                    // P3 probe mitigation: wait 600ms for full-res image hydration and retry once.
-                    try await Task.sleep(nanoseconds: 600_000_000)
                 }
-            }
-            throw DriverError.emptyResponse("Failed to extract full-resolution generated image.")
+            )
         }
     }
 

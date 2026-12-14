@@ -13,6 +13,7 @@ extension ExecutionPipeline {
         repoDir: String? = nil, diff: String? = nil, outputFile: String? = nil, waitSeconds: Int = 100,
         noWait: Bool = false, inputFiles: [String] = [], aspectRatio: String? = nil
     ) async throws -> RunRecord {
+        try Task.checkCancellation()
         let validatedOut = try Self.validateOptionalOutputFile(outputFile)
         let initialExisting: RunRecord? =
             if let runId, !runId.isEmpty {
@@ -146,6 +147,7 @@ extension ExecutionPipeline {
             let decisionLine = "人工审批决定：\(Security.scrubSecrets(btn))。请按此确认结果继续在槽位内完成任务。"
             finalPrompt = finalPrompt.isEmpty ? decisionLine : "\(decisionLine)\n\n\(finalPrompt)"
         }
+        try Task.checkCancellation()
         var backedUpBeacon: (url: URL, data: Data)? = nil
         if let ex = existing, ex.strategy.usesSlot, let slotPath = ex.folder, let newNonce = rotatedNonce {
             let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")

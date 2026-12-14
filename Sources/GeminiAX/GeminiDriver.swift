@@ -11,6 +11,7 @@ public struct GeminiDriver: GeminiDriving {
     internal static let followupMountGateWindowSeconds: TimeInterval = 30.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0, attachedFolderCacheTTL: TimeInterval = 45.0
     internal static let transientReadBackoffNanoseconds: [UInt64] = [150_000_000, 300_000_000, 500_000_000]
+    internal static let defaultEmptyTurnRetryBackoffNanoseconds: [UInt64] = [400_000_000, 800_000_000]
     internal static let folderMenuPollIntervalsNanoseconds: [UInt64] = [
         20_000_000, 20_000_000, 25_000_000, 30_000_000, 40_000_000, 50_000_000, 80_000_000, 100_000_000, 150_000_000,
         200_000_000,
@@ -606,28 +607,60 @@ public struct GeminiDriver: GeminiDriving {
                 throw DriverError.emptyResponse(
                     "Gemini.app restarted mid-turn (PID \(submittedPID) -> \(pid)), extracted response is empty.")
             }
-            try await Task.sleep(nanoseconds: 400_000_000)
-            if let retrySnap = try? await snapshotLatestMessageWindow(in: messageRoot, window: window) {
-                let retried = GeminiSelectors.extractTurnState(
-                    from: retrySnap, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed)
-                if case .done(let md2, let steps2, let imageCardCount2) = retried,
-                    !md2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || !steps2.isEmpty || imageCardCount2 > 0
+            return try await Self.resolveEmptyDoneTurnWithBackoff(
+                conversationId: conv.id,
+                expectedPromptPrefix: meta?.promptPrefix,
+                elapsed: elapsed,
+                isHidden: { appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) },
+                snapshotter: { try await snapshotLatestMessageWindow(in: messageRoot, window: window) }
+            )
+        }
+        return turn
+    }
+
+    internal static func resolveEmptyDoneTurnWithBackoff(
+        conversationId: String,
+        expectedPromptPrefix: String?,
+        elapsed: TimeInterval,
+        backoffNanoseconds: [UInt64] = defaultEmptyTurnRetryBackoffNanoseconds,
+        isHidden: () -> Bool = { false },
+        snapshotter: () async throws -> AXNode
+    ) async throws -> TurnState {
+        for delayNs in backoffNanoseconds {
+            try Task.checkCancellation()
+            if delayNs > 0 { try await Task.sleep(nanoseconds: delayNs) }
+            try Task.checkCancellation()
+            if isHidden() {
+                throw DriverError.transientWindowLost("Gemini.app message view unavailable while hidden.")
+            }
+            let retrySnap: AXNode?
+            do {
+                retrySnap = try await snapshotter()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                retrySnap = nil
+            }
+            guard let retrySnap else { continue }
+            let retried = GeminiSelectors.extractTurnState(
+                from: retrySnap, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed)
+            switch retried {
+            case .done(let md2, let steps2, let imageCardCount2):
+                if !md2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !steps2.isEmpty || imageCardCount2 > 0
                 {
                     return retried
                 }
-                if case .running = retried { return retried }
-                if case .needsApproval = retried { return retried }
-                if case .failed(let retryReason) = retried {
-                    return .failed(
-                        reason: FailureReasonSanitizer.sanitize(
-                            retryReason, stage: "ax_read_turn_retry", conversationId: conv.id))
-                }
+            case .running, .needsApproval:
+                return retried
+            case .failed(let retryReason):
+                return .failed(
+                    reason: FailureReasonSanitizer.sanitize(
+                        retryReason, stage: "ax_read_turn_retry", conversationId: conversationId))
             }
-            throw DriverError.emptyResponse(
-                "Gemini.app completed turn with empty extracted content (refusing to fabricate success).")
         }
-        return turn
+        throw DriverError.emptyResponse(
+            "Gemini.app completed turn with empty extracted content (refusing to fabricate success).")
     }
 
     internal static func evaluateTurnStateWithMountGate(

@@ -98,50 +98,110 @@ extension ExecutionPipeline {
                     }
                     if track.strategy.usesSlot {
                         let slotMode = Self.slotMode(for: track.strategy)
-                        if let acq = try await self.tryAcquireIfIdle(
-                            sessionId: sessionId, authorizedFolders: authFolders,
-                            { pref in
-                                try await self.workspace.acquireSlot(
-                                    mode: slotMode, runId: runId, runNonce: nonce, brief: track.prompt,
-                                    sourceRepo: track.sourceRepo ?? repoDir, inputFiles: files, diff: effectiveDiff,
-                                    preferredSlot: pref, authorizedFolders: authFolders)
-                            })
-                        {
-                            warnings.append(contentsOf: acq.warnings)
-                            let req = SubmitRequest(
-                                prompt: Self.buildSlotIgnitionPrompt(nonce: nonce), mode: .task, model: track.model,
-                                level: nil, folder: acq.slotPath)
-                            let rec = try await self.submitBoundSlotRequest(req, workspace: acq) { sub in
-                                try self.upsertAndReturn(
-                                    RunRecord(
-                                        runId: runId, conversationId: sub.conversation.id, sessionId: sessionId,
-                                        batchId: batchId, batchOutputFile: batchOut,
-                                        title: track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))",
-                                        roleLabel: track.roleLabel, mode: .task, strategy: track.strategy,
-                                        model: sub.appliedModel, level: nil, status: .running,
-                                        deliveryState: .running, stage: reviewGate ? "build" : "primary",
-                                        reviewGate: reviewGate, detach: detach, slotId: acq.slotId,
-                                        leaseId: acq.leaseId, branch: acq.branch, baseCommit: acq.baseCommit,
-                                        folder: acq.slotPath, sourceRepo: acq.sourceRepo, workDir: acq.workDir,
-                                        outputFile: singleOut, runNonce: nonce,
-                                        note: Self.joinNotes(track.note, sub.note),
-                                        requestedVerifyProfile: reqVerifyRaw, verifyJSON: verifyReqJSON,
-                                        createdAt: orderedAt, updatedAt: orderedAt, lastProgressAt: orderedAt))
+                        let spec = QueuedTaskSpec(
+                            prompt: Security.scrubSecrets(track.prompt), files: files, repoDir: repoDir,
+                            sourceRepo: track.sourceRepo ?? repoDir, diff: effectiveDiff, slotMode: slotMode,
+                            verifyProfile: verifyProfile.rawValue, reviewGate: reviewGate,
+                            roleLabel: track.roleLabel, attachDiff: track.attachDiff, model: track.model,
+                            mode: .task, strategy: track.strategy, outputFile: singleOut,
+                            note: track.note.map(Security.scrubSecrets))
+                        let queuedTitle = track.roleLabel ?? "Queued Slot (\(slotMode))"
+                        let slotStage = reviewGate ? "build" : "primary"
+                        if self.workspace.idleSlotCount(authorizedFolders: authFolders) > 0 {
+                            let specJSON = try Self.encodeSpec(spec)
+                            _ = try self.upsertAndReturn(
+                                RunRecord(
+                                    runId: runId, conversationId: "", sessionId: sessionId, batchId: batchId,
+                                    batchOutputFile: batchOut, title: queuedTitle, roleLabel: track.roleLabel,
+                                    mode: .task, strategy: track.strategy, model: track.model, level: nil,
+                                    status: .queued, deliveryState: .running, stage: slotStage,
+                                    reviewGate: reviewGate, detach: detach, slotId: "claiming",
+                                    sourceRepo: track.sourceRepo ?? repoDir, outputFile: singleOut,
+                                    runNonce: nonce, note: Self.joinNotes(track.note, "claiming_slot"),
+                                    requestedVerifyProfile: reqVerifyRaw, verifyJSON: verifyReqJSON,
+                                    createdAt: orderedAt, updatedAt: orderedAt, queuedSpecJSON: specJSON,
+                                    lastProgressAt: orderedAt))
+                            do {
+                                if let acq = try await self.tryAcquireIfIdle(
+                                    sessionId: sessionId, authorizedFolders: authFolders,
+                                    { pref in
+                                        try await self.workspace.acquireSlot(
+                                            mode: slotMode, runId: runId, runNonce: nonce, brief: track.prompt,
+                                            sourceRepo: track.sourceRepo ?? repoDir, inputFiles: files,
+                                            diff: effectiveDiff, preferredSlot: pref,
+                                            authorizedFolders: authFolders)
+                                    })
+                                {
+                                    warnings.append(contentsOf: acq.warnings)
+                                    _ = try? self.ledger.mutateRun(runId) { rec in
+                                        guard rec.status == .queued else { return }
+                                        rec.leaseId = acq.leaseId
+                                        rec.folder = acq.slotPath
+                                        rec.workDir = acq.workDir
+                                        rec.branch = acq.branch
+                                        rec.baseCommit = acq.baseCommit
+                                        rec.sourceRepo = acq.sourceRepo ?? rec.sourceRepo
+                                    }
+                                    let req = SubmitRequest(
+                                        prompt: Self.buildSlotIgnitionPrompt(nonce: nonce), mode: .task,
+                                        model: track.model, level: nil, folder: acq.slotPath)
+                                    let rec = try await self.submitBoundSlotRequest(req, workspace: acq) { sub in
+                                        try self.upsertAndReturn(
+                                            RunRecord(
+                                                runId: runId, conversationId: sub.conversation.id,
+                                                sessionId: sessionId, batchId: batchId, batchOutputFile: batchOut,
+                                                title: track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))",
+                                                roleLabel: track.roleLabel, mode: .task, strategy: track.strategy,
+                                                model: sub.appliedModel, level: nil, status: .running,
+                                                deliveryState: .running, stage: slotStage,
+                                                reviewGate: reviewGate, detach: detach, slotId: acq.slotId,
+                                                leaseId: acq.leaseId, branch: acq.branch,
+                                                baseCommit: acq.baseCommit, folder: acq.slotPath,
+                                                sourceRepo: acq.sourceRepo, workDir: acq.workDir,
+                                                outputFile: singleOut, runNonce: nonce,
+                                                note: Self.joinNotes(track.note, sub.note),
+                                                requestedVerifyProfile: reqVerifyRaw, verifyJSON: verifyReqJSON,
+                                                createdAt: orderedAt, updatedAt: orderedAt,
+                                                lastProgressAt: orderedAt))
+                                    }
+                                    await appendLaunched(rec)
+                                } else {
+                                    let queuedRec = try self.ledger.mutateRun(runId) { rec in
+                                        rec.slotId = nil
+                                        rec.leaseId = nil
+                                        rec.note = Self.joinNotes(track.note, "queued_waiting_for_slot")
+                                    }
+                                    if let queuedRec {
+                                        launched.append(queuedRec)
+                                        queuedCountInBatch += 1
+                                    } else {
+                                        try enqueueRecord(
+                                            title: queuedTitle, mode: .task, level: nil, stage: slotStage,
+                                            reviewGate: reviewGate, sourceRepo: track.sourceRepo ?? repoDir,
+                                            note: Self.joinNotes(track.note, "queued_waiting_for_slot"),
+                                            verifyReq: true, spec: spec)
+                                    }
+                                }
+                            } catch {
+                                _ = try? self.ledger.mutateRun(runId) { rec in
+                                    rec.status = .cancelled
+                                    rec.slotId = nil
+                                    rec.leaseId = nil
+                                    rec.folder = nil
+                                    rec.workDir = nil
+                                    rec.queuedSpecJSON = nil
+                                    rec.errorReason = error is CancellationError
+                                        ? "Cancelled during slot launch."
+                                        : "Slot launch failed: \(Security.scrubSecrets(error.localizedDescription))"
+                                }
+                                throw error
                             }
-                            await appendLaunched(rec)
                         } else {
-                            let spec = QueuedTaskSpec(
-                                prompt: Security.scrubSecrets(track.prompt), files: files, repoDir: repoDir,
-                                sourceRepo: track.sourceRepo ?? repoDir, diff: effectiveDiff, slotMode: slotMode,
-                                verifyProfile: verifyProfile.rawValue, reviewGate: reviewGate,
-                                roleLabel: track.roleLabel, attachDiff: track.attachDiff, model: track.model,
-                                mode: .task, strategy: track.strategy, outputFile: singleOut,
-                                note: track.note.map(Security.scrubSecrets))
                             try enqueueRecord(
-                                title: track.roleLabel ?? "Queued Slot (\(slotMode))", mode: .task, level: nil,
-                                stage: reviewGate ? "build" : "primary", reviewGate: reviewGate,
-                                sourceRepo: track.sourceRepo ?? repoDir,
-                                note: Self.joinNotes(track.note, "queued_waiting_for_slot"), verifyReq: true, spec: spec)
+                                title: queuedTitle, mode: .task, level: nil, stage: slotStage,
+                                reviewGate: reviewGate, sourceRepo: track.sourceRepo ?? repoDir,
+                                note: Self.joinNotes(track.note, "queued_waiting_for_slot"), verifyReq: true,
+                                spec: spec)
                         }
                     } else if track.strategy == .askImage {
                         let trackImgs = track.inputFiles ?? []
@@ -188,6 +248,8 @@ extension ExecutionPipeline {
                                         beforeImageCardCount: sub.beforeImageCardCount ?? 0))
                             }
                             await appendLaunched(rec)
+                        } catch is CancellationError {
+                            throw CancellationError()
                         } catch {
                             if tracks.count == 1 { throw error }
                             let errMsg = Security.scrubSecrets(error.localizedDescription)
@@ -411,7 +473,10 @@ extension ExecutionPipeline {
             }
             @Sendable func releaseClaim() -> DrainOutcome {
                 _ = try? self.ledger.mutateRun(candidate.runId) {
-                    if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
+                    if $0.status == .queued && $0.slotId == "claiming" {
+                        $0.slotId = nil
+                        $0.leaseId = nil
+                    }
                 }
                 return .retryLater
             }
@@ -422,6 +487,7 @@ extension ExecutionPipeline {
                     if $0.status == .queued {
                         $0.status = .failed
                         $0.slotId = nil
+                        $0.leaseId = nil
                         $0.queuedSpecJSON = nil
                         $0.errorReason = safeReason
                         if markImageFalse { $0.imageGenerated = false }

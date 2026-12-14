@@ -40,6 +40,7 @@ extension ExecutionPipeline {
                     await driver.readSidebarReadySnapshot()
                 }) ?? SidebarReadySnapshot())
                 : SidebarReadySnapshot()
+            try Task.checkCancellation()
             var anyTerminalOrApproval = false
             var allSettled = true
             var didProgress = false
@@ -244,43 +245,62 @@ extension ExecutionPipeline {
             } ?? active)
     }
 
+    internal static func isRetryableImageExtractError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if String(describing: error) == "emptyClipboardAfterCopy" { return true }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("clipboard did not receive image data after copy action")
+            || lower.contains("copy image menu item not found")
+    }
+
+    internal func settleSlotRunFromValidBeaconIfPresent(
+        _ current: RunRecord, verifyProfile: VerifyProfile, wallElapsed: Double, now: Double, autoDrain: Bool
+    ) async throws -> RunRecord? {
+        guard current.strategy.usesSlot, let slotPath = current.folder,
+            let beacon = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: current.runNonce),
+            let st = beacon.status?.lowercased()
+        else { return nil }
+        if st == "done" {
+            return try await finalizeSlotRun(
+                current, beaconMarkdown: beacon.summary, verifyProfile: verifyProfile,
+                wallElapsed: wallElapsed, autoDrain: autoDrain)
+        }
+        if st == "failed" {
+            return try await withClaimedHarvest(current) {
+                let nonVagueIssues =
+                    beacon.blockingIssues?.filter { !FailureReasonSanitizer.isVagueOrIconOnly($0) } ?? []
+                let rawReason =
+                    (beacon.summary.flatMap { FailureReasonSanitizer.isVagueOrIconOnly($0) ? nil : $0 })
+                    ?? (nonVagueIssues.isEmpty ? beacon.summary : nonVagueIssues.joined(separator: "; "))
+                let err = FailureReasonSanitizer.sanitize(
+                    rawReason ?? "Slot task reported failed in STATUS.json.", stage: "file_bus_beacon",
+                    runId: current.runId, slotId: current.slotId, conversationId: current.conversationId)
+                return try await failAndReleaseSlot(
+                    current, reason: err, snapshotTag: "final", note: nil, wallElapsed: wallElapsed,
+                    autoDrain: autoDrain)
+            }
+        }
+        if st == "needs_approval" || st == "blocked" {
+            return try await transitionToNeedsApproval(
+                current, prompt: beacon.summary ?? "Slot task reported '\(st)' in STATUS.json.",
+                buttons: beacon.blockingIssues ?? [], wallElapsed: wallElapsed, now: now)
+        }
+        return nil
+    }
+
     internal func pollSingleRunOnce(
         _ current: RunRecord, verifyProfile: VerifyProfile, checkAXNow: Bool, autoDrain: Bool = true
     ) async throws -> RunRecord {
+        try Task.checkCancellation()
         let wasNeedsApproval = (current.status == .needsApproval)
         return try await Self.$currentPollApprovalReleaseFlag.withValue(OSAllocatedUnfairLock(initialState: false)) {
             let updated: RunRecord = try await {
                 let now = Date().timeIntervalSince1970
                 let wallElapsed = max(0, now - current.createdAt)
-                if current.strategy.usesSlot, let slotPath = current.folder,
-                    let beacon = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: current.runNonce),
-                    let st = beacon.status?.lowercased()
+                if let settled = try await settleSlotRunFromValidBeaconIfPresent(
+                    current, verifyProfile: verifyProfile, wallElapsed: wallElapsed, now: now, autoDrain: autoDrain)
                 {
-                    if st == "done" {
-                        return try await finalizeSlotRun(
-                            current, beaconMarkdown: beacon.summary, verifyProfile: verifyProfile,
-                            wallElapsed: wallElapsed, autoDrain: autoDrain)
-                    }
-                    if st == "failed" {
-                        return try await withClaimedHarvest(current) {
-                            let nonVagueIssues =
-                                beacon.blockingIssues?.filter { !FailureReasonSanitizer.isVagueOrIconOnly($0) } ?? []
-                            let rawReason =
-                                (beacon.summary.flatMap { FailureReasonSanitizer.isVagueOrIconOnly($0) ? nil : $0 })
-                                ?? (nonVagueIssues.isEmpty ? beacon.summary : nonVagueIssues.joined(separator: "; "))
-                            let err = FailureReasonSanitizer.sanitize(
-                                rawReason ?? "Slot task reported failed in STATUS.json.", stage: "file_bus_beacon",
-                                runId: current.runId, slotId: current.slotId, conversationId: current.conversationId)
-                            return try await failAndReleaseSlot(
-                                current, reason: err, snapshotTag: "final", note: nil, wallElapsed: wallElapsed,
-                                autoDrain: autoDrain)
-                        }
-                    }
-                    if st == "needs_approval" || st == "blocked" {
-                        return try await transitionToNeedsApproval(
-                            current, prompt: beacon.summary ?? "Slot task reported '\(st)' in STATUS.json.",
-                            buttons: beacon.blockingIssues ?? [], wallElapsed: wallElapsed, now: now)
-                    }
+                    return settled
                 }
                 var active = current
                 if active.conversationId.hasPrefix("pending-") {
@@ -290,9 +310,18 @@ extension ExecutionPipeline {
                                 !$0.isEmpty && !$0.hasPrefix("pending-")
                             })
                     let pendingRef = active.conversationRef
-                    if let resolved = try? await uiActor.withSerialUI({
-                        try await driver.resolvePendingConversation(pendingRef, knownExistingConversationIds: knownIds)
-                    }), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
+                    let resolved: ConversationRef?
+                    do {
+                        resolved = try await uiActor.withSerialUI {
+                            try await driver.resolvePendingConversation(
+                                pendingRef, knownExistingConversationIds: knownIds)
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        resolved = nil
+                    }
+                    if let resolved, !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
                         if let sid = active.slotId { workspace.bindConversation(slotId: sid, convId: resolved.id) }
                         if let saved = try? ledger.mutateRun(
                             active.runId,
@@ -327,9 +356,11 @@ extension ExecutionPipeline {
                 }
                 let turn: TurnState
                 let activeConvRef = active.conversationRef
-                do { turn = try await uiActor.withSerialUI { try await driver.read(activeConvRef) } } catch let err
-                    as DriverError where err.isRecoverableTransient
-                {
+                do {
+                    turn = try await uiActor.withSerialUI { try await driver.read(activeConvRef) }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let err as DriverError where err.isRecoverableTransient {
                     let nextNote = "transient_retry: \(err.localizedDescription)"
                     if active.note == nextNote && (now - active.updatedAt) < 60 {
                         return Self.withElapsed(active, wallElapsed)
@@ -346,6 +377,13 @@ extension ExecutionPipeline {
                     } ?? active
                 } catch {
                     let drvErr = error as? DriverError
+                    if active.strategy.usesSlot,
+                        let settled = try await settleSlotRunFromValidBeaconIfPresent(
+                            active, verifyProfile: verifyProfile, wallElapsed: wallElapsed, now: now,
+                            autoDrain: autoDrain)
+                    {
+                        return settled
+                    }
                     let reason = FailureReasonSanitizer.sanitize(
                         error.localizedDescription, stage: "driver_read", runId: active.runId, slotId: active.slotId,
                         conversationId: active.conversationId, extraContext: drvErr.map { "code=\($0.errorCode)" })
@@ -408,6 +446,12 @@ extension ExecutionPipeline {
                 case .done(let markdown, let steps, let imageCardCount):
                     let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
                     if active.strategy.usesSlot {
+                        if let settled = try await settleSlotRunFromValidBeaconIfPresent(
+                            active, verifyProfile: verifyProfile, wallElapsed: wallElapsed, now: now,
+                            autoDrain: autoDrain)
+                        {
+                            return settled
+                        }
                         let validBeacon = active.folder.flatMap {
                             workspace.readValidBeacon(slotPath: $0, expectedNonce: active.runNonce)
                         }
@@ -551,6 +595,8 @@ extension ExecutionPipeline {
                                         $0.imageSha256Prefix = extracted.sha256Prefix
                                         if let textSideNote { $0.note = Self.joinNotes($0.note, textSideNote) }
                                     }
+                                } catch is CancellationError {
+                                    throw CancellationError()
                                 } catch let err as DriverError where err.isRecoverableTransient {
                                     let nextNote = "transient_retry: \(err.localizedDescription)"
                                     return try ledger.mutateRun(active.runId) {
@@ -562,9 +608,28 @@ extension ExecutionPipeline {
                                         $0.note = nextNote
                                     } ?? active
                                 } catch {
+                                    let cleanErr = Security.scrubSecrets(error.localizedDescription)
+                                    if Self.isRetryableImageExtractError(error) {
+                                        let nextAttempt = active.ignoredDomDoneCount + 1
+                                        if nextAttempt <= maxIgnoredDomDoneChecks {
+                                            let retryNote =
+                                                "image_extract_retry (\(nextAttempt)/\(maxIgnoredDomDoneChecks)): "
+                                                + cleanErr
+                                            return try ledger.mutateRun(active.runId) {
+                                                guard !$0.status.isTerminal, $0.createdAt == active.createdAt,
+                                                    $0.runNonce == active.runNonce
+                                                else { return }
+                                                $0.status = .running
+                                                $0.elapsedSeconds = wallElapsed
+                                                $0.lastProgressAt = now
+                                                $0.ignoredDomDoneCount = nextAttempt
+                                                $0.note = retryNote
+                                            } ?? active
+                                        }
+                                    }
                                     return try await failNonSlotRun(
                                         active,
-                                        reason: "image_extract_failed: \(Security.scrubSecrets(error.localizedDescription))",
+                                        reason: "image_extract_failed: \(cleanErr)",
                                         wallElapsed: wallElapsed,
                                         autoDrain: autoDrain)
                                 }

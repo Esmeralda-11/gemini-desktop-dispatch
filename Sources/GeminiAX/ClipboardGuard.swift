@@ -160,11 +160,121 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return pb.changeCount
     }
 
+    public static let maxClipboardFileURLBytes = 50 * 1024 * 1024
+    public static let supportedDirectImageTypes: [NSPasteboard.PasteboardType] = [
+        .png,
+        .tiff,
+        NSPasteboard.PasteboardType("public.jpeg"),
+        NSPasteboard.PasteboardType("org.webmproject.webp"),
+        NSPasteboard.PasteboardType("public.webp"),
+        NSPasteboard.PasteboardType("public.heic"),
+        NSPasteboard.PasteboardType("public.heif"),
+    ]
+    private static let supportedFileURLExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tiff", "tif", "webp", "heic", "heif", "bmp", "gif",
+    ]
+
+    public static func readSafeLocalImageFileURL(
+        _ rawFileURLData: Data,
+        maxBytes: Int = maxClipboardFileURLBytes
+    ) -> Data? {
+        guard !rawFileURLData.isEmpty, maxBytes > 0 else { return nil }
+        let parsedURL: URL? =
+            URL(dataRepresentation: rawFileURLData, relativeTo: nil)
+            ?? String(data: rawFileURLData, encoding: .utf8)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { raw in
+                    guard !raw.isEmpty else { return nil }
+                    return raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : URL(string: raw)
+                }
+        guard let url = parsedURL, url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        guard supportedFileURLExtensions.contains(ext) else { return nil }
+        let path = url.standardizedFileURL.path
+        guard !path.isEmpty,
+            !Security.isSymlink(path),
+            !Security.isSensitivePath(path),
+            !Security.isSensitivePath(Security.canonicalizePath(path))
+        else { return nil }
+        var lstatBuf = Darwin.stat()
+        guard Darwin.lstat(path, &lstatBuf) == 0,
+            (lstatBuf.st_mode & S_IFMT) == S_IFREG,
+            lstatBuf.st_size > 0,
+            lstatBuf.st_size <= Int64(maxBytes)
+        else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var fstatBuf = Darwin.stat()
+        guard Darwin.fstat(fd, &fstatBuf) == 0,
+            (fstatBuf.st_mode & S_IFMT) == S_IFREG,
+            fstatBuf.st_ino == lstatBuf.st_ino,
+            fstatBuf.st_size > 0,
+            fstatBuf.st_size <= Int64(maxBytes)
+        else { return nil }
+        let expectedSize = Int(fstatBuf.st_size)
+        var buffer = Data(count: expectedSize)
+        var totalRead = 0
+        let readOK = buffer.withUnsafeMutableBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return false }
+            while totalRead < expectedSize {
+                let n = Darwin.read(fd, base.advanced(by: totalRead), expectedSize - totalRead)
+                if n > 0 {
+                    totalRead += n
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return totalRead > 0
+        }
+        guard readOK else { return nil }
+        if totalRead < expectedSize {
+            buffer.removeSubrange(totalRead..<expectedSize)
+        }
+        return buffer.isEmpty ? nil : buffer
+    }
+
+    public static func extractImageData(
+        readType: (NSPasteboard.PasteboardType) -> Data?,
+        maxFileURLBytes: Int = maxClipboardFileURLBytes,
+        fallbackImageData: () -> Data? = { nil }
+    ) -> Data? {
+        for pbType in supportedDirectImageTypes {
+            if let data = readType(pbType), !data.isEmpty {
+                return data
+            }
+        }
+        if let fileURLData = readType(.fileURL), !fileURLData.isEmpty,
+            let fileBytes = readSafeLocalImageFileURL(fileURLData, maxBytes: maxFileURLBytes)
+        {
+            return fileBytes
+        }
+        if let fallback = fallbackImageData(), !fallback.isEmpty {
+            return fallback
+        }
+        return nil
+    }
+
     public func readImageData() -> Data? {
         let pb = NSPasteboard.general
-        if let png = pb.data(forType: .png), !png.isEmpty { return png }
-        if let tiff = pb.data(forType: .tiff), !tiff.isEmpty { return tiff }
-        return nil
+        return Self.extractImageData(
+            readType: { pbType in
+                if let direct = pb.data(forType: pbType), !direct.isEmpty { return direct }
+                return pb.pasteboardItems?.lazy.compactMap { $0.data(forType: pbType) }.first { !$0.isEmpty }
+            },
+            fallbackImageData: {
+                autoreleasepool {
+                    guard let image = NSImage(pasteboard: pb),
+                        let tiff = image.tiffRepresentation, !tiff.isEmpty
+                    else { return nil }
+                    return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) ?? tiff
+                }
+            }
+        )
     }
 
     @discardableResult
@@ -201,6 +311,7 @@ public actor ClipboardGuard {
     public static let defaultIdleThresholdSeconds: TimeInterval = 1.5
     public static let defaultMaxIdleBackoffSeconds: TimeInterval = 6.0
     public static let defaultHarvestBreathingGapSeconds: TimeInterval = 0.4
+    public static let defaultCopyPollTimeoutSeconds: TimeInterval = 4.5
 
     public typealias IdleTimeProvider = @Sendable () -> TimeInterval
     public typealias SleepFunction = @Sendable (TimeInterval) async throws -> Void
@@ -224,7 +335,7 @@ public actor ClipboardGuard {
         idleThresholdSeconds: TimeInterval = ClipboardGuard.defaultIdleThresholdSeconds,
         maxIdleBackoffSeconds: TimeInterval = ClipboardGuard.defaultMaxIdleBackoffSeconds,
         harvestBreathingGapSeconds: TimeInterval = ClipboardGuard.defaultHarvestBreathingGapSeconds,
-        copyPollTimeoutSeconds: TimeInterval = 2.5,
+        copyPollTimeoutSeconds: TimeInterval = ClipboardGuard.defaultCopyPollTimeoutSeconds,
         copyPollIntervalSeconds: TimeInterval = 0.08,
         idleTimeProvider: @escaping IdleTimeProvider = ClipboardGuard.systemHIDIdleSeconds,
         sleepFn: @escaping SleepFunction = ClipboardGuard.defaultSleep

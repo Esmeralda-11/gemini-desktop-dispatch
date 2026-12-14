@@ -58,6 +58,7 @@ extension ExecutionPipeline {
     internal func handleSlotInterruptionFailure(
         _ current: RunRecord, reason: String, forceNewConversation: Bool, wallElapsed: Double, autoDrain: Bool = true
     ) async throws -> RunRecord {
+        try Task.checkCancellation()
         let normalizedReason = FailureReasonSanitizer.sanitize(
             reason, stage: current.stage, runId: current.runId, slotId: current.slotId,
             conversationId: current.conversationId)
@@ -65,6 +66,7 @@ extension ExecutionPipeline {
             return try await failNonSlotRun(current, reason: normalizedReason, wallElapsed: wallElapsed)
         }
         return try await withClaimedHarvest(current) {
+            try Task.checkCancellation()
             let maxAllowed = max(0, current.maxAutoResume)
             let exhaustedNote =
                 "auto_resume_exhausted (\(current.autoResumeCount)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover."
@@ -76,7 +78,11 @@ extension ExecutionPipeline {
             let attempt = current.autoResumeCount + 1
             let snap = try? await workspace.snapshotPartial(
                 slotPath: slotPath, runId: current.runId, tag: "attempt-\(attempt)")
+            try Task.checkCancellation()
             workspace.renewSlotLease(slotId: slotId, restoreLeased: true)
+            let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
+            let backedUpBeacon: Data? =
+                !Security.isSymlink(beaconURL.path) ? (try? Data(contentsOf: beaconURL)) : nil
             workspace.removeStaleBeacon(slotPath: slotPath)
             let newNonce = UUID().uuidString.lowercased()
             let cleanReason = Security.scrubSecrets(normalizedReason)
@@ -87,6 +93,9 @@ extension ExecutionPipeline {
             defer {
                 if !nonceSettled {
                     workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                    if let backedUpBeacon, !Security.isSymlink(beaconURL.path) {
+                        try? GDDPaths.atomicWritePrivate(backedUpBeacon, to: beaconURL)
+                    }
                 }
             }
             if !forceNewConversation && !current.conversationId.isEmpty {
@@ -95,7 +104,13 @@ extension ExecutionPipeline {
                 let sameReq = SubmitRequest(
                     prompt: samePrompt, mode: .task, model: current.model, level: nil, folder: nil,
                     conversation: current.conversationRef)
-                resumedSub = try? await uiActor.withSerialUI { try await driver.submit(sameReq) }
+                do {
+                    resumedSub = try await uiActor.withSerialUI { try await driver.submit(sameReq) }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    resumedSub = nil
+                }
             }
             if resumedSub == nil {
                 let relayPrompt =
@@ -104,7 +119,11 @@ extension ExecutionPipeline {
                     prompt: relayPrompt, mode: .task, model: current.model, level: nil, folder: slotPath,
                     conversation: nil)
                 var lastRelayError: Error?
-                do { resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId) } catch {
+                do {
+                    resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
                     lastRelayError = error
                     if Self.isRetryableRelaySubmitError(error) {
                         if relayRetryDelayNanoseconds > 0 {
@@ -115,7 +134,11 @@ extension ExecutionPipeline {
                         do {
                             resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
                             lastRelayError = nil
-                        } catch { lastRelayError = error }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            lastRelayError = error
+                        }
                     }
                 }
                 if resumedSub == nil, let relayError = lastRelayError {
@@ -261,6 +284,8 @@ extension ExecutionPipeline {
                         slotPath: slotPath, slotId: slotId, mode: Self.slotMode(for: current.strategy),
                         sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
                         runId: current.runId, expectedNonce: current.runNonce)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     return try await failAndReleaseSlot(
                         current, reason: "harvest_failed: \(Security.scrubSecrets(error.localizedDescription))",
@@ -340,6 +365,9 @@ extension ExecutionPipeline {
                                     Date().timeIntervalSince1970
                                 )
                         } ?? current
+                    } catch is CancellationError {
+                        workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                        throw CancellationError()
                     } catch {
                         workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
                         return try await failAndReleaseSlot(
