@@ -81,8 +81,7 @@ extension ExecutionPipeline {
             try Task.checkCancellation()
             workspace.renewSlotLease(slotId: slotId, restoreLeased: true)
             let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
-            let backedUpBeacon: Data? =
-                !Security.isSymlink(beaconURL.path) ? (try? Data(contentsOf: beaconURL)) : nil
+            let backedUpBeacon = GDDPaths.readPrivateRegularFile(atPath: beaconURL.path)
             workspace.removeStaleBeacon(slotPath: slotPath)
             let newNonce = UUID().uuidString.lowercased()
             let cleanReason = Security.scrubSecrets(normalizedReason)

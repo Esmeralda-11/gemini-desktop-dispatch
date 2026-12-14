@@ -214,7 +214,10 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
             && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true }
         if b.count >= 4 && ((b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00)
             || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A)) { return true }
-        if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
+        if b.count >= 12 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70,
+            let br = String(bytes: b[8..<12], encoding: .ascii) {
+            return ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis"].contains(br)
+        }
         return b.count >= 2 && b[0] == 0x42 && b[1] == 0x4D
     }
 

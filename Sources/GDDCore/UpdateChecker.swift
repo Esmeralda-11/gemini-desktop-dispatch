@@ -251,9 +251,9 @@ public enum UpdateChecker {
     private static func stateMatchesRepo(_ state: UpdateCheckState?, validRepo: String) -> Bool {
         guard let state else { return false }
         if let stored = state.repo?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty {
-            return stored == validRepo
+            return stored.caseInsensitiveCompare(validRepo) == .orderedSame
         }
-        return validRepo == UpdateCheckConfig.defaultRepo
+        return validRepo.caseInsensitiveCompare(UpdateCheckConfig.defaultRepo) == .orderedSame
     }
     public static func loadState(ledger: LedgerStore?) -> UpdateCheckState? {
         guard let raw = ledger?.getMetaValue(metaKey), let data = raw.data(using: .utf8) else { return nil }

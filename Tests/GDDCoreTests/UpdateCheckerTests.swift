@@ -688,7 +688,9 @@ struct UpdateCheckerTests {
         #expect(cleanApply.jsonPayload?["installed_version"]?.stringValue == "5.6.0")
         let calls = await cleanRecorder.all()
         #expect(calls.count == 5 && calls[1].arguments == ["symbolic-ref", "--short", "-q", "HEAD"])
-        #expect(calls[2].arguments == ["remote", "get-url", "origin"] && calls[3].arguments == ["pull", "--ff-only"])
+        #expect(
+            calls[2].arguments == ["remote", "get-url", "origin"]
+                && calls[3].arguments == ["pull", "--ff-only", "origin", "main"])
         #expect(calls[4].executable == "/bin/bash" && calls[4].arguments == ["./" + scriptName, "--upgrade"])
         #expect(calls[4].cwd == resolvedFakeRepo)
     }

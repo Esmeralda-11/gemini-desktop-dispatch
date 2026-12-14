@@ -376,7 +376,7 @@ extension UpdateChecker {
                         + "与目标仓库 '\(targetRepo)' 不匹配，已中止升级。",
                     commands: manualCmds, sourceRepoPath: validDir)
             }
-            let pullRes = try await runner("/usr/bin/git", ["pull", "--ff-only"], repoURL)
+            let pullRes = try await runner("/usr/bin/git", ["pull", "--ff-only", "origin", "main"], repoURL)
             guard !pullRes.timedOut, pullRes.exitCode == 0 else {
                 return UpdateApplyResult(
                     ok: false, applied: false, status: "git_pull_failed",
