@@ -252,6 +252,13 @@ public enum HookEngine {
             sticky.lastDigest = digestKey
             stickyDirty = true
         }
+        if let reminder = UpdateChecker.evaluateHookReminder(
+            ledger: ledger, config: config.effectiveUpdateCheck, currentVersion: Tools.version, now: now),
+            UpdateChecker.recordHookNotification(
+                stateDir: stateDir, latestVersion: reminder.latestVersion, currentVersion: Tools.version, now: now)
+        {
+            emitted.append(reminder.notice)
+        }
         let br = CommandParser.extractHumanBracketOverride(from: userInput)
         let stateReady =
             ledger != nil || FileManager.default.fileExists(atPath: (stateDir ?? GDDPaths.stateDirectoryURL).path)

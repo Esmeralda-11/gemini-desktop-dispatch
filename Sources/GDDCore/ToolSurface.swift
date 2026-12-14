@@ -654,11 +654,15 @@ public struct ToolExecutor: Sendable {
         switch scope {
         case "summary":
             _ = pipeline.reapStaleRuns()
-            let profile = GDDConfigStore.load(stateDir: profileStateDir).profile
+            let loadedCfg = GDDConfigStore.load(stateDir: profileStateDir)
+            let profile = loadedCfg.profile
+            let updateSnap = UpdateChecker.cachedStatus(
+                ledger: pipeline.ledger, config: loadedCfg.effectiveUpdateCheck, currentVersion: Tools.version)
             let sum = pipeline.ledger.summary(limit: 20, sessionId: scopedSid)
             var obj: [String: JSONValue] = [
                 "ok": .bool(true), "version": .string(Tools.version), "scope": .string(scope),
                 "execution_mode": .string("daemon"),
+                "update": updateSnap.toInspectJSON(),
                 "profile": .object([
                     "active": .string(profile.rawValue), "default_concurrency": .int(profile.defaultConcurrency),
                     "default_desktop_model": .string(profile.defaultDesktopModel),
@@ -701,10 +705,13 @@ public struct ToolExecutor: Sendable {
             let slotFolders = doc.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
             let sum = pipeline.ledger.summary(limit: 10, sessionId: scopedSid)
             let cfgSnap = GDDConfigStore.loadSnapshot(stateDir: profileStateDir)
+            let updateSnap = UpdateChecker.cachedStatus(
+                ledger: pipeline.ledger, config: cfgSnap.config.effectiveUpdateCheck, currentVersion: Tools.version)
             return ToolCallOutcome(
                 payload: .object([
                     "ok": .bool(doc.ok), "version": .string(Tools.version), "scope": .string("doctor"),
                     "execution_mode": .string("daemon"),
+                    "update": updateSnap.toInspectJSON(),
                     "profile": .string(cfgSnap.config.profile.rawValue),
                     "config": cfgSnap.toJSON(),
                     "app_installed": .bool(doc.appInstalled), "app_running": .bool(doc.appRunning),

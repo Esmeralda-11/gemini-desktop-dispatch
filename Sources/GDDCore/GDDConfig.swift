@@ -12,12 +12,91 @@ public enum GDDConfigSource: String, Codable, Sendable, Equatable {
     case parseErrorFallback = "parse_error_fallback"
 }
 
+/// Persistent auto-update check preferences nested under `update_check` in `<stateDir>/config.json`.
+public struct UpdateCheckConfig: Codable, Sendable, Equatable {
+    public static let defaultRepo = "Esmeralda-11/gemini-desktop-dispatch"
+    public static let checkIntervalRange = 1...168
+    public static let remindIntervalRange = 1...720
+
+    public var enabled: Bool
+    public var repo: String
+    public var checkIntervalHours: Int
+    public var remindIntervalHours: Int
+    public var skippedVersion: String?
+    public var sourceRepoPath: String?
+
+    public init(
+        enabled: Bool = true,
+        repo: String = UpdateCheckConfig.defaultRepo,
+        checkIntervalHours: Int = 12,
+        remindIntervalHours: Int = 24,
+        skippedVersion: String? = nil,
+        sourceRepoPath: String? = nil
+    ) {
+        self.enabled = enabled
+        let trimmedRepo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.repo = trimmedRepo.isEmpty ? Self.defaultRepo : trimmedRepo
+        self.checkIntervalHours = min(
+            Self.checkIntervalRange.upperBound, max(Self.checkIntervalRange.lowerBound, checkIntervalHours))
+        self.remindIntervalHours = min(
+            Self.remindIntervalRange.upperBound, max(Self.remindIntervalRange.lowerBound, remindIntervalHours))
+        let trimmedSkip = skippedVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.skippedVersion = (trimmedSkip?.isEmpty == false) ? trimmedSkip : nil
+        let trimmedSource = sourceRepoPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sourceRepoPath = (trimmedSource?.isEmpty == false) ? trimmedSource : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case repo
+        case checkIntervalHours = "check_interval_hours"
+        case remindIntervalHours = "remind_interval_hours"
+        case skippedVersion = "skipped_version"
+        case sourceRepoPath = "source_repo_path"
+    }
+
+    private enum CamelCodingKeys: String, CodingKey {
+        case checkIntervalHours
+        case remindIntervalHours
+        case skippedVersion
+        case sourceRepoPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let camel = try? decoder.container(keyedBy: CamelCodingKeys.self)
+        let enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        let repo = (try? c.decodeIfPresent(String.self, forKey: .repo)) ?? Self.defaultRepo
+        let checkHours =
+            (try? c.decodeIfPresent(Int.self, forKey: .checkIntervalHours))
+            ?? (try? camel?.decodeIfPresent(Int.self, forKey: .checkIntervalHours))
+            ?? 12
+        let remindHours =
+            (try? c.decodeIfPresent(Int.self, forKey: .remindIntervalHours))
+            ?? (try? camel?.decodeIfPresent(Int.self, forKey: .remindIntervalHours))
+            ?? 24
+        let skipped =
+            (try? c.decodeIfPresent(String.self, forKey: .skippedVersion))
+            ?? (try? camel?.decodeIfPresent(String.self, forKey: .skippedVersion))
+        let srcPath =
+            (try? c.decodeIfPresent(String.self, forKey: .sourceRepoPath))
+            ?? (try? camel?.decodeIfPresent(String.self, forKey: .sourceRepoPath))
+        self.init(
+            enabled: enabled,
+            repo: repo,
+            checkIntervalHours: checkHours,
+            remindIntervalHours: remindHours,
+            skippedVersion: skipped,
+            sourceRepoPath: srcPath
+        )
+    }
+}
+
 /// Unified, strongly typed persistent runtime configuration stored in `0600` `<stateDir>/config.json`.
 ///
 /// Consolidates routing profile, virtual stage preferences, sidebar GC settings, disk snapshot GC
-/// settings, unread-dot policy, proactive hook toggle, and preview URL into one hot-reloaded file
-/// so resident `gdd daemon` changes take effect immediately without process restarts or
-/// LaunchServices-stripped environment variables.
+/// settings, unread-dot policy, proactive hook toggle, preview URL, and update check settings into
+/// one hot-reloaded file so resident `gdd daemon` changes take effect immediately without restarts.
 /// High-frequency window geometry (`stage_window_prefs.json`) remains separate to avoid write amplification.
 public struct GDDConfig: Codable, Sendable, Equatable {
     public var profile: RoutingProfile
@@ -27,6 +106,7 @@ public struct GDDConfig: Codable, Sendable, Equatable {
     public var keepUnreadDot: Bool
     public var proactiveHook: Bool?
     public var previewURL: String?
+    public var updateCheck: UpdateCheckConfig?
     public var updatedAtMs: Int64
 
     public init(
@@ -37,6 +117,7 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         keepUnreadDot: Bool = false,
         proactiveHook: Bool? = nil,
         previewURL: String? = nil,
+        updateCheck: UpdateCheckConfig? = nil,
         updatedAtMs: Int64 = 0
     ) {
         self.profile = profile
@@ -46,6 +127,7 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         self.keepUnreadDot = keepUnreadDot
         self.proactiveHook = proactiveHook
         self.previewURL = previewURL
+        self.updateCheck = updateCheck
         self.updatedAtMs = updatedAtMs
     }
 
@@ -57,11 +139,17 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         case keepUnreadDot = "keep_unread_dot"
         case proactiveHook = "proactive_hook"
         case previewURL = "preview_url"
+        case updateCheck = "update_check"
         case updatedAtMs = "updated_at_ms"
+    }
+
+    private enum CamelCodingKeys: String, CodingKey {
+        case updateCheck
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let camel = try? decoder.container(keyedBy: CamelCodingKeys.self)
         self.profile = (try? c.decodeIfPresent(RoutingProfile.self, forKey: .profile)) ?? .balanced
         self.stage = (try? c.decodeIfPresent(StageUserPrefs.self, forKey: .stage)) ?? StageUserPrefs(updatedAtMs: 0)
         self.sidebarGC = (try? c.decodeIfPresent(SidebarGCConfig.self, forKey: .sidebarGC)) ?? SidebarGCConfig()
@@ -72,11 +160,18 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         let rawPreview = (try? c.decodeIfPresent(String.self, forKey: .previewURL))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.previewURL = (rawPreview?.isEmpty == false) ? rawPreview : nil
+        self.updateCheck =
+            (try? c.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck))
+            ?? (try? camel?.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck))
         self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
     }
 
     public var effectiveProactiveHook: Bool {
         proactiveHook ?? (profile == .power)
+    }
+
+    public var effectiveUpdateCheck: UpdateCheckConfig {
+        updateCheck ?? UpdateCheckConfig()
     }
 }
 
@@ -92,7 +187,8 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
     }
 
     public func toJSON() -> JSONValue {
-        .object([
+        let uc = config.effectiveUpdateCheck
+        return .object([
             "file": .string(fileURL.path),
             "source": .string(source.rawValue),
             "profile": .string(config.profile.rawValue),
@@ -123,6 +219,14 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
                 "max_total_bytes": .int(Int(min(config.snapshotGC.maxTotalBytes, UInt64(Int.max)))),
                 "min_protect_age_seconds": .double(config.snapshotGC.minProtectAgeSeconds),
                 "interval_seconds": .double(config.snapshotGC.backgroundIntervalSeconds),
+            ]),
+            "update_check": .object([
+                "enabled": .bool(uc.enabled),
+                "repo": .string(uc.repo),
+                "check_interval_hours": .int(uc.checkIntervalHours),
+                "remind_interval_hours": .int(uc.remindIntervalHours),
+                "skipped_version": uc.skippedVersion.map(JSONValue.string) ?? .null,
+                "source_repo_path": uc.sourceRepoPath.map(JSONValue.string) ?? .null,
             ]),
         ])
     }

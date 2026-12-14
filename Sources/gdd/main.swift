@@ -24,8 +24,9 @@ func printUsage() {
           gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--json]
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
           gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release]
-          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>]
-                 [--state-dir <path>] [--socket <path>] [--json]
+          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
+          gdd update [--check|--apply|--skip <ver>|--clear-skip|--on|--off|--repo <owner/repo>] [--json]
+          gdd version [--state-dir <path>] [--json]
         """)
 }
 
@@ -282,12 +283,16 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
     let shown = incPriv ? r.authorizedFolders : r.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
     let localSnap = GDDConfigStore.loadSnapshot(stateDir: customStateDir)
     let effectiveConfigJSON = remoteConfig ?? localSnap.toJSON()
+    let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: customStateDir, busyTimeoutMs: 50)
+    let updateSnap = UpdateChecker.cachedStatus(
+        ledger: roLedger, config: localSnap.config.effectiveUpdateCheck, currentVersion: r.version)
     if json {
         let mode = r.notes.contains("daemon_unreachable_local_readonly_fallback") ? "local_fallback" : "daemon"
         print(
             JSONValue.object([
                 "ok": .bool(r.ok), "version": .string(r.version), "scope": .string("doctor"),
-                "execution_mode": .string(mode), "app_installed": .bool(r.appInstalled),
+                "execution_mode": .string(mode), "update": updateSnap.toInspectJSON(),
+                "app_installed": .bool(r.appInstalled),
                 "app_running": .bool(r.appRunning), "ax_trusted": .bool(r.axTrusted),
                 "focus_preserved": .bool(r.focusPreserved),
                 "config": effectiveConfigJSON,
@@ -317,6 +322,11 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         }
         if listF { for e in shown { print("  folder \(e.name): \(e.path)") } }
         for n in r.notes { print("  note: \(Security.scrubSecrets(n))") }
+        if localSnap.config.effectiveUpdateCheck.enabled, updateSnap.updateAvailable,
+            let latest = updateSnap.latestVersion
+        {
+            print("  \(UpdateChecker.formatUpdateNotice(latestVersion: latest, currentVersion: r.version))")
+        }
     }
     return r.ok ? 0 : 1
 }
@@ -616,6 +626,48 @@ case "slot":
         map["slot"] = .string(subArgs[1])
     }
     exit(emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(map))))
+case "update":
+    let wantJSON = subArgs.contains("--json")
+    do {
+        let opts = try UpdateCLIParser.parse(args: subArgs)
+        let out = try await UpdateCommandRunner.execute(options: opts)
+        print(out.stdoutText)
+        exit(out.exitCode)
+    } catch {
+        exit(emitCLIError(error.localizedDescription, json: wantJSON))
+    }
+case "version", "--version", "-v":
+    let wantJSON = subArgs.contains("--json")
+    do {
+        let p = try CLIParser.parse(
+            subArgs, valued: ["--state-dir"], allowedFlags: ["--json"], helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd version`")
+        if p.helpRequested {
+            print("Usage: gdd version [--state-dir <path>] [--json]")
+            exit(0)
+        }
+        guard p.positional.isEmpty else {
+            exit(emitCLIError("Unexpected argument '\(p.positional[0])' for `gdd version`.", json: wantJSON))
+        }
+        let stDir = GDDPaths.resolveStateDirURL(stateDirPath: p.expandedPath("--state-dir"))
+        let uc = GDDConfigStore.load(stateDir: stDir).effectiveUpdateCheck
+        let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stDir, busyTimeoutMs: 50)
+        let snap = UpdateChecker.cachedStatus(ledger: ro, config: uc)
+        if p.has("--json") {
+            print(
+                JSONValue.object([
+                    "ok": .bool(true), "version": .string(Tools.version), "update": snap.toInspectJSON(),
+                ]).prettyPrintedJSONString())
+        } else {
+            print("gdd v\(Tools.version)")
+            if uc.enabled, snap.updateAvailable, let latest = snap.latestVersion {
+                print(UpdateChecker.formatUpdateNotice(latestVersion: latest, currentVersion: Tools.version))
+            }
+        }
+        exit(0)
+    } catch {
+        exit(emitCLIError(error.localizedDescription, json: wantJSON))
+    }
 case "-h", "--help", "help": printUsage()
 default:
     StderrLog.write("Unknown subcommand '\(command)'.")

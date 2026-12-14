@@ -415,6 +415,8 @@ extension ExecutionPipeline {
             return BackgroundKeeperTickReport(shortCircuited: true)
         }
         let cfg = loadConfig()
+        await UpdateChecker.triggerBackgroundTickIfDue(
+            ledger: ledger, config: cfg.effectiveUpdateCheck, environment: environmentProvider(), now: now)
         let snapshotConfig = cfg.snapshotGC
         var diskDeletedCount = 0
         var diskReclaimedBytes: UInt64 = 0

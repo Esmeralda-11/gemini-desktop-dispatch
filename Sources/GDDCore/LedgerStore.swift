@@ -662,6 +662,10 @@ public final class LedgerStore: @unchecked Sendable {
             try? execUnlocked(
                 handle,
                 "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)")
+            try? execUnlocked(
+                handle,
+                "CREATE TABLE IF NOT EXISTS kv_meta "
+                    + "(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL)")
             return
         }
         try execUnlocked(handle, "BEGIN IMMEDIATE")
@@ -684,6 +688,8 @@ public final class LedgerStore: @unchecked Sendable {
                     "CREATE TABLE IF NOT EXISTS turn_intents (conversation_id TEXT PRIMARY KEY, allow_downgrade INTEGER NOT NULL DEFAULT 0, explicit_model TEXT, explicit_level TEXT, updated_at REAL NOT NULL, expires_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS kv_meta "
+                        + "(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL)",
                 ] { try execUnlocked(handle, ddl) }
                 try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
             }
@@ -1249,5 +1255,26 @@ public final class LedgerStore: @unchecked Sendable {
                     $0, "SELECT tier, reason FROM tier_cooldowns WHERE until_epoch > ?", [now]
                 ) { r in (r.text(0) != nil && r.text(1) != nil) ? (r.text(0)!, r.text(1)!) : nil })
         }) ?? [:]
+    }
+
+    public func getMetaValue(_ key: String) -> String? {
+        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return (try? withDB {
+            queryUnlocked($0, "SELECT value_json FROM kv_meta WHERE key = ? LIMIT 1", [clean]) {
+                $0.text(0)
+            }.first
+        }) ?? nil
+    }
+
+    public func setMetaValue(
+        _ key: String, _ valueJSON: String, updatedAt: Double = Date().timeIntervalSince1970
+    ) throws {
+        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        try writeStep(
+            "INSERT INTO kv_meta(key, value_json, updated_at) VALUES(?, ?, ?) "
+                + "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+            [clean, Security.scrubSecrets(valueJSON), updatedAt])
     }
 }

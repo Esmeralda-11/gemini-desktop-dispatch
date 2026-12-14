@@ -479,6 +479,10 @@ if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}"
   echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
 fi
 
+if [[ -d "${SCRIPT_DIR}/.git" ]]; then
+  "${TARGET_DIR}/bin/gdd" update --set-source "${SCRIPT_DIR}" --if-unset >/dev/null 2>&1 || true
+fi
+
 echo ""
 echo "下一步建议："
 echo "  - 重启 Antigravity（Cmd+Q 后重新打开）以加载新版二进制与 hooks.json 生命周期钩子"
