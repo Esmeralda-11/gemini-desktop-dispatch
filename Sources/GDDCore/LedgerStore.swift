@@ -682,7 +682,7 @@ public final class LedgerStore: @unchecked Sendable {
                 try? execUnlocked(
                     handle,
                     "CREATE TABLE IF NOT EXISTS kv_meta "
-                        + "(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL)")
+                        + "(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at REAL NOT NULL)")
             }
             return
         }
@@ -707,7 +707,7 @@ public final class LedgerStore: @unchecked Sendable {
                     "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS kv_meta "
-                        + "(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL)",
+                        + "(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at REAL NOT NULL)",
                 ] { try execUnlocked(handle, ddl) }
                 try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
             }
@@ -1275,13 +1275,39 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? [:]
     }
 
+    private func metaColumnsUnlocked(_ handle: OpaquePointer) -> (keyCol: String, valCol: String, hasUpdatedAt: Bool)? {
+        let cols = Set(queryUnlocked(handle, "PRAGMA table_info(kv_meta)") { $0.text(1) })
+        let hasUpdated = cols.contains("updated_at")
+        if cols.contains("k") && cols.contains("v") { return ("k", "v", hasUpdated) }
+        if cols.contains("key") && cols.contains("value_json") { return ("key", "value_json", hasUpdated) }
+        if cols.contains("key") && cols.contains("value") { return ("key", "value", hasUpdated) }
+        return nil
+    }
+
+    private func upsertMetaUnlocked(
+        _ handle: OpaquePointer, cols: (keyCol: String, valCol: String, hasUpdatedAt: Bool),
+        key: String, value: String, updatedAt: Double
+    ) throws {
+        let scrubbed = Security.scrubSecrets(value)
+        if cols.hasUpdatedAt {
+            let sql = "INSERT INTO kv_meta(\(cols.keyCol), \(cols.valCol), updated_at) VALUES(?, ?, ?) "
+                + "ON CONFLICT(\(cols.keyCol)) DO UPDATE SET "
+                + "\(cols.valCol)=excluded.\(cols.valCol), updated_at=excluded.updated_at"
+            try stepDoneUnlocked(handle, sql, [key, scrubbed, updatedAt])
+        } else {
+            let sql = "INSERT INTO kv_meta(\(cols.keyCol), \(cols.valCol)) VALUES(?, ?) "
+                + "ON CONFLICT(\(cols.keyCol)) DO UPDATE SET \(cols.valCol)=excluded.\(cols.valCol)"
+            try stepDoneUnlocked(handle, sql, [key, scrubbed])
+        }
+    }
+
     public func getMetaValue(_ key: String) -> String? {
         let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
-        return (try? withDB {
-            queryUnlocked($0, "SELECT value_json FROM kv_meta WHERE key = ? LIMIT 1", [clean]) {
-                $0.text(0)
-            }.first
+        return (try? withDB { handle in
+            guard let cols = metaColumnsUnlocked(handle) else { return nil }
+            let sql = "SELECT \(cols.valCol) FROM kv_meta WHERE \(cols.keyCol) = ? LIMIT 1"
+            return queryUnlocked(handle, sql, [clean]) { $0.text(0) }.first
         }) ?? nil
     }
 
@@ -1290,10 +1316,10 @@ public final class LedgerStore: @unchecked Sendable {
     ) throws {
         let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        try writeStep(
-            "INSERT INTO kv_meta(key, value_json, updated_at) VALUES(?, ?, ?) "
-                + "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            [clean, Security.scrubSecrets(valueJSON), updatedAt])
+        try withTransaction { handle in
+            guard let cols = metaColumnsUnlocked(handle) else { return }
+            try upsertMetaUnlocked(handle, cols: cols, key: clean, value: valueJSON, updatedAt: updatedAt)
+        }
     }
 
     @discardableResult
@@ -1304,15 +1330,11 @@ public final class LedgerStore: @unchecked Sendable {
         let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return false }
         return try withTransaction { handle in
-            let cur = queryUnlocked(
-                handle, "SELECT value_json FROM kv_meta WHERE key = ? LIMIT 1", [clean]
-            ) { $0.text(0) }.first
+            guard let cols = metaColumnsUnlocked(handle) else { return false }
+            let sel = "SELECT \(cols.valCol) FROM kv_meta WHERE \(cols.keyCol) = ? LIMIT 1"
+            let cur = queryUnlocked(handle, sel, [clean]) { $0.text(0) }.first
             guard let next = try transform(cur) else { return false }
-            try stepDoneUnlocked(
-                handle,
-                "INSERT INTO kv_meta(key, value_json, updated_at) VALUES(?, ?, ?) "
-                    + "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-                [clean, Security.scrubSecrets(next), updatedAt])
+            try upsertMetaUnlocked(handle, cols: cols, key: clean, value: next, updatedAt: updatedAt)
             return true
         }
     }

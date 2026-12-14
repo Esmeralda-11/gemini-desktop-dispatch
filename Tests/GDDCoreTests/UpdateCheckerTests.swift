@@ -323,6 +323,30 @@ struct UpdateCheckerTests {
         #expect(notifyBlockedByLock == false)
         if let lockerDB { _ = sqlite3_exec(lockerDB, "ROLLBACK", nil, nil, nil) }
         let notifyTime: Double = 1_800_001_000
+        // Also verify legacy real-world `kv_meta(k, v, updated_at)` schema compatibility.
+        let legacyKVDir = try makeTempDir("gdd-legacy-kv-cols")
+        defer { try? FileManager.default.removeItem(at: legacyKVDir) }
+        let legacyDBURL = legacyKVDir.appendingPathComponent("gdd.sqlite3")
+        var legacyRaw: OpaquePointer?
+        #expect(sqlite3_open(legacyDBURL.path, &legacyRaw) == SQLITE_OK)
+        if let legacyRaw {
+            _ = sqlite3_exec(legacyRaw, "PRAGMA journal_mode=WAL", nil, nil, nil)
+            _ = sqlite3_exec(
+                legacyRaw,
+                "CREATE TABLE kv_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at REAL NOT NULL)",
+                nil, nil, nil)
+            _ = sqlite3_exec(legacyRaw, "PRAGMA user_version = 5", nil, nil, nil)
+            sqlite3_close(legacyRaw)
+        }
+        _ = Darwin.chmod(legacyDBURL.path, 0o600)
+        let legacyLedger = try LedgerStore.persistent(stateDir: legacyKVDir)
+        let legacySnap = await UpdateChecker.checkIfDue(
+            ledger: legacyLedger, config: UpdateCheckConfig(), currentVersion: "5.4.0", force: true, now: 200
+        ) { _, _ in UpdateHTTPResponse(statusCode: 200, body: Data(#"{"version":"5.5.0"}"#.utf8)) }
+        #expect(legacySnap.latestVersion == "5.5.0" && legacySnap.updateAvailable == true)
+        #expect(UpdateChecker.cachedStatus(
+            ledger: LedgerStore.openReadOnlyIfPresent(stateDir: legacyKVDir),
+            config: UpdateCheckConfig(), currentVersion: "5.4.0").latestVersion == "5.5.0")
         let snap = await UpdateChecker.checkIfDue(
             ledger: rw, config: UpdateCheckConfig(), currentVersion: "5.4.0", force: true, now: notifyTime + 5
         ) { _, _ in
