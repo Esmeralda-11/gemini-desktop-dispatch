@@ -1,4 +1,4 @@
-# Gemini Desktop Dispatch (`gdd` v5.4.0)
+# Gemini Desktop Dispatch (`gdd` v5.5.0)
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -31,7 +31,7 @@ gdd (~7 MB native macOS daemon · millisecond latency · SQLite FIFO queue · ze
 - **Native desktop image pool + multimodal Ask + visual review**: Drives `Gemini.app`'s native image generation locally (no paid API dependency or fallback), supporting **10 aspect ratios** and up to **6 reference images** (`≤20 MB` each), saving full-resolution outputs (`min(w, h) >= 1024px`, lossless `.png`/`.tiff` or `0.92` quality `.jpg`/`.jpeg`) plus `manifest.json` via an atomic clipboard guard. Regular text Ask also accepts reference images (`input_files`), and `slot_mode: "pack"` zero-copies images into Task slots via APFS for multi-image scoring and follow-up edits.
 - **Resilient against mid-run drops**: Slot briefs enforce 20-minute staged checkpointing. On transient failures, `gdd` preserves all partial work via instant APFS `clonefile` snapshots and auto-resumes up to **2 times** (same conversation first, then a relay chat bound to the same slot). Rate-limit hits trigger a 15-minute `tier_cooldowns` backoff without retry storms, and exhausted runs can be recovered anytime via `continue({ action: "resume", job_id })`.
 - **Automatic background cleanup—personal chats stay untouched**: Only managed conversations recorded in the `0600` SQLite ledger are touched. Clears unread dots after ≥10s idle, slowly deletes expired managed sidebar threads (Ask/Task ≥30 min; images ≥24h while always keeping the latest 15; only when keyboard/mouse are idle ≥5 min, max 1 per tick, 60s cooldown), and prunes heavy disk snapshots every 10 min (keeping lightweight `outputs/` and `changes.patch` under a 4 GB cap). Preview anytime with `gdd gc --dry-run`.
-- **Shared state across clients**: Antigravity, Codex, Claude Desktop, and Cursor share one resident daemon, queue, and hot-reloaded `config.json`.
+- **Shared state & zero-telemetry update alerts**: Antigravity, Codex, Claude Desktop, and Cursor share one resident daemon, queue, and hot-reloaded `config.json`. The daemon silently checks for new releases every 12h (zero telemetry, cached in SQLite `kv_meta`, never slowing down ~7 ms hooks) and surfaces a 24h rate-limited notice across hooks, MCP `inspect`/`dispatch`, and CLI (`gdd update --check`, `gdd update --apply`, `--skip`, `--off`).
 
 ---
 
@@ -78,6 +78,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 "$GDD" stage edge left  # Move virtual stage edge (auto | right | left | top | corner)
 "$GDD" stage wall on    # Toggle cursor air-wall (also: gdd stage hotkey ctrl+opt|opt|none, gdd stage on|off)
 "$GDD" inspect summary  # View profile, 6 slots, queue, cooldowns & active runs
+"$GDD" update --check   # Check for newer releases (use --apply to safely pull & upgrade when idle)
 "$GDD" gc --dry-run     # Preview expired managed chats & disk snapshots (read-only)
 ```
 

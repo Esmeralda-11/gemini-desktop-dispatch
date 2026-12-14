@@ -1,4 +1,4 @@
-# Gemini Desktop Dispatch（`gdd` v5.4.0）
+# Gemini Desktop Dispatch（`gdd` v5.5.0）
 
 [English](./README.md) | **简体中文**
 
@@ -31,7 +31,7 @@ gdd（约 7 MB 原生常驻程序 · 毫秒级响应 · 本地 SQLite 队列 · 
 - **批量桌面生图 + 看图问答 + 视觉评审闭环**：纯本机驱动桌面端原生「生成图片」（零云端 API 依赖），支持 10 种常用画幅与最多 6 张参考图（单张 `≤20MB`），剪贴板安全守护后保存短边 `≥1024px` 原图（无损 `.png`/`.tiff` 或 `0.92` 高质量 `.jpg`/`.jpeg`）与 `manifest.json`；普通问答也能直接贴参考图追问，还能把生图零拷贝送进任务槽做对比打分。
 - **不怕中途断线，自动保底续跑**：槽位任务内置 20 分钟阶段落盘约定；遇偶发中断不清空成果，先通过 APFS 秒级写时复制（`clonefile`）存下快照，再自动续跑最多 2 次（原对话接力或新窗挂接同一槽位）；遇限流自动冷却 15 分钟不死磕；极端情况也能用 `continue({ action: "resume", job_id })` 一键恢复。
 - **全自动无感打扫，绝不碰个人聊天**：所有托管任务均记录在本地 `0600` 权限 SQLite 账本中；闲置后自动消未读蓝点（键鼠空闲 ≥10 秒），按白名单低速清理过期托管对话（普通任务/问答 ≥30 分钟、生图 ≥24 小时且永远保留最近 15 条；键鼠完全空闲 ≥5 分钟、每轮最多删 1 条且冷却 60 秒）与超期磁盘大快照（保留轻量化 `outputs/` 与 `changes.patch`，总容量 ≤4 GB）。随时也可运行 `gdd gc --dry-run` 预览。
-- **多客户端共享同一套状态**：Antigravity、Codex、Claude Desktop、Cursor 共享同一常驻后台、配置与队列；所有偏好统一放在单一热加载配置文件 `config.json`，改完立即生效无需重启。
+- **多客户端共享状态与零遥测新版本提醒**：Antigravity、Codex、Claude Desktop、Cursor 共享同一常驻后台、热加载 `config.json` 与队列；守护后台每 12 小时零遥测静默检测新版本（缓存于既有 SQLite `kv_meta`，零拖慢 ~7 ms 钩子），有更新时按 24 小时防刷屏节流在钩子、MCP `inspect`/`dispatch` 与 CLI 提示，随时可用 `gdd update --check` 查看或 `gdd update --apply` 安全升级。
 
 ---
 
@@ -78,6 +78,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 "$GDD" stage edge left  # 切换虚拟副屏停靠边（auto / right / left / top / corner）
 "$GDD" stage wall on    # 开关光标空气墙（支持 gdd stage hotkey ctrl+opt|opt|none 和 gdd stage on|off）
 "$GDD" inspect summary  # 查看档位、6 槽位占用、排队队列与限流冷却
+"$GDD" update --check   # 联网检查新版本（空闲时可运行 gdd update --apply 安全拉取并升级）
 "$GDD" gc --dry-run     # 预览可清理的过期托管对话与磁盘快照（零修改）
 ```
 

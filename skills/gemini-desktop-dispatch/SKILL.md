@@ -1,9 +1,9 @@
 ---
 name: gemini-desktop-dispatch
-description: Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进程插件（可执行文件 ./bin/gdd，版本 v5.4.0，零外部依赖）调度手册。通过派发工具 dispatch、续等工具 continue、检查工具 inspect 三项紧凑 MCP 工具、1..12 路统一 FIFO 队列与并发桌面对话生图池、单一热加载配置 config.json、零令牌后台等待命令 gdd wait、顶层虚拟舞台管理命令 gdd stage、统一持久化侧边栏会话防串台、单一 SQLite WAL 共享账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机桌面端应用 Gemini.app 6 槽位并发与自动排队执行重活。
+description: Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进程插件（可执行文件 ./bin/gdd，版本 v5.5.0，零外部依赖）调度手册。通过派发工具 dispatch、续等工具 continue、检查工具 inspect 三项紧凑 MCP 工具、1..12 路统一 FIFO 队列与并发桌面对话生图池、单一热加载配置 config.json、零令牌后台等待命令 gdd wait、顶层虚拟舞台管理命令 gdd stage、零遥测更新检测与升级命令 gdd update、统一持久化侧边栏会话防串台、单一 SQLite WAL 共享账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机桌面端应用 Gemini.app 6 槽位并发与自动排队执行重活。
 ---
 
-# 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.4.0）调度手册
+# 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.5.0）调度手册
 
 所有功能由面向 **Apple Silicon `macOS 15+`** 的纯原生 Swift 6 单引擎常驻守护进程可执行文件 **`./bin/gdd`**（宿主应用包 `~/Applications/gdd.app`，采用辅助进程策略 `.accessory`，绑定统一本地套接字 `gdd.sock`，纯本机桌面驱动、零云端付费 API 分支）执行：问答与任务全链路统一走普通持久化侧边栏会话（原生会话唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点并分层延时回收：普通任务/问答完工交付 ≥30 分钟自动清理，生图会话默认保护 ≥24 小时且至少最近 15 条，严格仅清理账本登记会话、绝不触碰个人对话，全部策略收敛至 `<stateDir>/config.json` 热加载并支持应急命令 `gdd gc`）；单一 SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 个物理隔离槽位 `slot-1..6` + 动态过滤已授权目录 + 1..12 路统一 FIFO 自动排队（含生图池与多路 `detach: true` 亚秒级预入队） + 全机型 6 档高度自适应避角虚拟舞台与会话层事件拦截器 `CGEventTap` 8ms/2pt 节流零黏滞光标空气墙防抢焦（支持权限恢复自动热升级） + 2 次分层自动续跑与原生 APFS `clonefile` 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），文件总线通过内核事件源 `DispatchSource` 唤醒，后台等待期消耗 `0` 主控令牌。
 
@@ -115,6 +115,9 @@ description: Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进�
   - **磁盘快照自动回收（纯文件、零界面、每 10 分钟）**：永久保留 `outputs/` 与 `changes.patch` 及运行中/待审批任务，自动清理已完结重型副本（≥24 小时）、失败断点快照（≥72 小时）并守住总上限 4 GB。
   - **侧栏会话自动回收（零水位线、空闲低速流控）**：严格仅处理账本登记的 `c_...` 托管会话（绝不触碰个人对话）；普通任务/问答 ≥30 分钟、生图 ≥24 小时且保护最新 15 条；消蓝点须键鼠空闲 ≥10 秒，删对话须键鼠空闲 ≥5 分钟、每轮仅 1 条、轮间冷却 60 秒，点击程序坞秒级抢占退场且切走后不抢回副屏。
   - 极客应急命令：`gdd gc [--dry-run] [--older-than <30m|2h|24h|0s>] [--include-images] [--limit <1..200>] [--json]`（同时预览/回收侧栏会话与磁盘重型快照）。
+- **零遥测新版本自动检测与安全升级命令 `gdd update`**：
+  - 守护进程冷启动首跳与后台每 12 小时异步检查远端版本（优先直读 `raw.githubusercontent.com/<repo>/main/plugin.json` 防 API 限流，状态存于既有 SQLite `kv_meta` 表、零新增状态目录文件、零阻塞 ~7ms 钩子），有新版本时在 Antigravity 钩子、Codex 钩子、MCP `inspect`/`dispatch` 及 `gdd doctor`/`gdd version` 共用 24 小时冷却提醒。
+  - 常用命令：`gdd update --check [--json]`（只读联网查验）、`gdd update --apply`（先校验无在途/排队/待审批任务与非空闲槽位、核对 `main` 分支与 `origin` 仓库及拉取后 `install.sh` 非软链再安全升级）、`gdd update --skip <ver>` / `--clear-skip` / `--on` / `--off` / `--repo <owner/repo>`。
 
 ---
 

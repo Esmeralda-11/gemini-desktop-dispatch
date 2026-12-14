@@ -611,13 +611,13 @@ struct GeminiAXTests {
     }
 
     @Test(
-        "GeminiDriver doctor(includeModels:includeFolders:) v5.4.0 zero-popover passive report & unauthorized guard"
+        "GeminiDriver doctor(includeModels:includeFolders:) v5.5.0 zero-popover passive report & unauthorized guard"
     )
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
         ]
-        #expect(GeminiDriver.driverVersion == "5.4.0")
+        #expect(GeminiDriver.driverVersion == "5.5.0")
 
         // Default zero-popover doctor(includeModels: true): on cold cache, never actively pops open
         // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
@@ -628,7 +628,7 @@ struct GeminiAXTests {
         #expect(seeded.models == ["auto", "hydrogen", "carbon"])
         await passiveDriver.clearCachedCapabilities()
         let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(passiveReport.version == "5.4.0")
+        #expect(passiveReport.version == "5.5.0")
         #expect(passiveReport.focusPreserved == true)
         #expect(passiveReport.availableModels.contains("auto"))
         #expect(passiveReport.availableModels.contains("hydrogen"))
@@ -643,7 +643,7 @@ struct GeminiAXTests {
         }
 
         let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "5.4.0")
+        #expect(reportWithoutFolders.version == "5.5.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
