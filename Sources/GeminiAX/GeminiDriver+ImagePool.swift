@@ -26,7 +26,7 @@ extension GeminiDriver {
                 let composer = findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window)
             {
                 _ = try? ax.setValue(promptText, on: composer)
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try await Task.sleep(nanoseconds: 120_000_000)
             }
             try await ensureAspectRatioSelected(rawRatio, in: window, appEl: appEl, pid: pid)
         }
@@ -136,11 +136,18 @@ extension GeminiDriver {
     internal func ensureGenerateImageToolEnabled(
         expectedConversationId: String? = nil, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws {
+        try Task.checkCancellation()
         let pane = ax.findRightPaneElement(in: window) ?? window
-        if let snap = try? await ax.snapshotTree(
-            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
-            GeminiSelectors.hasActiveGenerateImageChip(in: snap)
-        {
+        let preSnap: AXNode?
+        do {
+            preSnap = try await ax.snapshotTree(
+                pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            preSnap = nil
+        }
+        if let preSnap, GeminiSelectors.hasActiveGenerateImageChip(in: preSnap) {
             return
         }
         let findToolsBtn: () -> AXUIElement? = {
@@ -161,6 +168,8 @@ extension GeminiDriver {
                     pressFailedMessage: { "Failed to enable Generate image tool (AXError \($0.rawValue))." },
                     settleNanoseconds: 25_000_000,
                     in: window, appEl: appEl, pid: pid)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 menuError = error
             }
@@ -179,11 +188,18 @@ extension GeminiDriver {
             }
         }
         if let menuError { throw menuError }
-        let activated = try? await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) { () -> Bool? in
+        let activated = try await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) { () -> Bool? in
             let p = ax.findRightPaneElement(in: window) ?? window
-            guard let snap = try? await ax.snapshotTree(
-                p, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
-            else { return nil }
+            let snap: AXNode?
+            do {
+                snap = try await ax.snapshotTree(
+                    p, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                snap = nil
+            }
+            guard let snap else { return nil }
             return GeminiSelectors.hasActiveGenerateImageChip(in: snap) ? true : nil
         }
         guard activated == true else {
@@ -273,10 +289,10 @@ extension GeminiDriver {
 
     internal static func shouldRetryImageExtractionInCall(_ error: Error, attempt: Int) -> Bool {
         if error is CancellationError { return false }
-        if case ClipboardGuardError.thumbnailTooSmall = error { return attempt < 2 }
+        if case ClipboardGuardError.thumbnailTooSmall = error { return attempt == 0 }
         if case ClipboardGuardError.emptyClipboardAfterCopy = error { return attempt == 0 }
         if case DriverError.submissionFailed(let msg) = error, isMissingCopyImageMenuItemMessage(msg) {
-            return attempt < 2
+            return attempt == 0
         }
         return false
     }
@@ -287,7 +303,7 @@ extension GeminiDriver {
         extractWithCard: (Card, Int) async throws -> ExtractedImageResult
     ) async throws -> ExtractedImageResult {
         var lastError: Error?
-        for attempt in 0..<3 {
+        for attempt in 0..<2 {
             try Task.checkCancellation()
             guard let card = try await resolveCard(attempt) else {
                 throw lastError
@@ -400,11 +416,11 @@ extension GeminiDriver {
                                 appEl: appHandle.element, window: winHandle.element,
                                 anchor: activeCompHandle.element, pid: pid,
                                 alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
-                            try? await Task.sleep(nanoseconds: 60_000_000)
+                            try await Task.sleep(nanoseconds: 60_000_000)
                             _ = axClient.setFocused(activeCompHandle.element)
                             await axClient.postPasteShortcutToPidAsync(pid)
                         }
-                        _ = try? await Self.awaitCondition(timeout: 1.2, pollNanoseconds: 60_000_000) {
+                        _ = try await Self.awaitCondition(timeout: 1.2, pollNanoseconds: 60_000_000) {
                             () -> Bool? in
                             await self.hasComposerUploadingOrNewAttachment(
                                 in: winHandle.element, beforeCount: beforeCount)
@@ -457,8 +473,12 @@ extension GeminiDriver {
             let msgRoot = messageRootElement(in: rightPane)
             let meta = await state.meta(for: conv.id)
             if beforeCardCount > 0 {
-                guard let trailingSnap = try? await snapshotLatestMessageWindow(in: msgRoot, window: window)
-                else {
+                let trailingSnap: AXNode
+                do {
+                    trailingSnap = try await snapshotLatestMessageWindow(in: msgRoot, window: window)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
                     throw DriverError.transientWindowLost(
                         "Failed to verify new image card count before extraction.")
                 }
@@ -478,6 +498,11 @@ extension GeminiDriver {
             let appHandle = AXElementHandle(appEl)
             let winHandle = AXElementHandle(window)
             let axClient = self.ax
+            let refreshLatestCardHandle: @Sendable () -> AXElementHandle? = {
+                let pane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+                let root = self.messageRootElement(in: pane)
+                return self.findLatestImageCardElementSync(in: root).map(AXElementHandle.init)
+            }
             return try await Self.executeImageExtractionWithRetry(
                 resolveCard: { attempt -> AXElementHandle? in
                     if attempt == 0 { return initialCardHandle }
@@ -491,21 +516,31 @@ extension GeminiDriver {
                             force: false, settleNanoseconds: 30_000_000)
                     }
                     axClient.setMessagingTimeout(activeCardHandle.element, seconds: 0.8)
+                    var postScrollCard = activeCardHandle
                     if AXUIElementPerformAction(activeCardHandle.element, "AXScrollToVisible" as CFString) == .success {
-                        try? await Task.sleep(nanoseconds: 25_000_000)
+                        try await Task.sleep(nanoseconds: 25_000_000)
+                        let refreshedPane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+                        let refreshedRoot = self.messageRootElement(in: refreshedPane)
+                        if let refreshedEl = await self.findLatestImageCardElement(in: refreshedRoot) {
+                            postScrollCard = AXElementHandle(refreshedEl)
+                        } else if let syncRefreshed = refreshLatestCardHandle() {
+                            postScrollCard = syncRefreshed
+                        }
                     }
+                    let resolvedCard = postScrollCard
                     let extracted = try await self.clipboardGuard.extractImageToFile(
                         outputPath: outputPath,
                         minShortEdge: minShortEdge,
                         skipIdleWait: true
                     ) {
                         let selection = try await self.selectContextMenuItem(
-                            anchor: activeCardHandle, app: appHandle, window: winHandle, pid: pid,
+                            anchor: resolvedCard, refreshAnchor: refreshLatestCardHandle,
+                            app: appHandle, window: winHandle, pid: pid,
                             timeout: 1.5, focusBeforeOpen: false, match: GeminiSelectors.isCopyImageMenuItem)
                         guard let copyItemHandle = selection.matchedItem else {
                             axClient.dismissMenuSafely(
                                 appEl: appHandle.element, window: winHandle.element,
-                                anchor: activeCardHandle.element, pid: pid, alwaysSendEscapeFallback: true)
+                                anchor: selection.finalButton.element, pid: pid, alwaysSendEscapeFallback: true)
                             throw DriverError.submissionFailed(
                                 "Copy image menu item not found in generated image context menu.")
                         }
@@ -537,14 +572,39 @@ extension GeminiDriver {
         return cards.last
     }
 
+    internal func findLatestImageCardElementSync(in msgRoot: AXUIElement) -> AXUIElement? {
+        let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
+        let roots: [AXUIElement]
+        if trailingRows.isEmpty {
+            roots = [msgRoot]
+        } else {
+            let rowSnaps = ax.snapshotTrailingMessageRows(in: msgRoot, trailingCount: 8, maxDepth: 8)
+            if rowSnaps.count == trailingRows.count {
+                let range = GeminiSelectors.sliceTrailingAssistantRowIndices(in: rowSnaps)
+                if range.isEmpty { return nil }
+                roots = Array(trailingRows[range])
+            } else {
+                roots = trailingRows
+            }
+        }
+        var cards: [AXUIElement] = []
+        for root in roots {
+            cards.append(contentsOf: ax.findAllElements(
+                in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false,
+                matching: GeminiSelectors.isRichImageCard))
+        }
+        return cards.last
+    }
+
     private func selectContextMenuItem(
-        anchor: AXElementHandle, app: AXElementHandle, window: AXElementHandle, pid: pid_t,
+        anchor: AXElementHandle, refreshAnchor: (() -> AXElementHandle?)? = nil,
+        app: AXElementHandle, window: AXElementHandle, pid: pid_t,
         timeout: Float, focusBeforeOpen: Bool, match: @escaping @Sendable (AXNode) -> Bool
-    ) async throws -> (matchedItem: AXElementHandle?, finalToken: AXAsyncPressToken?) {
+    ) async throws -> (matchedItem: AXElementHandle?, finalButton: AXElementHandle, finalToken: AXAsyncPressToken?) {
         let axClient = self.ax
         let sel = try await driveFolderPopupSelection(
             initialButton: anchor,
-            refreshButton: { anchor },
+            refreshButton: refreshAnchor ?? { anchor },
             openMenu: { handle in
                 if focusBeforeOpen { _ = axClient.setFocused(handle.element) }
                 return axClient.showMenuAsync(handle.element, timeout: timeout)
@@ -563,6 +623,6 @@ extension GeminiDriver {
                     pid: pid, alwaysSendEscapeFallback: true)
             }
         )
-        return (sel.matchedItem, sel.finalToken)
+        return (sel.matchedItem, sel.finalButton, sel.finalToken)
     }
 }

@@ -247,10 +247,12 @@ extension ExecutionPipeline {
 
     internal static func isRetryableImageExtractError(_ error: Error) -> Bool {
         if error is CancellationError { return false }
-        if String(describing: error) == "emptyClipboardAfterCopy" { return true }
+        let described = String(describing: error)
+        if described == "emptyClipboardAfterCopy" || described.hasPrefix("thumbnailTooSmall") { return true }
         let lower = error.localizedDescription.lowercased()
         return lower.contains("clipboard did not receive image data after copy action")
             || lower.contains("copy image menu item not found")
+            || lower.contains("smaller than minimum short edge")
     }
 
     internal func settleSlotRunFromValidBeaconIfPresent(
@@ -338,7 +340,9 @@ extension ExecutionPipeline {
                         }
                     }
                     if active.conversationId.hasPrefix("pending-") {
+                        try Task.checkCancellation()
                         guard wallElapsed < pendingConversationTimeoutSeconds else {
+                            try Task.checkCancellation()
                             let timeoutReason =
                                 "pending_conversation_bind_timeout: sidebar conversation ID ('\(active.conversationId)') could not be resolved within \(Int(pendingConversationTimeoutSeconds.rounded()))s."
                             return active.strategy.usesSlot

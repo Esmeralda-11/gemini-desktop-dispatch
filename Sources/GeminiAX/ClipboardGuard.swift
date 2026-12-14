@@ -36,15 +36,12 @@ public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
 
 public struct PasteboardItemSnapshot: Sendable, Equatable {
     public var typesAndData: [(type: String, data: Data)]
-
-    public init(typesAndData: [(type: String, data: Data)]) {
-        self.typesAndData = typesAndData
-    }
+    public init(typesAndData: [(type: String, data: Data)]) { self.typesAndData = typesAndData }
 
     public static func == (lhs: PasteboardItemSnapshot, rhs: PasteboardItemSnapshot) -> Bool {
         guard lhs.typesAndData.count == rhs.typesAndData.count else { return false }
-        for (a, b) in zip(lhs.typesAndData, rhs.typesAndData) {
-            if a.type != b.type || a.data != b.data { return false }
+        for (a, b) in zip(lhs.typesAndData, rhs.typesAndData) where a.type != b.type || a.data != b.data {
+            return false
         }
         return true
     }
@@ -57,28 +54,21 @@ public struct PasteboardSnapshot: Sendable, Equatable {
     public var hadSkippedLargeOrPromised: Bool
 
     public init(
-        items: [PasteboardItemSnapshot] = [],
-        totalBytes: Int = 0,
-        truncated: Bool = false,
-        hadSkippedLargeOrPromised: Bool = false
+        items: [PasteboardItemSnapshot] = [], totalBytes: Int = 0,
+        truncated: Bool = false, hadSkippedLargeOrPromised: Bool = false
     ) {
-        self.items = items
-        self.totalBytes = totalBytes
-        self.truncated = truncated
-        self.hadSkippedLargeOrPromised = hadSkippedLargeOrPromised
+        (self.items, self.totalBytes, self.truncated, self.hadSkippedLargeOrPromised) =
+            (items, totalBytes, truncated, hadSkippedLargeOrPromised)
     }
 }
 
 public protocol PasteboardAccessing: Sendable {
     var changeCount: Int { get }
     func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot
-    @discardableResult
-    func clearContents() -> Int
-    @discardableResult
-    func writePNGData(_ data: Data) -> Int
+    @discardableResult func clearContents() -> Int
+    @discardableResult func writePNGData(_ data: Data) -> Int
     func readImageData() -> Data?
-    @discardableResult
-    func restore(_ snapshot: PasteboardSnapshot) -> Bool
+    @discardableResult func restore(_ snapshot: PasteboardSnapshot) -> Bool
 }
 
 public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Sendable {
@@ -173,105 +163,164 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     private static let supportedFileURLExtensions: Set<String> = [
         "png", "jpg", "jpeg", "tiff", "tif", "webp", "heic", "heif", "bmp", "gif",
     ]
+    private static let allowedSystemRootSymlinks: Set<String> = ["/var", "/tmp", "/etc"]
+    private static let userDarwinTempRoot: String? = {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 else { return nil }
+        let raw = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let canon = Security.canonicalizePath(raw)
+        return canon.isEmpty ? nil : canon
+    }()
+
+    private static func hasUnsafeSymlinkComponent(in path: String) -> Bool {
+        if Security.isSymlink(path) { return true }
+        var cur = URL(fileURLWithPath: path).deletingLastPathComponent()
+        while cur.path.count > 1 {
+            let p = cur.path
+            if !allowedSystemRootSymlinks.contains(p) && Security.isSymlink(p) { return true }
+            let next = cur.deletingLastPathComponent()
+            if next.path == p { break }
+            cur = next
+        }
+        return false
+    }
+
+    private static func isUnsafeClipboardFilePath(_ rawPath: String) -> Bool {
+        if rawPath.isEmpty || Security.isSensitivePath(rawPath) || Security.isForbiddenOutputPath(rawPath) {
+            return true
+        }
+        let canon = Security.canonicalizePath(rawPath)
+        if Security.isSensitivePath(canon) || Security.isForbiddenOutputPath(canon) { return true }
+        for sys in ["/System", "/etc", "/private/etc", "/usr", "/bin", "/sbin", "/Library", "/dev"]
+        where Security.isSubpath(canon, of: sys) { return true }
+        if Security.isSubpath(canon, of: "/var") || Security.isSubpath(canon, of: "/private/var") {
+            if let userTmp = userDarwinTempRoot, Security.isSubpath(canon, of: userTmp) { return false }
+            let fmTmp = Security.canonicalizePath(FileManager.default.temporaryDirectory.path)
+            return !(Security.isSubpath(fmTmp, of: "/private/var/folders") && Security.isSubpath(canon, of: fmTmp))
+        }
+        let home = Security.canonicalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
+        return Security.forbiddenHomeSubdirs.contains {
+            Security.isSubpath(canon, of: (home as NSString).appendingPathComponent($0))
+        }
+    }
+
+    public static func hasValidImageMagicBytes(_ header: Data) -> Bool {
+        let b = [UInt8](header.prefix(16))
+        if b.count >= 4 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return true }
+        if b.count >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return true }
+        if b.count >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38
+            && (b[4] == 0x37 || b[4] == 0x39) && b[5] == 0x61 { return true }
+        if b.count >= 12 && b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
+            && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true }
+        if b.count >= 4 && ((b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00)
+            || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A)) { return true }
+        if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
+        return b.count >= 2 && b[0] == 0x42 && b[1] == 0x4D
+    }
+
+    private static func readBytesFromFD(_ fd: Int32, into base: UnsafeMutableRawPointer, count: Int) -> Int? {
+        var readTotal = 0
+        while readTotal < count {
+            let n = Darwin.read(fd, base.advanced(by: readTotal), count - readTotal)
+            if n > 0 { readTotal += n } else if n == 0 { break } else if errno != EINTR { return nil }
+        }
+        return readTotal
+    }
 
     public static func readSafeLocalImageFileURL(
-        _ rawFileURLData: Data,
-        maxBytes: Int = maxClipboardFileURLBytes
+        _ rawFileURLData: Data, maxBytes: Int = maxClipboardFileURLBytes
     ) -> Data? {
         guard !rawFileURLData.isEmpty, maxBytes > 0 else { return nil }
         let parsedURL: URL? =
             URL(dataRepresentation: rawFileURLData, relativeTo: nil)
             ?? String(data: rawFileURLData, encoding: .utf8)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { raw in
-                    guard !raw.isEmpty else { return nil }
-                    return raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : URL(string: raw)
-                }
+                .flatMap { $0.isEmpty ? nil : ($0.hasPrefix("/") ? URL(fileURLWithPath: $0) : URL(string: $0)) }
         guard let url = parsedURL, url.isFileURL else { return nil }
-        let ext = url.pathExtension.lowercased()
-        guard supportedFileURLExtensions.contains(ext) else { return nil }
-        let path = url.standardizedFileURL.path
-        guard !path.isEmpty,
-            !Security.isSymlink(path),
-            !Security.isSensitivePath(path),
-            !Security.isSensitivePath(Security.canonicalizePath(path))
+        let nsURL = url as NSURL
+        let stdURL = (nsURL.isFileReferenceURL() ? nsURL.filePathURL : nil)?.standardizedFileURL
+            ?? url.standardizedFileURL
+        let path = stdURL.path
+        guard !path.isEmpty, supportedFileURLExtensions.contains(stdURL.pathExtension.lowercased()),
+            !hasUnsafeSymlinkComponent(in: path), !isUnsafeClipboardFilePath(path)
         else { return nil }
         var lstatBuf = Darwin.stat()
-        guard Darwin.lstat(path, &lstatBuf) == 0,
-            (lstatBuf.st_mode & S_IFMT) == S_IFREG,
-            lstatBuf.st_size > 0,
-            lstatBuf.st_size <= Int64(maxBytes)
+        guard Darwin.lstat(path, &lstatBuf) == 0, (lstatBuf.st_mode & S_IFMT) == S_IFREG,
+            lstatBuf.st_size > 0, lstatBuf.st_size <= Int64(maxBytes)
         else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
         var fstatBuf = Darwin.stat()
-        guard Darwin.fstat(fd, &fstatBuf) == 0,
-            (fstatBuf.st_mode & S_IFMT) == S_IFREG,
-            fstatBuf.st_ino == lstatBuf.st_ino,
-            fstatBuf.st_size > 0,
-            fstatBuf.st_size <= Int64(maxBytes)
+        guard Darwin.fstat(fd, &fstatBuf) == 0, (fstatBuf.st_mode & S_IFMT) == S_IFREG,
+            fstatBuf.st_ino == lstatBuf.st_ino, fstatBuf.st_dev == lstatBuf.st_dev,
+            fstatBuf.st_size > 0, fstatBuf.st_size <= Int64(maxBytes)
+        else { return nil }
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard Darwin.fcntl(fd, F_GETPATH, &pathBuf) == 0 else { return nil }
+        let kernelPath = String(decoding: pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard !kernelPath.isEmpty,
+            supportedFileURLExtensions.contains(URL(fileURLWithPath: kernelPath).pathExtension.lowercased()),
+            !isUnsafeClipboardFilePath(kernelPath)
         else { return nil }
         let expectedSize = Int(fstatBuf.st_size)
+        let probeTarget = min(16, expectedSize)
+        var header = Data(count: probeTarget)
+        let probeRead = header.withUnsafeMutableBytes { raw -> Int? in
+            guard let base = raw.baseAddress else { return nil }
+            return readBytesFromFD(fd, into: base, count: probeTarget)
+        }
+        guard let probeRead, probeRead > 0 else { return nil }
+        if probeRead < probeTarget { header.removeSubrange(probeRead..<probeTarget) }
+        guard hasValidImageMagicBytes(header) else { return nil }
+        if expectedSize <= probeRead { return header }
         var buffer = Data(count: expectedSize)
-        var totalRead = 0
-        let readOK = buffer.withUnsafeMutableBytes { rawBuf -> Bool in
-            guard let base = rawBuf.baseAddress else { return false }
-            while totalRead < expectedSize {
-                let n = Darwin.read(fd, base.advanced(by: totalRead), expectedSize - totalRead)
-                if n > 0 {
-                    totalRead += n
-                } else if n == 0 {
-                    break
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return totalRead > 0
+        buffer.replaceSubrange(0..<probeRead, with: header)
+        let restRead = buffer.withUnsafeMutableBytes { raw -> Int? in
+            guard let base = raw.baseAddress else { return nil }
+            return readBytesFromFD(fd, into: base.advanced(by: probeRead), count: expectedSize - probeRead)
         }
-        guard readOK else { return nil }
-        if totalRead < expectedSize {
-            buffer.removeSubrange(totalRead..<expectedSize)
-        }
+        guard let restRead else { return nil }
+        let totalRead = probeRead + restRead
+        if totalRead < expectedSize { buffer.removeSubrange(totalRead..<expectedSize) }
         return buffer.isEmpty ? nil : buffer
     }
 
     public static func extractImageData(
         readType: (NSPasteboard.PasteboardType) -> Data?,
+        hasFileURL: (() -> Bool)? = nil,
         maxFileURLBytes: Int = maxClipboardFileURLBytes,
         fallbackImageData: () -> Data? = { nil }
     ) -> Data? {
         for pbType in supportedDirectImageTypes {
-            if let data = readType(pbType), !data.isEmpty {
-                return data
-            }
+            if let data = readType(pbType), !data.isEmpty { return data }
         }
-        if let fileURLData = readType(.fileURL), !fileURLData.isEmpty,
-            let fileBytes = readSafeLocalImageFileURL(fileURLData, maxBytes: maxFileURLBytes)
-        {
-            return fileBytes
+        if let fileURLData = readType(.fileURL), !fileURLData.isEmpty {
+            return readSafeLocalImageFileURL(fileURLData, maxBytes: maxFileURLBytes)
         }
-        if let fallback = fallbackImageData(), !fallback.isEmpty {
-            return fallback
-        }
+        if hasFileURL?() == true { return nil }
+        if let fallback = fallbackImageData(), !fallback.isEmpty { return fallback }
         return nil
     }
 
     public func readImageData() -> Data? {
         let pb = NSPasteboard.general
+        let legacyFilenames = NSPasteboard.PasteboardType("NSFilenamesPboardType")
         return Self.extractImageData(
             readType: { pbType in
                 if let direct = pb.data(forType: pbType), !direct.isEmpty { return direct }
                 return pb.pasteboardItems?.lazy.compactMap { $0.data(forType: pbType) }.first { !$0.isEmpty }
             },
+            hasFileURL: {
+                pb.types?.contains(.fileURL) == true || pb.types?.contains(legacyFilenames) == true
+                    || (pb.pasteboardItems?.contains {
+                        $0.types.contains(.fileURL) || $0.types.contains(legacyFilenames)
+                    } == true)
+            },
             fallbackImageData: {
                 autoreleasepool {
-                    guard let image = NSImage(pasteboard: pb),
-                        let tiff = image.tiffRepresentation, !tiff.isEmpty
-                    else { return nil }
-                    return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) ?? tiff
+                    guard let tiff = NSImage(pasteboard: pb)?.tiffRepresentation, !tiff.isEmpty else { return nil }
+                    return tiff
                 }
             }
         )
@@ -311,7 +360,7 @@ public actor ClipboardGuard {
     public static let defaultIdleThresholdSeconds: TimeInterval = 1.5
     public static let defaultMaxIdleBackoffSeconds: TimeInterval = 6.0
     public static let defaultHarvestBreathingGapSeconds: TimeInterval = 0.4
-    public static let defaultCopyPollTimeoutSeconds: TimeInterval = 4.5
+    public static let defaultCopyPollTimeoutSeconds: TimeInterval = 3.0
 
     public typealias IdleTimeProvider = @Sendable () -> TimeInterval
     public typealias SleepFunction = @Sendable (TimeInterval) async throws -> Void
@@ -500,7 +549,7 @@ public actor ClipboardGuard {
             let snapshot = try snapshotProtectedClipboard()
             let preCopyCount = pasteboard.clearContents()
             func restoreAfterFailedCopy() {
-                if pasteboard.changeCount == preCopyCount || (!snapshot.items.isEmpty && idleTimeProvider() >= 0.5) {
+                if pasteboard.changeCount == preCopyCount {
                     _ = pasteboard.restore(snapshot)
                 }
                 lastHarvestCompletedAt = Date()

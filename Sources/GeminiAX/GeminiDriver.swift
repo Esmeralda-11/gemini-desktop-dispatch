@@ -391,15 +391,19 @@ public struct GeminiDriver: GeminiDriving {
     public func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>)
         async throws -> ConversationRef?
     {
+        try Task.checkCancellation()
         guard conv.id.hasPrefix("pending-") else { return conv }
         guard ax.isAXTrusted(), let running = ax.runningApp() else { return nil }
-        return await withAutomationCriticalSection(op: "resolve_pending_conv") {
+        return try await withAutomationCriticalSection(op: "resolve_pending_conv") {
+            try Task.checkCancellation()
             let focusSnap = FocusGuard.capture(geminiApp: running)
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
-            guard
-                let window = try? await ax.findMainWindow(
+            let window: AXUIElement
+            do {
+                window = try await ax.findMainWindow(
                     appEl: ax.appElement(for: running.processIdentifier), maxAttempts: 1)
-            else { return nil }
+            } catch is CancellationError { throw CancellationError() } catch { return nil }
+            try Task.checkCancellation()
             await state.setCachedWindow(AXElementHandle(window), pid: running.processIdentifier)
             return await resolveUniquePendingConversationUnlocked(
                 conv, in: window, extraClaimedIds: knownExistingConversationIds)
@@ -608,24 +612,32 @@ public struct GeminiDriver: GeminiDriving {
                     "Gemini.app restarted mid-turn (PID \(submittedPID) -> \(pid)), extracted response is empty.")
             }
             return try await Self.resolveEmptyDoneTurnWithBackoff(
-                conversationId: conv.id,
-                expectedPromptPrefix: meta?.promptPrefix,
-                elapsed: elapsed,
+                conversationId: conv.id, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed,
                 isHidden: { appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) },
-                snapshotter: { try await snapshotLatestMessageWindow(in: messageRoot, window: window) }
-            )
+                snapshotter: {
+                    guard let liveApp = ax.runningApp() else {
+                        throw DriverError.unavailable("Gemini.app is not running.")
+                    }
+                    let livePID = liveApp.processIdentifier
+                    if let submittedPID = meta?.submittedPID, submittedPID != livePID {
+                        throw DriverError.emptyResponse(
+                            "Gemini.app restarted mid-turn (PID \(submittedPID) -> \(livePID)), response is empty.")
+                    }
+                    let liveWin = try await ax.findMainWindow(appEl: ax.appElement(for: livePID), maxAttempts: 1)
+                    await state.setCachedWindow(AXElementHandle(liveWin), pid: livePID)
+                    let livePane = ax.findRightPaneElement(in: liveWin) ?? liveWin
+                    return try await snapshotLatestMessageWindow(in: messageRootElement(in: livePane), window: liveWin)
+                })
         }
         return turn
     }
 
     internal static func resolveEmptyDoneTurnWithBackoff(
-        conversationId: String,
-        expectedPromptPrefix: String?,
-        elapsed: TimeInterval,
+        conversationId: String, expectedPromptPrefix: String?, elapsed: TimeInterval,
         backoffNanoseconds: [UInt64] = defaultEmptyTurnRetryBackoffNanoseconds,
-        isHidden: () -> Bool = { false },
-        snapshotter: () async throws -> AXNode
+        isHidden: () -> Bool = { false }, snapshotter: () async throws -> AXNode
     ) async throws -> TurnState {
+        var (sawEmptySnapshot, lastSnapshotError): (Bool, Error?) = (false, nil)
         for delayNs in backoffNanoseconds {
             try Task.checkCancellation()
             if delayNs > 0 { try await Task.sleep(nanoseconds: delayNs) }
@@ -633,32 +645,31 @@ public struct GeminiDriver: GeminiDriving {
             if isHidden() {
                 throw DriverError.transientWindowLost("Gemini.app message view unavailable while hidden.")
             }
-            let retrySnap: AXNode?
-            do {
-                retrySnap = try await snapshotter()
-            } catch is CancellationError {
+            let retrySnap: AXNode
+            do { retrySnap = try await snapshotter() } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                retrySnap = nil
+                lastSnapshotError = error
+                continue
             }
-            guard let retrySnap else { continue }
             let retried = GeminiSelectors.extractTurnState(
                 from: retrySnap, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed)
             switch retried {
             case .done(let md2, let steps2, let imageCardCount2):
-                if !md2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !steps2.isEmpty || imageCardCount2 > 0
+                if !md2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !steps2.isEmpty
+                    || imageCardCount2 > 0
                 {
                     return retried
                 }
-            case .running, .needsApproval:
-                return retried
+                sawEmptySnapshot = true
+            case .running, .needsApproval: return retried
             case .failed(let retryReason):
                 return .failed(
                     reason: FailureReasonSanitizer.sanitize(
                         retryReason, stage: "ax_read_turn_retry", conversationId: conversationId))
             }
         }
+        if !sawEmptySnapshot, let lastSnapshotError { throw lastSnapshotError }
         throw DriverError.emptyResponse(
             "Gemini.app completed turn with empty extracted content (refusing to fabricate success).")
     }
@@ -671,22 +682,16 @@ public struct GeminiDriver: GeminiDriving {
             if GeminiSelectors.hasFollowupTurnMounted(in: snapshot, gate: gate) {
                 return (
                     GeminiSelectors.extractTurnState(
-                        from: snapshot, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed),
-                    true
+                        from: snapshot, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed), true
                 )
             }
-            if elapsed < gateWindowSeconds {
-                return (.running(elapsed: elapsed), false)
-            }
-            return (
-                .failed(reason: "Follow-up turn did not mount in Gemini.app within \(Int(gateWindowSeconds))s."),
-                true
-            )
+            if elapsed < gateWindowSeconds { return (.running(elapsed: elapsed), false) }
+            let msg = "Follow-up turn did not mount in Gemini.app within \(Int(gateWindowSeconds))s."
+            return (.failed(reason: msg), true)
         }
         return (
             GeminiSelectors.extractTurnState(
-                from: snapshot, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed),
-            false
+                from: snapshot, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed), false
         )
     }
 }

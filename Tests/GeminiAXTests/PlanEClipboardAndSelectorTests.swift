@@ -536,21 +536,21 @@ struct PlanEClipboardAndSelectorTests {
             #expect(try Data(contentsOf: targetFile) == Data("untouched".utf8))
         }
 
-        // 4. Poll failure when clipboard changes to non-image while user is idle MUST restore snapshot.
+        // 4. Poll failure restores untouched clipboard (changeCount == preCopyCount) and preserves fresh user text.
         let beforeRestores = mock.state.withLock { $0.restoreCalls }
-        do {
+        await #expect(throws: ClipboardGuardError.emptyClipboardAfterCopy) {
             _ = try await guardActor.extractImageToFile(
-                outputPath: root.appendingPathComponent("fail.png").path,
-                minShortEdge: 1024
-            ) {
-                mock.simulateExternalCopy(text: "non-image-noise")
-            }
-            Issue.record("Expected emptyClipboardAfterCopy")
-        } catch let err as ClipboardGuardError {
-            #expect(err == .emptyClipboardAfterCopy)
+                outputPath: root.appendingPathComponent("fail-noop.png").path, minShortEdge: 1024
+            ) {}
         }
         #expect(mock.state.withLock { $0.restoreCalls } == beforeRestores + 1)
         #expect(mock.state.withLock { $0.items } == [userItem])
+        await #expect(throws: ClipboardGuardError.emptyClipboardAfterCopy) {
+            _ = try await guardActor.extractImageToFile(
+                outputPath: root.appendingPathComponent("fail.png").path, minShortEdge: 1024
+            ) { mock.simulateExternalCopy(text: "fresh-user-text") }
+        }
+        #expect(mock.state.withLock { $0.restoreCalls } == beforeRestores + 1)
     }
 
     @Test("Round-2 Carbon P1-6 & P2-4/P2-5: welcome anti-spoof, send button label, lock waiter cancel")

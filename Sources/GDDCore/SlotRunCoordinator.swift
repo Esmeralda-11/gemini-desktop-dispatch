@@ -336,6 +336,11 @@ extension ExecutionPipeline {
                 if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
                     let nextRound = current.reworkCount + 1
                     let newNonce = UUID().uuidString.lowercased()
+                    let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true)
+                        .appendingPathComponent("STATUS.json")
+                    let backedUpBeacon: Data? =
+                        !Security.isSymlink(beaconURL.path)
+                        ? GDDPaths.readPrivateRegularFile(atPath: beaconURL.path) : nil
                     workspace.removeStaleBeacon(slotPath: slotPath)
                     workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
                     let reworkMsg =
@@ -367,6 +372,9 @@ extension ExecutionPipeline {
                         } ?? current
                     } catch is CancellationError {
                         workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                        if let backedUpBeacon, !Security.isSymlink(beaconURL.path) {
+                            try? GDDPaths.atomicWritePrivate(backedUpBeacon, to: beaconURL)
+                        }
                         throw CancellationError()
                     } catch {
                         workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
@@ -587,34 +595,43 @@ extension ExecutionPipeline {
         guard let existing = ledger.getRun(valid) else { throw SecurityError.invalidPath("Run '\(valid)' not found.") }
         if existing.status.isTerminal { return existing }
         var snap = existing.partialSnapshotPath
-        var releaseKey: String? = nil
-        if existing.strategy.usesSlot, let sid = existing.slotId, sid != "claiming",
-            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }), slot.status != "idle",
-            Self.slotOwnsRun(slot, existing)
-        {
-            let slotPath = existing.folder ?? slot.path
-            let hasWS = FileManager.default.fileExists(
-                atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent(
-                    "workspace", isDirectory: true
-                ).path)
-            if hasWS || Self.slotOutputsContainAnyFile(slotPath: slotPath) {
-                snap =
-                    (try? workspace.snapshotPartialSync(slotPath: slotPath, runId: existing.runId, tag: "cancelled"))
-                    ?? snap
+        var releaseKeys: [String] = []
+        if existing.strategy.usesSlot {
+            let ownedSlots = ledger.loadAllSlots().filter {
+                $0.status != "idle" && Self.slotOwnsRun($0, existing)
             }
-            releaseKey = slot.leaseId ?? existing.leaseId
+            for slot in ownedSlots {
+                if existing.slotId != "claiming" {
+                    let slotPath = existing.folder ?? slot.path
+                    let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
+                        .appendingPathComponent("workspace", isDirectory: true).path
+                    if FileManager.default.fileExists(atPath: wsPath)
+                        || Self.slotOutputsContainAnyFile(slotPath: slotPath)
+                    {
+                        snap =
+                            (try? workspace.snapshotPartialSync(
+                                slotPath: slotPath, runId: existing.runId, tag: "cancelled")) ?? snap
+                    }
+                }
+                releaseKeys.append(slot.leaseId ?? existing.leaseId ?? slot.slotId)
+            }
+            if releaseKeys.isEmpty, let lid = existing.leaseId { releaseKeys.append(lid) }
         }
         let cancelled =
             try ledger.mutateRun(valid) {
                 guard !$0.status.isTerminal else { return }
                 $0.status = .cancelled
+                $0.slotId = nil
+                $0.leaseId = nil
                 $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
                 $0.errorReason = "Cancelled by user."
                 $0.queuedSpecJSON = nil
                 $0.approvalPrompt = nil
                 $0.approvalButtons = []
             } ?? existing
-        if cancelled.status == .cancelled, let releaseKey { _ = try? workspace.releaseSlot(releaseKey, force: true) }
+        if cancelled.status == .cancelled {
+            for key in releaseKeys { _ = try? workspace.releaseSlot(key, force: true) }
+        }
         return cancelled
     }
 
