@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
 PREBUILT_ONLY=0
+UPGRADE_MODE=0
 
 for arg in "$@"; do
   case "${arg}" in
@@ -15,14 +16,18 @@ for arg in "$@"; do
     --prebuilt)
       PREBUILT_ONLY=1
       ;;
+    --upgrade)
+      UPGRADE_MODE=1
+      ;;
     -h|--help)
-      echo "Usage: ./install.sh [--check] [--prebuilt]"
+      echo "Usage: ./install.sh [--check] [--prebuilt] [--upgrade]"
       echo "  --check     Validate prerequisites without building or deploying."
       echo "  --prebuilt  Install bundled ./bin/gdd directly without invoking swift build."
+      echo "  --upgrade   Upgrade mode: complete daemon rollover even if ad-hoc TCC resets ax_trusted."
       exit 0
       ;;
     *)
-      echo "❌ 未知参数: ${arg}（仅支持 --check / --prebuilt / --help）" >&2
+      echo "❌ 未知参数: ${arg}（仅支持 --check / --prebuilt / --upgrade / --help）" >&2
       exit 1
       ;;
   esac
@@ -373,13 +378,46 @@ else
     echo ""
     echo "✓ 桌面端已安装且辅助功能权限已就绪（当前 Gemini.app 未在后台运行，首次派单将自动拉起；请确认已在 Gemini.app 任务模式授权 ~/gemini-slots/slot-1..6）。"
   else
-    echo ""
-    echo "⚠️  插件已安装完成，但桌面端连通或系统权限自检未通过。"
-    echo "   请检查：① Gemini.app 是否已安装并登录；"
-    echo "          ②『系统设置 → 隐私与安全性 → 辅助功能』首要必授常驻应用 ~/Applications/gdd.app（系统不自动弹窗：请点左下角 + 号，按 Cmd+Shift+G 输入 ~/Applications/gdd.app 添加并开启；终端与宿主客户端可一并勾选作离线诊断兜底；若曾用临时签名升级重编，请先移除再重加或关开一次开关刷新 TCC）；"
-    echo "          ③ macOS 26 / 27 下若虚拟舞台光标空气墙降级为 nsevent_fallback，请同步在『隐私与安全性 → 输入监控』（或新系统对应的输入/设备控制与数据访问分类）中勾选 ~/Applications/gdd.app。"
-    echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
-    exit 1
+    DOCTOR_JSON="$("${TARGET_DIR}/bin/gdd" doctor --json 2>/dev/null || true)"
+    DOC_APP_OK="false"
+    DOC_AX_OK="true"
+    if [[ -n "${DOCTOR_JSON}" && -x "/usr/bin/plutil" ]]; then
+      DOC_APP_OK="$(printf '%s' "${DOCTOR_JSON}" \
+        | /usr/bin/plutil -extract app_installed raw - 2>/dev/null || echo "false")"
+      DOC_AX_OK="$(printf '%s' "${DOCTOR_JSON}" \
+        | /usr/bin/plutil -extract ax_trusted raw - 2>/dev/null || echo "true")"
+    else
+      if printf '%s' "${DOCTOR_JSON}" | grep -Eq '"app_installed"[[:space:]]*:[[:space:]]*true'; then
+        DOC_APP_OK="true"
+      fi
+      if printf '%s' "${DOCTOR_JSON}" | grep -Eq '"ax_trusted"[[:space:]]*:[[:space:]]*false'; then
+        DOC_AX_OK="false"
+      fi
+    fi
+    UPGRADE_APP_READY=0
+    if [[ "${DOC_APP_OK}" == "true" || "${DOC_APP_OK}" == "1" ]]; then
+      if [[ "${DOC_AX_OK}" == "false" || "${DOC_AX_OK}" == "0" ]]; then
+        UPGRADE_APP_READY=1
+      fi
+    fi
+    if [[ "${UPGRADE_MODE}" -eq 1 && "${UPGRADE_APP_READY}" -eq 1 ]]; then
+      echo ""
+      UPG_MSG="应用已更新完成，如遇临时签名变化请在系统设置中重新勾选 gdd 辅助功能权限"
+      echo "⚠️  ${UPG_MSG}"
+    else
+      echo ""
+      echo "⚠️  插件已安装完成，但桌面端连通或系统权限自检未通过。"
+      echo "   请检查：① Gemini.app 是否已安装并登录；"
+      AX_TIP_A="②『系统设置 → 隐私与安全性 → 辅助功能』首要必授常驻应用"
+      AX_TIP_B="~/Applications/gdd.app（点 + 号按 Cmd+Shift+G 添加并开启；"
+      AX_TIP_C="若曾用临时签名升级重编，请先移除再重加或关开一次开关刷新 TCC）；"
+      echo "          ${AX_TIP_A} ${AX_TIP_B}${AX_TIP_C}"
+      IM_TIP_A="③ macOS 26 / 27 下若虚拟舞台光标空气墙降级为 nsevent_fallback，"
+      IM_TIP_B="请同步在『隐私与安全性 → 输入监控』中勾选 ~/Applications/gdd.app。"
+      echo "          ${IM_TIP_A}${IM_TIP_B}"
+      echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
+      exit 1
+    fi
   fi
 fi
 
@@ -479,7 +517,7 @@ if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}"
   echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
 fi
 
-if [[ -d "${SCRIPT_DIR}/.git" ]]; then
+if [[ -e "${SCRIPT_DIR}/.git" && ! -L "${SCRIPT_DIR}/.git" ]]; then
   "${TARGET_DIR}/bin/gdd" update --set-source "${SCRIPT_DIR}" --if-unset >/dev/null 2>&1 || true
 fi
 

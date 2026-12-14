@@ -50,7 +50,9 @@ func emitToolOutcome(_ out: ToolCallOutcome) -> Int32 {
 
 struct DaemonBackedDoctorDriver: GeminiDriving {
     let client: DaemonClient
-    func doctorWithConfig(includeModels: Bool, includeFolders: Bool) async -> (report: DoctorReport, remoteConfig: JSONValue?) {
+    func doctorWithConfig(includeModels: Bool, includeFolders: Bool) async -> (
+        report: DoctorReport, remoteConfig: JSONValue?, remoteUpdate: JSONValue?
+    ) {
         let out = await client.executeTool(
             name: "inspect",
             arguments: .object([
@@ -78,11 +80,11 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
                 availableModels: (obj["available_models"]?.arrayValue ?? []).compactMap(\.stringValue),
                 availableLevelsByModel: levels, authorizedFolders: folders,
                 notes: (obj["notes"]?.arrayValue ?? []).compactMap(\.stringValue))
-            return (report, obj["config"])
+            return (report, obj["config"], obj["update"])
         }
         var fb = await GeminiDriver().doctor(includeModels: includeModels, includeFolders: includeFolders)
         fb.notes.append("daemon_unreachable_local_readonly_fallback")
-        return (fb, nil)
+        return (fb, nil, nil)
     }
 
     func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
@@ -279,19 +281,19 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         )
         return ok ? 0 : 1
     }
-    let (r, remoteConfig) = await driver.doctorWithConfig(includeModels: incM, includeFolders: listF)
+    let (r, remoteConfig, remoteUpdate) = await driver.doctorWithConfig(includeModels: incM, includeFolders: listF)
     let shown = incPriv ? r.authorizedFolders : r.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
     let localSnap = GDDConfigStore.loadSnapshot(stateDir: customStateDir)
     let effectiveConfigJSON = remoteConfig ?? localSnap.toJSON()
-    let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: customStateDir, busyTimeoutMs: 50)
-    let updateSnap = UpdateChecker.cachedStatus(
-        ledger: roLedger, config: localSnap.config.effectiveUpdateCheck, currentVersion: r.version)
+    let resolvedUpdate = UpdateChecker.resolveDoctorUpdate(
+        remoteUpdate: remoteUpdate, stateDir: customStateDir,
+        localConfig: localSnap.config.effectiveUpdateCheck, currentVersion: r.version)
     if json {
         let mode = r.notes.contains("daemon_unreachable_local_readonly_fallback") ? "local_fallback" : "daemon"
         print(
             JSONValue.object([
                 "ok": .bool(r.ok), "version": .string(r.version), "scope": .string("doctor"),
-                "execution_mode": .string(mode), "update": updateSnap.toInspectJSON(),
+                "execution_mode": .string(mode), "update": resolvedUpdate.json,
                 "app_installed": .bool(r.appInstalled),
                 "app_running": .bool(r.appRunning), "ax_trusted": .bool(r.axTrusted),
                 "focus_preserved": .bool(r.focusPreserved),
@@ -322,10 +324,8 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         }
         if listF { for e in shown { print("  folder \(e.name): \(e.path)") } }
         for n in r.notes { print("  note: \(Security.scrubSecrets(n))") }
-        if localSnap.config.effectiveUpdateCheck.enabled, updateSnap.updateAvailable,
-            let latest = updateSnap.latestVersion
-        {
-            print("  \(UpdateChecker.formatUpdateNotice(latestVersion: latest, currentVersion: r.version))")
+        if let notice = resolvedUpdate.notice {
+            print("  \(notice)")
         }
     }
     return r.ok ? 0 : 1

@@ -460,8 +460,9 @@ public struct ToolExecutor: Sendable {
             }
             let routing = routingJSON(plan: plan, warnings: warnings)
             if detach {
-                return formatRunsOutcome(
-                    launched, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId)
+                return attachDispatchUpdateNoticeIfDue(
+                    formatRunsOutcome(
+                        launched, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId))
             }
             let isMultiWaveImageBatch =
                 plan.tracks.contains(where: { $0.strategy == .askImage })
@@ -474,9 +475,24 @@ public struct ToolExecutor: Sendable {
                 waitSeconds: min(
                     1_800, max(15, DaemonClient.parseRequestedWaitSeconds(from: .object(args)) ?? defWait)),
                 verifyProfile: verifyProfile)
-            return formatRunsOutcome(
-                waited.runs, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId)
+            return attachDispatchUpdateNoticeIfDue(
+                formatRunsOutcome(
+                    waited.runs, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId))
         } catch { return .fromError(error) }
+    }
+
+    private func attachDispatchUpdateNoticeIfDue(_ outcome: ToolCallOutcome) -> ToolCallOutcome {
+        guard var obj = outcome.payload.objectValue else { return outcome }
+        let now = pipeline.nowProvider()
+        let uc = GDDConfigStore.load(stateDir: profileStateDir).effectiveUpdateCheck
+        guard let reminder = UpdateChecker.evaluateHookReminder(
+            ledger: pipeline.ledger, config: uc, currentVersion: Tools.version, now: now),
+            UpdateChecker.recordHookNotification(
+                writer: pipeline.ledger, stateDir: profileStateDir, latestVersion: reminder.latestVersion,
+                currentVersion: Tools.version, repo: uc.repo, remindIntervalHours: uc.remindIntervalHours, now: now)
+        else { return outcome }
+        obj["update_notice"] = .string(reminder.notice)
+        return ToolCallOutcome(payload: .object(obj), isError: outcome.isError)
     }
 
     private func handleContinue(args: [String: JSONValue], boundIdentity: DaemonClientIdentity?) async

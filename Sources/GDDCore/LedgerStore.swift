@@ -655,17 +655,35 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     private func configureAndMigrate(_ handle: OpaquePointer) throws {
-        for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL"] {
+        for p in ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"] {
             try execUnlocked(handle, p)
         }
+        let curJournal = queryUnlocked(handle, "PRAGMA journal_mode") { $0.text(0)?.lowercased() }.first
+        if curJournal != "wal" {
+            try execUnlocked(handle, "PRAGMA journal_mode=WAL")
+        }
         if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion {
-            try? execUnlocked(
-                handle,
-                "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)")
-            try? execUnlocked(
-                handle,
-                "CREATE TABLE IF NOT EXISTS kv_meta "
-                    + "(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL)")
+            let existing = Set(
+                queryUnlocked(
+                    handle,
+                    "SELECT name FROM sqlite_master WHERE type IN ('table','index') "
+                        + "AND name IN ('idx_runs_status_strategy','kv_meta')"
+                ) { $0.text(0) })
+            if existing.contains("idx_runs_status_strategy") && existing.contains("kv_meta") {
+                return
+            }
+            if !existing.contains("idx_runs_status_strategy") {
+                try? execUnlocked(
+                    handle,
+                    "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy "
+                        + "ON runs(status, strategy, updated_at DESC)")
+            }
+            if !existing.contains("kv_meta") {
+                try? execUnlocked(
+                    handle,
+                    "CREATE TABLE IF NOT EXISTS kv_meta "
+                        + "(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at REAL NOT NULL)")
+            }
             return
         }
         try execUnlocked(handle, "BEGIN IMMEDIATE")
@@ -1276,5 +1294,26 @@ public final class LedgerStore: @unchecked Sendable {
             "INSERT INTO kv_meta(key, value_json, updated_at) VALUES(?, ?, ?) "
                 + "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
             [clean, Security.scrubSecrets(valueJSON), updatedAt])
+    }
+
+    @discardableResult
+    public func mutateMetaValue(
+        key: String, updatedAt: Double = Date().timeIntervalSince1970,
+        transform: (String?) throws -> String?
+    ) throws -> Bool {
+        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        return try withTransaction { handle in
+            let cur = queryUnlocked(
+                handle, "SELECT value_json FROM kv_meta WHERE key = ? LIMIT 1", [clean]
+            ) { $0.text(0) }.first
+            guard let next = try transform(cur) else { return false }
+            try stepDoneUnlocked(
+                handle,
+                "INSERT INTO kv_meta(key, value_json, updated_at) VALUES(?, ?, ?) "
+                    + "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                [clean, Security.scrubSecrets(next), updatedAt])
+            return true
+        }
     }
 }

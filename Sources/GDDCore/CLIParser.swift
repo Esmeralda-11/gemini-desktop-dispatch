@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Lightweight, single-source CLI option parser shared across `main.swift`, `DaemonCLIParser`,
@@ -35,14 +36,6 @@ public struct ParsedCLIArgs: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    /// Parses `args` against the declared `valued` options and optional `allowedFlags` whitelist.
-    ///
-    /// - Parameters:
-    ///   - args: Argument slice after the subcommand name.
-    ///   - valued: Long options accepting a value (both `--key val` and `--key=val`).
-    ///   - allowedFlags: If non-nil, any flag not in this set (nor `helpTokens`) throws `.invalidInput`.
-    ///   - helpTokens: Tokens that immediately short-circuit with `helpRequested == true`.
-    ///   - commandLabel: Optional command label included in error messages (e.g. ``"`gdd stage`"``).
     public static func parse(
         _ args: [String],
         valued: Set<String> = [],
@@ -131,22 +124,20 @@ public struct UpdateApplyResult: Sendable, Equatable {
     public var status, message: String
     public var commands: [String]
     public var sourceRepoPath: String?
+    public var installedVersion: String?
 
     public init(
         ok: Bool, applied: Bool, status: String, message: String,
-        commands: [String] = [], sourceRepoPath: String? = nil
+        commands: [String] = [], sourceRepoPath: String? = nil, installedVersion: String? = nil
     ) {
-        self.ok = ok
-        self.applied = applied
-        self.status = status
-        self.message = message
-        self.commands = commands
-        self.sourceRepoPath = sourceRepoPath
+        (self.ok, self.applied, self.status, self.message) = (ok, applied, status, message)
+        (self.commands, self.sourceRepoPath, self.installedVersion) = (commands, sourceRepoPath, installedVersion)
     }
 
     public func toJSON(currentVersion: String) -> JSONValue {
         .object([
             "ok": .bool(ok), "action": .string("apply"), "version": .string(currentVersion),
+            "installed_version": installedVersion.map(JSONValue.string) ?? .null,
             "applied": .bool(applied), "status": .string(status), "message": .string(message),
             "source_repo_path": sourceRepoPath.map(JSONValue.string) ?? .null,
             "upgrade_commands": .array(commands.map(JSONValue.string)),
@@ -155,45 +146,171 @@ public struct UpdateApplyResult: Sendable, Equatable {
 }
 
 extension UpdateChecker {
+    private static let macOSSystemRootSymlinks: Set<String> = ["/var", "/tmp", "/etc"]
+    private static let upgradeEnvPassthroughKeys: [String] = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSH_AUTH_SOCK", "GDD_CODESIGN_IDENTITY",
+    ]
+    public static let applySubprocessTimeoutSeconds: TimeInterval = 600.0
+    private static let applyFailureTailMaxChars = 1_200
+
+    public static func resolveDoctorUpdate(
+        remoteUpdate: JSONValue?, stateDir: URL?, localConfig: UpdateCheckConfig,
+        currentVersion: String = Tools.version
+    ) -> (json: JSONValue, notice: String?) {
+        if let remoteObj = remoteUpdate?.objectValue {
+            let enabled = remoteObj["enabled"]?.boolValue ?? localConfig.enabled
+            let available = remoteObj["update_available"]?.boolValue == true
+            let curVer = remoteObj["current_version"]?.stringValue ?? currentVersion
+            let latest = remoteObj["latest_version"]?.stringValue
+            let notice = (enabled && available && latest?.isEmpty == false)
+                ? formatUpdateNotice(latestVersion: latest!, currentVersion: curVer) : nil
+            return (.object(remoteObj), notice)
+        }
+        let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
+        let snap = cachedStatus(ledger: ro, config: localConfig, currentVersion: currentVersion)
+        let notice = (localConfig.enabled && snap.updateAvailable)
+            ? snap.latestVersion.map { formatUpdateNotice(latestVersion: $0, currentVersion: currentVersion) } : nil
+        return (snap.toInspectJSON(), notice)
+    }
+
+    private static func verifyDirectoryAncestorsNoSymlinks(
+        _ absolutePath: String, allowSystemRootSymlinks: Bool
+    ) -> Bool {
+        let parts = absolutePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !parts.isEmpty else { return false }
+        var cur = ""
+        for part in parts {
+            cur += "/\(part)"
+            if allowSystemRootSymlinks && macOSSystemRootSymlinks.contains(cur) { continue }
+            var st = Darwin.stat()
+            guard Darwin.lstat(cur, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        }
+        return true
+    }
+
+    private static func isRegularNonSymlinkFile(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        return Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private static func readValidatedPluginJSON(in repoDir: String) -> JSONValue? {
+        let pluginPath = (repoDir as NSString).appendingPathComponent("plugin.json")
+        guard isRegularNonSymlinkFile(pluginPath),
+            let data = GDDPaths.readPrivateRegularFile(atPath: pluginPath, maxBytes: 256 * 1024),
+            let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+            json["name"]?.stringValue == "gemini-desktop-dispatch"
+        else { return nil }
+        return json
+    }
+
     public static func validateSourceRepoDirectory(_ rawPath: String) -> String? {
         guard !rawPath.contains("\0"), !rawPath.contains("\n"), !rawPath.contains("\r") else { return nil }
         let trimmed = rawPath.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !Security.isSensitivePath(trimmed) else { return nil }
-        let expanded = NSString(string: trimmed).expandingTildeInPath
-        guard !Security.isSymlink(expanded) else { return nil }
-        let validDir = Security.canonicalizePath(expanded)
+        let expandedURL = URL(fileURLWithPath: NSString(string: trimmed).expandingTildeInPath).standardizedFileURL
+        guard verifyDirectoryAncestorsNoSymlinks(expandedURL.path, allowSystemRootSymlinks: true) else { return nil }
+        let validDir = Security.canonicalizePath(expandedURL.path)
+        guard verifyDirectoryAncestorsNoSymlinks(validDir, allowSystemRootSymlinks: false) else { return nil }
         let home = Security.canonicalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
         let blockedTrees = Security.forbiddenMountTrees.filter { !$0.hasSuffix("var") }
         guard validDir != "/", validDir.lowercased() != home.lowercased(),
             !Security.isSensitivePath(validDir),
             !blockedTrees.contains(where: { Security.isSubpath(validDir, of: $0) })
         else { return nil }
-        var dirSt = Darwin.stat()
-        guard Darwin.lstat(validDir, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else { return nil }
         let gitPath = (validDir as NSString).appendingPathComponent(".git")
-        guard !Security.isSymlink(gitPath), FileManager.default.fileExists(atPath: gitPath) else { return nil }
+        var gitSt = Darwin.stat()
+        guard Darwin.lstat(gitPath, &gitSt) == 0 else { return nil }
+        let gitFmt = gitSt.st_mode & S_IFMT
+        guard gitFmt == S_IFDIR || gitFmt == S_IFREG else { return nil }
+        let pkgPath = (validDir as NSString).appendingPathComponent("Package.swift")
+        guard isRegularNonSymlinkFile(pkgPath), readValidatedPluginJSON(in: validDir) != nil else { return nil }
         return validDir
+    }
+
+    public static func normalizeGitHubOriginRepo(_ rawOrigin: String) -> String? {
+        var trimmed = rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let rawSlug: String
+        let scpPrefix = "git@github.com:"
+        if trimmed.lowercased().hasPrefix(scpPrefix) {
+            var after = String(trimmed.dropFirst(scpPrefix.count))
+            if after.hasPrefix("/") { after.removeFirst() }
+            rawSlug = after
+        } else {
+            guard let comps = URLComponents(string: trimmed),
+                let scheme = comps.scheme?.lowercased(), ["https", "ssh"].contains(scheme),
+                comps.host?.lowercased() == "github.com"
+            else { return nil }
+            var p = comps.path
+            while p.hasPrefix("/") { p.removeFirst() }
+            while p.hasSuffix("/") { p.removeLast() }
+            rawSlug = p
+        }
+        var cleaned = rawSlug
+        if cleaned.count > 4 && cleaned.lowercased().hasSuffix(".git") { cleaned = String(cleaned.dropLast(4)) }
+        return validateRepo(cleaned)
+    }
+
+    public static func upgradeSubprocessEnvironment(
+        from source: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = VerifyGate.sanitizedHostEnvironment(from: source)
+        for key in upgradeEnvPassthroughKeys {
+            if let val = source[key], !val.isEmpty, !val.contains("\0") { env[key] = val }
+        }
+        return env
+    }
+
+    private static func formatFailureTail(_ res: SubprocessResult) -> String {
+        let merged = (res.stderrString + " " + res.stdoutString).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = Security.scrubSecrets(String(merged.suffix(applyFailureTailMaxChars)))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.timedOut { return tail.isEmpty ? "timed out" : "timed out: \(tail)" }
+        return tail.isEmpty ? "exit \(res.exitCode)" : tail
     }
 
     public static func applyUpdate(
         stateDir: URL? = nil, config: GDDConfig, currentVersion: String = Tools.version,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         subprocessRunner: UpdateSubprocessRunner? = nil
     ) async -> UpdateApplyResult {
         _ = currentVersion
-        if let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 500) {
+        if let stateDir, Security.isSymlink(stateDir.path) {
+            return UpdateApplyResult(
+                ok: false, applied: false, status: "ledger_unavailable",
+                message: "状态目录 '\(stateDir.path)' "
+                    + "为符号链接或不可安全访问，已拒绝执行升级。")
+        }
+        let dbURL = stateDir?.appendingPathComponent("gdd.sqlite3") ?? GDDPaths.defaultLedgerDatabaseURL
+        var dbSt = Darwin.stat()
+        let dbExists = (Darwin.lstat(dbURL.path, &dbSt) == 0)
+        let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 500)
+        if dbExists && roLedger == nil {
+            return UpdateApplyResult(
+                ok: false, applied: false, status: "ledger_unavailable",
+                message: "检测到本地状态账本存在但当前无法只读打开，"
+                    + "为防止覆盖在途任务已拒绝执行升级。")
+        }
+        if let ro = roLedger {
             let counts = ro.activeRunningAndQueuedCounts()
             let hasApproval = ro.hasPendingApprovalRuns()
-            if counts.running > 0 || hasApproval {
+            let hasBusySlot = ro.loadAllSlots().contains(where: { !$0.isClaimable() })
+            if counts.running > 0 || counts.queued > 0 || hasApproval || hasBusySlot {
                 return UpdateApplyResult(
                     ok: false, applied: false, status: "active_runs_blocked",
                     message:
-                        "检测到在途任务（running=\(counts.running), needs_approval=\(hasApproval)），"
-                        + "拒绝执行升级。请先等待完成或取消任务。"
+                        "检测到在途或排队任务（running=\(counts.running), queued=\(counts.queued), "
+                        + "needs_approval=\(hasApproval), busy_slot=\(hasBusySlot)），"
+                        + "拒绝执行升级。请先等待完成、释放槽位或取消任务。"
                 )
             }
         }
         let uc = config.effectiveUpdateCheck
-        let manualCmds = manualUpgradeCommands(repo: uc.repo)
+        let targetRepo = validateRepo(uc.repo) ?? UpdateCheckConfig.defaultRepo
+        let manualCmds = manualUpgradeCommands(repo: targetRepo)
         guard let rawSource = uc.sourceRepoPath?.trimmingCharacters(in: .whitespacesAndNewlines),
             !rawSource.isEmpty
         else {
@@ -202,24 +319,23 @@ extension UpdateChecker {
                 message: "未配置本地 Git 源码目录，请按以下命令克隆并安装最新版本：",
                 commands: manualCmds, sourceRepoPath: nil)
         }
-        let installPath = ((validateSourceRepoDirectory(rawSource) ?? "") as NSString)
-            .appendingPathComponent("install.sh")
-        var instSt = Darwin.stat()
         guard let validDir = validateSourceRepoDirectory(rawSource),
-            !Security.isSymlink(installPath),
-            Darwin.lstat(installPath, &instSt) == 0, (instSt.st_mode & S_IFMT) == S_IFREG
+            isRegularNonSymlinkFile((validDir as NSString).appendingPathComponent("install.sh"))
         else {
             return UpdateApplyResult(
                 ok: true, applied: false, status: "manual_upgrade_required",
-                message: "本地源码路径 '\(rawSource)' 不可用或缺少 install.sh，请按以下命令升级：",
+                message: "本地源码路径 '\(rawSource)' 不可用或缺少合法 "
+                    + "Package.swift / plugin.json / install.sh，请按以下命令升级：",
                 commands: manualCmds, sourceRepoPath: rawSource)
         }
+        let upgradeEnv = upgradeSubprocessEnvironment(from: environment)
         let runner: UpdateSubprocessRunner = subprocessRunner ?? { exec, args, cwd in
             try await SubprocessRunner.run(
                 executable: exec, arguments: args, currentDirectory: cwd,
-                environment: VerifyGate.sanitizedHostEnvironment(), timeoutSeconds: 300.0)
+                environment: upgradeEnv, timeoutSeconds: applySubprocessTimeoutSeconds)
         }
         let repoURL = URL(fileURLWithPath: validDir, isDirectory: true)
+        let installPath = (validDir as NSString).appendingPathComponent("install.sh")
         do {
             let stRes = try await runner("/usr/bin/git", ["--no-optional-locks", "status", "--porcelain=v1"], repoURL)
             guard !stRes.timedOut, stRes.exitCode == 0 else {
@@ -236,30 +352,67 @@ extension UpdateChecker {
                         + "请先提交或清理改动，或在独立目录克隆升级：",
                     commands: manualCmds, sourceRepoPath: validDir)
             }
+            let brRes = try await runner("/usr/bin/git", ["symbolic-ref", "--short", "-q", "HEAD"], repoURL)
+            let curBranch = brRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !brRes.timedOut, brRes.exitCode == 0, curBranch == "main" else {
+                let label = curBranch.isEmpty ? "detached HEAD" : Security.scrubSecrets(curBranch)
+                return UpdateApplyResult(
+                    ok: false, applied: false, status: "non_main_branch",
+                    message: "本地源码仓库当前位于 '\(label)' 而非 'main' 分支；"
+                        + "请先执行 `git checkout main` 后再运行 `gdd update --apply`。",
+                    commands: manualCmds, sourceRepoPath: validDir)
+            }
+            let remRes = try await runner("/usr/bin/git", ["remote", "get-url", "origin"], repoURL)
+            let normOrigin = normalizeGitHubOriginRepo(remRes.stdoutString)
+            guard !remRes.timedOut, remRes.exitCode == 0,
+                let normOrigin, normOrigin.caseInsensitiveCompare(targetRepo) == .orderedSame
+            else {
+                let rawRem = Security.scrubSecrets(
+                    String(remRes.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)))
+                let dispRem = rawRem.isEmpty ? "未配置或非 GitHub" : rawRem
+                return UpdateApplyResult(
+                    ok: false, applied: false, status: "repo_mismatch",
+                    message: "本地源码仓库 origin（\(dispRem)）"
+                        + "与目标仓库 '\(targetRepo)' 不匹配，已中止升级。",
+                    commands: manualCmds, sourceRepoPath: validDir)
+            }
             let pullRes = try await runner("/usr/bin/git", ["pull", "--ff-only"], repoURL)
             guard !pullRes.timedOut, pullRes.exitCode == 0 else {
-                let tail = Security.scrubSecrets(
-                    String((pullRes.stderrString + " " + pullRes.stdoutString).suffix(200))
-                        .trimmingCharacters(in: .whitespacesAndNewlines))
                 return UpdateApplyResult(
                     ok: false, applied: false, status: "git_pull_failed",
-                    message: "git pull --ff-only 失败（\(tail.isEmpty ? "exit \(pullRes.exitCode)" : tail)），已中止安装。",
+                    message: "git pull --ff-only 失败（\(formatFailureTail(pullRes))），已中止安装。",
                     commands: manualCmds, sourceRepoPath: validDir)
             }
-            let instRes = try await runner("/bin/bash", ["./install.sh"], repoURL)
+            guard validateSourceRepoDirectory(validDir) == validDir, isRegularNonSymlinkFile(installPath) else {
+                return UpdateApplyResult(
+                    ok: false, applied: false, status: "install_script_unsafe",
+                    message: "git pull 后复核发现 install.sh 或仓库清单文件异常"
+                        + "（疑似符号链接或缺失），已中止执行。",
+                    commands: manualCmds, sourceRepoPath: validDir)
+            }
+            let instRes = try await runner("/bin/bash", ["./install.sh", "--upgrade"], repoURL)
             guard !instRes.timedOut, instRes.exitCode == 0 else {
-                let tail = Security.scrubSecrets(
-                    String((instRes.stderrString + " " + instRes.stdoutString).suffix(200))
-                        .trimmingCharacters(in: .whitespacesAndNewlines))
                 return UpdateApplyResult(
                     ok: false, applied: false, status: "install_failed",
-                    message: "执行 install.sh 失败（\(tail.isEmpty ? "exit \(instRes.exitCode)" : tail)）。",
+                    message: "执行 install.sh --upgrade 失败（\(formatFailureTail(instRes))）。",
                     commands: manualCmds, sourceRepoPath: validDir)
             }
+            guard let pluginJSON = readValidatedPluginJSON(in: validDir),
+                let rawInstalledVer = pluginJSON["version"]?.stringValue,
+                let installedSem = SemVer.parse(rawInstalledVer)
+            else {
+                return UpdateApplyResult(
+                    ok: false, applied: false, status: "version_verify_failed",
+                    message: "升级脚本已执行完成，"
+                        + "但无法从本地 plugin.json 读取有效 SemVer 版本号。",
+                    commands: manualCmds, sourceRepoPath: validDir)
+            }
+            let installedVer = installedSem.normalizedString
             return UpdateApplyResult(
                 ok: true, applied: true, status: "upgraded",
-                message: "已在 '\(validDir)' 完成 git pull --ff-only 与 install.sh 升级部署。",
-                commands: [], sourceRepoPath: validDir)
+                message: "已在 '\(validDir)' 完成 git pull --ff-only "
+                    + "与 install.sh --upgrade 升级部署（v\(installedVer)）。",
+                commands: [], sourceRepoPath: validDir, installedVersion: installedVer)
         } catch {
             return UpdateApplyResult(
                 ok: false, applied: false, status: "subprocess_error",
@@ -386,6 +539,7 @@ public enum UpdateCommandRunner {
         options: UpdateCLIOptions,
         currentVersion: String = Tools.version,
         now: Double = Date().timeIntervalSince1970,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         fetcher: UpdateHTTPFetcher? = nil,
         subprocessRunner: UpdateSubprocessRunner? = nil
     ) async throws -> UpdateCommandOutput {
@@ -412,7 +566,7 @@ public enum UpdateCommandRunner {
             let cfg = GDDConfigStore.load(stateDir: stateDir)
             let res = await UpdateChecker.applyUpdate(
                 stateDir: stateDir, config: cfg, currentVersion: currentVersion,
-                subprocessRunner: subprocessRunner)
+                environment: environment, subprocessRunner: subprocessRunner)
             let payload = res.toJSON(currentVersion: currentVersion)
             if options.outputJSON {
                 return UpdateCommandOutput(

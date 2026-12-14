@@ -419,6 +419,7 @@ public final class GDDEngine: Sendable {
         executor.pipeline.uiActor.installAtomicWriteHooks(
             begin: { [weak self] in self?.adjustInFlight(1) }, end: { [weak self] in self?.adjustInFlight(-1) })
         executor.pipeline.setShouldAutoDrainProvider { [weak self] in self?.lifecycleState == .running }
+        UpdateChecker.triggerBackgroundTickIfDue(for: executor)
     }
     public convenience init(
         driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
@@ -494,7 +495,10 @@ public final class GDDEngine: Sendable {
         beginDraining(forUpgrade: true, detectedFingerprint: detectedFingerprint)
     }
 
-    public func markStopped() { transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true) }
+    public func markStopped() {
+        UpdateChecker.cancelAllBackgroundChecks(forDatabasePath: executor.pipeline.ledger.databaseURL.path)
+        transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true)
+    }
 
     private func transitionToNonRunning(
         target: DaemonEngineLifecycleState, fingerprint: BinaryFingerprint?, forceStop: Bool
