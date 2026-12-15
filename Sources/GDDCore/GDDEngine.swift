@@ -401,6 +401,7 @@ public final class GDDEngine: Sendable {
     private struct EngineState {
         var lifecycle: DaemonEngineLifecycleState = .running, atomicWriteInFlight = 0, recoveredInFlightCount = 0
         var detectedUpgradeFingerprint: BinaryFingerprint?
+        var coldUpdateTask: Task<Void, Never>?
         var sessions: [String: SessionNamespaceRecord] = [:], waiterTasks: [UUID: Task<ToolCallOutcome, Never>] = [:]
     }
 
@@ -419,7 +420,9 @@ public final class GDDEngine: Sendable {
         executor.pipeline.uiActor.installAtomicWriteHooks(
             begin: { [weak self] in self?.adjustInFlight(1) }, end: { [weak self] in self?.adjustInFlight(-1) })
         executor.pipeline.setShouldAutoDrainProvider { [weak self] in self?.lifecycleState == .running }
-        UpdateChecker.triggerBackgroundTickIfDue(for: executor)
+        let stateDir = executor.profileStateDir ?? executor.pipeline.configStateDir
+        let bootTask = Task.detached(priority: .utility) { _ = await UpdateChecker.refreshIfDue(stateDir: stateDir) }
+        state.withLock { $0.coldUpdateTask = bootTask }
     }
     public convenience init(
         driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
@@ -496,7 +499,10 @@ public final class GDDEngine: Sendable {
     }
 
     public func markStopped() {
-        UpdateChecker.cancelAllBackgroundChecks(forDatabasePath: executor.pipeline.ledger.databaseURL.path)
+        state.withLock { s -> Task<Void, Never>? in
+            defer { s.coldUpdateTask = nil }
+            return s.coldUpdateTask
+        }?.cancel()
         transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true)
     }
 

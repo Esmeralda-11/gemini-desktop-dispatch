@@ -1,99 +1,15 @@
 import Darwin
 import Foundation
-import os
 import Testing
+import os
+
 @testable import GDDCore
-
-private actor AuditMockDriver: GeminiDriving {
-    var submittedRequests: [SubmitRequest] = []
-    var readOutcomesByConv: [String: [Result<TurnState, Error>]] = [:]
-    var extractErrorsByConv: [String: [Error]] = [:]
-    var submitHook: (@Sendable (SubmitRequest, Int) async throws -> SubmitResult?)?
-    var readHook: (@Sendable (ConversationRef) async throws -> TurnState?)?
-    var pendingResolveHook: (@Sendable (ConversationRef) async throws -> ConversationRef?)?
-    var extractCalls: Int = 0
-    var authorizedFolders: [AuthorizedFolderEntry] = []
-    private var seq: Int = 0
-
-    func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]) { authorizedFolders = folders }
-    func setReadOutcomes(for convId: String, _ outcomes: [Result<TurnState, Error>]) {
-        readOutcomesByConv[convId] = outcomes
-    }
-    func setExtractErrors(for convId: String, _ errors: [Error]) { extractErrorsByConv[convId] = errors }
-    func setSubmitHook(_ hook: (@Sendable (SubmitRequest, Int) async throws -> SubmitResult?)?) { submitHook = hook }
-    func setReadHook(_ hook: (@Sendable (ConversationRef) async throws -> TurnState?)?) { readHook = hook }
-    func setPendingResolveHook(_ hook: (@Sendable (ConversationRef) async throws -> ConversationRef?)?) {
-        pendingResolveHook = hook
-    }
-    func getSubmittedRequests() -> [SubmitRequest] { submittedRequests }
-    func getExtractCalls() -> Int { extractCalls }
-
-    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
-        DoctorReport(
-            ok: true, appInstalled: true, appRunning: true, axTrusted: true, focusPreserved: true,
-            availableModels: includeModels ? ["auto", "hydrogen", "neon", "carbon"] : [],
-            authorizedFolders: includeFolders ? authorizedFolders : [])
-    }
-
-    func submit(_ req: SubmitRequest) async throws -> SubmitResult {
-        let idx = seq
-        seq += 1
-        if let hook = submitHook, let custom = try await hook(req, idx) {
-            submittedRequests.append(req)
-            return custom
-        }
-        submittedRequests.append(req)
-        let cid = req.conversation?.id ?? "c_audit_\(idx + 1)"
-        return SubmitResult(
-            conversation: ConversationRef(id: cid, title: "Audit \(idx + 1)"),
-            appliedModel: req.model, appliedLevel: req.mode == .task ? nil : req.level,
-            appliedMode: req.mode, appliedFolder: req.folder,
-            beforeImageCardCount: req.imageGen != nil ? 0 : nil)
-    }
-
-    func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>)
-        async throws -> ConversationRef?
-    {
-        try Task.checkCancellation()
-        if let hook = pendingResolveHook { return try await hook(conv) }
-        return nil
-    }
-
-    func read(_ conv: ConversationRef) async throws -> TurnState {
-        if let hook = readHook, let custom = try await hook(conv) { return custom }
-        if var queue = readOutcomesByConv[conv.id], !queue.isEmpty {
-            let next = queue.removeFirst()
-            readOutcomesByConv[conv.id] = queue
-            return try next.get()
-        }
-        return .running(elapsed: 1.0)
-    }
-
-    func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async {
-        try? await Task.sleep(nanoseconds: UInt64(min(maxWait, 0.01) * 1_000_000_000))
-    }
-
-    func extractLatestImage(
-        _ conv: ConversationRef, beforeCardCount: Int, outputPath: String, minShortEdge: Int
-    ) async throws -> ExtractedImageResult {
-        extractCalls += 1
-        if var errs = extractErrorsByConv[conv.id], !errs.isEmpty {
-            let nextErr = errs.removeFirst()
-            extractErrorsByConv[conv.id] = errs
-            throw nextErr
-        }
-        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
-        let url = URL(fileURLWithPath: outputPath)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try pngHeader.write(to: url, options: .atomic)
-        return ExtractedImageResult(
-            savedTo: url.standardizedFileURL.path, width: 1408, height: 1024,
-            byteCount: pngHeader.count, sha256Prefix: "abcdef0123456789")
-    }
-}
 
 @Suite("v5.4.0 Audit Core Bug Fixes: Claiming Recovery, Cancel Lease Release, FIFO Fairness & Cancellation")
 struct AuditBugFixesTests {
+    private func makeDriver() -> SharedMockGeminiDriver {
+        SharedMockGeminiDriver(conversationPrefix: "c_audit", defaultTurnState: .running(elapsed: 1.0))
+    }
     private func makeTempRoot(_ prefix: String) throws -> URL {
         let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
             .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
@@ -114,7 +30,7 @@ struct AuditBugFixesTests {
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
 
-        let driver = AuditMockDriver()
+        let driver = makeDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
             ledger: ledger, slotsRoot: slotsRoot,
@@ -231,7 +147,7 @@ struct AuditBugFixesTests {
         let root = try makeTempRoot("gdd-audit-img-retry")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
-        let driver = AuditMockDriver()
+        let driver = makeDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
             ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
@@ -299,7 +215,7 @@ struct AuditBugFixesTests {
         let root = try makeTempRoot("gdd-audit-empty-beacon")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
-        let driver = AuditMockDriver()
+        let driver = makeDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
             ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
@@ -369,7 +285,7 @@ struct AuditBugFixesTests {
         let root = try makeTempRoot("gdd-p01-claiming")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
-        let driver = AuditMockDriver()
+        let driver = makeDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
             ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
@@ -442,7 +358,7 @@ struct AuditBugFixesTests {
         let root = try makeTempRoot("gdd-p02-fifo")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
-        let driver = AuditMockDriver()
+        let driver = makeDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
             ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true),

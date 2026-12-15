@@ -75,6 +75,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
     public var imageGen: ImageGenerationOptions?
     public var referenceImages: [String]
     public var clearImageGenTool: Bool
+    public var connectedApp: String?
 
     public var effectiveReferenceImages: [String] {
         var combined: [String] = []
@@ -95,7 +96,8 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         approvalButton: String? = nil,
         imageGen: ImageGenerationOptions? = nil,
         referenceImages: [String] = [],
-        clearImageGenTool: Bool = false
+        clearImageGenTool: Bool = false,
+        connectedApp: String? = nil
     ) {
         self.prompt = prompt
         self.mode = mode
@@ -107,6 +109,7 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         self.imageGen = imageGen
         self.referenceImages = referenceImages
         self.clearImageGenTool = clearImageGenTool
+        self.connectedApp = connectedApp
     }
 }
 
@@ -160,7 +163,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.5.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.6.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {
@@ -177,7 +180,11 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     }
 }
 
-public enum DriverError: Error, LocalizedError, Sendable, Equatable {
+public protocol RetryableImageExtractError: Error {
+    var isRetryableImageExtract: Bool { get }
+}
+
+public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Sendable, Equatable {
     case notImplemented(String)
     case unavailable(String)
     case submissionFailed(String)
@@ -185,7 +192,15 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
     case unauthorizedFolder(String)
     case conversationNotFound(String)
     case emptyResponse(String)
+    case connectedAppUnavailable(String)
     public var isRecoverableTransient: Bool { if case .transientWindowLost = self { true } else { false } }
+    public var isRetryableImageExtract: Bool {
+        guard case .submissionFailed(let message) = self else { return false }
+        let lower = message.lowercased()
+        return lower.contains("clipboard did not receive image data after copy action")
+            || lower.contains("copy image menu item not found")
+            || lower.contains("smaller than minimum short edge")
+    }
     public var errorCode: String {
         switch self {
         case .notImplemented: "NOT_IMPLEMENTED"
@@ -195,12 +210,14 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
         case .unauthorizedFolder: "FOLDER_NOT_AUTHORIZED"
         case .conversationNotFound: "CONVERSATION_NOT_FOUND"
         case .emptyResponse: "EMPTY_RESPONSE"
+        case .connectedAppUnavailable: "CONNECTED_APP_UNAVAILABLE"
         }
     }
     public var errorDescription: String? {
         switch self {
         case .notImplemented(let m), .unavailable(let m), .submissionFailed(let m), .transientWindowLost(let m),
-            .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m):
+            .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m),
+            .connectedAppUnavailable(let m):
             m
         }
     }

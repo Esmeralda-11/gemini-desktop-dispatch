@@ -1,8 +1,8 @@
 {
   "name": "gemini-desktop-dispatch",
   "displayName": "桌面 Gemini 并行派单",
-  "version": "5.5.0",
-  "description": "面向 Apple Silicon macOS 15+ 的高性能轻量桌面派单插件（约 7 MB 独立原生程序，毫秒级响应、零外部依赖）：让 Antigravity / Codex 等客户端直接调度本机 Gemini.app 在后台并发处理深度问答、6 路批量生图、代码隔离改造与盲审，自带隐形虚拟副屏防抢焦点、满槽自动排队、断点自动续跑与静默回收。",
+  "version": "5.6.0",
+  "description": "面向 Apple Silicon macOS 15+ 的原生桌面并发派单插件（约 7 MB，零外部依赖）。让 Antigravity、Codex 等客户端在后台直接调度本机 Gemini.app 并行执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离改代码与全仓盲审；内置隐形虚拟副屏防抢焦点、满槽自动排队、断点自动续跑与静默垃圾回收。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Esmeralda-11",
@@ -14,9 +14,9 @@
     "url": "https://github.com/Esmeralda-11/gemini-desktop-dispatch.git"
   },
   "suggestedPrompts": [
-    "@g 从三个不同视角对比这个页面的改版方案并说明取舍",
+    "@g 从三个不同视角对比这个页面的改版方案并给出取舍建议",
     "@g 盲审当前仓库的暂存改动，重点排查逻辑边界、并发竞态与安全隐患",
-    "@g 把这次多文件重构交由桌面端隔离槽位实现，并运行测试与独立盲审",
-    "@g 状态 — 查看当前路由档位、6 槽位占用与桌面端连通状态"
+    "@g 把这次多文件重构交给隔离槽位实现，并跑完测试与独立盲审",
+    "@g 状态 — 查看当前路由档位、6 槽占用与桌面端连通状态"
   ]
 }

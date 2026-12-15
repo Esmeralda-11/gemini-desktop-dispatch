@@ -6,7 +6,7 @@ import GDDCore
 
 /// Single-engine macOS `AXUIElement` driver for `/Applications/Gemini.app`.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "5.5.0", sidebarOutlineRowLimit = 50
+    public static let driverVersion = "5.6.0", sidebarOutlineRowLimit = 50
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
     internal static let followupMountGateWindowSeconds: TimeInterval = 30.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0, attachedFolderCacheTTL: TimeInterval = 45.0
@@ -569,6 +569,21 @@ public struct GeminiDriver: GeminiDriving {
         }
         let meta = await state.meta(for: conv.id)
         let elapsed = meta.map { Date().timeIntervalSince($0.startedAt) } ?? 0
+        let appEl = ax.appElement(for: pid)
+        let openModals = ax.findOpenModalContainers(appEl: appEl, window: window)
+        if !openModals.isEmpty {
+            var modalSnaps: [AXNode] = []
+            for modal in openModals {
+                if let snap = try? await ax.snapshotTree(
+                    modal, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+                {
+                    modalSnaps.append(snap)
+                }
+            }
+            if let modalTurn = Self.modalApprovalTurnState(from: modalSnaps) {
+                return modalTurn
+            }
+        }
         let rightPane = ax.findRightPaneElement(in: window) ?? window
         let messageRoot = messageRootElement(in: rightPane)
         if findStopGeneratingButton(in: rightPane) != nil,

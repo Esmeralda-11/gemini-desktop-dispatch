@@ -12,83 +12,24 @@ public enum GDDConfigSource: String, Codable, Sendable, Equatable {
     case parseErrorFallback = "parse_error_fallback"
 }
 
-/// Persistent auto-update check preferences nested under `update_check` in `<stateDir>/config.json`.
+/// Persistent auto-update check preference nested under `update_check` in `<stateDir>/config.json`.
+///
+/// Legacy fields (`repo`, `source_repo_path`, `skipped_version`, `check_interval_hours`, `remind_interval_hours`)
+/// in existing user `config.json` files are silently ignored during decoding.
 public struct UpdateCheckConfig: Codable, Sendable, Equatable {
-    public static let defaultRepo = "Esmeralda-11/gemini-desktop-dispatch"
-    public static let checkIntervalRange = 1...168
-    public static let remindIntervalRange = 1...720
-
     public var enabled: Bool
-    public var repo: String
-    public var checkIntervalHours: Int
-    public var remindIntervalHours: Int
-    public var skippedVersion: String?
-    public var sourceRepoPath: String?
 
-    public init(
-        enabled: Bool = true,
-        repo: String = UpdateCheckConfig.defaultRepo,
-        checkIntervalHours: Int = 12,
-        remindIntervalHours: Int = 24,
-        skippedVersion: String? = nil,
-        sourceRepoPath: String? = nil
-    ) {
+    public init(enabled: Bool = true) {
         self.enabled = enabled
-        let trimmedRepo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.repo = trimmedRepo.isEmpty ? Self.defaultRepo : trimmedRepo
-        self.checkIntervalHours = min(
-            Self.checkIntervalRange.upperBound, max(Self.checkIntervalRange.lowerBound, checkIntervalHours))
-        self.remindIntervalHours = min(
-            Self.remindIntervalRange.upperBound, max(Self.remindIntervalRange.lowerBound, remindIntervalHours))
-        let trimmedSkip = skippedVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.skippedVersion = (trimmedSkip?.isEmpty == false) ? trimmedSkip : nil
-        let trimmedSource = sourceRepoPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.sourceRepoPath = (trimmedSource?.isEmpty == false) ? trimmedSource : nil
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled
-        case repo
-        case checkIntervalHours = "check_interval_hours"
-        case remindIntervalHours = "remind_interval_hours"
-        case skippedVersion = "skipped_version"
-        case sourceRepoPath = "source_repo_path"
-    }
-
-    private enum CamelCodingKeys: String, CodingKey {
-        case checkIntervalHours
-        case remindIntervalHours
-        case skippedVersion
-        case sourceRepoPath
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let camel = try? decoder.container(keyedBy: CamelCodingKeys.self)
-        let enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
-        let repo = (try? c.decodeIfPresent(String.self, forKey: .repo)) ?? Self.defaultRepo
-        let checkHours =
-            (try? c.decodeIfPresent(Int.self, forKey: .checkIntervalHours))
-            ?? (try? camel?.decodeIfPresent(Int.self, forKey: .checkIntervalHours))
-            ?? 12
-        let remindHours =
-            (try? c.decodeIfPresent(Int.self, forKey: .remindIntervalHours))
-            ?? (try? camel?.decodeIfPresent(Int.self, forKey: .remindIntervalHours))
-            ?? 24
-        let skipped =
-            (try? c.decodeIfPresent(String.self, forKey: .skippedVersion))
-            ?? (try? camel?.decodeIfPresent(String.self, forKey: .skippedVersion))
-        let srcPath =
-            (try? c.decodeIfPresent(String.self, forKey: .sourceRepoPath))
-            ?? (try? camel?.decodeIfPresent(String.self, forKey: .sourceRepoPath))
-        self.init(
-            enabled: enabled,
-            repo: repo,
-            checkIntervalHours: checkHours,
-            remindIntervalHours: remindHours,
-            skippedVersion: skipped,
-            sourceRepoPath: srcPath
-        )
+        self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
     }
 }
 
@@ -222,11 +163,6 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
             ]),
             "update_check": .object([
                 "enabled": .bool(uc.enabled),
-                "repo": .string(uc.repo),
-                "check_interval_hours": .int(uc.checkIntervalHours),
-                "remind_interval_hours": .int(uc.remindIntervalHours),
-                "skipped_version": uc.skippedVersion.map(JSONValue.string) ?? .null,
-                "source_repo_path": uc.sourceRepoPath.map(JSONValue.string) ?? .null,
             ]),
         ])
     }

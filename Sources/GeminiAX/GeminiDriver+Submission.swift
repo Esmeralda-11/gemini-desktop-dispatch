@@ -7,9 +7,64 @@ import GDDCore
 extension GeminiDriver {
     // MARK: - Submission Flows
 
+    private func prepareComposerAndSend(
+        req: SubmitRequest,
+        expectedConversationId: String?,
+        expandSidebarBeforeAttach: Bool = false,
+        in window: AXUIElement,
+        appEl: AXUIElement,
+        pid: pid_t,
+        beforeSend: (() async -> Void)? = nil
+    ) async throws -> ConnectedAppMentionSelectionOutcome? {
+        if let imageGen = req.imageGen {
+            try await configureImageGenerationIfNeeded(
+                imageGen, promptText: req.prompt, expectedConversationId: expectedConversationId,
+                in: window, appEl: appEl, pid: pid)
+        } else if req.connectedApp != nil || req.clearImageGenTool {
+            await clearActiveImageGenToolIfPresent(in: window)
+        }
+        let refImages = req.effectiveReferenceImages
+        if expandSidebarBeforeAttach {
+            // Expand sidebar before pasting reference images so toggle clicks never disrupt composer
+            // focus or trigger layout reflow while attachments are uploading.
+            _ = try? await ensureSidebarExpandedIfNeeded(in: window)
+        }
+        var preselectedMention: ConnectedAppMentionSelectionOutcome?
+        if let rawConnectedApp = req.connectedApp {
+            // Validate and select `@App` BEFORE touching the clipboard or pasting images so
+            // unavailable/unconnected apps fail fast with zero leftover attachments.
+            preselectedMention = try await selectConnectedAppMentionAndAppendPrompt(
+                rawConnectedApp: rawConnectedApp, prompt: req.prompt, in: window, pid: pid)
+        }
+        var stagedRefURLs: [URL] = []
+        defer { ImageTranscoder.cleanupStagedReferenceFiles(stagedRefURLs) }
+        for imagePath in refImages {
+            let staged = try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
+            stagedRefURLs.append(contentsOf: staged)
+        }
+        if let beforeSend { await beforeSend() }
+        return try await enterPromptAndSend(
+            req.prompt, in: window, pid: pid,
+            expectedAttachmentCount: refImages.count, connectedApp: req.connectedApp,
+            preselectedMentionOutcome: preselectedMention)
+    }
+
+    internal static func validateSubmissionConnectedAppCompatibility(
+        req: SubmitRequest, mode: GeminiMode?
+    ) throws {
+        do {
+            try RouteCompiler.validateConnectedAppCompatibility(
+                hasConnectedApp: req.connectedApp != nil, command: req.imageGen != nil ? "image" : nil,
+                hasAspectRatio: req.imageGen?.aspectRatio != nil, mode: mode)
+        } catch {
+            throw DriverError.submissionFailed(error.localizedDescription)
+        }
+    }
+
     internal func submitNewChat(req: SubmitRequest, pid: pid_t, appEl: AXUIElement, window: AXUIElement) async throws
         -> SubmitResult
     {
+        try Self.validateSubmissionConnectedAppCompatibility(req: req, mode: req.mode)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
         var beforeSidebarIDs = Set(
             readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
@@ -82,22 +137,15 @@ extension GeminiDriver {
             mode: req.mode, requestedModel: req.model, requestedLevel: req.level, in: window, pid: pid)
         let appliedFolder: String? =
             (req.mode == .task) ? try await ensureTaskFolder(req.folder, in: window, appEl: appEl, pid: pid) : nil
-        if let imageGen = req.imageGen {
-            try await configureImageGenerationIfNeeded(
-                imageGen, promptText: req.prompt, expectedConversationId: nil,
-                in: window, appEl: appEl, pid: pid)
+        let mentionOutcome = try await prepareComposerAndSend(
+            req: req, expectedConversationId: nil, expandSidebarBeforeAttach: true,
+            in: window, appEl: appEl, pid: pid
+        ) {
+            // Re-snapshot pre-existing sidebar conversation IDs right before sending (read-only AX scan
+            // covering delayed sidebar hydration without disturbing composer focus).
+            beforeSidebarIDs.formUnion(
+                readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
         }
-        let refImages = req.effectiveReferenceImages
-        for imagePath in refImages {
-            try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
-        }
-        // Re-snapshot pre-existing sidebar conversation IDs right before sending (covers mini-window
-        // expansion or delayed sidebar hydration so we never bind an existing conversation as the new chat).
-        _ = try? await ensureSidebarExpandedIfNeeded(in: window)
-        beforeSidebarIDs.formUnion(
-            readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
-        try await enterPromptAndSend(
-            req.prompt, in: window, pid: pid, expectedAttachmentCount: refImages.count)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
         let hasOtherPending = await state.hasUnresolvedPendingConversation()
         let polled =
@@ -119,15 +167,18 @@ extension GeminiDriver {
         let convRef =
             polled.map { ConversationRef(id: $0.id, title: $0.title) }
             ?? ConversationRef(id: "pending-\(UUID().uuidString.lowercased())", title: nil)
-        let trimmedPrompt = req.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrefixSource = Self.effectivePromptPrefixSource(
+            for: req.prompt, connectedApp: req.connectedApp,
+            matchedDisplayName: mentionOutcome?.matchedOption.name)
         await state.recordSubmission(
             conversationId: convRef.id,
-            promptPrefix: trimmedPrompt.isEmpty ? nil : String(trimmedPrompt.prefix(48)), folder: appliedFolder,
-            pid: pid, beforeSidebarIDs: beforeSidebarIDs)
+            promptPrefix: effectivePrefixSource.isEmpty ? nil : String(effectivePrefixSource.prefix(48)),
+            folder: appliedFolder, pid: pid, beforeSidebarIDs: beforeSidebarIDs)
+        let tracksCards = req.imageGen != nil || req.connectedApp != nil || !req.effectiveReferenceImages.isEmpty
         return SubmitResult(
             conversation: convRef, appliedModel: appliedModel, appliedLevel: appliedLevel, appliedMode: req.mode,
             appliedFolder: appliedFolder, note: modelNote,
-            beforeImageCardCount: req.imageGen != nil ? 0 : nil)
+            beforeImageCardCount: tracksCards ? 0 : nil)
     }
 
     internal static func selectUniqueUnclaimedPendingConversation(
@@ -177,12 +228,25 @@ extension GeminiDriver {
         return resolved
     }
 
+    internal static func effectivePromptPrefixSource(
+        for prompt: String, connectedApp: String?, matchedDisplayName: String? = nil
+    ) -> String {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawApp = connectedApp else { return trimmed }
+        let stripped = GeminiSelectors.stripLeadingConnectedAppMention(
+            from: prompt, requestedApp: rawApp, matchedDisplayName: matchedDisplayName
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? trimmed : stripped
+    }
+
     internal func submitFollowUp(
         _ conv: ConversationRef, req: SubmitRequest, pid: pid_t, appEl: AXUIElement, window: AXUIElement
     ) async throws -> SubmitResult {
+        try Self.validateSubmissionConnectedAppCompatibility(req: req, mode: nil)
         let resolvedConv = try await verifyAndSelectWriteTarget(conv, in: window, pid: pid)
         let rightPane = ax.findRightPaneElement(in: window) ?? window
         let detectedMode = await detectPaneMode(in: rightPane, fallback: req.mode)
+        try Self.validateSubmissionConnectedAppCompatibility(req: req, mode: detectedMode)
         if detectedMode == .task && (req.imageGen != nil || !req.referenceImages.isEmpty) {
             throw DriverError.submissionFailed(
                 "Reference images ('input_files') and image generation parameters ('aspect_ratio') "
@@ -194,21 +258,12 @@ extension GeminiDriver {
             (detectedMode == .task) ? (await state.meta(for: resolvedConv.id)?.lastFolder ?? req.folder) : nil
         let preSnapshot = try? await snapshotLatestMessageWindow(
             in: messageRootElement(in: rightPane), window: window)
-        let beforeImageCardCount: Int? = preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) }
-        if let imageGen = req.imageGen {
-            try await configureImageGenerationIfNeeded(
-                imageGen, promptText: req.prompt, expectedConversationId: resolvedConv.id,
-                in: window, appEl: appEl, pid: pid)
-        } else if req.clearImageGenTool {
-            await clearActiveImageGenToolIfPresent(in: window)
-        }
-        let refImages = req.effectiveReferenceImages
-        for imagePath in refImages {
-            try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
-        }
+        let tracksCards = req.imageGen != nil || req.connectedApp != nil || !req.effectiveReferenceImages.isEmpty
+        let beforeImageCardCount: Int? =
+            preSnapshot.map { GeminiSelectors.countAllImageCards(in: $0) } ?? (tracksCards ? 0 : nil)
         var mountGate = preSnapshot.flatMap { GeminiSelectors.makeFollowupMountGate(from: $0) }
-        try await enterPromptAndSend(
-            req.prompt, in: window, pid: pid, expectedAttachmentCount: refImages.count)
+        let mentionOutcome = try await prepareComposerAndSend(
+            req: req, expectedConversationId: resolvedConv.id, in: window, appEl: appEl, pid: pid)
         if let gate = mountGate {
             var mounted = false
             _ = try? await Self.awaitCondition(timeout: 0.8, pollNanoseconds: 100_000_000, evaluateFirst: true) {
@@ -226,11 +281,13 @@ extension GeminiDriver {
             }
             if mounted { mountGate = nil }
         }
-        let trimmedPrompt = req.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrefixSource = Self.effectivePromptPrefixSource(
+            for: req.prompt, connectedApp: req.connectedApp,
+            matchedDisplayName: mentionOutcome?.matchedOption.name)
         await state.recordSubmission(
             conversationId: resolvedConv.id,
-            promptPrefix: trimmedPrompt.isEmpty ? nil : String(trimmedPrompt.prefix(48)), folder: appliedFolder,
-            pid: pid, followupMountGate: mountGate)
+            promptPrefix: effectivePrefixSource.isEmpty ? nil : String(effectivePrefixSource.prefix(48)),
+            folder: appliedFolder, pid: pid, followupMountGate: mountGate)
         return SubmitResult(
             conversation: resolvedConv, appliedModel: appliedModel, appliedLevel: appliedLevel,
             appliedMode: detectedMode, appliedFolder: appliedFolder, note: modelNote,
@@ -245,12 +302,31 @@ extension GeminiDriver {
         let roots = sliced.hasRows ? sliced.activeRows : [msgRoot]
         let button = roots.lazy.compactMap({ root in
             ax.findFirstElement(in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false) {
-                $0.role == "AXButton" && $0.enabled != false
+                ($0.role == "AXButton" || $0.role == "AXLink") && $0.enabled != false
                     && GeminiSelectors.matchesExactApprovalButton(
                         candidateLabel: GeminiSelectors.buttonCandidateLabel($0), requestedLabel: buttonName)
             }
         }).first
         return (button, true)
+    }
+
+    internal func findApprovalButtonInOpenModals(
+        named buttonName: String, appEl: AXUIElement, window: AXUIElement
+    ) -> AXUIElement? {
+        let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
+        for modal in modals {
+            if let btn = ax.findFirstElement(
+                in: modal, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
+                matching: {
+                    ($0.role == "AXButton" || $0.role == "AXLink") && $0.enabled != false
+                        && GeminiSelectors.matchesExactApprovalButton(
+                            candidateLabel: GeminiSelectors.buttonCandidateLabel($0), requestedLabel: buttonName)
+                })
+            {
+                return btn
+            }
+        }
+        return nil
     }
 
     internal func submitApproval(_ buttonName: String, req: SubmitRequest, pid: pid_t, window: AXUIElement) async throws
@@ -262,19 +338,35 @@ extension GeminiDriver {
             )
         }
         let resolvedConv = try await verifyAndSelectWriteTarget(targetConv, in: window, pid: pid)
+        let appEl = ax.appElement(for: pid)
         let rightPane = ax.findRightPaneElement(in: window) ?? window
-        let lookup = await findApprovalButtonInLatestTurn(named: buttonName, in: messageRootElement(in: rightPane))
-        if !lookup.hasActiveRows {
-            throw DriverError.submissionFailed(
-                "No active assistant rows in latest Gemini turn for approval button '\(buttonName)'.")
-        }
-        guard let btnEl = lookup.button else {
-            throw DriverError.submissionFailed("Exact approval button '\(buttonName)' not found in latest Gemini turn.")
+        let modalBtn = findApprovalButtonInOpenModals(named: buttonName, appEl: appEl, window: window)
+        let btnEl: AXUIElement
+        let matchedInModal: Bool
+        if let modalBtn {
+            btnEl = modalBtn
+            matchedInModal = true
+        } else {
+            let lookup = await findApprovalButtonInLatestTurn(named: buttonName, in: messageRootElement(in: rightPane))
+            if !lookup.hasActiveRows {
+                throw DriverError.submissionFailed(
+                    "No active assistant rows in latest Gemini turn for approval button '\(buttonName)'.")
+            }
+            guard let rowBtn = lookup.button else {
+                throw DriverError.submissionFailed(
+                    "Exact approval button '\(buttonName)' not found in latest Gemini turn or modal dialog.")
+            }
+            btnEl = rowBtn
+            matchedInModal = false
         }
         _ = ax.press(btnEl)
         _ = await TurnObserver.waitForChange(pid: pid, element: rightPane, timeout: 0.35)
         _ = try? await Self.awaitCondition(timeout: 1.0, pollNanoseconds: 60_000_000, evaluateFirst: true) {
             () -> Bool? in
+            if matchedInModal {
+                return findApprovalButtonInOpenModals(named: buttonName, appEl: appEl, window: window) == nil
+                    ? true : nil
+            }
             let currentPane = ax.findRightPaneElement(in: window) ?? window
             if findStopGeneratingButton(in: currentPane) != nil { return true }
             let afterLookup = await findApprovalButtonInLatestTurn(

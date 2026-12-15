@@ -288,7 +288,9 @@ public struct ExecutionPipeline: Sendable {
         } else {
             manifestRuns = runs.sorted { ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max) }
         }
-        guard !manifestRuns.isEmpty, manifestRuns.allSatisfy(\.status.isTerminal) else { return nil }
+        guard !manifestRuns.isEmpty,
+            manifestRuns.allSatisfy({ $0.strategy == .askImage && $0.status.isTerminal })
+        else { return nil }
         let dirURL = URL(fileURLWithPath: validDir, isDirectory: true)
         guard (try? Security.ensureExplicitOutputDirectory(dirURL)) != nil else { return nil }
         let manifestPath = dirURL.appendingPathComponent("manifest.json").path

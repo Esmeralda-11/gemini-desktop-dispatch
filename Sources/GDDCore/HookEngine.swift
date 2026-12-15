@@ -84,6 +84,7 @@ public enum HookEngine {
         return (hasAtG, lower.contains("/swarm"), lower.contains("/grill-me"), isFinalize, isQuickExempt, isHeavy)
     }
 
+
     private static func loadSticky(convId: String, ledger: LedgerStore?, now: Double) -> SessionStickyRecord {
         ledger?.getStickySession(convId)
             ?? SessionStickyRecord(conversationId: convId, stickyActive: false, phase: "explore", updatedAt: now)
@@ -108,30 +109,8 @@ public enum HookEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = (inputObj["prompt"]?.stringValue ?? inputObj["lastUserInput"]?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let uc = GDDConfigStore.load(stateDir: stateDir).effectiveUpdateCheck
-        let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
-        let reminder = UpdateChecker.evaluateHookReminder(
-            ledger: ro, config: uc, currentVersion: Tools.version, now: now)
-        guard !sid.isEmpty || reminder != nil else { return emptyJSON }
-        guard let writer = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50) else {
-            return emptyJSON
-        }
-        if !sid.isEmpty {
+        if !sid.isEmpty, let writer = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50) {
             saveTurnAndSticky(convId: sid, prompt: prompt, ttl: 1800, sticky: nil, writer: writer, now: now)
-        }
-        if let reminder,
-            UpdateChecker.recordHookNotification(
-                writer: writer, stateDir: stateDir, latestVersion: reminder.latestVersion,
-                currentVersion: Tools.version, repo: uc.repo, remindIntervalHours: uc.remindIntervalHours, now: now)
-        {
-            return encodeJSON(
-                .object([
-                    "hookSpecificOutput": .object([
-                        "additionalContext": .string(reminder.notice),
-                        "hookEventName": .string("UserPromptSubmit"),
-                    ]),
-                    "systemMessage": .string(reminder.notice),
-                ]))
         }
         return emptyJSON
     }
@@ -278,25 +257,6 @@ public enum HookEngine {
             sticky.lastDigest = digestKey
             stickyDirty = true
         }
-        var cachedWriter: LedgerStore?
-        var didOpenWriter = false
-        func sharedWriter() -> LedgerStore? {
-            if !didOpenWriter {
-                didOpenWriter = true
-                cachedWriter = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50)
-            }
-            return cachedWriter
-        }
-        let uc = config.effectiveUpdateCheck
-        if let reminder = UpdateChecker.evaluateHookReminder(
-            ledger: ledger, config: uc, currentVersion: Tools.version, now: now),
-            let writer = sharedWriter(),
-            UpdateChecker.recordHookNotification(
-                writer: writer, stateDir: stateDir, latestVersion: reminder.latestVersion,
-                currentVersion: Tools.version, repo: uc.repo, remindIntervalHours: uc.remindIntervalHours, now: now)
-        {
-            emitted.append(reminder.notice)
-        }
         let br = CommandParser.extractHumanBracketOverride(from: userInput)
         let stateReady =
             ledger != nil || FileManager.default.fileExists(atPath: (stateDir ?? GDDPaths.stateDirectoryURL).path)
@@ -306,7 +266,7 @@ public enum HookEngine {
             if stickyDirty { sticky.updatedAt = now }
             saveTurnAndSticky(
                 convId: convId, prompt: userInput, ttl: 600, sticky: stickyDirty ? sticky : nil,
-                writer: sharedWriter(), now: now)
+                writer: LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50), now: now)
         }
         return emitted.isEmpty ? emptyJSON : injectSystemMessage(emitted.joined(separator: " "))
     }
@@ -354,53 +314,11 @@ public enum HookEngine {
         }
     }
 
-    private static func consumeCodexUpdateNotice(
-        ro: LedgerStore, writer: inout LedgerStore?, didOpenWriter: inout Bool, stateDir: URL?, now: Double
+    private static func resolveCodexStopBlockReason(
+        sid: String, ro: LedgerStore, ws: WorkspaceEngine, stateDir: URL?, now: Double
     ) -> String? {
-        let uc = GDDConfigStore.load(stateDir: stateDir).effectiveUpdateCheck
-        guard let reminder = UpdateChecker.evaluateHookReminder(
-            ledger: ro, config: uc, currentVersion: Tools.version, now: now)
-        else { return nil }
-        if !didOpenWriter {
-            didOpenWriter = true
-            writer = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50)
-        }
-        guard let activeWriter = writer,
-            UpdateChecker.recordHookNotification(
-                writer: activeWriter, stateDir: stateDir, latestVersion: reminder.latestVersion,
-                currentVersion: Tools.version, repo: uc.repo, remindIntervalHours: uc.remindIntervalHours, now: now)
-        else { return nil }
-        return reminder.notice
-    }
-
-    private static func dispatchCodexStop(_ input: [String: JSONValue], stateDir: URL?, slotsRoot: URL?) -> Data {
-        guard input["stop_hook_active"]?.boolValue != true else { return emptyJSON }
-        let sid = (input["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sid.isEmpty, let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
-            return emptyJSON
-        }
-        let (now, ws) = (
-            Date().timeIntervalSince1970,
-            WorkspaceEngine(ledger: ro, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
-        )
-        var cachedWriter: LedgerStore?
-        var didOpenWriter = false
-        func sharedWriter() -> LedgerStore? {
-            if !didOpenWriter {
-                didOpenWriter = true
-                cachedWriter = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50)
-            }
-            return cachedWriter
-        }
         let recent = ro.recentSessionRuns(sessionId: sid, sinceEpoch: now - 2700, limit: 24)
-        if recent.isEmpty {
-            if let notice = consumeCodexUpdateNotice(
-                ro: ro, writer: &cachedWriter, didOpenWriter: &didOpenWriter, stateDir: stateDir, now: now)
-            {
-                return encodeJSON(.object(["systemMessage": .string(notice)]))
-            }
-            return emptyJSON
-        }
+        guard !recent.isEmpty else { return nil }
         var virtualDone = Set<String>()
         var attentionCandidates: [RunRecord] = []
         for r in recent {
@@ -413,16 +331,13 @@ public enum HookEngine {
         }
         if let first = attentionCandidates.first,
             claimStopDigest(
-                sid, digest: aggregateStopDigest(prefix: "codex", candidates: attentionCandidates), ledger: ro,
-                writer: sharedWriter(), stateDir: stateDir, now: now)
+                sid, digest: aggregateStopDigest(prefix: "codex", candidates: attentionCandidates),
+                ledger: ro, writer: nil, stateDir: stateDir, now: now)
         {
-            let baseReason =
-                first.status == .needsApproval
+            return first.status == .needsApproval
                 ? stopApprovalReason(first)
-                : "桌面端任务 \(first.runId) 已完成待交付，请调用 continue(action: \"harvest\", job_id: \"\(first.runId)\") 读取结果并核对后再回复用户。"
-            let notice = consumeCodexUpdateNotice(
-                ro: ro, writer: &cachedWriter, didOpenWriter: &didOpenWriter, stateDir: stateDir, now: now)
-            return decisionJSON("block", reason: notice.map { "\(baseReason) \($0)" } ?? baseReason)
+                : "桌面端任务 \(first.runId) 已完成待交付，请调用 "
+                    + "continue(action: \"harvest\", job_id: \"\(first.runId)\") 读取结果并核对后再回复用户。"
         }
         let isActive: (RunRecord) -> Bool = {
             ($0.status == .running || $0.status == .queued) && !virtualDone.contains($0.runId)
@@ -452,27 +367,30 @@ public enum HookEngine {
         let sorted = pendingIds.sorted()
         guard !sorted.isEmpty,
             claimStopDigest(
-                sid, digest: "codex-partial:\(completedCount):\(sorted.joined(separator: ","))", ledger: ro,
-                writer: sharedWriter(), stateDir: stateDir, now: now)
-        else {
-            if let notice = consumeCodexUpdateNotice(
-                ro: ro, writer: &cachedWriter, didOpenWriter: &didOpenWriter, stateDir: stateDir, now: now)
-            {
-                return encodeJSON(.object(["systemMessage": .string(notice)]))
-            }
-            return emptyJSON
-        }
+                sid, digest: "codex-partial:\(completedCount):\(sorted.joined(separator: ","))",
+                ledger: ro, writer: nil, stateDir: stateDir, now: now)
+        else { return nil }
         let quoted = sorted.map { "\"\($0)\"" }.joined(separator: ", ")
-        let partialReason =
-            "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，"
+        return "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，"
             + "但仍有 \(sorted.count) 路正在运行/排队（\(sorted.joined(separator: ", "))）。"
             + "请先调用单条 MCP 工具 "
             + "`continue(action: \"wait\", job_ids: [\(quoted)], wait_mode: \"all\", wait_seconds: 1500)` "
             + "零轮询一口气等齐全部并发路（直到 `all_terminal: true`），"
             + "汇总比对全部结果后再回复用户，勿提前结束会话。"
-        let notice = consumeCodexUpdateNotice(
-            ro: ro, writer: &cachedWriter, didOpenWriter: &didOpenWriter, stateDir: stateDir, now: now)
-        return decisionJSON("block", reason: notice.map { "\(partialReason) \($0)" } ?? partialReason)
+    }
+
+    private static func dispatchCodexStop(_ input: [String: JSONValue], stateDir: URL?, slotsRoot: URL?) -> Data {
+        guard input["stop_hook_active"]?.boolValue != true else { return emptyJSON }
+        let sid = (input["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty, let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
+            return emptyJSON
+        }
+        let now = Date().timeIntervalSince1970
+        let ws = WorkspaceEngine(ledger: ro, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
+        if let blockReason = resolveCodexStopBlockReason(sid: sid, ro: ro, ws: ws, stateDir: stateDir, now: now) {
+            return decisionJSON("block", reason: blockReason)
+        }
+        return emptyJSON
     }
 
     private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, stateDir: URL?, slotsRoot: URL?)

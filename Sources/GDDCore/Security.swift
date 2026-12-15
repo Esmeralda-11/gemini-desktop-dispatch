@@ -105,6 +105,33 @@ public enum Security {
         return cleaned
     }
 
+    public static func validateConnectedAppName(_ raw: String) throws -> String {
+        if raw.contains("\0") { throw SecurityError.nulByteDetected("connected_app") }
+        if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            throw SecurityError.invalidControlCharacter("connected_app")
+        }
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("@") {
+            cleaned = String(cleaned.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleaned.isEmpty else {
+            throw SecurityError.invalidPath("Parameter 'connected_app' cannot be empty.")
+        }
+        guard cleaned.count <= 80 else {
+            throw SecurityError.invalidPath("Parameter 'connected_app' is too long (max 80 characters).")
+        }
+        return cleaned
+    }
+
+    public static func isExternalBrowserHandoffButton(_ rawLabel: String) -> Bool {
+        let lower = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exact: Set<String> = [
+            "open in browser", "open in default browser", "open externally",
+            "在浏览器中打开", "在默认浏览器中打开", "前往网页版",
+        ]
+        return exact.contains(lower)
+    }
+
     public static func isSensitivePath(_ path: String) -> Bool { hitTrimmed(sensitivePathRegex, path) }
 
     public static func isForbiddenOutputPath(_ path: String) -> Bool { hitTrimmed(forbiddenOutputRegex, path) }

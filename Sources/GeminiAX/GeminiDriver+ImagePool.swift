@@ -52,7 +52,8 @@ extension GeminiDriver {
         defer {
             if activeToken != nil {
                 let openMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn)
-                let needsFallbackDismiss = !openMenus.isEmpty
+                let needsFallbackDismiss =
+                    !openMenus.isEmpty
                     || (!didPressMatchedItem && (!menuClosedCleanly || !(activeToken?.isFinished ?? true)))
                 if needsFallbackDismiss {
                     ax.dismissMenuSafely(
@@ -103,8 +104,9 @@ extension GeminiDriver {
 
     internal func clearActiveImageGenToolIfPresent(in window: AXUIElement) async {
         let pane = ax.findRightPaneElement(in: window) ?? window
-        guard let snap = try? await ax.snapshotTree(
-            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
+        guard
+            let snap = try? await ax.snapshotTree(
+                pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
             GeminiSelectors.hasActiveGenerateImageChip(in: snap)
         else { return }
         if let removeBtn = ax.findFirstElement(
@@ -243,8 +245,9 @@ extension GeminiDriver {
             let p = self.ax.findRightPaneElement(in: window) ?? window
             return self.findComposerToolbarLiveButton(in: p, matching: GeminiSelectors.isAspectRatioButton)
         }
-        guard let activeRatioBtn = try await Self.awaitCondition(
-            timeout: 1.8, pollNanoseconds: 60_000_000, { findRatioBtn() })
+        guard
+            let activeRatioBtn = try await Self.awaitCondition(
+                timeout: 1.8, pollNanoseconds: 60_000_000, { findRatioBtn() })
         else {
             throw DriverError.unavailable("Gemini aspect ratio selector not found.")
         }
@@ -265,16 +268,18 @@ extension GeminiDriver {
 
     internal func countComposerAttachments(in window: AXUIElement) async -> Int {
         let pane = ax.findRightPaneElement(in: window) ?? window
-        guard let snap = try? await ax.snapshotTree(
-            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+        guard
+            let snap = try? await ax.snapshotTree(
+                pane, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
         else { return 0 }
         return GeminiSelectors.countComposerImageAttachments(in: snap)
     }
 
     internal func hasComposerUploadingOrNewAttachment(in window: AXUIElement, beforeCount: Int) async -> Bool {
         let pane = ax.findRightPaneElement(in: window) ?? window
-        guard let snap = try? await ax.snapshotTree(
-            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+        guard
+            let snap = try? await ax.snapshotTree(
+                pane, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
         else { return false }
         return GeminiSelectors.countComposerImageAttachments(in: snap) >= beforeCount + 1
             || GeminiSelectors.hasAttachmentUploadingIndicator(in: snap)
@@ -283,25 +288,19 @@ extension GeminiDriver {
     internal static let defaultAttachmentMountTimeoutSeconds: TimeInterval = 6.0
     internal static let initialAttachmentPasteProbeSeconds: TimeInterval = 1.8
 
-    internal static func isMissingCopyImageMenuItemMessage(_ message: String) -> Bool {
-        message.lowercased().contains("copy image menu item not found")
-    }
-
     internal static func shouldRetryImageExtractionInCall(_ error: Error, attempt: Int) -> Bool {
         if error is CancellationError { return false }
-        if case ClipboardGuardError.thumbnailTooSmall = error { return attempt == 0 }
-        if case ClipboardGuardError.emptyClipboardAfterCopy = error { return attempt == 0 }
-        if case DriverError.submissionFailed(let msg) = error, isMissingCopyImageMenuItemMessage(msg) {
-            return attempt == 0
-        }
-        return false
+        guard attempt == 0 else { return false }
+        return (error as? RetryableImageExtractError)?.isRetryableImageExtract ?? false
     }
 
     internal static func executeImageExtractionWithRetry<Card>(
+        maxSnapshotBytes: Int = ClipboardGuard.defaultMaxSnapshotBytes,
         retrySleepNanoseconds: UInt64 = 600_000_000,
         resolveCard: (Int) async throws -> Card?,
         extractWithCard: (Card, Int) async throws -> ExtractedImageResult
     ) async throws -> ExtractedImageResult {
+        let limitLabel = ClipboardGuard.formatSnapshotLimitLabel(bytes: maxSnapshotBytes)
         var lastError: Error?
         for attempt in 0..<2 {
             try Task.checkCancellation()
@@ -316,7 +315,7 @@ extension GeminiDriver {
                 throw CancellationError()
             } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
                 throw DriverError.transientWindowLost(
-                    "User clipboard holds a large or promised item (>16MB); "
+                    "User clipboard holds a large or promised item (>\(limitLabel)); "
                         + "deferring image extraction to protect clipboard."
                 )
             } catch {
@@ -367,17 +366,18 @@ extension GeminiDriver {
 
     internal func pasteReferenceImage(
         atPath imagePath: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
-    ) async throws {
+    ) async throws -> [URL] {
         let pasteFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         defer { FocusGuard.restoreIfStolen(pasteFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
         _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
         let beforeCount = await countComposerAttachments(in: window)
-        guard let initialComposer = try await Self.awaitCondition(
-            timeout: 2.0, pollNanoseconds: 60_000_000,
-            {
-                let pane = self.ax.findRightPaneElement(in: window) ?? window
-                return self.findComposerLiveElement(in: pane) ?? self.findComposerLiveElement(in: window)
-            })
+        guard
+            let initialComposer = try await Self.awaitCondition(
+                timeout: 2.0, pollNanoseconds: 60_000_000,
+                {
+                    let pane = self.ax.findRightPaneElement(in: window) ?? window
+                    return self.findComposerLiveElement(in: pane) ?? self.findComposerLiveElement(in: window)
+                })
         else {
             throw DriverError.unavailable("Could not find Gemini composer input for reference image paste.")
         }
@@ -385,6 +385,7 @@ extension GeminiDriver {
         let winHandle = AXElementHandle(window)
         let appHandle = AXElementHandle(appEl)
         let initialCompHandle = AXElementHandle(initialComposer)
+        var stagedURLs: [URL] = []
         let attached: Bool
         do {
             attached = try await Self.performReferencePasteWithSingleRetry(
@@ -402,7 +403,8 @@ extension GeminiDriver {
                         activeCompHandle = AXElementHandle(refreshed)
                     }
                     _ = axClient.setFocused(activeCompHandle.element)
-                    _ = try await self.clipboardGuard.withUploadClipboard(
+                    _ = axClient.collapseSelectionToEnd(on: activeCompHandle.element)
+                    let uploadOutcome = try await self.clipboardGuard.withUploadClipboard(
                         imagePath: imagePath, skipIdleWait: true
                     ) {
                         let selection = try await self.selectContextMenuItem(
@@ -427,6 +429,7 @@ extension GeminiDriver {
                                 ? true : nil
                         }
                     }
+                    stagedURLs.append(uploadOutcome.stagedFileURL)
                 },
                 countAttachments: {
                     await self.countComposerAttachments(in: winHandle.element)
@@ -436,17 +439,25 @@ extension GeminiDriver {
                 }
             )
         } catch is CancellationError {
+            ImageTranscoder.cleanupStagedReferenceFiles(stagedURLs)
             throw CancellationError()
         } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
+            ImageTranscoder.cleanupStagedReferenceFiles(stagedURLs)
+            let limitLabel = ClipboardGuard.formatSnapshotLimitLabel(bytes: clipboardGuard.maxSnapshotBytes)
             throw DriverError.transientWindowLost(
-                "User clipboard holds a large or promised item (>16MB); "
+                "User clipboard holds a large or promised item (>\(limitLabel)); "
                     + "deferring reference image paste to protect clipboard."
             )
+        } catch {
+            ImageTranscoder.cleanupStagedReferenceFiles(stagedURLs)
+            throw error
         }
         guard attached else {
+            ImageTranscoder.cleanupStagedReferenceFiles(stagedURLs)
             throw DriverError.submissionFailed(
                 "Reference image paste did not mount an attachment chip for '\(imagePath)'.")
         }
+        return stagedURLs
     }
 
     public func extractLatestImage(
@@ -504,6 +515,7 @@ extension GeminiDriver {
                 return self.findLatestImageCardElementSync(in: root).map(AXElementHandle.init)
             }
             return try await Self.executeImageExtractionWithRetry(
+                maxSnapshotBytes: clipboardGuard.maxSnapshotBytes,
                 resolveCard: { attempt -> AXElementHandle? in
                     if attempt == 0 { return initialCardHandle }
                     let refreshedPane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
@@ -557,43 +569,46 @@ extension GeminiDriver {
         }
     }
 
+    /// Pure trailing-assistant search-root selector shared by async and sync image-card lookups.
+    internal static func selectTrailingImageCardSearchRoots<Element>(
+        messageRoot: Element,
+        trailingRows: [Element],
+        rowSnapshots: [AXNode]
+    ) -> [Element] {
+        guard !trailingRows.isEmpty else { return [messageRoot] }
+        guard rowSnapshots.count == trailingRows.count else { return trailingRows }
+        let range = GeminiSelectors.sliceTrailingAssistantRowIndices(in: rowSnapshots)
+        return range.isEmpty ? [] : Array(trailingRows[range])
+    }
+
+    private func findLastRichImageCard(in roots: [AXUIElement]) -> AXUIElement? {
+        var lastCard: AXUIElement?
+        for root in roots {
+            if let hit = ax.findAllElements(
+                in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false,
+                matching: GeminiSelectors.isRichImageCard
+            ).last {
+                lastCard = hit
+            }
+        }
+        return lastCard
+    }
+
     /// P4 mitigation: isolates trailing assistant rows after the last user message row so multi-turn
     /// reuse of `tab_stop_rich_image_card_0` always targets the latest turn's image card.
     internal func findLatestImageCardElement(in msgRoot: AXUIElement) async -> AXUIElement? {
         let sliced = await resolveTrailingAssistantRowElements(in: msgRoot, rowSnapshotDepth: 8)
-        if sliced.hasRows && sliced.activeRows.isEmpty { return nil }
         let roots = sliced.hasRows ? sliced.activeRows : [msgRoot]
-        var cards: [AXUIElement] = []
-        for root in roots {
-            cards.append(contentsOf: ax.findAllElements(
-                in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false,
-                matching: GeminiSelectors.isRichImageCard))
-        }
-        return cards.last
+        return roots.isEmpty ? nil : findLastRichImageCard(in: roots)
     }
 
     internal func findLatestImageCardElementSync(in msgRoot: AXUIElement) -> AXUIElement? {
         let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
-        let roots: [AXUIElement]
-        if trailingRows.isEmpty {
-            roots = [msgRoot]
-        } else {
-            let rowSnaps = ax.snapshotTrailingMessageRows(in: msgRoot, trailingCount: 8, maxDepth: 8)
-            if rowSnaps.count == trailingRows.count {
-                let range = GeminiSelectors.sliceTrailingAssistantRowIndices(in: rowSnaps)
-                if range.isEmpty { return nil }
-                roots = Array(trailingRows[range])
-            } else {
-                roots = trailingRows
-            }
-        }
-        var cards: [AXUIElement] = []
-        for root in roots {
-            cards.append(contentsOf: ax.findAllElements(
-                in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false,
-                matching: GeminiSelectors.isRichImageCard))
-        }
-        return cards.last
+        let rowSnaps =
+            trailingRows.isEmpty ? [] : ax.snapshotTrailingMessageRows(in: msgRoot, trailingCount: 8, maxDepth: 8)
+        let roots = Self.selectTrailingImageCardSearchRoots(
+            messageRoot: msgRoot, trailingRows: trailingRows, rowSnapshots: rowSnaps)
+        return roots.isEmpty ? nil : findLastRichImageCard(in: roots)
     }
 
     private func selectContextMenuItem(

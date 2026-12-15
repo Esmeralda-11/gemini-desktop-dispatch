@@ -18,6 +18,7 @@ struct PlanEClipboardAndSelectorTests {
             var restoreCalls: Int = 0
             var clearCalls: Int = 0
             var writeCalls: Int = 0
+            var writtenFileURLs: [URL] = []
             var lastRestored: PasteboardSnapshot?
             var forceHadSkippedLargeOrPromised: Bool = false
         }
@@ -84,6 +85,18 @@ struct PlanEClipboardAndSelectorTests {
                 s.writeCalls += 1
                 s.items = [PasteboardItemSnapshot(typesAndData: [("public.png", data)])]
                 s.imageData = data
+                return s.count
+            }
+        }
+
+        @discardableResult
+        func writeFileURL(_ url: URL) -> Int {
+            state.withLock { s in
+                s.count += 1
+                s.writeCalls += 1
+                s.writtenFileURLs.append(url)
+                s.items = [PasteboardItemSnapshot(typesAndData: [("public.file-url", url.dataRepresentation)])]
+                s.imageData = nil
                 return s.count
             }
         }
@@ -221,28 +234,91 @@ struct PlanEClipboardAndSelectorTests {
         )
     }
 
-    @Test("ClipboardGuard prepareReferencePNG downscales >1536px and never upscales smaller images")
-    func referenceImageDownscaleAndNoUpscale() throws {
+    private func makePhotographicPNGData(width: Int, height: Int, transparentCenter: Bool = false) throws -> Data {
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        var seed: UInt64 = 0x517C_C1B7_2722_0A95
+        for y in 0..<height {
+            let fy = Double(y) / Double(max(1, height))
+            for x in 0..<width {
+                let fx = Double(x) / Double(max(1, width))
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let grain = Int((seed >> 33) & 0x0F) - 7
+                let idx = (y * width + x) * 4
+                let r = max(0, min(255, Int(fx * 210.0) + grain))
+                let g = max(0, min(255, Int(fy * 190.0) + grain))
+                let b = max(0, min(255, ((x &+ y) & 0xFF) / 2 + 64 + grain))
+                let isTransparentPixel =
+                    transparentCenter && x >= width / 3 && x < (width * 2) / 3
+                    && y >= height / 3 && y < (height * 2) / 3
+                pixels[idx] = isTransparentPixel ? 0 : UInt8(r)
+                pixels[idx + 1] = isTransparentPixel ? 0 : UInt8(g)
+                pixels[idx + 2] = isTransparentPixel ? 0 : UInt8(b)
+                pixels[idx + 3] = isTransparentPixel ? 128 : 255
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(pixels) as CFData))
+        let cgImage = try #require(
+            CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        )
+        let buffer = NSMutableData()
+        let dest = try #require(
+            CGImageDestinationCreateWithData(buffer, UTType.png.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        return buffer as Data
+    }
+
+    @Test("ImageTranscoder prepareReferenceImage compacts opaque PNG to JPEG, keeps alpha, and never upscales")
+    func referenceImageDownscaleFormatAndSizeAssertions() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("gdd-cg-ref-\(UUID().uuidString)")
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
-        let largeURL = root.appendingPathComponent("large.png")
-        try makeSolidPNGData(width: 2400, height: 1600).write(to: largeURL)
-        let scaledData = try ClipboardGuard.prepareReferencePNG(atPath: largeURL.path, maxLongEdge: 1536)
-        let scaledSource = try #require(CGImageSourceCreateWithData(scaledData as CFData, nil))
+        // 1. Large opaque 2048x2048 realistic PNG -> downscales to 1536x1536 compact JPEG (dramatically smaller).
+        let rawPhotoPNG = try makePhotographicPNGData(width: 2048, height: 2048, transparentCenter: false)
+        let largeURL = root.appendingPathComponent("photo_2048.png")
+        try rawPhotoPNG.write(to: largeURL)
+        let preparedOpaque = try ImageTranscoder.prepareReferenceImage(atPath: largeURL.path, maxLongEdge: 1536)
+        #expect(preparedOpaque.utType == .jpeg)
+        #expect(preparedOpaque.fileExtension == "jpg")
+        #expect(preparedOpaque.width == 1536)
+        #expect(preparedOpaque.height == 1536)
+        #expect(preparedOpaque.data.starts(with: [0xFF, 0xD8, 0xFF]))
+        #expect(preparedOpaque.data.count < rawPhotoPNG.count / 3)
+        let scaledSource = try #require(CGImageSourceCreateWithData(preparedOpaque.data as CFData, nil))
         let scaledImage = try #require(CGImageSourceCreateImageAtIndex(scaledSource, 0, nil))
-        #expect(max(scaledImage.width, scaledImage.height) == 1536)
-        #expect(min(scaledImage.width, scaledImage.height) == 1024)
+        #expect(scaledImage.width == 1536 && scaledImage.height == 1536)
 
+        // 2. Small 800x600 opaque PNG -> never upscales, still emits JPEG.
         let smallURL = root.appendingPathComponent("small.png")
         try makeSolidPNGData(width: 800, height: 600).write(to: smallURL)
-        let smallData = try ClipboardGuard.prepareReferencePNG(atPath: smallURL.path, maxLongEdge: 1536)
-        let smallSource = try #require(CGImageSourceCreateWithData(smallData as CFData, nil))
-        let smallImage = try #require(CGImageSourceCreateImageAtIndex(smallSource, 0, nil))
-        #expect(smallImage.width == 800)
-        #expect(smallImage.height == 600)
+        let preparedSmall = try ImageTranscoder.prepareReferenceImage(atPath: smallURL.path, maxLongEdge: 1536)
+        #expect(preparedSmall.utType == .jpeg)
+        #expect(preparedSmall.fileExtension == "jpg")
+        #expect(preparedSmall.width == 800 && preparedSmall.height == 600)
+
+        // 3. Truly transparent PNG -> preserves PNG format with alpha channel intact.
+        let transURL = root.appendingPathComponent("transparent.png")
+        try makePhotographicPNGData(width: 640, height: 480, transparentCenter: true).write(to: transURL)
+        let preparedTrans = try ImageTranscoder.prepareReferenceImage(atPath: transURL.path, maxLongEdge: 1536)
+        #expect(preparedTrans.utType == .png)
+        #expect(preparedTrans.fileExtension == "png")
+        #expect(preparedTrans.data.starts(with: [0x89, 0x50, 0x4E, 0x47]))
+        #expect(preparedTrans.width == 640 && preparedTrans.height == 480)
     }
 
     @Test("ClipboardGuard extractImageToFile rejects <1024px thumbnail, saves atomically, and backs off on HID")
@@ -596,16 +672,17 @@ struct PlanEClipboardAndSelectorTests {
         #expect(GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "生成 16:9 电影感壁纸")) == false)
 
         // 2. Cancelled waiter in ClipboardGuard.acquireLock() throws promptly without leaking lock.
-        let mock = MockPasteboardAccess()
-        let guardActor = ClipboardGuard(
-            pasteboard: mock,
-            idleTimeProvider: { 10.0 },
-            sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(sec * 1_000_000_000)) }
-        )
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("gdd-r2-cancel-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        let mock = MockPasteboardAccess()
+        let guardActor = ClipboardGuard(
+            pasteboard: mock,
+            stagingDirectory: root.appendingPathComponent("staging", isDirectory: true),
+            idleTimeProvider: { 10.0 },
+            sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(sec * 1_000_000_000)) }
+        )
         let samplePNG = try makeSolidPNGData(width: 64, height: 64)
         let imgFile = root.appendingPathComponent("sample.png")
         try samplePNG.write(to: imgFile)
@@ -627,9 +704,12 @@ struct PlanEClipboardAndSelectorTests {
         } catch is CancellationError {
             // Expected prompt cancellation
         }
-        _ = try await holder.value
+        let holderOutcome = try await holder.value
+        #expect(FileManager.default.fileExists(atPath: holderOutcome.stagedFileURL.path))
+        ImageTranscoder.cleanupStagedReferenceFiles([holderOutcome.stagedFileURL])
         // Lock must remain usable after cancelled waiter
-        _ = try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
+        let afterOutcome = try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
+        ImageTranscoder.cleanupStagedReferenceFiles([afterOutcome.stagedFileURL])
     }
 
     @Test("Round-3 P1-R3-1: ClipboardGuard encodes true TIFF magic bytes and blocks non-whitelist formats")
@@ -833,7 +913,7 @@ struct PlanEClipboardAndSelectorTests {
         #expect(GeminiSelectors.countComposerImageAttachments(in: realPastedComposer) == 2)
     }
 
-    @Test("v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window mounts cleanly, and TurnObserver reuses 1 resident thread")
+    @Test("v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window & 1 resident thread")
     func waveCClipboardProtectionTrailingWindowAndResidentTurnObserver() async throws {
         // 1. Oversized / promised clipboard item aborts before clearContents() or writePNGData().
         let promisedMock = MockPasteboardAccess(initialItems: [])
@@ -901,7 +981,7 @@ struct PlanEClipboardAndSelectorTests {
             in: afterWindow.children ?? [], expectedPromptPrefix: "Turn 20")
         #expect(slicedRange == 3..<4)
 
-        // 3. TurnObserver reuses a single resident CFRunLoop thread across multiple sequential waits and handles cancellation.
+        // 3. TurnObserver reuses a single resident CFRunLoop thread across sequential waits and cancellation.
         let selfPid = Darwin.getpid()
         let appEl = AXUIElementCreateApplication(selfPid)
         _ = await TurnObserver.waitForChange(pid: selfPid, element: appEl, timeout: 0.03)
@@ -915,7 +995,7 @@ struct PlanEClipboardAndSelectorTests {
         #expect(TurnObserver.sharedThreadSpawnCountForTesting <= 1)
     }
 
-    @Test("v5.4 blind-review R-03 & R-07: repeated heading followup mounts via lastUserRowIndex and any GeminiDriving dispatches withBatchFocusScope dynamically")
+    @Test("v5.4 blind-review R-03 & R-07: repeated heading mounts via lastUserRowIndex & dynamic withBatchFocusScope")
     func v54BlindReviewLastUserRowIndexAndDynamicBatchFocusScope() async throws {
         // 1. R-07: Repeated identical heading ("continue") with unchanged total row count (e.g. disclaimer collapse)
         //    still mounts promptly because `help: "lastUserRowIndex=N"` advances from 7 -> 8!
@@ -972,5 +1052,857 @@ struct PlanEClipboardAndSelectorTests {
         let val = try await existential.withBatchFocusScope { 42 }
         #expect(val == 42)
         #expect(await spy.scopeCount == 1)
+    }
+
+    // MARK: - Reference Upload Reliability (Spinner Scope, Send Gate Diagnostics & Staging Lifecycle)
+
+    @Test("hasAttachmentUploadingIndicator ignores non-attachment spinners and detects real composer spinners")
+    func attachmentUploadingIndicatorScopesStrictlyToComposerAndAttachments() {
+        // 1. Live blank-chat layout: update banner has an AXProgressIndicator while attachment strip is settled.
+        let blankChatWithUpdateBannerSpinner = AXNode(
+            role: "AXGroup",
+            subrole: "AXHostingView",
+            children: [
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "想聊点什么？"),
+                        AXNode(
+                            role: "AXGroup",
+                            description: "有可用更新",
+                            children: [
+                                AXNode(role: "AXButton", description: "有可用更新", enabled: true),
+                                AXNode(role: "AXProgressIndicator"),
+                            ]
+                        ),
+                        AXNode(
+                            role: "AXScrollArea",
+                            children: [
+                                AXNode(
+                                    role: "AXButton", description: "Preview attachment",
+                                    enabled: true, help: "gdd-ref-abc.jpg")
+                            ]
+                        ),
+                        AXNode(
+                            role: "AXScrollArea",
+                            children: [AXNode(role: "AXTextArea", description: "问问 Gemini")]
+                        ),
+                        AXNode(role: "AXButton", description: "附加", enabled: true),
+                        AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: true),
+                    ]
+                )
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: blankChatWithUpdateBannerSpinner) == false)
+
+        // 2. Existing conversation layout: message-list AXScrollArea has a loading AXProgressIndicator
+        //    outside AXRow (both empty loading feed and populated feed) -> false!
+        let followUpWithMessageListSpinner = AXNode(
+            role: "AXGroup",
+            subrole: "AXHostingView",
+            children: [
+                AXNode(role: "AXButton", identifier: "chat.scrollToBottomButton", description: "滚动至底部"),
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [
+                        AXNode(
+                            role: "AXButton", description: "Preview attachment",
+                            enabled: true, help: "gdd-ref-xyz.jpg")
+                    ]
+                ),
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [AXNode(role: "AXTextArea", description: "接下来做什么？")]
+                ),
+                AXNode(role: "AXButton", description: "附加", enabled: true),
+                AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: true),
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [
+                        AXNode(
+                            role: "AXGroup",
+                            children: [
+                                AXNode(role: "AXProgressIndicator"),
+                                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Prior reply")]),
+                            ]
+                        )
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: followUpWithMessageListSpinner) == false)
+
+        let emptyLoadingFeedSpinner = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXBusyIndicator")]),
+                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: emptyLoadingFeedSpinner) == false)
+
+        // 3. Nested composer container with stray header/top-level/toolbar/popover spinners -> false!
+        let nestedComposerWithStraySpinners = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXProgressIndicator"),
+                AXNode(role: "AXToolbar", children: [AXNode(role: "AXBusyIndicator")]),
+                AXNode(role: "AXGroup", description: "Header", children: [AXNode(role: "AXProgressIndicator")]),
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(
+                            role: "AXButton", description: "Preview attachment",
+                            enabled: true, help: "gdd-ref-ok.jpg"),
+                        AXNode(role: "AXTextArea", description: "Ask Gemini"),
+                        AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: nestedComposerWithStraySpinners) == false)
+
+        // 4. True positive: real live attachment strip AXScrollArea with AXBusyIndicator -> true!
+        let liveUploadingAttachmentStrip = AXNode(
+            role: "AXGroup",
+            subrole: "AXHostingView",
+            children: [
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [
+                        AXNode(
+                            role: "AXScrollArea",
+                            children: [
+                                AXNode(role: "AXBusyIndicator", enabled: true, help: "gdd-ref-abc.jpg"),
+                                AXNode(
+                                    role: "AXButton", description: "Preview attachment",
+                                    enabled: true, help: "gdd-ref-abc.jpg"),
+                            ]
+                        ),
+                        AXNode(
+                            role: "AXScrollArea",
+                            children: [AXNode(role: "AXTextArea", description: "问问 Gemini")]
+                        ),
+                        AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: false),
+                    ]
+                )
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: liveUploadingAttachmentStrip) == true)
+
+        // 5. True positive: explicitly image-labeled AXBusyIndicator before chip mounts -> true!
+        let preChipImageSpinner = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [AXNode(role: "AXBusyIndicator", help: "gdd-ref-pending.jpg")]
+                ),
+                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: false),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: preChipImageSpinner) == true)
+
+        // 6. [Blind-Review P1-A1 Carbon] Nested composer subgroup + sibling pre-chip attachment strip -> true!
+        let nestedComposerWithSiblingPreChipStrip = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [AXNode(role: "AXBusyIndicator", help: "gdd-ref-nested.jpg")]
+                ),
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                        AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: false),
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: nestedComposerWithSiblingPreChipStrip) == true)
+
+        // 7. [Blind-Review P1-A1 Neon] Direct unlabeled sibling spinner at scope root (no attachment chip) -> false!
+        let directSiblingPageSpinnerAtScopeRoot = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXProgressIndicator"),
+                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: directSiblingPageSpinnerAtScopeRoot) == false)
+
+        // 8. [Blind-Review P1-A2 Carbon] Plain 'Remove'/'移除' image attachment next to '提交'/'Submit'
+        //    must NOT hallucinate a Task folder chip or misclassify Ask mode as Task!
+        let plainRemoveBeforeSendButton = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "移除", enabled: true),
+                AXNode(
+                    role: "AXButton", identifier: "send_button", description: "提交，键盘快捷键为 ⌘↩",
+                    enabled: true),
+                AXNode(role: "AXTextArea", description: "问问 Gemini"),
+            ]
+        )
+        #expect(GeminiSelectors.detectAttachedFolderName(in: plainRemoveBeforeSendButton) == nil)
+        #expect(GeminiSelectors.countComposerImageAttachments(in: plainRemoveBeforeSendButton) == 1)
+        #expect(GeminiSelectors.detectMode(in: plainRemoveBeforeSendButton) != .task)
+    }
+
+    @Test("awaitSendButtonReady enforces 28s base timeout, uploading grace, 1x activation nudge, and rich diagnostics")
+    func sendGateTimeoutDiagnosticsUploadingGraceAndSingleNudge() async throws {
+        #expect(GeminiDriver.defaultAttachmentSendTimeoutSeconds >= 25.0)
+        #expect(GeminiDriver.defaultAttachmentSendTimeoutSeconds <= 30.0)
+        #expect(GeminiDriver.defaultTextOnlySendTimeoutSeconds == 1.8)
+
+        // 1. Stuck disabled after attachment mounts -> fires exactly 1x nudge after delay and recovers cleanly!
+        let clock1 = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.0)
+        let nudges1 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let retried1 = try await GeminiDriver.awaitSendButtonReady(
+            expectedAttachmentCount: 1,
+            timeout: 10.0,
+            activationNudgeDelay: 2.5,
+            pollNanoseconds: 500_000_000,
+            now: { clock1.withLock { $0 } },
+            sleep: { ns in clock1.withLock { $0 += Double(ns) / 1_000_000_000.0 } },
+            probe: {
+                let isNudged = nudges1.withLock { $0 > 0 }
+                return (1, false, false, isNudged ? .found : .disabled)
+            },
+            nudgeComposer: { nudges1.withLock { $0 += 1 } }
+        )
+        #expect(retried1 == true)
+        #expect(nudges1.withLock { $0 } == 1)
+
+        // 2. Uploading persists past base timeout (28s) -> grace extension prevents premature failure at 28s.
+        let clock2 = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.0)
+        let nudges2 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let retried2 = try await GeminiDriver.awaitSendButtonReady(
+            expectedAttachmentCount: 1,
+            timeout: 28.0,
+            maxUploadingExtension: 12.0,
+            postUploadSettle: 4.0,
+            activationNudgeDelay: 2.5,
+            pollNanoseconds: 1_000_000_000,
+            now: { clock2.withLock { $0 } },
+            sleep: { ns in clock2.withLock { $0 += Double(ns) / 1_000_000_000.0 } },
+            probe: {
+                let stillUp = clock2.withLock { $0 } < 31.0
+                return (1, stillUp, false, stillUp ? .disabled : .found)
+            },
+            nudgeComposer: { nudges2.withLock { $0 += 1 } }
+        )
+        #expect(retried2 == false)
+        #expect(nudges2.withLock { $0 } == 0)
+
+        // 3. Diagnostic breakdown distinguishes incomplete attachments, uploading timeout, and stuck disabled/missing.
+        struct FailureCase {
+            let attachmentCount: Int
+            let expectedCount: Int
+            let uploading: Bool
+            let state: GeminiDriver.SendButtonProbeState
+            let expectedSubstrings: [String]
+            let expectedNudges: Int
+        }
+        let cases: [FailureCase] = [
+            .init(
+                attachmentCount: 0, expectedCount: 2, uploading: false, state: .disabled,
+                expectedSubstrings: ["attachments=0/2", "uploading=false", "send_btn=disabled"],
+                expectedNudges: 0),
+            .init(
+                attachmentCount: 1, expectedCount: 1, uploading: true, state: .disabled,
+                expectedSubstrings: ["attachments=1/1", "uploading=true", "send_btn=disabled"],
+                expectedNudges: 0),
+            .init(
+                attachmentCount: 1, expectedCount: 1, uploading: false, state: .disabled,
+                expectedSubstrings: [
+                    "attachments=1/1", "uploading=false", "send_btn=disabled", "activation_retried=true",
+                ],
+                expectedNudges: 1),
+            .init(
+                attachmentCount: 1, expectedCount: 1, uploading: false, state: .missing,
+                expectedSubstrings: ["attachments=1/1", "uploading=false", "send_btn=missing"],
+                expectedNudges: 0),
+        ]
+        for tc in cases {
+            let clk = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.0)
+            let nudges = OSAllocatedUnfairLock<Int>(initialState: 0)
+            do {
+                _ = try await GeminiDriver.awaitSendButtonReady(
+                    expectedAttachmentCount: tc.expectedCount,
+                    timeout: 4.0,
+                    maxUploadingExtension: 2.0,
+                    postUploadSettle: 1.0,
+                    activationNudgeDelay: 1.0,
+                    pollNanoseconds: 500_000_000,
+                    now: { clk.withLock { $0 } },
+                    sleep: { ns in clk.withLock { $0 += Double(ns) / 1_000_000_000.0 } },
+                    probe: { (tc.attachmentCount, tc.uploading, false, tc.state) },
+                    nudgeComposer: { nudges.withLock { $0 += 1 } }
+                )
+                Issue.record("Expected submissionFailed for \(tc.expectedSubstrings)")
+            } catch let DriverError.submissionFailed(msg) {
+                for needle in tc.expectedSubstrings {
+                    #expect(msg.contains(needle), "Missing '\(needle)' in '\(msg)'")
+                }
+            }
+            #expect(nudges.withLock { $0 } == tc.expectedNudges)
+        }
+
+        // 4. Task cancellation aborts immediately without spinning.
+        let cancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await GeminiDriver.awaitSendButtonReady(
+                expectedAttachmentCount: 1,
+                timeout: 10.0,
+                pollNanoseconds: 100_000_000,
+                probe: { (0, true, false, .disabled) }
+            )
+        }
+        await #expect(throws: CancellationError.self) { _ = try await cancelledTask.value }
+    }
+
+    @Test("ClipboardGuard withUploadClipboard stages compact JPEG fileURL, cleans up on error, and prunes stale files")
+    func uploadClipboardStagesFileURLAndCleansUpProperly() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("gdd-cg-stage-\(UUID().uuidString)")
+        let stageDir = root.appendingPathComponent("staging", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Plant a stale staged file (>10m old) that should be automatically pruned on next upload.
+        let staleURL = stageDir.appendingPathComponent("gdd-ref-stale.jpg")
+        try Data("stale".utf8).write(to: staleURL)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-1200)], ofItemAtPath: staleURL.path)
+
+        let srcURL = root.appendingPathComponent("input_2048.png")
+        try makePhotographicPNGData(width: 2048, height: 2048, transparentCenter: false).write(to: srcURL)
+
+        let userItem = PasteboardItemSnapshot(typesAndData: [("public.utf8-plain-text", Data("keep-user".utf8))])
+        let mock = MockPasteboardAccess(initialItems: [userItem])
+        let guardActor = ClipboardGuard(
+            pasteboard: mock,
+            idleThresholdSeconds: 0,
+            maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0,
+            stagingDirectory: stageDir,
+            stagedReferenceTTLSeconds: 600,
+            sleepFn: { _ in }
+        )
+
+        // 1. Successful paste writes fileURL (.jpg), restores clipboard, prunes stale file,
+        //    and keeps staged file alive until the caller cleans it up after send.
+        let outcome = try await guardActor.withUploadClipboard(imagePath: srcURL.path, skipIdleWait: true) {
+            let urls = mock.state.withLock { $0.writtenFileURLs }
+            #expect(urls.count == 1)
+            #expect(urls[0].pathExtension == "jpg")
+            #expect(FileManager.default.fileExists(atPath: urls[0].path))
+        }
+        #expect(outcome.clipboardRestored == true)
+        #expect(!fm.fileExists(atPath: staleURL.path))
+        #expect(fm.fileExists(atPath: outcome.stagedFileURL.path))
+        #expect(mock.state.withLock { $0.items } == [userItem])
+        ImageTranscoder.cleanupStagedReferenceFiles([outcome.stagedFileURL])
+        #expect(!fm.fileExists(atPath: outcome.stagedFileURL.path))
+
+        // 2. Throwing during paste immediately cleans up staged file and restores user clipboard.
+        struct PasteBoom: Error {}
+        await #expect(throws: PasteBoom.self) {
+            _ = try await guardActor.withUploadClipboard(imagePath: srcURL.path, skipIdleWait: true) {
+                throw PasteBoom()
+            }
+        }
+        let leftover = (try? fm.contentsOfDirectory(atPath: stageDir.path)) ?? []
+        #expect(leftover.isEmpty)
+        #expect(mock.state.withLock { $0.items } == [userItem])
+    }
+
+    @Test("ImageTranscoder composites transparent PNG to pure white RGB(255,255,255) JPEG and scans 1px alphaOnly")
+    func transparentPNGToJPEGWhiteBackgroundAndAlphaOnlyPrecision() async throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-transcoder-white-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Build a 64x64 RGBA PNG with transparent background (R=0,G=0,B=0,A=0) and
+        //    a central 16x16 50%-alpha blue square (premultiplied R=0,G=0,B=128,A=128).
+        let width = 64
+        let height = 64
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 24..<40 {
+            for x in 24..<40 {
+                let idx = (y * width + x) * 4
+                rgba[idx + 2] = 128
+                rgba[idx + 3] = 128
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(rgba) as CFData))
+        let srcImage = try #require(
+            CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
+        )
+        #expect(ImageTranscoder.hasNonOpaqueAlpha(srcImage) == true)
+
+        let pngBuffer = NSMutableData()
+        let pngDest = try #require(
+            CGImageDestinationCreateWithData(pngBuffer, UTType.png.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(pngDest, srcImage, nil)
+        #expect(CGImageDestinationFinalize(pngDest))
+
+        // Transcode transparent PNG -> JPEG via transcodeAndSaveImage (native kCGImageDestinationBackgroundColor).
+        let jpgURL = root.appendingPathComponent("composited_white.jpg")
+        let saved = try ImageTranscoder.transcodeAndSaveImage(
+            rawData: pngBuffer as Data,
+            outputPath: jpgURL.path,
+            minShortEdge: 32
+        )
+        #expect(saved.width == width && saved.height == height)
+
+        // Decode JPEG pixels back and assert background is pure white RGB(255, 255, 255)
+        // and semi-transparent blue center blended against white (not black!).
+        let jpgData = try Data(contentsOf: jpgURL)
+        let jpgSrc = try #require(CGImageSourceCreateWithData(jpgData as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(jpgSrc, 0, nil))
+        #expect(ImageTranscoder.hasNonOpaqueAlpha(decoded) == false)
+
+        var decodedPixels = [UInt8](repeating: 0, count: width * height * 4)
+        decodedPixels.withUnsafeMutableBytes { buf in
+            let ctx = CGContext(
+                data: buf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            )!
+            ctx.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        // Sample four transparent background corners away from center DCT blocks -> exact pure white 255,255,255!
+        for (sx, sy) in [(0, 0), (63, 0), (0, 63), (63, 63), (4, 4)] {
+            let p = (sy * width + sx) * 4
+            #expect(decodedPixels[p] == 255)
+            #expect(decodedPixels[p + 1] == 255)
+            #expect(decodedPixels[p + 2] == 255)
+        }
+        let centerIdx = (32 * width + 32) * 4
+        #expect(decodedPixels[centerIdx] >= 120 && decodedPixels[centerIdx] <= 136)
+        #expect(decodedPixels[centerIdx + 1] >= 120 && decodedPixels[centerIdx + 1] <= 136)
+        #expect(decodedPixels[centerIdx + 2] >= 248)
+
+        // 2. Verify 1-byte/pixel .alphaOnly never misses a single 1px transparent corner pixel.
+        var onePxAlpha = [UInt8](repeating: 255, count: 32 * 32 * 4)
+        onePxAlpha[(31 * 32 + 31) * 4 + 3] = 254
+        let onePxProvider = try #require(CGDataProvider(data: Data(onePxAlpha) as CFData))
+        let onePxImage = try #require(
+            CGImage(
+                width: 32, height: 32, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 32 * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: onePxProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )
+        )
+        #expect(ImageTranscoder.hasNonOpaqueAlpha(onePxImage) == true)
+
+        // 3. Verify ImagePool shared trailing search-root selector & dynamic (>25MB) limit alignment.
+        #expect(ClipboardGuard.formatSnapshotLimitLabel() == "25MB")
+        let rowSnaps: [AXNode] = [
+            AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 1")]),
+            AXNode(role: "AXRow", children: [AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0")]),
+            AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 2")]),
+            AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Turn 2 reply")]),
+        ]
+        #expect(
+            GeminiDriver.selectTrailingImageCardSearchRoots(
+                messageRoot: "root",
+                trailingRows: ["r0", "r1", "r2", "r3"],
+                rowSnapshots: rowSnaps
+            ) == ["r3"]
+        )
+        #expect(
+            GeminiDriver.selectTrailingImageCardSearchRoots(
+                messageRoot: "root",
+                trailingRows: [],
+                rowSnapshots: []
+            ) == ["root"]
+        )
+    }
+
+    @Test("v5.6 Fix Slot B: float extendedSRGB transparent image composites to pure white RGB(255,255,255) JPEG")
+    func floatExtendedSRGBTransparentImageCompositesToPureWhiteJPEG() throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-float-white-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let width = 64
+        let height = 64
+        let extSRGB = try #require(CGColorSpace(name: CGColorSpace.extendedSRGB))
+
+        // 1. 32-bit float extendedSRGB transparent canvas + central 50%-alpha blue square.
+        let float32BitmapInfo =
+            CGBitmapInfo.floatComponents.rawValue
+            | CGBitmapInfo.byteOrder32Little.rawValue
+            | CGImageAlphaInfo.premultipliedLast.rawValue
+        let float32Ctx = try #require(
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 32,
+                bytesPerRow: width * 16,
+                space: extSRGB,
+                bitmapInfo: float32BitmapInfo
+            )
+        )
+        float32Ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        let blueComponents: [CGFloat] = [0.0, 0.0, 1.0, 0.5]
+        let semiBlue = try #require(CGColor(colorSpace: extSRGB, components: blueComponents))
+        float32Ctx.setFillColor(semiBlue)
+        float32Ctx.fill(CGRect(x: 24, y: 24, width: 16, height: 16))
+        let float32Image = try #require(float32Ctx.makeImage())
+        #expect(float32Image.bitmapInfo.contains(.floatComponents))
+        #expect(ImageTranscoder.carriesAlphaChannel(float32Image))
+
+        // Encode float TIFF bytes so transcodeAndSaveImage exercises full decode -> JPEG encode pipeline.
+        let tiffBuf = NSMutableData()
+        let tiffDest = try #require(
+            CGImageDestinationCreateWithData(tiffBuf, UTType.tiff.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(tiffDest, float32Image, nil)
+        #expect(CGImageDestinationFinalize(tiffDest))
+
+        let outJPG = root.appendingPathComponent("float32_extended_srgb.jpg")
+        let saved = try ImageTranscoder.transcodeAndSaveImage(
+            rawData: tiffBuf as Data,
+            outputPath: outJPG.path,
+            minShortEdge: 32
+        )
+        #expect(saved.width == width && saved.height == height)
+
+        // Also test 16-bit half-float extendedSRGB (macOS XDR / WebKit HDR backing store format) directly.
+        let float16BitmapInfo =
+            CGBitmapInfo.floatComponents.rawValue
+            | CGBitmapInfo.byteOrder16Little.rawValue
+            | CGImageAlphaInfo.premultipliedLast.rawValue
+        let float16Ctx = try #require(
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 16,
+                bytesPerRow: 0,
+                space: extSRGB,
+                bitmapInfo: float16BitmapInfo
+            )
+        )
+        float16Ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        float16Ctx.setFillColor(semiBlue)
+        float16Ctx.fill(CGRect(x: 24, y: 24, width: 16, height: 16))
+        let float16Image = try #require(float16Ctx.makeImage())
+        #expect(float16Image.bitmapInfo.contains(.floatComponents))
+        let halfFloatJPEG = try ImageTranscoder.encodeImage(float16Image, utType: .jpeg, quality: 0.95)
+
+        let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        for jpegData in [try Data(contentsOf: outJPG), halfFloatJPEG] {
+            let src = try #require(CGImageSourceCreateWithData(jpegData as CFData, nil))
+            let decoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let rendered = pixels.withUnsafeMutableBytes { buf -> Bool in
+                guard
+                    let ctx = CGContext(
+                        data: buf.baseAddress,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: width * 4,
+                        space: srgbSpace,
+                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                    )
+                else { return false }
+                ctx.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            #expect(rendered)
+            for (cx, cy) in [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)] {
+                let idx = (cy * width + cx) * 4
+                #expect(pixels[idx] == 255)
+                #expect(pixels[idx + 1] == 255)
+                #expect(pixels[idx + 2] == 255)
+            }
+            let center = (32 * width + 32) * 4
+            #expect(pixels[center] > 100)
+            #expect(pixels[center + 1] > 100)
+            #expect(pixels[center + 2] >= 245)
+        }
+    }
+
+    @Test("v5.6 Fix Slot B: transcodeAndSaveImage bakes EXIF orientation=6 into 1024x1400 portrait pixels")
+    func exifOrientation6RotatesToVisualPortraitAndStripsTagOnSave() throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-exif-orient-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Build a raw 1400x1024 landscape raster with 4 distinct 128x128 corner color markers.
+        // Under EXIF Orientation = 6 (rotate 90° clockwise -> visual 1024x1400 portrait):
+        //   raw bottom-left (Red)    -> visual top-left
+        //   raw top-left (Green)     -> visual top-right
+        //   raw top-right (Blue)     -> visual bottom-right
+        //   raw bottom-right (Yellow)-> visual bottom-left
+        let rawW = 1400
+        let rawH = 1024
+        let patch = 128
+        var rawRGBA = [UInt8](repeating: 128, count: rawW * rawH * 4)
+        for y in 0..<rawH {
+            for x in 0..<rawW {
+                let idx = (y * rawW + x) * 4
+                rawRGBA[idx + 3] = 255
+                if x < patch && y >= (rawH - patch) {
+                    rawRGBA[idx] = 230
+                    rawRGBA[idx + 1] = 25
+                    rawRGBA[idx + 2] = 25
+                } else if x < patch && y < patch {
+                    rawRGBA[idx] = 25
+                    rawRGBA[idx + 1] = 210
+                    rawRGBA[idx + 2] = 45
+                } else if x >= (rawW - patch) && y < patch {
+                    rawRGBA[idx] = 30
+                    rawRGBA[idx + 1] = 70
+                    rawRGBA[idx + 2] = 235
+                } else if x >= (rawW - patch) && y >= (rawH - patch) {
+                    rawRGBA[idx] = 240
+                    rawRGBA[idx + 1] = 220
+                    rawRGBA[idx + 2] = 20
+                }
+            }
+        }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let provider = try #require(CGDataProvider(data: Data(rawRGBA) as CFData))
+        let rawImage = try #require(
+            CGImage(
+                width: rawW,
+                height: rawH,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: rawW * 4,
+                space: srgb,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
+        )
+
+        let orientedSourceData = NSMutableData()
+        let srcDest = try #require(
+            CGImageDestinationCreateWithData(orientedSourceData, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        let srcProps: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.98,
+            kCGImagePropertyOrientation: 6,
+        ]
+        CGImageDestinationAddImage(srcDest, rawImage, srcProps as CFDictionary)
+        #expect(CGImageDestinationFinalize(srcDest))
+
+        let checkSrc = try #require(CGImageSourceCreateWithData(orientedSourceData, nil))
+        let checkProps = try #require(CGImageSourceCopyPropertiesAtIndex(checkSrc, 0, nil) as? [CFString: Any])
+        #expect((checkProps[kCGImagePropertyOrientation] as? Int) == 6)
+
+        for fileName in ["oriented_portrait.jpg", "oriented_portrait.png"] {
+            let outURL = root.appendingPathComponent(fileName)
+            let result = try ImageTranscoder.transcodeAndSaveImage(
+                rawData: orientedSourceData as Data,
+                outputPath: outURL.path,
+                minShortEdge: 1024
+            )
+            #expect(result.width == 1024)
+            #expect(result.height == 1400)
+
+            let savedSrc = try #require(CGImageSourceCreateWithURL(outURL as CFURL, nil))
+            let savedProps = CGImageSourceCopyPropertiesAtIndex(savedSrc, 0, nil) as? [CFString: Any]
+            let savedOrient = (savedProps?[kCGImagePropertyOrientation] as? Int) ?? 1
+            let savedTiffOrient =
+                ((savedProps?[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation]
+                as? Int) ?? 1
+            #expect(savedOrient == 1)
+            #expect(savedTiffOrient == 1)
+
+            let decoded = try #require(CGImageSourceCreateImageAtIndex(savedSrc, 0, nil))
+            #expect(decoded.width == 1024)
+            #expect(decoded.height == 1400)
+
+            var outPixels = [UInt8](repeating: 0, count: 1024 * 1400 * 4)
+            let rendered = outPixels.withUnsafeMutableBytes { buf -> Bool in
+                guard
+                    let ctx = CGContext(
+                        data: buf.baseAddress,
+                        width: 1024,
+                        height: 1400,
+                        bitsPerComponent: 8,
+                        bytesPerRow: 1024 * 4,
+                        space: srgb,
+                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                    )
+                else { return false }
+                ctx.draw(decoded, in: CGRect(x: 0, y: 0, width: 1024, height: 1400))
+                return true
+            }
+            #expect(rendered)
+
+            // Visual top-left (32, 32) -> Red
+            let tl = (32 * 1024 + 32) * 4
+            #expect(outPixels[tl] > 200 && outPixels[tl + 1] < 60 && outPixels[tl + 2] < 60)
+
+            // Visual top-right (1024 - 32, 32) -> Green
+            let tr = (32 * 1024 + (1024 - 32)) * 4
+            #expect(outPixels[tr] < 60 && outPixels[tr + 1] > 180 && outPixels[tr + 2] < 80)
+
+            // Visual bottom-right (1024 - 32, 1400 - 32) -> Blue
+            let br = ((1400 - 32) * 1024 + (1024 - 32)) * 4
+            #expect(outPixels[br] < 70 && outPixels[br + 1] < 100 && outPixels[br + 2] > 200)
+
+            // Visual bottom-left (32, 1400 - 32) -> Yellow
+            let bl = ((1400 - 32) * 1024 + 32) * 4
+            #expect(outPixels[bl] > 200 && outPixels[bl + 1] > 190 && outPixels[bl + 2] < 60)
+        }
+    }
+
+    @Test("v5.6 Fix Slot B: submitFollowUp and submitNewChat share RouteCompiler connectedApp compatibility")
+    func unifiedSubmissionConnectedAppCompatibilityValidation() throws {
+        let conflictImageReq = SubmitRequest(
+            prompt: "Summarize inbox and draw cover",
+            mode: .ask,
+            model: "carbon",
+            conversation: ConversationRef(id: "c_existing"),
+            imageGen: ImageGenerationOptions(aspectRatio: "16:9"),
+            connectedApp: "Gmail"
+        )
+        do {
+            try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictImageReq, mode: nil)
+            Issue.record("Expected submissionFailed for connectedApp + imageGen pre-check")
+        } catch let DriverError.submissionFailed(msg) {
+            #expect(msg.contains("cannot be combined with command='image'"))
+        }
+
+        let conflictTaskReq = SubmitRequest(
+            prompt: "Check Drive files",
+            mode: .ask,
+            model: "carbon",
+            conversation: ConversationRef(id: "c_task_conv"),
+            connectedApp: "Google Drive"
+        )
+        try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictTaskReq, mode: nil)
+        try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictTaskReq, mode: .ask)
+        do {
+            try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictTaskReq, mode: .task)
+            Issue.record("Expected submissionFailed for connectedApp on detected Task mode")
+        } catch let DriverError.submissionFailed(msg) {
+            #expect(msg.contains("only supported in desktop Ask mode"))
+        }
+    }
+
+    @Test("Carbon P2-2: hasAttachmentUploadingIndicator detects unlabeled remove chip spinner without folder FP")
+    func unlabeledRemoveButtonUploadingChipAndTaskFolderAntiFalsePositive() {
+        // 1. Freshly pasted attachment before 'Preview attachment' mounts: only spinner + localized '移除' button
+        //    (no identifier) inside the attachment strip -> must return true!
+        let freshPasteLocalizedRemoveStrip = AXNode(
+            role: "AXGroup",
+            subrole: "AXHostingView",
+            children: [
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [
+                        AXNode(role: "AXProgressIndicator"),
+                        AXNode(role: "AXButton", description: "移除", enabled: true),
+                    ]
+                ),
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [AXNode(role: "AXTextArea", description: "问问 Gemini")]
+                ),
+                AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: false),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: freshPasteLocalizedRemoveStrip) == true)
+
+        // 2. Task-mode composer WITH directory chip ['移除', 'slot-1'] AND a freshly pasted uploading attachment strip
+        //    exposing only spinner + localized '移除' -> still detects uploading attachment!
+        let taskModeWithFreshUploadingStrip = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXButton", description: "移除", enabled: true),
+                        AXNode(role: "AXButton", description: "slot-1", enabled: true),
+                    ]
+                ),
+                AXNode(
+                    role: "AXScrollArea",
+                    children: [
+                        AXNode(role: "AXBusyIndicator"),
+                        AXNode(role: "AXButton", description: "移除", enabled: true),
+                    ]
+                ),
+                AXNode(role: "AXTextArea", description: "分配任务"),
+                AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: false),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: taskModeWithFreshUploadingStrip) == true)
+
+        // 3. Task-mode directory chip ['移除', 'slot-1'] without any attachment (both flat and nested alongside
+        //    an unrelated page/banner spinner) MUST NOT false-positive because 'slot-1' sets hasOtherControl!
+        let taskFolderFlatWithUnrelatedSpinner = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", description: "移除", enabled: true),
+                AXNode(role: "AXButton", description: "slot-1", enabled: true),
+                AXNode(role: "AXProgressIndicator"),
+                AXNode(role: "AXTextArea", description: "分配任务"),
+                AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: true),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: taskFolderFlatWithUnrelatedSpinner) == false)
+
+        let taskFolderNestedWithSiblingBannerSpinner = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXButton", description: "移除", enabled: true),
+                        AXNode(role: "AXButton", description: "slot-1", enabled: true),
+                    ]
+                ),
+                AXNode(
+                    role: "AXGroup",
+                    description: "有可用更新",
+                    children: [AXNode(role: "AXProgressIndicator")]
+                ),
+                AXNode(role: "AXTextArea", description: "分配任务"),
+                AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: true),
+            ]
+        )
+        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: taskFolderNestedWithSiblingBannerSpinner) == false)
     }
 }

@@ -46,6 +46,15 @@ private final class MockPasteboardAccess: PasteboardAccessing, @unchecked Sendab
         }
     }
 
+    @discardableResult
+    func writeFileURL(_ url: URL) -> Int {
+        lock.withLock { s in
+            s.changeCount += 1
+            s.imageData = url.dataRepresentation
+            return s.changeCount
+        }
+    }
+
     func readImageData() -> Data? {
         lock.withLock { $0.imageData }
     }
@@ -105,7 +114,7 @@ struct AuditAXBugFixesTests {
             readType: { $0.rawValue == "public.heic" ? fakeHEIC : nil }) == fakeHEIC)
 
         let outPNG = root.appendingPathComponent("from-jpeg.png").path
-        let transcoded = try ClipboardGuard.transcodeAndSaveImage(
+        let transcoded = try ImageTranscoder.transcodeAndSaveImage(
             rawData: jpegBytes, outputPath: outPNG, minShortEdge: 1024)
         #expect(transcoded.width == 1024 && transcoded.height == 1024 && fm.fileExists(atPath: outPNG))
 

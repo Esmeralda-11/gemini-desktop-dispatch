@@ -642,6 +642,28 @@ public struct AXClient: Sendable {
         return results
     }
 
+    public func findOpenMentionPopover(in window: AXUIElement) -> AXUIElement? {
+        if let top = copyChildren(window).first(where: {
+            let n = readShallowNode($0)
+            return n.role == "AXPopover" && n.identifier == GeminiSelectors.mentionPopoverIdentifier
+        }) { return top }
+        let skip = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar"])
+        var exact: AXUIElement?
+        var fallback: AXUIElement?
+        walkElements(
+            window, depth: 0, maxDepth: 11, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skip
+        ) { el, node in
+            guard node.role == "AXPopover" else { return true }
+            if node.identifier == GeminiSelectors.mentionPopoverIdentifier {
+                exact = el
+                return false
+            }
+            if fallback == nil, !(node.identifier ?? "").lowercased().contains("model") { fallback = el }
+            return true
+        }
+        return exact ?? fallback
+    }
+
     public func findOpenModalContainers(appEl: AXUIElement, window: AXUIElement) -> [AXUIElement] {
         var found: [AXUIElement] = []
         let isModal: (AXNode) -> Bool = {
@@ -762,6 +784,31 @@ public struct AXClient: Sendable {
         if err == .success { return .ok }
         if err == .cannotComplete { return .deliveredUnverified(err) }
         throw DriverError.submissionFailed("Failed to set AXValue on Gemini input field (AXError \(err.rawValue)).")
+    }
+
+    /// Collapses the text selection to the end of `element` (`length = 0`) so subsequent
+    /// `AXSelectedText` insertions append cleanly without replacing a selected `ToolMentionSpan`.
+    @discardableResult
+    public func collapseSelectionToEnd(on element: AXUIElement) -> Bool {
+        var charCount = 0
+        if let num: NSNumber = copyAttr(element, kAXNumberOfCharactersAttribute) {
+            charCount = max(0, num.intValue)
+        } else if let val = readShallowNode(element).value {
+            charCount = val.utf16.count
+        }
+        var range = CFRange(location: charCount, length: 0)
+        guard let axRange = AXValueCreate(.cfRange, &range) else { return false }
+        return setAttribute(element, kAXSelectedTextRangeAttribute, axRange) == .success
+    }
+
+    /// Inserts text at the active caret/selection via `AXSelectedText` without overwriting existing
+    /// rich attributes such as `ToolMentionSpan` prefixes.
+    public func insertSelectedText(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
+        let err = setAttribute(element, kAXSelectedTextAttribute, text as CFString)
+        if err == .success { return .ok }
+        if err == .cannotComplete { return .deliveredUnverified(err) }
+        throw DriverError.submissionFailed(
+            "Failed to insert AXSelectedText on Gemini input field (AXError \(err.rawValue)).")
     }
 
     internal static func cappedChildCount(forRole role: String, totalChildren: Int, outlineRowLimit: Int) -> Int {

@@ -63,8 +63,8 @@ public enum Presets {
         let l =
             (level?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? displayName(for: level!) : (mode == .task ? "Task" : "Auto")
-        return
-            "— Gemini · \(displayName(for: model)) · \(l) · \(String(format: "%.1f", max(0, elapsedSeconds)))s · \(mode.rawValue)"
+        let sec = String(format: "%.1f", max(0, elapsedSeconds))
+        return "— Gemini · \(displayName(for: model)) · \(l) · \(sec)s · \(mode.rawValue)"
     }
 }
 
@@ -246,19 +246,22 @@ public struct ExplicitTrackInput: Sendable, Equatable {
     public var outputFile: String?
     public var aspectRatio: String?
     public var inputFiles: [String]?
+    public var connectedApp: String?
 
     public init(
         prompt: String,
         roleLabel: String? = nil,
         outputFile: String? = nil,
         aspectRatio: String? = nil,
-        inputFiles: [String]? = nil
+        inputFiles: [String]? = nil,
+        connectedApp: String? = nil
     ) {
         self.prompt = prompt
         self.roleLabel = roleLabel
         self.outputFile = outputFile
         self.aspectRatio = aspectRatio
         self.inputFiles = inputFiles
+        self.connectedApp = connectedApp
     }
 }
 
@@ -279,6 +282,7 @@ public struct CompiledTrack: Sendable, Equatable {
     public var trackIndex: Int?
     public var aspectRatio: String?
     public var inputFiles: [String]?
+    public var connectedApp: String?
 
     public init(
         roleLabel: String? = nil,
@@ -296,7 +300,8 @@ public struct CompiledTrack: Sendable, Equatable {
         batchOutputDir: String? = nil,
         trackIndex: Int? = nil,
         aspectRatio: String? = nil,
-        inputFiles: [String]? = nil
+        inputFiles: [String]? = nil,
+        connectedApp: String? = nil
     ) {
         self.roleLabel = roleLabel
         self.prompt = prompt
@@ -314,6 +319,7 @@ public struct CompiledTrack: Sendable, Equatable {
         self.trackIndex = trackIndex
         self.aspectRatio = aspectRatio
         self.inputFiles = inputFiles
+        self.connectedApp = connectedApp
     }
 }
 
@@ -415,6 +421,33 @@ public enum RouteCompiler {
 
     public static let maxDesktopImageTracks = 12
 
+    public static func validateConnectedAppCompatibility(
+        hasConnectedApp: Bool,
+        command: String? = nil,
+        hasAspectRatio: Bool = false,
+        mode: GeminiMode? = nil,
+        slotMode: String? = nil,
+        usesTaskOrSlot: Bool = false
+    ) throws {
+        guard hasConnectedApp else { return }
+        let lowerCmd = command?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerCmd == "image" {
+            throw CommandParseError.invalidInput(
+                "Parameter 'connected_app' cannot be combined with command='image' "
+                    + "(Gemini.app disables Connected Apps while the Generate Image tool is active).")
+        }
+        if hasAspectRatio {
+            throw CommandParseError.invalidInput(
+                "Parameter 'connected_app' cannot be combined with 'aspect_ratio' "
+                    + "(Gemini.app disables Connected Apps while the Generate Image tool is active).")
+        }
+        let lowerSlot = slotMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if usesTaskOrSlot || mode == .task || lowerSlot == "git" || lowerSlot == "pack" {
+            throw CommandParseError.invalidInput(
+                "Parameter 'connected_app' is only supported in desktop Ask mode, not Task/slot runs.")
+        }
+    }
+
     public static func compile(
         prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
         explicitMode: GeminiMode? = nil,
@@ -425,16 +458,20 @@ public enum RouteCompiler {
         estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil,
         isGitRepoDir: Bool = false, command: String? = nil, explicitTasks: [String]? = nil,
         explicitTrackInputs: [ExplicitTrackInput]? = nil, aspectRatio: String? = nil,
-        imageInputFiles: [String]? = nil, availableModels: [String] = [],
+        imageInputFiles: [String]? = nil, connectedApp: String? = nil,
+        availableModels: [String] = [],
         availableLevelsByModel: [String: [String]] = [:]
     ) throws -> CompiledPlan {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedTrackInputs = explicitTrackInputs?.compactMap { spec -> ExplicitTrackInput? in
+        let normalizedTopApp = try connectedApp.map(Security.validateConnectedAppName)
+        let cleanedTrackInputs = try explicitTrackInputs?.compactMap { spec -> ExplicitTrackInput? in
             let p = spec.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !p.isEmpty else { return nil }
+            let normTrackApp = try spec.connectedApp.map(Security.validateConnectedAppName)
             return ExplicitTrackInput(
                 prompt: p, roleLabel: spec.roleLabel, outputFile: spec.outputFile,
-                aspectRatio: spec.aspectRatio, inputFiles: spec.inputFiles)
+                aspectRatio: spec.aspectRatio, inputFiles: spec.inputFiles,
+                connectedApp: normTrackApp)
         }
         let cleanedTasks: [String]? =
             if let inputs = cleanedTrackInputs, !inputs.isEmpty {
@@ -466,6 +503,19 @@ public enum RouteCompiler {
         let hasReferenceImages =
             !(imageInputFiles?.isEmpty ?? true)
             || (cleanedTrackInputs?.contains(where: { !($0.inputFiles?.isEmpty ?? true) }) ?? false)
+        let hasConnectedApp =
+            normalizedTopApp != nil
+            || (cleanedTrackInputs?.contains(where: { $0.connectedApp != nil }) ?? false)
+        let hasAspectRatio =
+            !(aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || (cleanedTrackInputs?.contains(where: {
+                !($0.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            }) ?? false)
+
+        try validateConnectedAppCompatibility(
+            hasConnectedApp: hasConnectedApp, command: lowerCmd, hasAspectRatio: hasAspectRatio,
+            mode: explicitMode, slotMode: slotMode,
+            usesTaskOrSlot: explicitFolder != nil || sourceRepo != nil)
 
         if lowerCmd == "image" {
             let requestedCount = max(1, cleanedTasks?.count ?? 1)
@@ -482,7 +532,7 @@ public enum RouteCompiler {
         } else if resolvedSourceRepo != nil {
             strategy = .slotGit
         } else if explicitFolder == nil {
-            if resolvedIntent == .build && explicitMode != .ask && !hasReferenceImages {
+            if resolvedIntent == .build && explicitMode != .ask && !hasReferenceImages && !hasConnectedApp {
                 strategy = useGit ? .slotGit : .slotPack
                 resolvedSourceRepo = useGit ? repoDir : nil
                 escalated = true
@@ -495,7 +545,7 @@ public enum RouteCompiler {
                 resolvedSourceRepo = useGit ? repoDir : nil
                 escalated = true
                 escalationReason = "task mode auto-routed to isolated slot"
-            } else if explicitMode != .ask && !hasReferenceImages && effIdle > 0
+            } else if explicitMode != .ask && !hasReferenceImages && !hasConnectedApp && effIdle > 0
                 && estimatedContextBytes > autoSlotEscalationBytes && (repoDir != nil || hasFiles)
             {
                 (strategy, resolvedSourceRepo, escalated, escalationReason) = (
@@ -512,6 +562,10 @@ public enum RouteCompiler {
             escalated = true
             escalationReason = "binary input files routed to File Bus slot (zero-copy staging)"
         }
+
+        try validateConnectedAppCompatibility(
+            hasConnectedApp: hasConnectedApp, mode: explicitMode,
+            usesTaskOrSlot: strategy.usesSlot || explicitFolder != nil)
 
         if hasReferenceImages && strategy != .askImage
             && (strategy.usesSlot || explicitFolder != nil || explicitMode == .task)
@@ -533,7 +587,8 @@ public enum RouteCompiler {
         if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
         let seeds = buildSeeds(
             prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil,
-            intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy, parallel: parallel,
+            intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy,
+            parallel: hasConnectedApp ? false : parallel,
             hasFolder: explicitFolder != nil, idleSlotCount: effIdle)
         let bm = bracketModel.flatMap(Presets.normalizeModel)
         let bl = bracketLevel.flatMap(Presets.normalizeLevel)
@@ -626,13 +681,15 @@ public enum RouteCompiler {
             let resolvedRole = trackSpec?.roleLabel ?? seed.role
             let resolvedRatio = trackSpec?.aspectRatio ?? aspectRatio
             let resolvedInputs = trackSpec?.inputFiles ?? imageInputFiles
+            let resolvedApp = trackSpec?.connectedApp ?? normalizedTopApp
             return CompiledTrack(
                 roleLabel: resolvedRole, prompt: seed.prompt, strategy: strategy, mode: mode, model: chosenModel,
                 level: finalLevel, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo,
                 folder: explicitFolder, downgradeBlocked: downgradeBlocked,
                 note: notes.isEmpty ? nil : notes.joined(separator: ", "),
                 outputFile: trackSpec?.outputFile, trackIndex: idx + 1,
-                aspectRatio: resolvedRatio, inputFiles: resolvedInputs)
+                aspectRatio: resolvedRatio, inputFiles: resolvedInputs,
+                connectedApp: resolvedApp)
         }
         return CompiledPlan(
             resolvedIntent: resolvedIntent, profile: profile, tracks: tracks,
@@ -665,11 +722,13 @@ public enum RouteCompiler {
                 : [
                     (
                         "Pragmatic MVP",
-                        "[Perspective: Pragmatic MVP] Propose the lowest-cost, fastest-to-ship, low-risk concrete solution."
+                        "[Perspective: Pragmatic MVP] Propose the lowest-cost, "
+                            + "fastest-to-ship, low-risk concrete solution."
                     ),
                     (
                         "Ambitious Craft",
-                        "[Perspective: Ambitious Craft] Aim for the highest-craft experience and cleanest long-term architecture."
+                        "[Perspective: Ambitious Craft] Aim for the highest-craft experience "
+                            + "and cleanest long-term architecture."
                     ),
                     (
                         "Devil's Advocate",
@@ -695,11 +754,13 @@ public enum RouteCompiler {
                 : [
                     (
                         "Logic, UX & Edge Cases",
-                        "[Blind Review 1: Logic, UX & Edge Cases] Audit core logic, state transitions, UX ergonomics, and boundary conditions."
+                        "[Blind Review 1: Logic, UX & Edge Cases] Audit core logic, "
+                            + "state transitions, UX ergonomics, and boundary conditions."
                     ),
                     (
                         "Security, Performance & Hidden Risks",
-                        "[Blind Review 2: Security, Performance & Hidden Risks] Audit security flaws, concurrency races, and regressions."
+                        "[Blind Review 2: Security, Performance & Hidden Risks] "
+                            + "Audit security flaws, concurrency races, and regressions."
                     ),
                 ]
             let raw: [Seed] = zip(lenses, ["carbon", "neon"]).map {

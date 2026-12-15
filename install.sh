@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="5.5.0"
+VERSION="5.6.0"
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
@@ -517,7 +517,7 @@ if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}"
   echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
 fi
 
-if [[ -e "${SCRIPT_DIR}/.git" && ! -L "${SCRIPT_DIR}/.git" ]]; then
+if [[ "${UPGRADE_MODE}" -eq 0 && -e "${SCRIPT_DIR}/.git" && ! -L "${SCRIPT_DIR}/.git" ]]; then
   "${TARGET_DIR}/bin/gdd" update --set-source "${SCRIPT_DIR}" --if-unset >/dev/null 2>&1 || true
 fi
 

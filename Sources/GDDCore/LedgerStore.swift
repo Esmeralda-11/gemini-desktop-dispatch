@@ -32,7 +32,7 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
     public var files: [ContextFileSpec]
     public var reviewGate, attachDiff: Bool
     public var repoDir, sourceRepo, diff, roleLabel, outputFile, note, restoreSnapshotPath: String?
-    public var level, folder, aspectRatio, batchOutputDir, batchId, batchOutputFile: String?
+    public var level, folder, aspectRatio, batchOutputDir, batchId, batchOutputFile, connectedApp: String?
     public var inputFiles: [String]?
     public var trackIndex: Int?
     public var mode: GeminiMode
@@ -45,7 +45,8 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
         strategy: RunStrategyKind = .slotPack, outputFile: String? = nil, note: String? = nil,
         restoreSnapshotPath: String? = nil, level: String? = nil, folder: String? = nil,
         aspectRatio: String? = nil, inputFiles: [String]? = nil, batchOutputDir: String? = nil,
-        trackIndex: Int? = nil, batchId: String? = nil, batchOutputFile: String? = nil
+        trackIndex: Int? = nil, batchId: String? = nil, batchOutputFile: String? = nil,
+        connectedApp: String? = nil
     ) {
         self.prompt = prompt
         self.files = files
@@ -71,6 +72,7 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
         self.trackIndex = trackIndex
         self.batchId = batchId
         self.batchOutputFile = batchOutputFile
+        self.connectedApp = connectedApp
     }
 }
 
@@ -94,6 +96,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var imageSha256Prefix: String?
     public var aspectRatio: String?
     public var beforeImageCardCount: Int?
+    public var connectedApp: String?
     public var sidebarCleanedAt: Double?
     public var sidebarCleanupState: String?
     public var conversationRef: ConversationRef {
@@ -120,6 +123,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         ignoredDomDoneCount: Int = 0, imageGenerated: Bool? = nil, imageWidth: Int? = nil,
         imageHeight: Int? = nil, imageByteCount: Int? = nil, imageSha256Prefix: String? = nil,
         aspectRatio: String? = nil, beforeImageCardCount: Int? = nil,
+        connectedApp: String? = nil,
         sidebarCleanedAt: Double? = nil, sidebarCleanupState: String? = nil
     ) {
         self.runId = runId
@@ -180,6 +184,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.imageSha256Prefix = imageSha256Prefix
         self.aspectRatio = aspectRatio
         self.beforeImageCardCount = beforeImageCardCount
+        self.connectedApp = connectedApp
         self.sidebarCleanedAt = sidebarCleanedAt
         self.sidebarCleanupState = sidebarCleanupState
     }
@@ -193,7 +198,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
             queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, ownerClientKind,
             ownerClientPID, ignoredDomDoneCount
         case imageGenerated, imageWidth, imageHeight, imageByteCount, imageSha256Prefix, aspectRatio,
-            beforeImageCardCount, sidebarCleanedAt, sidebarCleanupState
+            beforeImageCardCount, connectedApp, sidebarCleanedAt, sidebarCleanupState
     }
 
     public init(from decoder: Decoder) throws {
@@ -261,6 +266,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.imageSha256Prefix = try opt(.imageSha256Prefix)
         self.aspectRatio = try opt(.aspectRatio)
         self.beforeImageCardCount = try opt(.beforeImageCardCount)
+        self.connectedApp = try opt(.connectedApp)
         self.sidebarCleanedAt = try opt(.sidebarCleanedAt)
         self.sidebarCleanupState = try opt(.sidebarCleanupState)
 
@@ -559,7 +565,9 @@ public final class LedgerStore: @unchecked Sendable {
         guard let stmt = try? prepareUnlocked(handle, sql, params) else { return [] }
         defer { sqlite3_finalize(stmt) }
         var out: [T] = []
-        while sqlite3_step(stmt) == SQLITE_ROW { if let item = map(SQLRow(stmt: stmt)) { out.append(item) } }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let item = map(SQLRow(stmt: stmt)) { out.append(item) }
+        }
         return out
     }
 
@@ -663,26 +671,15 @@ public final class LedgerStore: @unchecked Sendable {
             try execUnlocked(handle, "PRAGMA journal_mode=WAL")
         }
         if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion {
-            let existing = Set(
-                queryUnlocked(
-                    handle,
-                    "SELECT name FROM sqlite_master WHERE type IN ('table','index') "
-                        + "AND name IN ('idx_runs_status_strategy','kv_meta')"
-                ) { $0.text(0) })
-            if existing.contains("idx_runs_status_strategy") && existing.contains("kv_meta") {
-                return
-            }
-            if !existing.contains("idx_runs_status_strategy") {
+            let hasIdx = queryIntUnlocked(
+                handle,
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_status_strategy' LIMIT 1"
+            ) > 0
+            if !hasIdx {
                 try? execUnlocked(
                     handle,
                     "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy "
                         + "ON runs(status, strategy, updated_at DESC)")
-            }
-            if !existing.contains("kv_meta") {
-                try? execUnlocked(
-                    handle,
-                    "CREATE TABLE IF NOT EXISTS kv_meta "
-                        + "(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at REAL NOT NULL)")
             }
             return
         }
@@ -706,8 +703,6 @@ public final class LedgerStore: @unchecked Sendable {
                     "CREATE TABLE IF NOT EXISTS turn_intents (conversation_id TEXT PRIMARY KEY, allow_downgrade INTEGER NOT NULL DEFAULT 0, explicit_model TEXT, explicit_level TEXT, updated_at REAL NOT NULL, expires_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS session_sticky (conversation_id TEXT PRIMARY KEY, sticky_active INTEGER NOT NULL DEFAULT 0, last_run_id TEXT, last_slot_id TEXT, last_digest TEXT, last_global_digest TEXT, last_stop_digest TEXT, phase TEXT, mid_turn_key TEXT, updated_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS tier_cooldowns (tier TEXT PRIMARY KEY, until_epoch REAL NOT NULL, reason TEXT NOT NULL)",
-                    "CREATE TABLE IF NOT EXISTS kv_meta "
-                        + "(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at REAL NOT NULL)",
                 ] { try execUnlocked(handle, ddl) }
                 try execUnlocked(handle, "PRAGMA user_version = \(Self.currentSchemaVersion)")
             }
@@ -1159,6 +1154,73 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? (0, 0)
     }
 
+    /// Fail-closed upgrade idle gate: inside a single `withDB` read-only critical section, checks for any
+    /// running/queued/needs-approval runs or non-claimable slot leases, propagating `SQLITE_BUSY` or any
+    /// SQLite/decode failure instead of silently falling back to idle defaults.
+    public func assertIdleForUpgrade(now: Double = Date().timeIntervalSince1970) throws {
+        try withDB { handle in
+            let verStmt = try prepareUnlocked(handle, "PRAGMA user_version")
+            defer { sqlite3_finalize(verStmt) }
+            let verRC = sqlite3_step(verStmt)
+            guard verRC == SQLITE_ROW else { throw sqliteErr(handle, verRC) }
+            let userVersion = SQLRow(stmt: verStmt).int(0)
+            let verEnd = sqlite3_step(verStmt)
+            guard verEnd == SQLITE_DONE else { throw sqliteErr(handle, verEnd) }
+
+            let tblStmt = try prepareUnlocked(
+                handle,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('runs', 'slot_leases')"
+            )
+            defer { sqlite3_finalize(tblStmt) }
+            var tables: Set<String> = []
+            while true {
+                let rc = sqlite3_step(tblStmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw sqliteErr(handle, rc) }
+                if let name = SQLRow(stmt: tblStmt).text(0) { tables.insert(name) }
+            }
+            if userVersion > 0 && (!tables.contains("runs") || !tables.contains("slot_leases")) {
+                throw CommandParseError.invalidInput("拒绝升级：状态账本核心数据表缺失或损坏。")
+            }
+            if tables.contains("runs") {
+                let runStmt = try prepareUnlocked(
+                    handle,
+                    "SELECT COUNT(*) FROM runs WHERE status IN ('running', 'queued', 'needs_approval')"
+                )
+                defer { sqlite3_finalize(runStmt) }
+                let rc = sqlite3_step(runStmt)
+                guard rc == SQLITE_ROW else { throw sqliteErr(handle, rc) }
+                let busyRuns = SQLRow(stmt: runStmt).int(0)
+                let endRC = sqlite3_step(runStmt)
+                guard endRC == SQLITE_DONE else { throw sqliteErr(handle, endRC) }
+                if busyRuns > 0 {
+                    throw CommandParseError.invalidInput("检测到忙碌任务或槽位，请等待完成后再升级。")
+                }
+            }
+            if tables.contains("slot_leases") {
+                let slotStmt = try prepareUnlocked(handle, "SELECT status, payload_json FROM slot_leases")
+                defer { sqlite3_finalize(slotStmt) }
+                let dec = JSONDecoder()
+                while true {
+                    let rc = sqlite3_step(slotStmt)
+                    if rc == SQLITE_DONE { break }
+                    guard rc == SQLITE_ROW else { throw sqliteErr(handle, rc) }
+                    let row = SQLRow(stmt: slotStmt)
+                    let rawStatus = row.text(0) ?? ""
+                    guard let rec = row.json(SlotLeaseRecord.self, 1, decoder: dec) else {
+                        if rawStatus != "idle" {
+                            throw CommandParseError.invalidInput("检测到忙碌任务或槽位，请等待完成后再升级。")
+                        }
+                        throw CommandParseError.invalidInput("拒绝升级：状态账本槽位租约记录损坏。")
+                    }
+                    if !rec.isClaimable(at: now) {
+                        throw CommandParseError.invalidInput("检测到忙碌任务或槽位，请等待完成后再升级。")
+                    }
+                }
+            }
+        }
+    }
+
     public func listActiveSlotRuns(limit: Int = 24) -> [RunRecord] {
         queryRuns(
             "SELECT payload_json FROM runs WHERE status='running' AND strategy IN ('slot_git','slot_pack','slot_readonly') ORDER BY updated_at ASC LIMIT ?",
@@ -1275,67 +1337,4 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? [:]
     }
 
-    private func metaColumnsUnlocked(_ handle: OpaquePointer) -> (keyCol: String, valCol: String, hasUpdatedAt: Bool)? {
-        let cols = Set(queryUnlocked(handle, "PRAGMA table_info(kv_meta)") { $0.text(1) })
-        let hasUpdated = cols.contains("updated_at")
-        if cols.contains("k") && cols.contains("v") { return ("k", "v", hasUpdated) }
-        if cols.contains("key") && cols.contains("value_json") { return ("key", "value_json", hasUpdated) }
-        if cols.contains("key") && cols.contains("value") { return ("key", "value", hasUpdated) }
-        return nil
-    }
-
-    private func upsertMetaUnlocked(
-        _ handle: OpaquePointer, cols: (keyCol: String, valCol: String, hasUpdatedAt: Bool),
-        key: String, value: String, updatedAt: Double
-    ) throws {
-        let scrubbed = Security.scrubSecrets(value)
-        if cols.hasUpdatedAt {
-            let sql = "INSERT INTO kv_meta(\(cols.keyCol), \(cols.valCol), updated_at) VALUES(?, ?, ?) "
-                + "ON CONFLICT(\(cols.keyCol)) DO UPDATE SET "
-                + "\(cols.valCol)=excluded.\(cols.valCol), updated_at=excluded.updated_at"
-            try stepDoneUnlocked(handle, sql, [key, scrubbed, updatedAt])
-        } else {
-            let sql = "INSERT INTO kv_meta(\(cols.keyCol), \(cols.valCol)) VALUES(?, ?) "
-                + "ON CONFLICT(\(cols.keyCol)) DO UPDATE SET \(cols.valCol)=excluded.\(cols.valCol)"
-            try stepDoneUnlocked(handle, sql, [key, scrubbed])
-        }
-    }
-
-    public func getMetaValue(_ key: String) -> String? {
-        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return nil }
-        return (try? withDB { handle in
-            guard let cols = metaColumnsUnlocked(handle) else { return nil }
-            let sql = "SELECT \(cols.valCol) FROM kv_meta WHERE \(cols.keyCol) = ? LIMIT 1"
-            return queryUnlocked(handle, sql, [clean]) { $0.text(0) }.first
-        }) ?? nil
-    }
-
-    public func setMetaValue(
-        _ key: String, _ valueJSON: String, updatedAt: Double = Date().timeIntervalSince1970
-    ) throws {
-        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        try withTransaction { handle in
-            guard let cols = metaColumnsUnlocked(handle) else { return }
-            try upsertMetaUnlocked(handle, cols: cols, key: clean, value: valueJSON, updatedAt: updatedAt)
-        }
-    }
-
-    @discardableResult
-    public func mutateMetaValue(
-        key: String, updatedAt: Double = Date().timeIntervalSince1970,
-        transform: (String?) throws -> String?
-    ) throws -> Bool {
-        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return false }
-        return try withTransaction { handle in
-            guard let cols = metaColumnsUnlocked(handle) else { return false }
-            let sel = "SELECT \(cols.valCol) FROM kv_meta WHERE \(cols.keyCol) = ? LIMIT 1"
-            let cur = queryUnlocked(handle, sel, [clean]) { $0.text(0) }.first
-            guard let next = try transform(cur) else { return false }
-            try upsertMetaUnlocked(handle, cols: cols, key: clean, value: next, updatedAt: updatedAt)
-            return true
-        }
-    }
 }

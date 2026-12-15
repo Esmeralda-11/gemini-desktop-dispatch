@@ -3,12 +3,27 @@ import Foundation
 import os
 
 extension ExecutionPipeline {
+    internal static func isSameActiveSlotGeneration(_ latest: RunRecord, as expected: RunRecord) -> Bool {
+        !latest.status.isTerminal
+            && latest.runNonce == expected.runNonce
+            && latest.createdAt == expected.createdAt
+    }
+
     internal func failAndReleaseSlot(
         _ current: RunRecord, reason: String, snapshotTag: String, fallbackSnapshot: String? = nil, note: String?,
         wallElapsed: Double, autoDrain: Bool, extraMutation: ((inout RunRecord) -> Void)? = nil
     ) async throws -> RunRecord {
+        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+            return latest
+        }
         var snap = fallbackSnapshot ?? current.partialSnapshotPath
-        if let slotPath = current.folder {
+        let foreignSlotOwner: Bool =
+            if let sid = current.slotId, let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+                slot.status != "idle"
+            {
+                !Self.slotOwnsRun(slot, current)
+            } else { false }
+        if !foreignSlotOwner, let slotPath = current.folder {
             snap =
                 (try? await workspace.snapshotPartial(slotPath: slotPath, runId: current.runId, tag: snapshotTag))
                 ?? snap
@@ -16,8 +31,11 @@ extension ExecutionPipeline {
         let safeReason = FailureReasonSanitizer.sanitize(
             reason, stage: current.stage, runId: current.runId, slotId: current.slotId,
             conversationId: current.conversationId)
+        var didFail = false
         let failedRec =
             try ledger.mutateRun(current.runId) { rec in
+                guard Self.isSameActiveSlotGeneration(rec, as: current) else { return }
+                didFail = true
                 (
                     rec.status, rec.errorReason, rec.elapsedSeconds, rec.partialSnapshotPath, rec.approvalPrompt,
                     rec.approvalButtons
@@ -25,6 +43,7 @@ extension ExecutionPipeline {
                 if let note { rec.note = note }
                 extraMutation?(&rec)
             } ?? current
+        guard didFail else { return failedRec }
         if let lease = current.leaseId {
             _ = try? workspace.releaseSlot(lease, force: true)
         } else if let sid = current.slotId, let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
@@ -63,10 +82,14 @@ extension ExecutionPipeline {
             reason, stage: current.stage, runId: current.runId, slotId: current.slotId,
             conversationId: current.conversationId)
         guard let slotPath = current.folder, let slotId = current.slotId else {
-            return try await failNonSlotRun(current, reason: normalizedReason, wallElapsed: wallElapsed)
+            return try await failNonSlotRun(
+                current, reason: normalizedReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
         }
         return try await withClaimedHarvest(current) {
             try Task.checkCancellation()
+            if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+                return latest
+            }
             let maxAllowed = max(0, current.maxAutoResume)
             let exhaustedNote =
                 "auto_resume_exhausted (\(current.autoResumeCount)/\(maxAllowed)); call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover."
@@ -224,15 +247,6 @@ extension ExecutionPipeline {
             && !(statusRes?.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
-    public static func hasMismatchedBeaconOnDisk(slotPath: String, expectedNonce: String) -> Bool {
-        let url = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
-        guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
-            let diskNonce = (try? JSONDecoder().decode(StatusBeacon.self, from: data))?.runNonce?.trimmingCharacters(
-                in: .whitespacesAndNewlines), !diskNonce.isEmpty
-        else { return false }
-        return diskNonce.lowercased() != expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
     public static func containsMismatchedRunNonce(in text: String, expectedNonce: String) -> Bool {
         let cleanExpected = expectedNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerText = text.lowercased()
@@ -251,239 +265,287 @@ extension ExecutionPipeline {
 
     /// Atomically harvests a completed slot, snapshots the stage, runs closed-set verification, and commits `.done`.
     ///
-    /// Security invariant (fail-closed): for `.slotGit` runs requiring host build/test verification (`.auto`, `.build`, `.test`),
-    /// the isolated `snapshotDir/workspace` MUST pass real-directory integrity checks and `git reset --hard && git clean -fdx`
-    /// before `VerifyGate.run` executes; snapshot or sanitization failure fails closed (`nonReworkable: true`) and never
-    /// falls back to `VerifyProfile.auto`'s permissive HTML check.
+    /// Security invariant (fail-closed): for `.slotGit` runs requiring host build/test verification
+    /// (`.auto`, `.build`, `.test`), the isolated `snapshotDir/workspace` MUST pass real-directory integrity checks
+    /// and `git reset --hard && git clean -fdx` before `VerifyGate.run` executes; snapshot or sanitization failure
+    /// fails closed (`nonReworkable: true`) and never falls back to `VerifyProfile.auto`'s permissive HTML check.
     internal func finalizeSlotRun(
         _ current: RunRecord, beaconMarkdown: String?, verifyProfile: VerifyProfile, wallElapsed: Double,
         autoDrain: Bool = true
     ) async throws -> RunRecord {
-        try await uiActor.runNonCancellableAtomicWrite {
-            guard let slotPath = current.folder, let slotId = current.slotId else {
+        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+            return latest
+        }
+        guard current.folder != nil, current.slotId != nil else {
+            return try await uiActor.runNonCancellableAtomicWrite {
+                var didCommit = false
                 let doneRec =
                     try ledger.mutateRun(current.runId) {
+                        guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
+                        didCommit = true
                         $0.status = .done
                         $0.deliveryState = .pendingDelivery
                         $0.markdown = beaconMarkdown
                         $0.elapsedSeconds = wallElapsed
                     } ?? current
-                await schedulePostCompletionSidebarCleanup(for: doneRec)
+                if didCommit { await schedulePostCompletionSidebarCleanup(for: doneRec) }
                 return doneRec
             }
-            if let latest = ledger.getRun(current.runId), latest.deliveryState != .running { return latest }
-            return try await withClaimedHarvest(current) {
-                if let latest = ledger.getRun(current.runId), latest.deliveryState != .running { return latest }
-                let previousStage = current.stage
-                let slotBaseCommit =
-                    workspace.slotStatus().first(where: { $0.slotId == slotId })?.baseCommit ?? current.baseCommit
-                let harvest: HarvestReport
-                do {
-                    harvest = try await workspace.harvest(
-                        slotPath: slotPath, slotId: slotId, mode: Self.slotMode(for: current.strategy),
-                        sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
-                        runId: current.runId, expectedNonce: current.runNonce)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    return try await failAndReleaseSlot(
-                        current, reason: "harvest_failed: \(Security.scrubSecrets(error.localizedDescription))",
-                        snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain)
-                }
-                let primaryMd =
-                    harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId)."
-                let snapshotDir = try? await workspace.snapshotStage(
-                    slotPath: slotPath, runId: current.runId, stage: previousStage)
-                let storedVerify =
-                    current.requestedVerifyProfile.flatMap(VerifyProfile.init(rawValue:))
-                    ?? current.verifyJSON?.data(using: .utf8).flatMap {
-                        (try? JSONDecoder().decode(JSONValue.self, from: $0))?["requested"]?.stringValue
-                    }.flatMap(VerifyProfile.init(rawValue:))
-                let effVerify: VerifyProfile =
-                    verifyProfile != .none
-                    ? verifyProfile
-                    : (storedVerify ?? ((current.reviewGate && current.strategy == .slotGit) ? .auto : .none))
-                let verifyDir =
-                    snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
-                let verifyOut: VerifyOutcome
-                if current.strategy == .slotGit && effVerify != .none && effVerify != .htmlCheck {
-                    let sanitized: Bool =
-                        if let snap = snapshotDir, let vd = verifyDir {
-                            await workspace.sanitizeIsolatedGitWorktree(at: vd, expectedParent: snap)
-                        } else { false }
-                    if sanitized {
-                        verifyOut = await VerifyGate.run(
-                            profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
-                            inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: true
-                        )
-                    } else {
-                        verifyOut = VerifyOutcome(
-                            profile: effVerify.rawValue, passed: false,
-                            summary:
-                                "Security redline: failed to snapshot or sanitize isolated git worktree before host verification.",
-                            command: nil, exitCode: nil, outputTail: nil,
-                            issues: ["Failed to snapshot or sanitize isolated git worktree."], nonReworkable: true,
-                            durationSec: 0)
-                    }
-                } else {
-                    verifyOut = await VerifyGate.run(
-                        profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
-                        inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: false)
-                }
-                let harvestStr = harvest.toJSON().prettyPrintedJSONString()
-                let verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
-                if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
-                    let nextRound = current.reworkCount + 1
-                    let newNonce = UUID().uuidString.lowercased()
-                    let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true)
-                        .appendingPathComponent("STATUS.json")
-                    let backedUpBeacon: Data? =
-                        !Security.isSymlink(beaconURL.path)
-                        ? GDDPaths.readPrivateRegularFile(atPath: beaconURL.path) : nil
-                    workspace.removeStaleBeacon(slotPath: slotPath)
-                    workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
-                    let reworkMsg =
-                        "宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：\n- 校验项：\(verifyOut.profile)\n- 摘要：\(verifyOut.summary)\n- 问题列表：\(verifyOut.issues.joined(separator: "; "))\n- 输出尾部：\n\(verifyOut.outputTail ?? "(none)")\n\n修完后请重新落盘产物，并写入包含新令牌 `run_nonce`: `\(newNonce)` 的 `STATUS.json`。"
-                    let req = SubmitRequest(
-                        prompt: reworkMsg, mode: .task, model: current.model, level: nil, folder: slotPath,
-                        conversation: current.conversationRef)
-                    do {
-                        let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
-                        if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
-                            workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
-                        }
-                        workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
-                        return try ledger.mutateRun(current.runId) {
-                            $0.stage = previousStage
-                            $0.status = .running
-                            $0.deliveryState = .running
-                            $0.reworkCount = nextRound
-                            $0.runNonce = newNonce
-                            $0.conversationId = sub.conversation.id
-                            $0.savedTo = nil
-                            $0.ignoredDomDoneCount = 0
-                            ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) =
-                                (
-                                    effVerify.rawValue, verifyStr,
-                                    "auto_rework_verify round \(nextRound)/\(current.maxRework)", wallElapsed,
-                                    Date().timeIntervalSince1970
-                                )
-                        } ?? current
-                    } catch is CancellationError {
-                        workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
-                        if let backedUpBeacon, !Security.isSymlink(beaconURL.path) {
-                            try? GDDPaths.atomicWritePrivate(backedUpBeacon, to: beaconURL)
-                        }
-                        throw CancellationError()
-                    } catch {
-                        workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
-                        return try await failAndReleaseSlot(
-                            current,
-                            reason:
-                                "verify_rework_submit_failed: \(error.localizedDescription) (verify: \(verifyOut.summary))",
-                            snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
-                        ) { ($0.markdown, $0.harvestJSON, $0.verifyJSON) = (primaryMd, harvestStr, verifyStr) }
-                    }
-                }
-                if effVerify != .none && !verifyOut.passed {
-                    return try await failAndReleaseSlot(
-                        current, reason: "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)",
-                        snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
-                    ) {
-                        $0.markdown = primaryMd
-                        $0.harvestJSON = harvestStr
-                        $0.verifyJSON = verifyStr
-                        $0.approvalPrompt = nil
-                        $0.approvalButtons = []
-                    }
-                }
-                let matchedBinaryPath: String? = current.outputFile.flatMap { outPath in
-                    guard let matched = Self.resolveExplicitSlotOutputPath(targetPath: outPath, harvest: harvest),
-                        WorkspaceEngine.isBinaryFile(atPath: matched)
-                    else { return nil }
-                    return matched
-                }
-                let (savedTo, writeErr): (String?, String?)
-                if let outPath = current.outputFile, let binSrc = matchedBinaryPath {
-                    (savedTo, writeErr) = Self.copyExplicitBinaryOutputSafely(
-                        from: binSrc, to: outPath, existingSavedTo: current.savedTo)
-                } else if let outPath = current.outputFile, WorkspaceEngine.isKnownBinaryExtension(outPath) {
-                    (savedTo, writeErr) = (
-                        current.savedTo,
-                        "output_file_binary_missing: expected binary artifact for '\(outPath)' "
-                            + "was not produced in slot outputs."
-                    )
-                } else {
-                    let explicitBody =
-                        current.outputFile.map {
-                            Self.resolveExplicitSlotOutputContent(
-                                targetPath: $0, harvest: harvest, fallbackMarkdown: primaryMd)
-                        } ?? primaryMd
-                    (savedTo, writeErr) = Self.writeExplicitOutputSafely(
-                        to: current.outputFile, existingSavedTo: current.savedTo, content: explicitBody)
-                }
-                var committed =
-                    try ledger.mutateRun(current.runId) {
-                        $0.stage = previousStage
-                        $0.status = .done
-                        $0.deliveryState = .pendingDelivery
-                        $0.markdown = primaryMd
-                        $0.savedTo = savedTo
-                        $0.harvestJSON = harvestStr
-                        $0.verifyJSON = verifyStr
-                        $0.elapsedSeconds = wallElapsed
-                        $0.lastProgressAt = Date().timeIntervalSince1970
-                        $0.approvalPrompt = nil
-                        $0.approvalButtons = []
-                        if let writeErr { ($0.errorReason, $0.note) = (writeErr, Self.joinNotes($0.note, writeErr)) }
-                    } ?? current
-                if let lease = current.leaseId ?? current.slotId { _ = try? workspace.releaseSlot(lease, force: true) }
-                await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
-                await schedulePostCompletionSidebarCleanup(for: committed)
-                await autoDrainIfAllowed(autoDrain)
-                if current.reviewGate && previousStage == "build" && verifyOut.passed {
-                    let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
-                    let patchText =
-                        harvest.patchPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map {
-                            Security.scrubSecrets(String(decoding: $0.prefix(40_000), as: UTF8.self))
-                        } ?? ""
-                    let reviewPrompt =
-                        "【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。\n请严格在结尾输出 JSON 块：`{\"verdict\":\"pass|blocker\",\"blocking_issues\":[...]}`（仅命名或风格建议勿列入 blocking_issues）。\n\n### 宿主机验证结果\n\(verifyOut.summary)\n\n### 代码变更补丁\n```diff\n\(patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText)\n```"
-                    let reviewSummaryJSON: String
-                    do {
-                        let sub = try await uiActor.withSerialUI {
-                            try await driver.submit(
-                                SubmitRequest(
-                                    prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
-                        }
-                        let revRec = try upsertAndReturn(
-                            RunRecord(
-                                conversationId: sub.conversation.id, sessionId: current.sessionId,
-                                title: "Independent Blind Review (\(current.runId))", mode: .ask,
-                                strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
-                                status: .running, deliveryState: .running, stage: "blind_review",
-                                ownerClientKind: current.ownerClientKind,
-                                ownerClientPID: current.ownerClientPID))
-                        reviewSummaryJSON = JSONValue.object([
-                            "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
-                            "status": .string("dispatched"),
-                            "next_action": .string(
-                                "Call continue(wait, job_id: \"\(revRec.runId)\") or gdd wait --job-id \(revRec.runId) to collect blind review verdict."
-                            ),
-                        ]).prettyPrintedJSONString()
-                    } catch {
-                        reviewSummaryJSON = JSONValue.object([
-                            "review_model": .string(reviewModel), "status": .string("dispatch_failed"),
-                            "error": .string(Security.scrubSecrets(error.localizedDescription)),
-                        ]).prettyPrintedJSONString()
-                    }
-                    if let updated = try? ledger.mutateRun(current.runId, { $0.reviewJSON = reviewSummaryJSON }) {
-                        committed = updated
-                    }
-                }
-                return committed
+        }
+        return try await withClaimedHarvest(current) {
+            try await uiActor.runNonCancellableAtomicWrite {
+                try await finalizeSlotRunClaimed(
+                    current, beaconMarkdown: beaconMarkdown, verifyProfile: verifyProfile,
+                    wallElapsed: wallElapsed, autoDrain: autoDrain)
             }
         }
+    }
+
+    internal func finalizeSlotRunClaimed(
+        _ current: RunRecord, beaconMarkdown: String?, verifyProfile: VerifyProfile, wallElapsed: Double,
+        autoDrain: Bool = true
+    ) async throws -> RunRecord {
+        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+            return latest
+        }
+        guard let slotPath = current.folder, let slotId = current.slotId else { return current }
+        let previousStage = current.stage
+        let slotBaseCommit =
+            workspace.slotStatus().first(where: { $0.slotId == slotId && $0.leaseId == current.leaseId })?.baseCommit
+            ?? current.baseCommit
+        let harvest: HarvestReport
+        do {
+            harvest = try await workspace.harvest(
+                slotPath: slotPath, slotId: slotId, mode: Self.slotMode(for: current.strategy),
+                sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
+                runId: current.runId, expectedNonce: current.runNonce, expectedLeaseId: current.leaseId)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return try await failAndReleaseSlot(
+                current, reason: "harvest_failed: \(Security.scrubSecrets(error.localizedDescription))",
+                snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain)
+        }
+        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+            return latest
+        }
+        let primaryMd =
+            harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId)."
+        let snapshotDir = try? await workspace.snapshotStage(
+            slotPath: slotPath, runId: current.runId, stage: previousStage)
+        let storedVerify =
+            current.requestedVerifyProfile.flatMap(VerifyProfile.init(rawValue:))
+            ?? current.verifyJSON?.data(using: .utf8).flatMap {
+                (try? JSONDecoder().decode(JSONValue.self, from: $0))?["requested"]?.stringValue
+            }.flatMap(VerifyProfile.init(rawValue:))
+        let effVerify: VerifyProfile =
+            verifyProfile != .none
+            ? verifyProfile
+            : (storedVerify ?? ((current.reviewGate && current.strategy == .slotGit) ? .auto : .none))
+        let verifyDir =
+            snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
+        let verifyOut: VerifyOutcome
+        if current.strategy == .slotGit && effVerify != .none && effVerify != .htmlCheck {
+            let sanitized: Bool =
+                if let snap = snapshotDir, let vd = verifyDir {
+                    await workspace.sanitizeIsolatedGitWorktree(at: vd, expectedParent: snap)
+                } else { false }
+            if sanitized {
+                verifyOut = await VerifyGate.run(
+                    profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
+                    inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: true
+                )
+            } else {
+                verifyOut = VerifyOutcome(
+                    profile: effVerify.rawValue, passed: false,
+                    summary:
+                        "Security redline: failed to snapshot or sanitize "
+                        + "isolated git worktree before host verification.",
+                    command: nil, exitCode: nil, outputTail: nil,
+                    issues: ["Failed to snapshot or sanitize isolated git worktree."], nonReworkable: true,
+                    durationSec: 0)
+            }
+        } else {
+            verifyOut = await VerifyGate.run(
+                profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
+                inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: false)
+        }
+        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+            return latest
+        }
+        let harvestStr = harvest.toJSON().prettyPrintedJSONString()
+        let verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
+        if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
+            let nextRound = current.reworkCount + 1
+            let newNonce = UUID().uuidString.lowercased()
+            let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true)
+                .appendingPathComponent("STATUS.json")
+            let backedUpBeacon: Data? =
+                !Security.isSymlink(beaconURL.path)
+                ? GDDPaths.readPrivateRegularFile(atPath: beaconURL.path) : nil
+            workspace.removeStaleBeacon(slotPath: slotPath)
+            workspace.updateBriefNonce(slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
+            let issuesJoined = verifyOut.issues.joined(separator: "; ")
+            let reworkMsg =
+                "宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：\n"
+                + "- 校验项：\(verifyOut.profile)\n- 摘要：\(verifyOut.summary)\n"
+                + "- 问题列表：\(issuesJoined)\n"
+                + "- 输出尾部：\n\(verifyOut.outputTail ?? "(none)")\n\n"
+                + "修完后请重新落盘产物，并写入包含新令牌 `run_nonce`: `\(newNonce)` 的 `STATUS.json`。"
+            let req = SubmitRequest(
+                prompt: reworkMsg, mode: .task, model: current.model, level: nil, folder: slotPath,
+                conversation: current.conversationRef)
+            do {
+                let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
+                if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
+                    workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                }
+                workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
+                return try ledger.mutateRun(current.runId) {
+                    guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
+                    $0.stage = previousStage
+                    $0.status = .running
+                    $0.deliveryState = .running
+                    $0.reworkCount = nextRound
+                    $0.runNonce = newNonce
+                    $0.conversationId = sub.conversation.id
+                    $0.savedTo = nil
+                    $0.ignoredDomDoneCount = 0
+                    ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) =
+                        (
+                            effVerify.rawValue, verifyStr,
+                            "auto_rework_verify round \(nextRound)/\(current.maxRework)", wallElapsed,
+                            Date().timeIntervalSince1970
+                        )
+                } ?? current
+            } catch is CancellationError {
+                workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                if let backedUpBeacon, !Security.isSymlink(beaconURL.path) {
+                    try? GDDPaths.atomicWritePrivate(backedUpBeacon, to: beaconURL)
+                }
+                throw CancellationError()
+            } catch {
+                workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                return try await failAndReleaseSlot(
+                    current,
+                    reason:
+                        "verify_rework_submit_failed: \(error.localizedDescription) (verify: \(verifyOut.summary))",
+                    snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
+                ) { ($0.markdown, $0.harvestJSON, $0.verifyJSON) = (primaryMd, harvestStr, verifyStr) }
+            }
+        }
+        if effVerify != .none && !verifyOut.passed {
+            return try await failAndReleaseSlot(
+                current, reason: "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)",
+                snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
+            ) {
+                $0.markdown = primaryMd
+                $0.harvestJSON = harvestStr
+                $0.verifyJSON = verifyStr
+                $0.approvalPrompt = nil
+                $0.approvalButtons = []
+            }
+        }
+        let matchedBinaryPath: String? = current.outputFile.flatMap { outPath in
+            guard let matched = Self.resolveExplicitSlotOutputPath(targetPath: outPath, harvest: harvest),
+                WorkspaceEngine.isBinaryFile(atPath: matched)
+            else { return nil }
+            return matched
+        }
+        let (savedTo, writeErr): (String?, String?)
+        if let outPath = current.outputFile, let binSrc = matchedBinaryPath {
+            (savedTo, writeErr) = Self.copyExplicitBinaryOutputSafely(
+                from: binSrc, to: outPath, existingSavedTo: current.savedTo)
+        } else if let outPath = current.outputFile, WorkspaceEngine.isKnownBinaryExtension(outPath) {
+            (savedTo, writeErr) = (
+                current.savedTo,
+                "output_file_binary_missing: expected binary artifact for '\(outPath)' "
+                    + "was not produced in slot outputs."
+            )
+        } else {
+            let explicitBody =
+                current.outputFile.map {
+                    Self.resolveExplicitSlotOutputContent(
+                        targetPath: $0, harvest: harvest, fallbackMarkdown: primaryMd)
+                } ?? primaryMd
+            (savedTo, writeErr) = Self.writeExplicitOutputSafely(
+                to: current.outputFile, existingSavedTo: current.savedTo, content: explicitBody)
+        }
+        var didCommitDone = false
+        var committed =
+            try ledger.mutateRun(current.runId) {
+                guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
+                didCommitDone = true
+                $0.stage = previousStage
+                $0.status = .done
+                $0.deliveryState = .pendingDelivery
+                $0.markdown = primaryMd
+                $0.savedTo = savedTo
+                $0.harvestJSON = harvestStr
+                $0.verifyJSON = verifyStr
+                $0.elapsedSeconds = wallElapsed
+                $0.lastProgressAt = Date().timeIntervalSince1970
+                $0.approvalPrompt = nil
+                $0.approvalButtons = []
+                if let writeErr { ($0.errorReason, $0.note) = (writeErr, Self.joinNotes($0.note, writeErr)) }
+            } ?? current
+        guard didCommitDone else { return committed }
+        if let lease = current.leaseId {
+            _ = try? workspace.releaseSlot(lease, force: true)
+        } else if let slot = ledger.loadAllSlots().first(where: { $0.slotId == slotId }),
+            Self.slotOwnsRun(slot, current)
+        {
+            _ = try? workspace.releaseSlot(slot.leaseId ?? slotId, force: true)
+        }
+        await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
+        await schedulePostCompletionSidebarCleanup(for: committed)
+        await autoDrainIfAllowed(autoDrain)
+        if current.reviewGate && previousStage == "build" && verifyOut.passed {
+            let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
+            let patchText =
+                harvest.patchPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map {
+                    Security.scrubSecrets(String(decoding: $0.prefix(40_000), as: UTF8.self))
+                } ?? ""
+            let diffBody = patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText
+            let reviewPrompt =
+                "【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。\n"
+                + "请严格在结尾输出 JSON 块：`{\"verdict\":\"pass|blocker\",\"blocking_issues\":[...]}`"
+                + "（仅命名或风格建议勿列入 blocking_issues）。\n\n"
+                + "### 宿主机验证结果\n\(verifyOut.summary)\n\n"
+                + "### 代码变更补丁\n```diff\n\(diffBody)\n```"
+            let reviewSummaryJSON: String
+            do {
+                let sub = try await uiActor.withSerialUI {
+                    try await driver.submit(
+                        SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
+                }
+                let revRec = try upsertAndReturn(
+                    RunRecord(
+                        conversationId: sub.conversation.id, sessionId: current.sessionId,
+                        title: "Independent Blind Review (\(current.runId))", mode: .ask,
+                        strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
+                        status: .running, deliveryState: .running, stage: "blind_review",
+                        ownerClientKind: current.ownerClientKind,
+                        ownerClientPID: current.ownerClientPID))
+                reviewSummaryJSON = JSONValue.object([
+                    "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
+                    "status": .string("dispatched"),
+                    "next_action": .string(
+                        "Call continue(wait, job_id: \"\(revRec.runId)\") or "
+                            + "gdd wait --job-id \(revRec.runId) to collect blind review verdict."
+                    ),
+                ]).prettyPrintedJSONString()
+            } catch {
+                reviewSummaryJSON = JSONValue.object([
+                    "review_model": .string(reviewModel), "status": .string("dispatch_failed"),
+                    "error": .string(Security.scrubSecrets(error.localizedDescription)),
+                ]).prettyPrintedJSONString()
+            }
+            if let updated = try? ledger.mutateRun(current.runId, { $0.reviewJSON = reviewSummaryJSON }) {
+                committed = updated
+            }
+        }
+        return committed
     }
 
     public func resumeRun(

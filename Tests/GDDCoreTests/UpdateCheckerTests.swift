@@ -1,721 +1,669 @@
 import Darwin
 import Foundation
-@testable import GDDCore
 import SQLite3
 import Testing
 import os
 
-private actor UpdateMockDriver: GeminiDriving {
-    var submitCount = 0
-    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
-        DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true)
-    }
-    func submit(_ request: SubmitRequest) async throws -> SubmitResult {
-        submitCount += 1
-        return SubmitResult(conversation: ConversationRef(id: "c_update_mock"), appliedModel: request.model)
-    }
-    func read(_ conv: ConversationRef) async throws -> TurnState { .done(markdown: "ok", steps: []) }
-    func recordedSubmitCount() -> Int { submitCount }
-}
-
-private actor HTTPProbeRecorder {
-    struct Call: Sendable, Equatable { var url: URL, headers: [String: String] }
-    var calls: [Call] = []
-    func record(url: URL, headers: [String: String]) { calls.append(Call(url: url, headers: headers)) }
-    func allCalls() -> [Call] { calls }
-    func reset() { calls.removeAll() }
-}
+@testable import GDDCore
 
 private actor SubprocessCallRecorder {
-    struct Invocation: Sendable, Equatable { var executable: String, arguments: [String], cwd: String }
-    var invocations: [Invocation] = []
-    func record(executable: String, arguments: [String], cwd: String) {
+    struct Invocation: Sendable, Equatable {
+        var executable: String
+        var arguments: [String]
+        var cwd: String
+    }
+    private var invocations: [Invocation] = []
+    func record(_ executable: String, _ arguments: [String], _ cwd: String) {
         invocations.append(Invocation(executable: executable, arguments: arguments, cwd: cwd))
     }
     func all() -> [Invocation] { invocations }
+    func reset() { invocations.removeAll() }
 }
 
-private final class MockUpdateURLProtocol: URLProtocol, @unchecked Sendable {
-    enum Action: Sendable {
-        case redirect(URL)
-        case respond(status: Int, headers: [String: String], chunks: [Data])
-    }
-    private static let handlers = OSAllocatedUnfairLock<[String: Action]>(initialState: [:])
-    static func register(for url: URL, action: Action) { handlers.withLock { $0[url.absoluteString] = action } }
-    static func reset() { handlers.withLock { $0.removeAll() } }
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        guard let url = request.url, let action = Self.handlers.withLock({ $0[url.absoluteString] }) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
-            return
-        }
-        switch action {
-        case .redirect(let target):
-            let resp = HTTPURLResponse(
-                url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
-            var nextReq = URLRequest(url: target)
-            nextReq.httpMethod = "GET"
-            client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: resp)
-        case .respond(let status, let headers, let chunks):
-            let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            for chunk in chunks { client?.urlProtocol(self, didLoad: chunk) }
-            client?.urlProtocolDidFinishLoading(self)
-        }
-    }
-    override func stopLoading() {}
-}
-
-@Suite("UpdateChecker: SemVer, Redirect/OOM Hardening, Repo Cache, Transactional kv_meta, 3-Client Reminders & Apply")
+@Suite("UpdateChecker: Security Hardening, flock State, Fail-Closed Idle Gate, Strict CLI & Once-Per-Version Notice")
 struct UpdateCheckerTests {
-    private func makeTempDir(_ prefix: String = "gdd-update-test") throws -> URL {
+    private func makeTempDir(_ prefix: String = "gdd-update") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    private func makeURL(_ scheme: String, _ host: String, _ path: String) throws -> URL {
-        var c = URLComponents()
-        (c.scheme, c.host, c.path) = (scheme, host, path)
-        return try #require(c.url)
-    }
-
-    private func makeURLString(_ scheme: String, _ host: String, _ path: String) -> String {
-        var c = URLComponents()
-        (c.scheme, c.host, c.path) = (scheme, host, path)
-        return c.url?.absoluteString ?? ""
-    }
-
-    private func populateValidSourceRepo(
-        at repoDir: URL, version: String = "5.4.0", pluginName: String = "gemini-desktop-dispatch",
-        worktreeGitFile: Bool = false
+    private func makeCheckout(
+        at dir: URL,
+        gitAsFile: Bool = false,
+        installMode: mode_t = 0o755,
+        pluginName: String = "gemini-desktop-dispatch"
     ) throws {
-        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
-        let gitEntry = repoDir.appendingPathComponent(".git")
-        if worktreeGitFile {
-            try Data("gitdir: /tmp/mock-main/.git/worktrees/w1\n".utf8).write(to: gitEntry)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let gitURL = dir.appendingPathComponent(".git")
+        if gitAsFile {
+            try Data("gitdir: ../.git/worktrees/slot\n".utf8).write(to: gitURL)
         } else {
-            try FileManager.default.createDirectory(at: gitEntry, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: gitURL, withIntermediateDirectories: true)
         }
-        try Data("// swift-tools-version: 6.0\n".utf8).write(to: repoDir.appendingPathComponent("Package" + ".swift"))
-        let pluginObj: JSONValue = .object(["name": .string(pluginName), "version": .string(version)])
-        try Data(pluginObj.prettyPrintedJSONString().utf8).write(to: repoDir.appendingPathComponent("plugin.json"))
-        try Data("placeholder\n".utf8).write(to: repoDir.appendingPathComponent("install" + ".sh"))
+        let installURL = dir.appendingPathComponent("install.sh")
+        try Data("#!/usr/bin/env bash\nexit 0\n".utf8).write(to: installURL)
+        _ = Darwin.chmod(installURL.path, installMode)
+        let manifest = #"{"name":"\#(pluginName)","version":"5.6.0"}"#
+        try Data(manifest.utf8).write(to: dir.appendingPathComponent("plugin.json"))
+        _ = Darwin.chmod(dir.appendingPathComponent("plugin.json").path, 0o644)
     }
 
-    @Test("SemVer strictly parses v/V prefixes, prereleases, build metadata, and SemVer 2.0.0 precedence")
-    func semVerParsingAndOrdering() throws {
-        let vBasic = try #require(SemVer.parse("5.4.0"))
-        #expect(vBasic == SemVer(major: 5, minor: 4, patch: 0) && vBasic.normalizedString == "5.4.0")
-        let vPrefixed = try #require(SemVer.parse("  v5.5.0  "))
-        let upperPrefixed = try #require(SemVer.parse("V5.5.0+build.20261214"))
-        #expect(vPrefixed == upperPrefixed && upperPrefixed.normalizedString == "5.5.0")
-        let chain = try ["5.4.0", "5.5.0-1", "5.5.0-alpha", "5.5.0-alpha.1", "v5.5.0-beta.2",
-            "V5.5.0-beta.10+sha.abc123", "5.5.0-rc.1", "5.5.0", "5.5.1", "6.0.0-alpha.1"]
-            .map { try #require(SemVer.parse($0)) }
-        for i in 0..<(chain.count - 1) { #expect(chain[i] < chain[i + 1]) }
-        for invalid in [
-            "", "   ", "v", "5.5", "5.5.0.1", "01.5.0", "5.05.0", "5.5.00", "5.5.0-", "5.5.0+",
-            "5.5.0-beta..1", "5.5.0+build..2", "-1.0.0", "5.5.x", "5.5.0 beta",
-        ] { #expect(SemVer.parse(invalid) == nil) }
+    @Test("Three-segment version parser supports optional v/V prefix and rejects malformed or prerelease strings")
+    func threeSegmentVersionComparison() {
+        #expect(UpdateChecker.parseVersion("5.6.0")! == (5, 6, 0))
+        #expect(UpdateChecker.parseVersion("  v5.6.12 ")! == (5, 6, 12))
+        #expect(UpdateChecker.parseVersion("V10.0.3")! == (10, 0, 3))
+        for invalid in ["", "v", "5.6", "5.6.0.1", "5.6.0-beta.1", "5.6.x", "-1.0.0"] {
+            #expect(UpdateChecker.parseVersion(invalid) == nil)
+        }
+        #expect(UpdateChecker.isNewerVersion("v5.7.0", than: "5.6.9") == true)
+        #expect(UpdateChecker.isNewerVersion("5.6.0", than: "v5.6.0") == false)
+        #expect(UpdateChecker.isNewerVersion("5.5.9", than: "5.6.0") == false)
     }
 
-    @Test("validateRepo, URL domain clamping, and ANSI CSI/OSC/control stripping")
-    func repositoryValidationURLClampingAndANSIStripping() {
-        let defaultSlug = "Esmeralda-11/gemini-desktop-dispatch"
-        #expect(UpdateChecker.validateRepo(defaultSlug) == defaultSlug)
-        #expect(UpdateChecker.validateRepo("  Org.Name_1/repo-2.0  ") == "Org.Name_1/repo-2.0")
-        let twoDots = String(repeating: ".", count: 2)
-        for bad in [
-            "", "only-owner", "/repo", "owner/", "a/b/c", "\(twoDots)/other", "owner/\(twoDots)",
-            "./repo", "owner/.", "owner/repo?k=v", "owner/repo#tag", "owner:sub/repo", "owner/re po",
-            "owner/repo\n", String(repeating: "a", count: 110) + "/" + String(repeating: "b", count: 110),
-        ] { #expect(UpdateChecker.validateRepo(bad) == nil) }
-        let validRoot = makeURLString("https", "github.com", "/\(defaultSlug)")
-        let validTag = makeURLString(
-            "https", "github.com", "/esmeralda-11/GEMINI-DESKTOP-DISPATCH/releases/tag/v5.6.0")
-        #expect(UpdateChecker.sanitizeHTTPSURL(validRoot, forRepo: defaultSlug) == validRoot)
-        #expect(UpdateChecker.sanitizeHTTPSURL(validTag, forRepo: defaultSlug) == validTag)
-        for disallowed in [
-            makeURLString("http", "github.com", "/\(defaultSlug)/releases"),
-            makeURLString("https", "docs.swift.org", "/\(defaultSlug)/releases"),
-            makeURLString("https", "github.com", "/OtherOrg/other-repo/releases"),
-            makeURLString("https", "github.com", "/\(defaultSlug)-fork/releases"),
-            makeURLString("https", "github.com", "/\(defaultSlug)") + "/\(twoDots)/\(twoDots)/OtherOrg/other-repo",
-            makeURLString("https", "github.com", "/\(defaultSlug)") + "/%2e%2e/OtherOrg/other-repo",
-        ] { #expect(UpdateChecker.sanitizeHTTPSURL(disallowed, forRepo: defaultSlug) == nil) }
-        let s = String(UnicodeScalar(0x3B))
-        let rawNotes = "\u{001B}]8\(s)\(s)" + makeURLString("https", "docs.swift.org", "/note")
-            + "\u{0007}\u{001B}[31\(s)1mSecurity\u{001B}[0m\u{001B}]8\(s)\(s)\u{0007} "
-            + "\u{001B}]52\(s)c\(s)dGVzdA==\u{001B}\\fix\u{0007}\u{0008}\u{007F}\u{009B}32m:\n  bullet 1\r\n  bullet 2"
-        let summarized = UpdateChecker.summarizeReleaseNotes(rawNotes)
-        #expect(summarized == "Security fix: bullet 1 bullet 2")
-        #expect(summarized?.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) == false)
+    @Test("Legacy config.json fields under update_check decode cleanly and valid source_repo_path auto-migrates")
+    func legacyUpdateCheckConfigAndSourceRepoAutoMigration() async throws {
+        let stateDir = try makeTempDir("gdd-legacy-cfg")
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        let legacyRepo = stateDir.appendingPathComponent("legacy-checkout", isDirectory: true)
+        try makeCheckout(at: legacyRepo)
+        let legacyJSON = """
+            {
+              "profile": "power",
+              "update_check": {
+                "enabled": true,
+                "repo": "Esmeralda-11/gemini-desktop-dispatch",
+                "source_repo_path": "\(legacyRepo.path)",
+                "skipped_version": "5.5.0",
+                "check_interval_hours": 12,
+                "remind_interval_hours": 24
+              }
+            }
+            """
+        try GDDPaths.atomicWritePrivate(Data(legacyJSON.utf8), to: GDDConfigStore.configFileURL(stateDir: stateDir))
+        let snap = GDDConfigStore.loadSnapshot(stateDir: stateDir)
+        #expect(snap.source == .configFile)
+        #expect(snap.config.profile == .power)
+        #expect(snap.config.effectiveUpdateCheck == UpdateCheckConfig(enabled: true))
+        #expect(snap.toJSON()["update_check"] == .object(["enabled": .bool(true)]))
+
+        // update_state.json has no sourceRepoPath initially -> applyUpdate falls back to config.json,
+        // pulls from legacyRepo, and automatically migrates sourceRepoPath into update_state.json!
+        #expect(UpdateChecker.loadState(stateDir: stateDir) == nil)
+        let recorder = SubprocessCallRecorder()
+        let msg = try await UpdateChecker.applyUpdate(stateDir: stateDir) { bin, args, cwd in
+            await recorder.record(bin, args, cwd.path)
+            if args.contains("remote.origin.url") {
+                let originOut = Data((UpdateChecker.repoCloneURL + "\n").utf8)
+                return SubprocessResult(exitCode: 0, stdout: originOut, stderr: Data())
+            }
+            let out = args.contains("symbolic-ref") ? "main\n" : ""
+            return SubprocessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
+        }
+        #expect(msg.contains(legacyRepo.standardizedFileURL.path))
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.sourceRepoPath == legacyRepo.standardizedFileURL.path)
+        let calls = await recorder.all()
+        #expect(calls.count == 5)
+        #expect(calls[3].arguments == ["pull", "--ff-only", "origin", "main"])
+
+        // Invalid legacy source_repo_path in config.json is NOT migrated and falls back to shallow clone.
+        let badStateDir = try makeTempDir("gdd-legacy-bad-cfg")
+        defer { try? FileManager.default.removeItem(at: badStateDir) }
+        let badCfg = """
+            {
+              "update_check": {
+                "enabled": true,
+                "source_repo_path": "\(badStateDir.appendingPathComponent("missing-dir").path)"
+              }
+            }
+            """
+        try GDDPaths.atomicWritePrivate(Data(badCfg.utf8), to: GDDConfigStore.configFileURL(stateDir: badStateDir))
+        #expect(UpdateChecker.resolveEffectiveSourceRepoPath(stateDir: badStateDir) == nil)
+        #expect(UpdateChecker.loadState(stateDir: badStateDir)?.sourceRepoPath == nil)
     }
 
-    @Test("HTTP fetcher blocks 30x redirects to non-HTTPS/disallowed hosts and aborts >256 KiB streams")
-    func httpFetcherRedirectAndStreamingCapGuards() async throws {
-        defer { MockUpdateURLProtocol.reset() }
-        let classes: [AnyClass] = [MockUpdateURLProtocol.self]
-        for u in [
-            try makeURL("http", "raw.githubusercontent.com", "/a/b/plugin.json"),
-            try makeURL("https", "docs.swift.org", "/plugin.json"),
-        ] {
-            await #expect(throws: CommandParseError.self) {
-                _ = try await UpdateChecker.defaultHTTPFetcher(url: u, headers: ["User-Agent": "gdd/5.4.0"])
+    @Test("update_state.json flock persistence, 24h cooldown, Keeper tick, real Task.cancel(), and >64KB payload guard")
+    func fileStatePersistence24hRefreshRealCancelAndOversizedGuard() async throws {
+        let stateDir = try makeTempDir("gdd-state-json")
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        let repoDir = stateDir.appendingPathComponent("checkout", isDirectory: true)
+        try makeCheckout(at: repoDir)
+        try UpdateChecker.recordSourceRepoPath(repoDir.path, stateDir: stateDir)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.sourceRepoPath == repoDir.standardizedFileURL.path)
+
+        var st = Darwin.stat()
+        #expect(Darwin.lstat(UpdateChecker.stateFileURL(stateDir: stateDir).path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+        var lockSt = Darwin.stat()
+        #expect(Darwin.lstat(UpdateChecker.stateLockFileURL(stateDir: stateDir).path, &lockSt) == 0)
+        #expect((lockSt.st_mode & 0o777) == 0o600)
+
+        // 1. Real Task.cancel() before/during fetch MUST throw CancellationError in strict check
+        //    and MUST NOT persist state in refreshIfDue even if custom fetcher returns payload after cancel!
+        let enteredFetch = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let cancelRefreshTask = Task {
+            await UpdateChecker.refreshIfDue(
+                stateDir: stateDir, now: 1_799_000_000, force: true, currentVersion: "5.6.0"
+            ) { _ in
+                enteredFetch.withLock { $0 = true }
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+                return Data(#"{"name":"gemini-desktop-dispatch","version":"99.9.9"}"#.utf8)
             }
         }
-        let srcA = try makeURL("https", "raw.githubusercontent.com", "/Org/Repo/main/plugin.json")
-        MockUpdateURLProtocol.register(
-            for: srcA,
-            action: .redirect(try makeURL("http", "raw.githubusercontent.com", "/Org/Repo/main/plugin.json")))
-        await #expect(throws: CommandParseError.self) {
-            _ = try await UpdateChecker.performHTTPFetch(url: srcA, headers: [:], protocolClasses: classes)
+        for _ in 0..<100 where !enteredFetch.withLock({ $0 }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
         }
-        MockUpdateURLProtocol.register(
-            for: srcA, action: .redirect(try makeURL("https", "docs.swift.org", "/plugin.json")))
-        await #expect(throws: CommandParseError.self) {
-            _ = try await UpdateChecker.performHTTPFetch(url: srcA, headers: [:], protocolClasses: classes)
-        }
-        let allowedHop = try makeURL("https", "api.github.com", "/repos/Org/Repo/releases/latest")
-        MockUpdateURLProtocol.register(for: srcA, action: .redirect(allowedHop))
-        MockUpdateURLProtocol.register(
-            for: allowedHop,
-            action: .respond(status: 200, headers: [:], chunks: [Data(#"{"version":"5.5.0"}"#.utf8)]))
-        let okRedirect = try await UpdateChecker.performHTTPFetch(url: srcA, headers: [:], protocolClasses: classes)
-        #expect(okRedirect.statusCode == 200 && String(decoding: okRedirect.body, as: UTF8.self).contains("5.5.0"))
-        let declaredHugeURL = try makeURL("https", "raw.githubusercontent.com", "/Org/HugeHeader/plugin.json")
-        MockUpdateURLProtocol.register(
-            for: declaredHugeURL,
-            action: .respond(status: 200, headers: ["Content-Length": "1048576"], chunks: [Data("{}".utf8)]))
-        await #expect(throws: CommandParseError.self) {
-            _ = try await UpdateChecker.performHTTPFetch(url: declaredHugeURL, headers: [:], protocolClasses: classes)
-        }
-        let streamedHugeURL = try makeURL("https", "raw.githubusercontent.com", "/Org/HugeStream/plugin.json")
-        let bigChunks = Array(repeating: Data(repeating: 0x41, count: 65_536), count: 5)
-        MockUpdateURLProtocol.register(
-            for: streamedHugeURL, action: .respond(status: 200, headers: [:], chunks: bigChunks))
-        await #expect(throws: CommandParseError.self) {
-            _ = try await UpdateChecker.performHTTPFetch(url: streamedHugeURL, headers: [:], protocolClasses: classes)
-        }
-    }
+        #expect(enteredFetch.withLock { $0 } == true)
+        cancelRefreshTask.cancel()
+        _ = await cancelRefreshTask.value
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.latestVersion == nil)
 
-    @Test("Dual-source probing, --repo cache invalidation, URL fallback to /releases, and cancellation non-backoff")
-    func dualSourceProbingRepoIsolationAndCancellation() async throws {
-        let dir = try makeTempDir("gdd-dual-probe")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let ledger = try LedgerStore.persistent(stateDir: dir)
-        let recorder = HTTPProbeRecorder()
+        let enteredStrict = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let strictCancelTask = Task {
+            try await UpdateChecker.checkRemoteVersionStrict(
+                stateDir: stateDir, now: 1_799_000_100, currentVersion: "5.6.0"
+            ) { _ in
+                enteredStrict.withLock { $0 = true }
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return Data(#"{"name":"gemini-desktop-dispatch","version":"99.9.9"}"#.utf8)
+            }
+        }
+        for _ in 0..<100 where !enteredStrict.withLock({ $0 }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        strictCancelTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await strictCancelTask.value
+        }
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.latestVersion == nil)
+
+        // 2. >64KB oversized manifest payload is rejected in both refreshIfDue and checkRemoteVersionStrict!
+        let padding = String(repeating: "A", count: 70_000)
+        let oversized = Data(#"{"name":"gemini-desktop-dispatch","version":"v99.0.0","pad":"\#(padding)"}"#.utf8)
+        #expect(oversized.count > UpdateChecker.maxManifestBytes)
+        let overSnap = await UpdateChecker.refreshIfDue(
+            stateDir: stateDir, now: 1_799_500_000, force: true, currentVersion: "5.6.0"
+        ) { _ in oversized }
+        #expect(overSnap.latestVersion == nil)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.latestVersion == nil)
+        await #expect(throws: CommandParseError.self) {
+            _ = try await UpdateChecker.checkRemoteVersionStrict(
+                stateDir: stateDir, now: 1_799_500_000, currentVersion: "5.6.0"
+            ) { _ in oversized }
+        }
+
+        // 3. Valid refresh + 24h cooldown + BackgroundKeeper integration.
+        let fetchCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let baseNow: Double = 1_800_000_000
-        let repoSlug = UpdateCheckConfig.defaultRepo
-        let expectedHome = makeURLString("https", "github.com", "/\(repoSlug)")
-        let expectedReleases = makeURLString("https", "github.com", "/\(repoSlug)/releases")
-        let expectedTagURL = makeURLString("https", "github.com", "/\(repoSlug)/releases/tag/v5.6.0")
-        let cfg = UpdateCheckConfig(enabled: true, repo: repoSlug, checkIntervalHours: 12, remindIntervalHours: 24)
-        let snap1 = await UpdateChecker.checkIfDue(
-            ledger: ledger, config: cfg, currentVersion: "5.4.0", force: false, now: baseNow
-        ) { url, headers in
-            await recorder.record(url: url, headers: headers)
-            let payload: JSONValue = .object(["version": .string("5.5.0"), "homepage": .string(expectedHome)])
-            return UpdateHTTPResponse(statusCode: 200, body: Data(payload.prettyPrintedJSONString().utf8))
+        let snap1 = await UpdateChecker.refreshIfDue(
+            stateDir: stateDir, now: baseNow, currentVersion: "5.6.0"
+        ) { url in
+            #expect(url == UpdateChecker.manifestURL)
+            fetchCount.withLock { $0 += 1 }
+            return Data(#"{"name":"gemini-desktop-dispatch","version":"v5.7.0"}"#.utf8)
         }
-        let calls1 = await recorder.allCalls()
-        #expect(calls1.count == 1 && calls1.first?.headers == ["User-Agent": "gdd/5.4.0"])
-        #expect(snap1.updateAvailable == true && snap1.latestVersion == "5.5.0" && snap1.releaseURL == expectedHome)
-        #expect(UpdateChecker.isCheckDue(ledger: ledger, config: cfg, now: baseNow + 60) == false)
-        let forkCfg = UpdateCheckConfig(enabled: true, repo: "ForkOrg/fork-gdd", checkIntervalHours: 12)
-        let forkCached = UpdateChecker.cachedStatus(
-            ledger: ledger, config: forkCfg, currentVersion: "5.4.0", now: baseNow + 60)
-        #expect(forkCached.updateAvailable == false && forkCached.latestVersion == nil && forkCached.checkedAt == nil)
-        #expect(forkCached.releaseURL == makeURLString("https", "github.com", "/ForkOrg/fork-gdd/releases"))
-        #expect(UpdateChecker.isCheckDue(ledger: ledger, config: forkCfg, now: baseNow + 60) == true)
-        await recorder.reset()
-        let foreignURL = makeURLString("https", "docs.swift.org", "/demo")
-        let clampedSnap = await UpdateChecker.checkIfDue(
-            ledger: ledger, config: cfg, currentVersion: "5.4.0",
-            force: true, includeReleaseNotes: true, now: baseNow + 600
-        ) { url, headers in
-            await recorder.record(url: url, headers: headers)
-            if url.host == "raw.githubusercontent.com" {
-                let p: JSONValue = .object(["version": .string("5.5.1"), "homepage": .string(foreignURL)])
-                return UpdateHTTPResponse(statusCode: 200, body: Data(p.prettyPrintedJSONString().utf8))
+        #expect(fetchCount.withLock { $0 } == 1)
+        #expect(snap1.latestVersion == "5.7.0" && snap1.updateAvailable == true)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.sourceRepoPath == repoDir.standardizedFileURL.path)
+
+        _ = await UpdateChecker.refreshIfDue(
+            stateDir: stateDir, now: baseNow + 3_600, currentVersion: "5.6.0"
+        ) { _ in
+            fetchCount.withLock { $0 += 1 }
+            return Data(#"{"version":"5.8.0"}"#.utf8)
+        }
+        #expect(fetchCount.withLock { $0 } == 1)
+        #expect(UpdateChecker.cachedSnapshot(stateDir: stateDir, currentVersion: "5.6.0").latestVersion == "5.7.0")
+
+        let key = UpdateChecker.stateFileURL(stateDir: stateDir).path
+        UpdateChecker.testFetchers.withLock {
+            $0[key] = { _ in
+                fetchCount.withLock { $0 += 1 }
+                return Data(#"{"name":"gemini-desktop-dispatch","version":"5.8.0"}"#.utf8)
             }
-            return UpdateHTTPResponse(statusCode: 404, body: Data(#"{"message":"Not Found"}"#.utf8))
         }
-        #expect(clampedSnap.latestVersion == "5.5.1" && clampedSnap.releaseURL == expectedReleases)
-        let syntheticToken = "sk-" + "test-" + String(repeating: "z", count: 24)
-        let longBody = "Highlights: \(syntheticToken) "
-            + String(repeating: "Native Swift 6 update summary. ", count: 10)
-        let fallbackSnap = await UpdateChecker.checkIfDue(
-            ledger: ledger, config: cfg, currentVersion: "5.4.0", force: false, now: baseNow + 13 * 3_600
-        ) { url, _ in
-            if url.host == "raw.githubusercontent.com" { return UpdateHTTPResponse(statusCode: 503, body: Data()) }
-            let p: JSONValue = .object([
-                "tag_name": .string("v5.6.0"), "html_url": .string(expectedTagURL), "body": .string(longBody),
-            ])
-            return UpdateHTTPResponse(statusCode: 200, body: Data(p.prettyPrintedJSONString().utf8))
-        }
-        #expect(fallbackSnap.latestVersion == "5.6.0" && fallbackSnap.releaseURL == expectedTagURL)
-        let notes = try #require(fallbackSnap.releaseNotes)
-        #expect(notes.count == 240 && !notes.contains(syntheticToken) && notes.contains("[REDACTED]"))
-        let dueTime = baseNow + 26 * 3_600
-        for err: any Error in [CancellationError(), URLError(.cancelled)] {
-            let cancelledSnap = await UpdateChecker.checkIfDue(
-                ledger: ledger, config: cfg, currentVersion: "5.4.0", force: false, now: dueTime
-            ) { _, _ in throw err }
-            #expect(cancelledSnap.lastError == nil)
-            #expect(UpdateChecker.isCheckDue(ledger: ledger, config: cfg, now: dueTime + 10) == true)
-        }
-        let offlineSnap = await UpdateChecker.checkIfDue(
-            ledger: ledger, config: cfg, currentVersion: "5.4.0", force: false, now: dueTime
-        ) { _, _ in throw URLError(.notConnectedToInternet) }
-        #expect(offlineSnap.lastError != nil && offlineSnap.latestVersion == "5.6.0")
-        #expect(UpdateChecker.isCheckDue(ledger: ledger, config: cfg, now: dueTime + 1_800) == false)
-        #expect(UpdateChecker.isCheckDue(ledger: ledger, config: cfg, now: dueTime + 3_601) == true)
+        defer { _ = UpdateChecker.testFetchers.withLock { $0.removeValue(forKey: key) } }
+        let exec = try ToolExecutor(
+            driver: SharedMockGeminiDriver(), profileStateDir: stateDir,
+            slotsRoot: stateDir.appendingPathComponent("slots", isDirectory: true))
+        _ = await exec.pipeline.tickBackgroundKeeper(now: baseNow + 86_401)
+        #expect(fetchCount.withLock { $0 } == 2)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.latestVersion == "5.8.0")
     }
 
-    @Test("Schema v5 DDL read-only short-circuit under write lock, legacy v5 migration, and transactional kv_meta")
-    func ddlShortCircuitTransactionalConcurrencyAndLegacyV5() async throws {
-        let dir = try makeTempDir("gdd-ddl-tx-kv")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let dbURL = dir.appendingPathComponent("gdd.sqlite3")
-        let homeURL = makeURLString("https", "github.com", "/\(UpdateCheckConfig.defaultRepo)")
-        var rawDB: OpaquePointer?
-        #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
-        if let rawDB {
-            _ = sqlite3_exec(rawDB, "PRAGMA journal_mode=WAL", nil, nil, nil)
-            _ = sqlite3_exec(
-                rawDB,
-                "CREATE TABLE runs (run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT, "
-                    + "batch_id TEXT, status TEXT NOT NULL, delivery_state TEXT NOT NULL DEFAULT 'running', "
-                    + "strategy TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL, "
-                    + "updated_at REAL NOT NULL, payload_json TEXT NOT NULL)", nil, nil, nil)
-            _ = sqlite3_exec(rawDB, "PRAGMA user_version = 5", nil, nil, nil)
-            sqlite3_close(rawDB)
-        }
-        _ = Darwin.chmod(dbURL.path, 0o600)
-        let roBefore = try #require(LedgerStore.openReadOnlyIfPresent(stateDir: dir))
-        #expect(roBefore.getMetaValue(UpdateChecker.metaKey) == nil)
-        let rw = try LedgerStore.persistent(stateDir: dir)
-        UpdateChecker.saveState(
-            UpdateCheckState(currentVersion: "5.4.0", latestVersion: "5.5.0", releaseURL: homeURL, checkedAt: 100),
-            ledger: rw)
-        #expect(UpdateChecker.cachedStatus(
-            ledger: LedgerStore.openReadOnlyIfPresent(stateDir: dir),
-            config: UpdateCheckConfig(), currentVersion: "5.4.0").updateAvailable == true)
-        var lockerDB: OpaquePointer?
-        #expect(sqlite3_open(dbURL.path, &lockerDB) == SQLITE_OK)
-        defer {
-            if let lockerDB {
-                _ = sqlite3_exec(lockerDB, "ROLLBACK", nil, nil, nil)
-                sqlite3_close(lockerDB)
-            }
-        }
-        if let lockerDB { #expect(sqlite3_exec(lockerDB, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK) }
-        let hookConnWhileLocked = LedgerStore.openForHookWrite(stateDir: dir, busyTimeoutMs: 10)
-        #expect(hookConnWhileLocked != nil && hookConnWhileLocked?.getMetaValue(UpdateChecker.metaKey) != nil)
-        let notifyBlockedByLock = UpdateChecker.recordHookNotification(
-            writer: hookConnWhileLocked, stateDir: dir, latestVersion: "5.5.0",
-            currentVersion: "5.4.0", now: 1_800_000_500)
-        #expect(notifyBlockedByLock == false)
-        if let lockerDB { _ = sqlite3_exec(lockerDB, "ROLLBACK", nil, nil, nil) }
-        let notifyTime: Double = 1_800_001_000
-        // Also verify legacy real-world `kv_meta(k, v, updated_at)` schema compatibility.
-        let legacyKVDir = try makeTempDir("gdd-legacy-kv-cols")
-        defer { try? FileManager.default.removeItem(at: legacyKVDir) }
-        let legacyDBURL = legacyKVDir.appendingPathComponent("gdd.sqlite3")
-        var legacyRaw: OpaquePointer?
-        #expect(sqlite3_open(legacyDBURL.path, &legacyRaw) == SQLITE_OK)
-        if let legacyRaw {
-            _ = sqlite3_exec(legacyRaw, "PRAGMA journal_mode=WAL", nil, nil, nil)
-            _ = sqlite3_exec(
-                legacyRaw,
-                "CREATE TABLE kv_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at REAL NOT NULL)",
-                nil, nil, nil)
-            _ = sqlite3_exec(legacyRaw, "PRAGMA user_version = 5", nil, nil, nil)
-            sqlite3_close(legacyRaw)
-        }
-        _ = Darwin.chmod(legacyDBURL.path, 0o600)
-        let legacyLedger = try LedgerStore.persistent(stateDir: legacyKVDir)
-        let legacySnap = await UpdateChecker.checkIfDue(
-            ledger: legacyLedger, config: UpdateCheckConfig(), currentVersion: "5.4.0", force: true, now: 200
-        ) { _, _ in UpdateHTTPResponse(statusCode: 200, body: Data(#"{"version":"5.5.0"}"#.utf8)) }
-        #expect(legacySnap.latestVersion == "5.5.0" && legacySnap.updateAvailable == true)
-        #expect(UpdateChecker.cachedStatus(
-            ledger: LedgerStore.openReadOnlyIfPresent(stateDir: legacyKVDir),
-            config: UpdateCheckConfig(), currentVersion: "5.4.0").latestVersion == "5.5.0")
-        let snap = await UpdateChecker.checkIfDue(
-            ledger: rw, config: UpdateCheckConfig(), currentVersion: "5.4.0", force: true, now: notifyTime + 5
-        ) { _, _ in
-            #expect(UpdateChecker.recordHookNotification(
-                stateDir: dir, latestVersion: "5.5.0", currentVersion: "5.4.0", now: notifyTime) == true)
-            return UpdateHTTPResponse(statusCode: 200, body: Data(#"{"version":"5.6.0"}"#.utf8))
-        }
-        let merged = try #require(UpdateChecker.loadState(ledger: rw))
-        #expect(snap.latestVersion == "5.6.0" && merged.latestVersion == "5.6.0")
-        #expect(merged.lastNotifiedAt == notifyTime && merged.lastNotifiedVersion == "5.5.0")
-        #expect(merged.repo == UpdateCheckConfig.defaultRepo)
-    }
+    @Test("dispatch failed/needs_approval and state write error keep once-per-version notice intact")
+    func oncePerVersionDispatchNoticeGuardsAndZeroHookPollution() async throws {
+        let stateDir = try makeTempDir("gdd-once-notice")
+        let slotsDir = stateDir.appendingPathComponent("slots", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: stateDir) }
 
-    @Test("GDDConfig clamping, GDDEngine cold-start tick & stop cancel, and gdd doctor remote update passthrough")
-    func configColdStartCancelAndDoctorRemotePassthrough() async throws {
-        let dir = try makeTempDir("gdd-coldstart-doctor")
-        let slots = dir.appendingPathComponent("slots", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let cfgURL = GDDConfigStore.configFileURL(stateDir: dir)
-        try GDDPaths.atomicWritePrivate(
-            Data(#"{"profile":"power","updateCheck":{"checkIntervalHours":0,"remindIntervalHours":9999}}"#.utf8),
-            to: cfgURL)
-        let clamped = GDDConfigStore.load(stateDir: dir).effectiveUpdateCheck
-        #expect(clamped.checkIntervalHours == 1 && clamped.remindIntervalHours == 720)
-        try FileManager.default.removeItem(at: cfgURL)
-        let driver = UpdateMockDriver()
-        let ledger = try LedgerStore.persistent(stateDir: dir)
-        let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slots, runsRoot: dir.appendingPathComponent("runs", isDirectory: true))
-        let homeURL = makeURLString("https", "github.com", "/\(UpdateCheckConfig.defaultRepo)")
-        let coldRecorder = HTTPProbeRecorder()
-        try await UpdateChecker.withBackgroundFetcherForTesting(
-            databaseURL: ledger.databaseURL,
-            { url, headers in
-                await coldRecorder.record(url: url, headers: headers)
-                let p: JSONValue = .object(["version": .string("99.0.0"), "homepage": .string(homeURL)])
-                return UpdateHTTPResponse(statusCode: 200, body: Data(p.prettyPrintedJSONString().utf8))
-            }
-        ) {
-            let exec = try ToolExecutor(
-                driver: driver, ledger: ledger, workspace: ws, profileStateDir: dir, slotsRoot: slots)
-            let engine = GDDEngine(executor: exec)
-            for _ in 0..<200 where UpdateChecker.loadState(ledger: ledger)?.latestVersion == nil {
-                try? await Task.sleep(nanoseconds: 10_000_000)
-            }
-            engine.markStopped()
-        }
-        #expect(await coldRecorder.allCalls().count == 1)
-        #expect(UpdateChecker.loadState(ledger: ledger)?.latestVersion == "99.0.0")
-        let cancelDir = try makeTempDir("gdd-cancel-stop")
-        defer { try? FileManager.default.removeItem(at: cancelDir) }
-        let cancelLedger = try LedgerStore.persistent(stateDir: cancelDir)
-        let startedFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
-        try await UpdateChecker.withBackgroundFetcherForTesting(
-            databaseURL: cancelLedger.databaseURL,
-            { _, _ in
-                startedFlag.withLock { $0 = true }
-                try await Task.sleep(nanoseconds: 10_000_000_000)
-                return UpdateHTTPResponse(statusCode: 200, body: Data(#"{"version":"99.1.0"}"#.utf8))
-            }
-        ) {
-            let exec = try ToolExecutor(driver: driver, ledger: cancelLedger, profileStateDir: cancelDir)
-            let engine = GDDEngine(executor: exec)
-            for _ in 0..<200 where !startedFlag.withLock({ $0 }) { try? await Task.sleep(nanoseconds: 10_000_000) }
-            #expect(startedFlag.withLock { $0 } == true)
-            engine.markStopped()
-            try? await Task.sleep(nanoseconds: 30_000_000)
-        }
-        #expect(UpdateChecker.loadState(ledger: cancelLedger)?.lastError == nil)
-        #expect(UpdateChecker.isCheckDue(ledger: cancelLedger, config: UpdateCheckConfig()) == true)
-        let remotePayload: JSONValue = .object([
-            "current_version": .string("5.4.0"), "latest_version": .string("99.5.0"),
-            "update_available": .bool(true), "release_url": .string(homeURL),
-            "update_command": .string("gdd update --apply"), "checked_at": .string("2026-12-14T00:00:00Z"),
-            "enabled": .bool(true), "skipped_version": .null,
-        ])
-        let viaDaemon = UpdateChecker.resolveDoctorUpdate(
-            remoteUpdate: remotePayload, stateDir: cancelDir,
-            localConfig: UpdateCheckConfig(), currentVersion: "5.4.0")
-        #expect(viaDaemon.json["latest_version"]?.stringValue == "99.5.0")
-        #expect(viaDaemon.notice?.contains("v99.5.0") == true)
-        let offlineFallback = UpdateChecker.resolveDoctorUpdate(
-            remoteUpdate: nil, stateDir: dir, localConfig: UpdateCheckConfig(), currentVersion: "5.4.0")
-        #expect(offlineFallback.json["latest_version"]?.stringValue == "99.0.0")
-        #expect(offlineFallback.notice?.contains("v99.0.0") == true)
-    }
+        _ = await UpdateChecker.refreshIfDue(
+            stateDir: stateDir, now: 1_800_100_000, force: true, currentVersion: Tools.version
+        ) { _ in Data(#"{"name":"gemini-desktop-dispatch","version":"99.1.0"}"#.utf8) }
 
-    @Test("Antigravity PreInvocation, Codex prompt/stop, and MCP/CLI dispatch share one 24h anti-spam cooldown")
-    func crossClient24hReminderLoopGovernance() async throws {
-        let dir = try makeTempDir("gdd-3client-remind")
-        let slots = dir.appendingPathComponent("slots", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let homeURL = makeURLString("https", "github.com", "/\(UpdateCheckConfig.defaultRepo)")
-        let ledger = try LedgerStore.persistent(stateDir: dir)
-        let now = Date().timeIntervalSince1970
-        UpdateChecker.saveState(
-            UpdateCheckState(
-                currentVersion: Tools.version, latestVersion: "99.1.0",
-                releaseURL: homeURL, checkedAt: now - 60, repo: UpdateCheckConfig.defaultRepo), ledger: ledger)
-        let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slots, runsRoot: dir.appendingPathComponent("runs", isDirectory: true))
-        let executor = try ToolExecutor(
-            driver: UpdateMockDriver(), ledger: ledger, workspace: ws, profileStateDir: dir, slotsRoot: slots)
-        let codexPrompt = Data(
-            #"{"hook_event_name":"UserPromptSubmit","session_id":"cx-1","prompt":"@g[carbon high] 检查"}"#.utf8)
-        let rawCx1 = HookEngine.handleEvent(eventName: "codex-prompt", stdinData: codexPrompt, stateDir: dir)
-        let cxOut1 = try JSONDecoder().decode(JSONValue.self, from: rawCx1)
-        #expect(cxOut1["systemMessage"]?.stringValue?.contains("v99.1.0") == true)
-        #expect(cxOut1["hookSpecificOutput"]?["additionalContext"]?.stringValue?.contains("v99.1.0") == true)
-        #expect(ledger.latestActiveTurnIntent(conversationId: "cx-1")?.explicitModel == "carbon")
+        // 1. All 3 HookEngine entrypoints emit ZERO update notice pollution.
+        let codexPrompt = Data(#"{"hook_event_name":"UserPromptSubmit","session_id":"cx-1","prompt":"hello"}"#.utf8)
+        let cxPromptOut = HookEngine.handleEvent(eventName: "codex-prompt", stdinData: codexPrompt, stateDir: stateDir)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: cxPromptOut) == .object([:]))
+
         let preInv = Data(
-            (#"{"hookEventName":"PreInvocation","conversationId":"ag-1","#
-                + #""invocationNum":0,"lastUserInput":"看一下状态"}"#).utf8)
-        let rawAg1 = HookEngine.handleEvent(
-            eventName: "PreInvocation", stdinData: preInv, stateDir: dir, slotsRoot: slots)
-        let agSilent = try JSONDecoder().decode(JSONValue.self, from: rawAg1)
-        #expect(agSilent["injectSteps"] == nil)
+            #"{"hookEventName":"PreInvocation","conversationId":"ag-1","invocationNum":0,"lastUserInput":"看一下状态"}"#
+                .utf8)
+        let agOut = HookEngine.handleEvent(
+            eventName: "PreInvocation", stdinData: preInv, stateDir: stateDir, slotsRoot: slotsDir)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: agOut)["injectSteps"] == nil)
+
         let codexStop = Data(#"{"hook_event_name":"Stop","session_id":"cx-1","stop_hook_active":false}"#.utf8)
-        let rawStop1 = HookEngine.handleEvent(eventName: "codex-stop", stdinData: codexStop, stateDir: dir)
-        #expect(try JSONDecoder().decode(JSONValue.self, from: rawStop1) == .object([:]))
-        let dispSilent = await executor.execute(
-            name: "dispatch", arguments: .object(["prompt": .string("hello"), "mode": .string("ask")]))
-        #expect(dispSilent.isError == false && dispSilent.payload["update_notice"] == nil)
-        _ = UpdateChecker.mutateState(ledger: ledger) {
-            $0?.lastNotifiedAt = now - 25 * 3_600
-            return true
-        }
-        let dispNotified = await executor.execute(
-            name: "dispatch", arguments: .object(["prompt": .string("hello again"), "mode": .string("ask")]))
-        #expect(dispNotified.payload["update_notice"]?.stringValue?.contains("v99.1.0") == true)
-        let rawCx2 = HookEngine.handleEvent(eventName: "codex-prompt", stdinData: codexPrompt, stateDir: dir)
-        #expect(try JSONDecoder().decode(JSONValue.self, from: rawCx2) == .object([:]))
-        let inv1 = Data(
-            (#"{"hookEventName":"PreInvocation","conversationId":"ag-1","#
-                + #""invocationNum":1,"lastUserInput":"ok"}"#).utf8)
-        _ = UpdateChecker.mutateState(ledger: ledger) {
-            $0?.latestVersion = "99.2.0"
-            return true
-        }
-        let rawInv1 = HookEngine.handleEvent(
-            eventName: "PreInvocation", stdinData: inv1, stateDir: dir, slotsRoot: slots)
-        #expect(try JSONDecoder().decode(JSONValue.self, from: rawInv1)["injectSteps"] == nil)
-        let rawAgNew = HookEngine.handleEvent(
-            eventName: "PreInvocation", stdinData: preInv, stateDir: dir, slotsRoot: slots)
-        let agNewVer = try JSONDecoder().decode(JSONValue.self, from: rawAgNew)
-        let agMsg = agNewVer["injectSteps"]?.arrayValue?.first?["systemMessage"]?["systemMessage"]?.stringValue ?? ""
-        #expect(agMsg.contains("v99.2.0"))
-        _ = UpdateChecker.mutateState(ledger: ledger) {
-            $0?.lastNotifiedAt = now - 26 * 3_600
-            return true
-        }
-        let rawStop2 = HookEngine.handleEvent(eventName: "codex-stop", stdinData: codexStop, stateDir: dir)
-        let cxStopNotified = try JSONDecoder().decode(JSONValue.self, from: rawStop2)
-        #expect(cxStopNotified["decision"] == nil)
-        #expect(cxStopNotified["systemMessage"]?.stringValue?.contains("v99.2.0") == true)
-        _ = UpdateChecker.mutateState(ledger: ledger) {
-            $0?.lastNotifiedAt = now - 30 * 3_600
-            return true
-        }
-        _ = try GDDConfigStore.update(stateDir: dir) { $0.updateCheck = UpdateCheckConfig(skippedVersion: "99.2.0") }
-        let skippedOut = await executor.execute(
-            name: "dispatch", arguments: .object(["prompt": .string("test skip"), "mode": .string("ask")]))
-        #expect(skippedOut.payload["update_notice"] == nil)
-    }
+        let cxStopOut = HookEngine.handleEvent(eventName: "codex-stop", stdinData: codexStop, stateDir: stateDir)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: cxStopOut) == .object([:]))
 
-    @Test("MCP inspect (summary & doctor) exposes update metadata and BackgroundKeeper triggers throttled checks")
-    func inspectSurfaceAndBackgroundKeeperIntegration() async throws {
-        let dir = try makeTempDir("gdd-inspect-keeper")
-        let slots = dir.appendingPathComponent("slots", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let homeURL = makeURLString("https", "github.com", "/\(UpdateCheckConfig.defaultRepo)")
-        let driver = UpdateMockDriver()
-        let ledger = try LedgerStore.persistent(stateDir: dir)
-        let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slots, runsRoot: dir.appendingPathComponent("runs", isDirectory: true))
-        let executor = try ToolExecutor(
-            driver: driver, ledger: ledger, workspace: ws, profileStateDir: dir, slotsRoot: slots)
-        let recorder = HTTPProbeRecorder()
-        let tickNow: Double = 1_800_500_000
-        await UpdateChecker.withBackgroundFetcherForTesting(
-            databaseURL: ledger.databaseURL,
-            { url, headers in
-                await recorder.record(url: url, headers: headers)
-                let p: JSONValue = .object(["version": .string("99.0.0"), "homepage": .string(homeURL)])
-                return UpdateHTTPResponse(statusCode: 200, body: Data(p.prettyPrintedJSONString().utf8))
-            }
-        ) {
-            _ = await executor.pipeline.tickBackgroundKeeper(now: tickNow)
-            _ = await executor.pipeline.tickBackgroundKeeper(now: tickNow + 60)
-        }
-        #expect(await recorder.allCalls().count == 1)
-        #expect(await driver.recordedSubmitCount() == 0)
+        let driver = SharedMockGeminiDriver(conversationPrefix: "conv-up")
+        let exec = try ToolExecutor(
+            driver: driver, pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: stateDir, slotsRoot: slotsDir)
+
+        // 2. MCP `inspect` is read-only and does not consume `notified_version`.
         for scope in ["summary", "doctor"] {
-            let res = await executor.execute(name: "inspect", arguments: .object(["scope": .string(scope)]))
-            let upd = try #require(res.payload["update"]?.objectValue)
-            #expect(res.isError == false && upd["latest_version"]?.stringValue == "99.0.0")
-            #expect(upd["update_available"]?.boolValue == true && upd["release_url"]?.stringValue == homeURL)
+            let ins = await exec.execute(name: "inspect", arguments: .object(["scope": .string(scope)]))
+            #expect(ins.payload["update"]?["latest_version"]?.stringValue == "99.1.0")
+            #expect(ins.payload["update"]?["update_available"]?.boolValue == true)
         }
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == nil)
+
+        // 3. Failing dispatch (both validation error and runtime .failed) MUST NOT burn once-per-version notice!
+        let badDisp = await exec.execute(name: "dispatch", arguments: .object([:]))
+        #expect(badDisp.isError == true)
+        #expect(badDisp.payload["update_notice"] == nil)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == nil)
+
+        await driver.setResponses(for: "conv-up-1", states: [.failed(reason: "Simulated desktop failure")])
+        let runtimeFail = await exec.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("will fail"), "mode": .string("ask")]))
+        #expect(runtimeFail.isError == true)
+        #expect(runtimeFail.payload["update_notice"] == nil)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == nil)
+
+        // 4. `needs_approval` dispatch MUST NOT burn once-per-version notice either!
+        await driver.setResponses(
+            for: "conv-up-2",
+            states: [.needsApproval(prompt: "Allow file write?", buttons: ["Allow", "Deny"])])
+        let approvalDisp = await exec.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("needs approval"), "mode": .string("ask")]))
+        #expect(approvalDisp.isError == false)
+        #expect(approvalDisp.payload["status"]?.stringValue == "needs_approval")
+        #expect(approvalDisp.payload["update_notice"] == nil)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == nil)
+
+        // 5. If persisting `notified_version` fails (e.g. symlink tampering on update_state.json),
+        //    consumeDispatchUpdateNoticeIfDue MUST return nil instead of spamming unpersisted notices!
+        let stateFile = UpdateChecker.stateFileURL(stateDir: stateDir)
+        let backupData = try Data(contentsOf: stateFile)
+        try FileManager.default.removeItem(at: stateFile)
+        let dummyTarget = stateDir.appendingPathComponent("dummy.json")
+        try backupData.write(to: dummyTarget)
+        try FileManager.default.createSymbolicLink(at: stateFile, withDestinationURL: dummyTarget)
+        let blockedNotice = UpdateChecker.consumeDispatchUpdateNoticeIfDue(
+            stateDir: stateDir, currentVersion: Tools.version)
+        #expect(blockedNotice == nil)
+        try FileManager.default.removeItem(at: stateFile)
+        try GDDPaths.atomicWritePrivate(backupData, to: stateFile)
+
+        // 6. First succeeding `dispatch` emits gentle 1-line Chinese prompt; second for same version is silent!
+        let disp1 = await exec.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("hi"), "mode": .string("ask")]))
+        let notice1 = try #require(disp1.payload["update_notice"]?.stringValue)
+        #expect(notice1.contains("v99.1.0") && notice1.contains("帮我升级 gdd"))
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == "99.1.0")
+
+        let disp2 = await exec.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("hi again"), "mode": .string("ask")]))
+        #expect(disp2.payload["update_notice"] == nil)
+
+        // 7. Newer version v99.2.0 triggers once again when enabled; disabled config suppresses notice.
+        _ = await UpdateChecker.refreshIfDue(
+            stateDir: stateDir, now: 1_800_300_000, force: true, currentVersion: Tools.version
+        ) { _ in Data(#"{"name":"gemini-desktop-dispatch","version":"99.2.0"}"#.utf8) }
+        try GDDConfigStore.update(stateDir: stateDir) { $0.updateCheck = UpdateCheckConfig(enabled: false) }
+        let dispDisabled = await exec.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("muted"), "mode": .string("ask")]))
+        #expect(dispDisabled.payload["update_notice"] == nil)
+
+        try GDDConfigStore.update(stateDir: stateDir) { $0.updateCheck = UpdateCheckConfig(enabled: true) }
+        let disp3 = await exec.execute(
+            name: "dispatch", arguments: .object(["prompt": .string("enabled"), "mode": .string("ask")]))
+        #expect(disp3.payload["update_notice"]?.stringValue?.contains("v99.2.0") == true)
     }
 
-    @Test("gdd update CLI & --apply: repo identity, worktree, TOCTOU, queued/slot/ledger guards & env passthrough")
-    func updateCLIAndApplyFullHardeningGuards() async throws {
-        let root = try makeTempDir("gdd-cli-apply")
+    @Test("Checkout security boundary: intermediate parent symlink, install.sh perms, plugin.json, origin & env scrub")
+    func checkoutSecurityAncestorsPermsOriginAndEnvironmentSanitization() async throws {
+        let root = try makeTempDir("gdd-sec-checkout")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(stateDir)
-        let (scriptName, manifestName) = ("install" + ".sh", "Package" + ".swift")
-        let fakeRepo = root.appendingPathComponent("source-repo", isDirectory: true)
-        try populateValidSourceRepo(at: fakeRepo, version: "5.4.0")
-        let resolvedFakeRepo = try #require(UpdateChecker.validateSourceRepoDirectory(fakeRepo.path))
-        let worktreeRepo = root.appendingPathComponent("worktree-repo", isDirectory: true)
-        try populateValidSourceRepo(at: worktreeRepo, version: "5.4.0", worktreeGitFile: true)
-        #expect(UpdateChecker.validateSourceRepoDirectory(worktreeRepo.path) != nil)
-        let wrongNameRepo = root.appendingPathComponent("wrong-plugin", isDirectory: true)
-        try populateValidSourceRepo(at: wrongNameRepo, pluginName: "other-plugin")
-        #expect(UpdateChecker.validateSourceRepoDirectory(wrongNameRepo.path) == nil)
-        let missingPkgRepo = root.appendingPathComponent("no-pkg", isDirectory: true)
-        try populateValidSourceRepo(at: missingPkgRepo)
-        try FileManager.default.removeItem(at: missingPkgRepo.appendingPathComponent(manifestName))
-        #expect(UpdateChecker.validateSourceRepoDirectory(missingPkgRepo.path) == nil)
-        let symParent = root.appendingPathComponent("sym-parent")
-        try FileManager.default.createSymbolicLink(at: symParent, withDestinationURL: root)
-        #expect(UpdateChecker.validateSourceRepoDirectory(symParent.appendingPathComponent("source-repo").path) == nil)
-        let proxyVal = makeURLString("http", "127.0.0.1", "") + ":7890"
-        let envOut = UpdateChecker.upgradeSubprocessEnvironment(from: [
-            "PATH": "/usr/bin:/bin", "HTTPS_PROXY": proxyVal, "no_proxy": "localhost",
-            "SSH_AUTH_SOCK": "/tmp/agent.sock", "GDD_CODESIGN_IDENTITY": "Apple Development: Test",
-            "CUSTOM_UNLISTED_VAR": "should-not-pass",
-        ])
-        #expect(envOut["HTTPS_PROXY"] == proxyVal && envOut["no_proxy"] == "localhost")
-        #expect(envOut["SSH_AUTH_SOCK"] == "/tmp/agent.sock" && envOut["CUSTOM_UNLISTED_VAR"] == nil)
-        #expect(envOut["GDD_CODESIGN_IDENTITY"] == "Apple Development: Test")
-        #expect(throws: CommandParseError.self) { _ = try UpdateCLIParser.parse(args: ["--skip", "bad"]) }
-        #expect(throws: CommandParseError.self) { _ = try UpdateCLIParser.parse(args: ["--on", "--off"]) }
-        #expect(throws: CommandParseError.self) { _ = try UpdateCLIParser.parse(args: ["--check", "--apply"]) }
+
+        // 1. Valid checkout (both S_IFDIR .git and S_IFREG worktree .git) passes.
+        let realParent = root.appendingPathComponent("real-parent", isDirectory: true)
+        let validRepo = realParent.appendingPathComponent("gdd-repo", isDirectory: true)
+        try makeCheckout(at: validRepo)
+        #expect(UpdateChecker.isValidCheckout(validRepo.path) == true)
+
+        let worktreeRepo = realParent.appendingPathComponent("gdd-worktree", isDirectory: true)
+        try makeCheckout(at: worktreeRepo, gitAsFile: true)
+        #expect(UpdateChecker.isValidCheckout(worktreeRepo.path) == true)
+
+        // 2. Intermediate parent symlink (`symlink-parent/gdd-repo`) MUST be rejected!
+        let symlinkParent = root.appendingPathComponent("symlink-parent")
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: realParent)
+        let viaSymlinkParent = symlinkParent.appendingPathComponent("gdd-repo").path
+        #expect(UpdateChecker.isValidCheckout(viaSymlinkParent) == false)
         #expect(throws: CommandParseError.self) {
-            _ = try UpdateCLIParser.parse(args: ["--set-source", wrongNameRepo.path])
+            try UpdateChecker.recordSourceRepoPath(viaSymlinkParent, stateDir: stateDir)
         }
-        let checkOut = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(args: ["--check", "--state-dir", stateDir.path, "--json"]),
-            currentVersion: "5.4.0", now: 1_800_900_000,
-            fetcher: { url, _ in
-                if url.host == "raw.githubusercontent.com" {
-                    return UpdateHTTPResponse(statusCode: 200, body: Data(#"{"version":"5.5.0"}"#.utf8))
-                }
-                return UpdateHTTPResponse(
-                    statusCode: 200, body: Data(#"{"tag_name":"v5.5.0","body":"\u001b[32mNotes\u001b[0m"}"#.utf8))
-            })
-        #expect(checkOut.exitCode == 0 && checkOut.jsonPayload?["release_notes"]?.stringValue == "Notes")
-        _ = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(args: ["--skip", "v5.5.0", "--state-dir", stateDir.path]))
-        #expect(GDDConfigStore.load(stateDir: stateDir).effectiveUpdateCheck.skippedVersion == "5.5.0")
-        _ = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(args: ["--clear-skip", "--state-dir", stateDir.path]))
-        let repoOpt = try UpdateCLIParser.parse(
-            args: ["--repo", "Esmeralda-11/custom-gdd", "--state-dir", stateDir.path])
-        _ = try await UpdateCommandRunner.execute(options: repoOpt)
-        let guided = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(args: ["--apply", "--state-dir", stateDir.path, "--json"]))
-        #expect(guided.exitCode == 0 && guided.jsonPayload?["status"]?.stringValue == "manual_upgrade_required")
-        _ = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(
-                args: ["--set-source", fakeRepo.path, "--if-unset", "--state-dir", stateDir.path]))
-        let secondIfUnset = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(
-                args: ["--set-source", worktreeRepo.path, "--if-unset", "--state-dir", stateDir.path, "--json"]))
-        #expect(secondIfUnset.jsonPayload?["updated"]?.boolValue == false)
-        #expect(GDDConfigStore.load(stateDir: stateDir).effectiveUpdateCheck.sourceRepoPath == resolvedFakeRepo)
-        let brokenStateDir = root.appendingPathComponent("broken-state", isDirectory: true)
-        try GDDPaths.ensurePrivateDirectory(brokenStateDir)
-        try GDDConfigStore.save(GDDConfigStore.load(stateDir: stateDir), stateDir: brokenStateDir)
-        try FileManager.default.createSymbolicLink(
-            at: brokenStateDir.appendingPathComponent("gdd.sqlite3"),
-            withDestinationURL: root.appendingPathComponent("missing-target.db"))
-        let ledgerFail = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(args: ["--apply", "--state-dir", brokenStateDir.path, "--json"]))
-        #expect(ledgerFail.exitCode == 1 && ledgerFail.jsonPayload?["status"]?.stringValue == "ledger_unavailable")
-        let ledger = try LedgerStore.persistent(stateDir: stateDir)
-        for blockedStatus: RunStatus in [.running, .needsApproval, .queued] {
-            try ledger.upsertRun(RunRecord(runId: "job-guard", status: blockedStatus))
-            let res = try await UpdateCommandRunner.execute(
-                options: try UpdateCLIParser.parse(args: ["--apply", "--state-dir", stateDir.path, "--json"]))
-            #expect(res.exitCode == 1 && res.jsonPayload?["status"]?.stringValue == "active_runs_blocked")
+        // Even `symlink-parent/../real-parent/gdd-repo` traversal through symlink MUST be rejected!
+        let dotDotBypass = symlinkParent.path + "/../real-parent/gdd-repo"
+        #expect(UpdateChecker.isValidCheckout(dotDotBypass) == false)
+
+        // Even if update_state.json was manually edited to point through symlink-parent, applyUpdate MUST throw
+        // rather than silently falling back or executing through the symlink!
+        let forgedJSON = #"{"source_repo_path":"\#(viaSymlinkParent)"}"#
+        try GDDPaths.atomicWritePrivate(Data(forgedJSON.utf8), to: UpdateChecker.stateFileURL(stateDir: stateDir))
+        await #expect(throws: CommandParseError.self) {
+            _ = try await UpdateChecker.applyUpdate(stateDir: stateDir) { _, _, _ in
+                SubprocessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
         }
-        _ = try ledger.mutateRun("job-guard") { ($0.status, $0.deliveryState) = (.done, .delivered) }
+
+        // 3. Group/world-writable install.sh (`0775` / `0664`) or wrong plugin.json `"name"` MUST be rejected!
+        let groupWritableRepo = root.appendingPathComponent("group-writable", isDirectory: true)
+        try makeCheckout(at: groupWritableRepo, installMode: 0o775)
+        #expect(UpdateChecker.isValidCheckout(groupWritableRepo.path) == false)
+
+        let wrongManifestRepo = root.appendingPathComponent("wrong-plugin", isDirectory: true)
+        try makeCheckout(at: wrongManifestRepo, pluginName: "evil-other-plugin")
+        #expect(UpdateChecker.isValidCheckout(wrongManifestRepo.path) == false)
+
+        // 4. Official origin URL matcher accepts HTTPS & SSH case-insensitively and rejects forks/lookalikes.
+        let httpsBase = String(UpdateChecker.repoCloneURL.dropLast(4))
+        #expect(UpdateChecker.isOfficialRemoteOriginURL(UpdateChecker.repoCloneURL) == true)
+        #expect(UpdateChecker.isOfficialRemoteOriginURL(httpsBase.uppercased() + "/") == true)
+        let sshColonGit = "git@github.com:Esmeralda-11/gemini-desktop-dispatch.git"
+        let sshSchemeGit = "ssh://git@github.com/Esmeralda-11/gemini-desktop-dispatch.git"
+        #expect(UpdateChecker.isOfficialRemoteOriginURL(sshColonGit) == true)
+        #expect(UpdateChecker.isOfficialRemoteOriginURL("git@github.com:esmeralda-11/gemini-desktop-dispatch") == true)
+        #expect(UpdateChecker.isOfficialRemoteOriginURL(sshSchemeGit) == true)
+        for badOrigin in [
+            "",
+            "git@github.com:evil-fork/gemini-desktop-dispatch.git",
+            "git@evil.example.com:Esmeralda-11/gemini-desktop-dispatch.git",
+            httpsBase + "-fork.git",
+            "/tmp/Esmeralda-11/gemini-desktop-dispatch",
+        ] {
+            #expect(UpdateChecker.isOfficialRemoteOriginURL(badOrigin) == false)
+        }
+
+        // Non-official remote.origin.url blocks applyUpdate BEFORE git pull or install.sh runs!
+        try UpdateChecker.recordSourceRepoPath(validRepo.path, stateDir: stateDir)
+        let originRecorder = SubprocessCallRecorder()
+        await #expect(throws: CommandParseError.self) {
+            _ = try await UpdateChecker.applyUpdate(stateDir: stateDir) { bin, args, cwd in
+                await originRecorder.record(bin, args, cwd.path)
+                return SubprocessResult(
+                    exitCode: 0,
+                    stdout: Data("git@github.com:attacker/gemini-desktop-dispatch.git\n".utf8),
+                    stderr: Data())
+            }
+        }
+        let abortedCalls = await originRecorder.all()
+        #expect(abortedCalls.count == 1)
+        #expect(abortedCalls[0].arguments == ["config", "--get", "remote.origin.url"])
+
+        // 5. Subprocess environment sanitization preserves proxies & codesign identity while stripping attack vars.
+        let dirtyEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/demo",
+            "HTTPS_PROXY": "socks5://127.0.0.1:7890",
+            "http_proxy": "socks5://127.0.0.1:7890",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "GDD_CODESIGN_IDENTITY": "ABCDEF1234567890",
+            "GIT_SSH_COMMAND": "/tmp/pwn.sh",
+            "GIT_DIR": "/tmp/evil.git",
+            "BASH_ENV": "/tmp/inject.sh",
+            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+        ]
+        let cleanEnv = UpdateChecker.sanitizedUpgradeEnvironment(from: dirtyEnv)
+        #expect(cleanEnv["HTTPS_PROXY"] == "socks5://127.0.0.1:7890")
+        #expect(cleanEnv["http_proxy"] == "socks5://127.0.0.1:7890")
+        #expect(cleanEnv["NO_PROXY"] == "localhost,127.0.0.1")
+        #expect(cleanEnv["GDD_CODESIGN_IDENTITY"] == "ABCDEF1234567890")
+        #expect(cleanEnv["GIT_SSH_COMMAND"] == nil)
+        #expect(cleanEnv["GIT_DIR"] == nil)
+        #expect(cleanEnv["BASH_ENV"] == nil)
+        #expect(cleanEnv["DYLD_INSERT_LIBRARIES"] == nil)
+    }
+
+    @Test("Fail-closed assertIdleForUpgrade on busy/SQLITE_BUSY contention, residual kv_meta DB, and shallow clone")
+    func failClosedIdleGateLockContentionResidualKvMetaAndShallowClone() async throws {
+        let root = try makeTempDir("gdd-apply-update")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(stateDir)
+        let dbURL = stateDir.appendingPathComponent("gdd.sqlite3")
+
+        // 1. Pre-seed residual legacy `kv_meta` table in gdd.sqlite3 -> persistent & readOnly open cleanly!
+        var seedDB: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &seedDB) == SQLITE_OK)
+        if let seedDB {
+            let ddl = """
+                CREATE TABLE kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL);
+                INSERT INTO kv_meta(key, value, updated_at) VALUES('update.latest_version', '5.5.0', 1700000000);
+                """
+            #expect(sqlite3_exec(seedDB, ddl, nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(seedDB)
+        }
+        var ledger: LedgerStore? = try LedgerStore.persistent(stateDir: stateDir)
+        try ledger?.assertIdleForUpgrade()
+        #expect(ledger?.summary().totalRuns == 0)
+
+        // 2. Busy runs (.running / .queued / .needsApproval) and busy slots block assertIdleForUpgrade & applyUpdate.
+        for status: RunStatus in [.running, .queued, .needsApproval] {
+            try ledger?.upsertRun(RunRecord(runId: "job-busy", status: status))
+            #expect(throws: CommandParseError.self) {
+                try ledger?.assertIdleForUpgrade()
+            }
+            await #expect(throws: CommandParseError.self) {
+                _ = try await UpdateChecker.applyUpdate(stateDir: stateDir, ledger: ledger)
+            }
+        }
+        _ = try ledger?.mutateRun("job-busy") { ($0.status, $0.deliveryState) = (.done, .delivered) }
         let now = Date().timeIntervalSince1970
-        try ledger.withSlotTransaction { map in
+        try ledger?.withSlotTransaction { map in
             map["slot-1"] = SlotLeaseRecord(
-                slotId: "slot-1", path: "/tmp/slot-1", status: "leased", leaseId: "lease-1",
+                slotId: "slot-1", path: "/tmp/slot-1", status: "leased", leaseId: "l1",
                 acquiredAt: now, expiresAt: now + 600)
         }
-        let slotBlocked = try await UpdateCommandRunner.execute(
-            options: try UpdateCLIParser.parse(args: ["--apply", "--state-dir", stateDir.path, "--json"]))
-        #expect(slotBlocked.exitCode == 1 && slotBlocked.jsonPayload?["status"]?.stringValue == "active_runs_blocked")
-        try ledger.withSlotTransaction { $0.removeAll() }
-        let applyOpt = try UpdateCLIParser.parse(args: ["--apply", "--state-dir", stateDir.path, "--json"])
-        let dirty = try await UpdateCommandRunner.execute(
-            options: applyOpt,
-            subprocessRunner: { _, _, _ in
-                SubprocessResult(exitCode: 0, stdout: Data(" M README.md\n".utf8), stderr: Data())
-            })
-        #expect(dirty.exitCode == 1 && dirty.jsonPayload?["status"]?.stringValue == "dirty_worktree")
-        let nonMain = try await UpdateCommandRunner.execute(
-            options: applyOpt,
-            subprocessRunner: { _, args, _ in
-                let out = args.contains("symbolic-ref") ? "dev\n" : ""
+        #expect(throws: CommandParseError.self) {
+            try ledger?.assertIdleForUpgrade()
+        }
+        await #expect(throws: CommandParseError.self) {
+            _ = try await UpdateChecker.applyUpdate(stateDir: stateDir, ledger: ledger)
+        }
+        try ledger?.withSlotTransaction { $0.removeAll() }
+        try ledger?.assertIdleForUpgrade()
+
+        // 3. Genuine SQLITE_BUSY lock contention MUST fail closed (throw), NEVER masquerade as idle!
+        ledger = nil
+        var lockConn: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &lockConn) == SQLITE_OK)
+        defer { if let lockConn { sqlite3_close(lockConn) } }
+        if let lockConn {
+            #expect(sqlite3_exec(lockConn, "PRAGMA journal_mode=DELETE;", nil, nil, nil) == SQLITE_OK)
+        }
+        let roLocked = try LedgerStore(databaseURL: dbURL, readOnly: true, busyTimeoutMs: 25)
+        try roLocked.assertIdleForUpgrade()
+        if let lockConn {
+            #expect(sqlite3_exec(lockConn, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK)
+        }
+        #expect(throws: (any Error).self) {
+            try roLocked.assertIdleForUpgrade()
+        }
+        await #expect(throws: (any Error).self) {
+            _ = try await UpdateChecker.applyUpdate(stateDir: stateDir)
+        }
+        if let conn = lockConn {
+            #expect(sqlite3_exec(conn, "ROLLBACK;", nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(conn)
+            lockConn = nil
+        }
+        try roLocked.assertIdleForUpgrade()
+        let reopenedLedger = try LedgerStore.persistent(stateDir: stateDir)
+
+        // 4. Registered `source_repo_path`: rejects non-main or dirty worktree, succeeds on clean official `main`.
+        let checkout = root.appendingPathComponent("local-repo", isDirectory: true)
+        try makeCheckout(at: checkout)
+        try UpdateChecker.recordSourceRepoPath(checkout.path, stateDir: stateDir)
+
+        await #expect(throws: CommandParseError.self) {
+            _ = try await UpdateChecker.applyUpdate(stateDir: stateDir, ledger: reopenedLedger) { _, args, _ in
+                if args.contains("remote.origin.url") {
+                    return SubprocessResult(
+                        exitCode: 0, stdout: Data((UpdateChecker.repoCloneURL + "\n").utf8), stderr: Data())
+                }
+                let out = args.contains("symbolic-ref") ? "feature-branch\n" : ""
                 return SubprocessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
-            })
-        #expect(nonMain.exitCode == 1 && nonMain.jsonPayload?["status"]?.stringValue == "non_main_branch")
-        let otherOrigin = makeURLString("https", "github.com", "/OtherUser/other-repo.git") + "\n"
-        let mismatch = try await UpdateCommandRunner.execute(
-            options: applyOpt,
-            subprocessRunner: { _, args, _ in
-                let out = args.contains("symbolic-ref") ? "main\n" : (args.contains("remote") ? otherOrigin : "")
+            }
+        }
+        await #expect(throws: CommandParseError.self) {
+            _ = try await UpdateChecker.applyUpdate(stateDir: stateDir, ledger: reopenedLedger) { _, args, _ in
+                if args.contains("remote.origin.url") {
+                    return SubprocessResult(
+                        exitCode: 0, stdout: Data((UpdateChecker.repoCloneURL + "\n").utf8), stderr: Data())
+                }
+                let out = args.contains("symbolic-ref") ? "main\n" : " M Package.swift\n"
                 return SubprocessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
-            })
-        #expect(mismatch.exitCode == 1 && mismatch.jsonPayload?["status"]?.stringValue == "repo_mismatch")
-        let toctouRecorder = SubprocessCallRecorder()
-        let installURL = fakeRepo.appendingPathComponent(scriptName)
-        let decoyTarget = root.appendingPathComponent("decoy.txt")
-        try Data("placeholder\n".utf8).write(to: decoyTarget)
-        let toctouRes = try await UpdateCommandRunner.execute(
-            options: applyOpt,
-            subprocessRunner: { exec, args, cwd in
-                await toctouRecorder.record(executable: exec, arguments: args, cwd: cwd.path)
-                if args.contains("symbolic-ref") {
-                    return SubprocessResult(exitCode: 0, stdout: Data("main\n".utf8), stderr: Data())
-                }
-                if args.contains("remote") {
-                    let sshOrigin = "git@github.com:esmeralda-11/CUSTOM-GDD.git\n"
-                    return SubprocessResult(exitCode: 0, stdout: Data(sshOrigin.utf8), stderr: Data())
-                }
-                if args.contains("pull") {
-                    try? FileManager.default.removeItem(at: installURL)
-                    try? FileManager.default.createSymbolicLink(at: installURL, withDestinationURL: decoyTarget)
-                }
-                return SubprocessResult(exitCode: 0, stdout: Data(), stderr: Data())
-            })
-        #expect(toctouRes.exitCode == 1 && toctouRes.jsonPayload?["status"]?.stringValue == "install_script_unsafe")
-        #expect(await toctouRecorder.all().contains(where: { $0.executable == "/bin/bash" }) == false)
-        try? FileManager.default.removeItem(at: installURL)
-        try Data("placeholder\n".utf8).write(to: installURL)
-        let cleanRecorder = SubprocessCallRecorder()
-        let validOrigin = makeURLString("https", "github.com", "/Esmeralda-11/custom-gdd.git") + "\n"
-        let cleanApply = try await UpdateCommandRunner.execute(
-            options: applyOpt,
-            subprocessRunner: { exec, args, cwd in
-                await cleanRecorder.record(executable: exec, arguments: args, cwd: cwd.path)
-                if args.contains("symbolic-ref") {
-                    return SubprocessResult(exitCode: 0, stdout: Data("main\n".utf8), stderr: Data())
-                }
-                if args.contains("remote") {
-                    return SubprocessResult(exitCode: 0, stdout: Data(validOrigin.utf8), stderr: Data())
-                }
-                if args.contains("pull") {
-                    let upgradedPlugin = #"{"name":"gemini-desktop-dispatch","version":"5.6.0"}"#
-                    try? Data(upgradedPlugin.utf8).write(to: fakeRepo.appendingPathComponent("plugin.json"))
-                }
-                return SubprocessResult(exitCode: 0, stdout: Data(), stderr: Data())
-            })
-        #expect(cleanApply.exitCode == 0 && cleanApply.jsonPayload?["applied"]?.boolValue == true)
-        #expect(cleanApply.jsonPayload?["status"]?.stringValue == "upgraded")
-        #expect(cleanApply.jsonPayload?["installed_version"]?.stringValue == "5.6.0")
-        let calls = await cleanRecorder.all()
-        #expect(calls.count == 5 && calls[1].arguments == ["symbolic-ref", "--short", "-q", "HEAD"])
+            }
+        }
+
+        let recorder = SubprocessCallRecorder()
+        let localMsg = try await UpdateChecker.applyUpdate(
+            stateDir: stateDir, ledger: reopenedLedger
+        ) { bin, args, cwd in
+            await recorder.record(bin, args, cwd.path)
+            if args.contains("remote.origin.url") {
+                return SubprocessResult(
+                    exitCode: 0,
+                    stdout: Data("git@github.com:Esmeralda-11/gemini-desktop-dispatch.git\n".utf8),
+                    stderr: Data())
+            }
+            let out = args.contains("symbolic-ref") ? "main\n" : ""
+            return SubprocessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
+        }
+        #expect(localMsg.contains("git pull --ff-only"))
+        let localCalls = await recorder.all()
+        #expect(localCalls.count == 5)
+        #expect(localCalls[0].arguments == ["config", "--get", "remote.origin.url"])
+        #expect(localCalls[3].arguments == ["pull", "--ff-only", "origin", "main"])
+        #expect(localCalls[4].executable == "/bin/bash" && localCalls[4].arguments == ["./install.sh", "--upgrade"])
+
+        // 5. Deleted `source_repo_path`: shallow-clones `--depth 1 --branch main --single-branch` and cleans temp dir.
+        try FileManager.default.removeItem(at: checkout)
+        await recorder.reset()
+        let clonedPathBox = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let cloneMsg = try await UpdateChecker.applyUpdate(
+            stateDir: stateDir, ledger: reopenedLedger
+        ) { bin, args, cwd in
+            await recorder.record(bin, args, cwd.path)
+            if args.first == "clone", let dst = args.last {
+                let dstURL = URL(fileURLWithPath: dst, isDirectory: true)
+                clonedPathBox.withLock { $0 = dstURL.deletingLastPathComponent().path }
+                try makeCheckout(at: dstURL)
+            }
+            return SubprocessResult(exitCode: 0, stdout: Data(), stderr: Data())
+        }
+        #expect(cloneMsg.contains("浅克隆"))
+        let cloneCalls = await recorder.all()
+        #expect(cloneCalls.count == 2)
         #expect(
-            calls[2].arguments == ["remote", "get-url", "origin"]
-                && calls[3].arguments == ["pull", "--ff-only", "origin", "main"])
-        #expect(calls[4].executable == "/bin/bash" && calls[4].arguments == ["./" + scriptName, "--upgrade"])
-        #expect(calls[4].cwd == resolvedFakeRepo)
+            Array(cloneCalls[0].arguments.prefix(7)) == [
+                "clone", "--depth", "1", "--branch", "main", "--single-branch", UpdateChecker.repoCloneURL,
+            ])
+        #expect(cloneCalls[1].executable == "/bin/bash" && cloneCalls[1].arguments == ["./install.sh", "--upgrade"])
+        let tempParent = try #require(clonedPathBox.withLock { $0 })
+        #expect(!FileManager.default.fileExists(atPath: tempParent))
+    }
+
+    @Test("gdd update CLI enforces flag mutual exclusion, --if-unset under flock, and strict --check network errors")
+    func cliMutualExclusionIfUnsetAndStrictCheckOfflineError() async throws {
+        let root = try makeTempDir("gdd-update-cli")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let repoA = root.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = root.appendingPathComponent("repo-b", isDirectory: true)
+        try makeCheckout(at: repoA)
+        try makeCheckout(at: repoB)
+
+        // 1. Mutually exclusive flags & standalone `--if-unset` MUST exit with 1!
+        for badArgs in [
+            ["--check", "--apply", "--state-dir", stateDir.path],
+            ["--check", "--set-source", repoA.path, "--state-dir", stateDir.path],
+            ["--apply", "--set-source", repoA.path, "--state-dir", stateDir.path],
+            ["--if-unset", "--state-dir", stateDir.path],
+            ["--if-unset", "--check", "--state-dir", stateDir.path],
+        ] {
+            let res = await UpdateChecker.runCLI(args: badArgs)
+            #expect(res.exitCode == 1)
+            #expect(!res.stderr.isEmpty)
+        }
+
+        // 2. `--set-source` + `--if-unset` keeps first registered path inside flock critical section.
+        let set1 = await UpdateChecker.runCLI(
+            args: ["--set-source", repoA.path, "--if-unset", "--state-dir", stateDir.path, "--json"])
+        #expect(set1.exitCode == 0)
+        let keep1 = await UpdateChecker.runCLI(
+            args: ["--set-source", repoB.path, "--if-unset", "--state-dir", stateDir.path, "--json"])
+        #expect(keep1.exitCode == 0)
+        let keepJSON = try JSONDecoder().decode(JSONValue.self, from: Data(keep1.stdout.utf8))
+        #expect(keepJSON["source_repo_path"]?.stringValue == repoA.standardizedFileURL.path)
+
+        let overrideB = await UpdateChecker.runCLI(
+            args: ["--set-source", repoB.path, "--state-dir", stateDir.path])
+        #expect(overrideB.exitCode == 0)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.sourceRepoPath == repoB.standardizedFileURL.path)
+
+        // 3. `gdd update --check` offline / HTTP error MUST return exitCode == 1 (`"ok": false` in `--json`)
+        //    and NEVER claim "当前已是最新版本"!
+        let offlinePlain = await UpdateChecker.runCLI(
+            args: ["--check", "--state-dir", stateDir.path],
+            currentVersion: "5.6.0",
+            fetcher: { _ in throw URLError(.notConnectedToInternet) }
+        )
+        #expect(offlinePlain.exitCode == 1)
+        #expect(offlinePlain.stderr.contains("检查更新失败"))
+        #expect(!offlinePlain.stdout.contains("当前已是最新版本"))
+
+        let offlineJSONRes = await UpdateChecker.runCLI(
+            args: ["--check", "--state-dir", stateDir.path, "--json"],
+            currentVersion: "5.6.0",
+            fetcher: { _ in throw URLError(.cannotFindHost) }
+        )
+        #expect(offlineJSONRes.exitCode == 1)
+        let errObj = try JSONDecoder().decode(JSONValue.self, from: Data(offlineJSONRes.stdout.utf8))
+        #expect(errObj["ok"]?.boolValue == false)
+        #expect(errObj["error"]?.stringValue?.contains("检查更新失败") == true)
+
+        // 4. `gdd update --check` online success returns exitCode == 0 and `"ok": true`.
+        let onlineRes = await UpdateChecker.runCLI(
+            args: ["--check", "--state-dir", stateDir.path, "--json"],
+            currentVersion: "5.6.0",
+            fetcher: { _ in Data(#"{"name":"gemini-desktop-dispatch","version":"5.7.0"}"#.utf8) }
+        )
+        #expect(onlineRes.exitCode == 0)
+        let okObj = try JSONDecoder().decode(JSONValue.self, from: Data(onlineRes.stdout.utf8))
+        #expect(okObj["ok"]?.boolValue == true)
+        #expect(okObj["latest_version"]?.stringValue == "5.7.0")
+        #expect(okObj["update_available"]?.boolValue == true)
     }
 }

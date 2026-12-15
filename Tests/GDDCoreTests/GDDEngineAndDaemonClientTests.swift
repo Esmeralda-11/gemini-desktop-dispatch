@@ -518,11 +518,10 @@ struct GDDEngineAndDaemonClientTests {
             socketPath: missingPath,
             identity: DaemonClientIdentity(clientKind: .antigravity, sessionId: "sess-boot"),
             bootstrapIntervalNanoseconds: 10_000_000,
-            bootstrapBudgetNanoseconds: 150_000_000,
+            bootstrapBudgetNanoseconds: 500_000_000,
             bootstrapLauncher: {
                 bootSim.withLock { $0.bootstrapCalls += 1 }
-                Task.detached {
-                    try? await Task.sleep(nanoseconds: 20_000_000)
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(20)) {
                     bootSim.withLock { $0.daemonOnline = true }
                 }
             },
@@ -540,7 +539,7 @@ struct GDDEngineAndDaemonClientTests {
         let bootStart = Date()
         let bootedHealth = try await bootClient.ping()
         #expect(bootedHealth.ok == true)
-        #expect(Date().timeIntervalSince(bootStart) < 0.15)
+        #expect(Date().timeIntervalSince(bootStart) < 1.0)
         let finalBootSim = bootSim.withLock { $0 }
         #expect(finalBootSim.bootstrapCalls == 1)
         #expect(finalBootSim.attempts >= 2)

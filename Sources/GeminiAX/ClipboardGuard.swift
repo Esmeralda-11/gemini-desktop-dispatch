@@ -1,38 +1,8 @@
 import AppKit
-import CoreGraphics
-import CryptoKit
 import Darwin
 import Foundation
 import GDDCore
-import ImageIO
-import UniformTypeIdentifiers
 import os
-
-public enum ClipboardGuardError: Error, LocalizedError, Sendable, Equatable {
-    case unreadableSourceImage(String)
-    case encodingFailed(String)
-    case emptyClipboardAfterCopy
-    case thumbnailTooSmall(width: Int, height: Int, minShortEdge: Int)
-    case outputWriteFailed(String)
-    case clipboardProtectedByLargeOrPromisedItem
-
-    public var errorDescription: String? {
-        switch self {
-        case .unreadableSourceImage(let path):
-            return "Unable to decode source image at '\(path)'."
-        case .encodingFailed(let reason):
-            return "Image encoding failed: \(reason)"
-        case .emptyClipboardAfterCopy:
-            return "Clipboard did not receive image data after copy action."
-        case .thumbnailTooSmall(let w, let h, let minEdge):
-            return "Copied image (\(w)x\(h)) is smaller than minimum short edge \(minEdge)px."
-        case .outputWriteFailed(let reason):
-            return "Failed to atomically write image output: \(reason)"
-        case .clipboardProtectedByLargeOrPromisedItem:
-            return "Clipboard currently holds an oversized or promised item that cannot be safely backed up; deferring to avoid overwriting user data."
-        }
-    }
-}
 
 public struct PasteboardItemSnapshot: Sendable, Equatable {
     public var typesAndData: [(type: String, data: Data)]
@@ -50,8 +20,7 @@ public struct PasteboardItemSnapshot: Sendable, Equatable {
 public struct PasteboardSnapshot: Sendable, Equatable {
     public var items: [PasteboardItemSnapshot]
     public var totalBytes: Int
-    public var truncated: Bool
-    public var hadSkippedLargeOrPromised: Bool
+    public var truncated, hadSkippedLargeOrPromised: Bool
 
     public init(
         items: [PasteboardItemSnapshot] = [], totalBytes: Int = 0,
@@ -67,12 +36,35 @@ public protocol PasteboardAccessing: Sendable {
     func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot
     @discardableResult func clearContents() -> Int
     @discardableResult func writePNGData(_ data: Data) -> Int
+    @discardableResult func writeFileURL(_ url: URL) -> Int
     func readImageData() -> Data?
     @discardableResult func restore(_ snapshot: PasteboardSnapshot) -> Bool
 }
 
 public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.gdd.ax", category: "SystemPasteboardAccess")
+    public static let maxClipboardFileURLBytes = 50 * 1024 * 1024
+    public static let supportedDirectImageTypes: [NSPasteboard.PasteboardType] = [
+        .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"),
+        NSPasteboard.PasteboardType("org.webmproject.webp"), NSPasteboard.PasteboardType("public.webp"),
+        NSPasteboard.PasteboardType("public.heic"), NSPasteboard.PasteboardType("public.heif"),
+    ]
+    private static let supportedFileURLExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tiff", "tif", "webp", "heic", "heif", "bmp", "gif",
+    ]
+    private static let allowedSystemRootSymlinks: Set<String> = ["/var", "/tmp", "/etc"]
+    private static let nonVarForbiddenSystemTrees: [String] =
+        Security.forbiddenMountTrees.filter { $0 != "/var" && $0 != "/private/var" } + ["/dev"]
+    private static let heicAllowedBrands: Set<String> = [
+        "heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis",
+    ]
+    private static let userDarwinTempRoot: String? = {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 else { return nil }
+        let raw = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let canon = Security.canonicalizePath(raw)
+        return canon.isEmpty ? nil : canon
+    }()
 
     public init() {}
 
@@ -85,16 +77,12 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return lower.contains("promised") || (lower.contains("promise") && lower.contains("file"))
     }
 
-    public var changeCount: Int {
-        NSPasteboard.general.changeCount
-    }
+    public var changeCount: Int { NSPasteboard.general.changeCount }
 
     public func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot {
         autoreleasepool {
             let pb = NSPasteboard.general
-            guard let pbItems = pb.pasteboardItems, !pbItems.isEmpty else {
-                return PasteboardSnapshot()
-            }
+            guard let pbItems = pb.pasteboardItems, !pbItems.isEmpty else { return PasteboardSnapshot() }
             var snapshots: [PasteboardItemSnapshot] = []
             var totalBytes = 0
             var truncated = false
@@ -104,14 +92,9 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                 var pairs: [(String, Data)] = []
                 for pbType in item.types {
                     let raw = pbType.rawValue
-                    if Self.isBenignDynamicType(raw) {
-                        continue
-                    }
+                    if Self.isBenignDynamicType(raw) || (hasPNG && pbType == .tiff) { continue }
                     if Self.isPromisedType(raw) {
                         hadSkipped = true
-                        continue
-                    }
-                    if hasPNG && pbType == .tiff {
                         continue
                     }
                     guard let data = item.data(forType: pbType) else { continue }
@@ -123,16 +106,11 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                     totalBytes += data.count
                     pairs.append((raw, data))
                 }
-                if !pairs.isEmpty {
-                    snapshots.append(PasteboardItemSnapshot(typesAndData: pairs))
-                }
+                if !pairs.isEmpty { snapshots.append(PasteboardItemSnapshot(typesAndData: pairs)) }
             }
             return PasteboardSnapshot(
-                items: snapshots,
-                totalBytes: totalBytes,
-                truncated: truncated,
-                hadSkippedLargeOrPromised: hadSkipped
-            )
+                items: snapshots, totalBytes: totalBytes,
+                truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
         }
     }
 
@@ -150,27 +128,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return pb.changeCount
     }
 
-    public static let maxClipboardFileURLBytes = 50 * 1024 * 1024
-    public static let supportedDirectImageTypes: [NSPasteboard.PasteboardType] = [
-        .png,
-        .tiff,
-        NSPasteboard.PasteboardType("public.jpeg"),
-        NSPasteboard.PasteboardType("org.webmproject.webp"),
-        NSPasteboard.PasteboardType("public.webp"),
-        NSPasteboard.PasteboardType("public.heic"),
-        NSPasteboard.PasteboardType("public.heif"),
-    ]
-    private static let supportedFileURLExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "tiff", "tif", "webp", "heic", "heif", "bmp", "gif",
-    ]
-    private static let allowedSystemRootSymlinks: Set<String> = ["/var", "/tmp", "/etc"]
-    private static let userDarwinTempRoot: String? = {
-        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        guard Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 else { return nil }
-        let raw = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-        let canon = Security.canonicalizePath(raw)
-        return canon.isEmpty ? nil : canon
-    }()
+    @discardableResult
+    public func writeFileURL(_ url: URL) -> Int {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([url as NSURL])
+        return pb.changeCount
+    }
 
     private static func hasUnsafeSymlinkComponent(in path: String) -> Bool {
         if Security.isSymlink(path) { return true }
@@ -191,8 +155,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         }
         let canon = Security.canonicalizePath(rawPath)
         if Security.isSensitivePath(canon) || Security.isForbiddenOutputPath(canon) { return true }
-        for sys in ["/System", "/etc", "/private/etc", "/usr", "/bin", "/sbin", "/Library", "/dev"]
-        where Security.isSubpath(canon, of: sys) { return true }
+        if nonVarForbiddenSystemTrees.contains(where: { Security.isSubpath(canon, of: $0) }) { return true }
         if Security.isSubpath(canon, of: "/var") || Security.isSubpath(canon, of: "/private/var") {
             if let userTmp = userDarwinTempRoot, Security.isSubpath(canon, of: userTmp) { return false }
             let fmTmp = Security.canonicalizePath(FileManager.default.temporaryDirectory.path)
@@ -209,14 +172,22 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         if b.count >= 4 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return true }
         if b.count >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return true }
         if b.count >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38
-            && (b[4] == 0x37 || b[4] == 0x39) && b[5] == 0x61 { return true }
+            && (b[4] == 0x37 || b[4] == 0x39) && b[5] == 0x61
+        {
+            return true
+        }
         if b.count >= 12 && b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
-            && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true }
-        if b.count >= 4 && ((b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00)
-            || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A)) { return true }
+            && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50
+        {
+            return true
+        }
+        let isLE = b.count >= 4 && b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00
+        let isBE = b.count >= 4 && b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A
+        if isLE || isBE { return true }
         if b.count >= 12 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70,
-            let br = String(bytes: b[8..<12], encoding: .ascii) {
-            return ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis"].contains(br)
+            let br = String(bytes: b[8..<12], encoding: .ascii)
+        {
+            return heicAllowedBrands.contains(br)
         }
         return b.count >= 2 && b[0] == 0x42 && b[1] == 0x4D
     }
@@ -225,7 +196,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         var readTotal = 0
         while readTotal < count {
             let n = Darwin.read(fd, base.advanced(by: readTotal), count - readTotal)
-            if n > 0 { readTotal += n } else if n == 0 { break } else if errno != EINTR { return nil }
+            if n > 0 {
+                readTotal += n
+            } else if n == 0 {
+                break
+            } else if errno != EINTR {
+                return nil
+            }
         }
         return readTotal
     }
@@ -237,11 +214,12 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         let parsedURL: URL? =
             URL(dataRepresentation: rawFileURLData, relativeTo: nil)
             ?? String(data: rawFileURLData, encoding: .utf8)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { $0.isEmpty ? nil : ($0.hasPrefix("/") ? URL(fileURLWithPath: $0) : URL(string: $0)) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : ($0.hasPrefix("/") ? URL(fileURLWithPath: $0) : URL(string: $0)) }
         guard let url = parsedURL, url.isFileURL else { return nil }
         let nsURL = url as NSURL
-        let stdURL = (nsURL.isFileReferenceURL() ? nsURL.filePathURL : nil)?.standardizedFileURL
+        let stdURL =
+            (nsURL.isFileReferenceURL() ? nsURL.filePathURL : nil)?.standardizedFileURL
             ?? url.standardizedFileURL
         let path = stdURL.path
         guard !path.isEmpty, supportedFileURLExtensions.contains(stdURL.pathExtension.lowercased()),
@@ -270,8 +248,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         let probeTarget = min(16, expectedSize)
         var header = Data(count: probeTarget)
         let probeRead = header.withUnsafeMutableBytes { raw -> Int? in
-            guard let base = raw.baseAddress else { return nil }
-            return readBytesFromFD(fd, into: base, count: probeTarget)
+            raw.baseAddress.flatMap { readBytesFromFD(fd, into: $0, count: probeTarget) }
         }
         guard let probeRead, probeRead > 0 else { return nil }
         if probeRead < probeTarget { header.removeSubrange(probeRead..<probeTarget) }
@@ -279,9 +256,9 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         if expectedSize <= probeRead { return header }
         var buffer = Data(count: expectedSize)
         buffer.replaceSubrange(0..<probeRead, with: header)
+        let remaining = expectedSize - probeRead
         let restRead = buffer.withUnsafeMutableBytes { raw -> Int? in
-            guard let base = raw.baseAddress else { return nil }
-            return readBytesFromFD(fd, into: base.advanced(by: probeRead), count: expectedSize - probeRead)
+            raw.baseAddress.flatMap { readBytesFromFD(fd, into: $0.advanced(by: probeRead), count: remaining) }
         }
         guard let restRead else { return nil }
         let totalRead = probeRead + restRead
@@ -333,8 +310,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     public func restore(_ snapshot: PasteboardSnapshot) -> Bool {
         if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
             Self.logger.warning(
-                "Clipboard snapshot skipped oversized or promised items; skipping destructive clear during restore."
-            )
+                "Clipboard snapshot skipped oversized or promised items; skipping destructive clear during restore.")
             return false
         }
         let pb = NSPasteboard.general
@@ -344,10 +320,9 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         for snapItem in snapshot.items {
             let pbItem = NSPasteboardItem()
             var wroteAny = false
-            for (rawType, data) in snapItem.typesAndData {
-                if pbItem.setData(data, forType: NSPasteboard.PasteboardType(rawType)) {
-                    wroteAny = true
-                }
+            for (rawType, data) in snapItem.typesAndData
+            where pbItem.setData(data, forType: NSPasteboard.PasteboardType(rawType)) {
+                wroteAny = true
             }
             if wroteAny { rebuilt.append(pbItem) }
         }
@@ -359,7 +334,6 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 /// while executing image decode/scale/encode/disk-write completely outside the lock.
 public actor ClipboardGuard {
     public static let defaultMaxSnapshotBytes = 25 * 1024 * 1024
-    public static let defaultMaxReferenceLongEdge = 1536
     public static let defaultIdleThresholdSeconds: TimeInterval = 1.5
     public static let defaultMaxIdleBackoffSeconds: TimeInterval = 6.0
     public static let defaultHarvestBreathingGapSeconds: TimeInterval = 0.4
@@ -369,12 +343,11 @@ public actor ClipboardGuard {
     public typealias SleepFunction = @Sendable (TimeInterval) async throws -> Void
 
     private let pasteboard: any PasteboardAccessing
-    private let maxSnapshotBytes: Int
-    private let idleThresholdSeconds: TimeInterval
-    private let maxIdleBackoffSeconds: TimeInterval
-    private let harvestBreathingGapSeconds: TimeInterval
-    private let copyPollTimeoutSeconds: TimeInterval
-    private let copyPollIntervalSeconds: TimeInterval
+    public let maxSnapshotBytes: Int
+    private let idleThresholdSeconds, maxIdleBackoffSeconds, harvestBreathingGapSeconds: TimeInterval
+    private let copyPollTimeoutSeconds, copyPollIntervalSeconds: TimeInterval
+    private let stagingDirectory: URL
+    private let stagedReferenceTTLSeconds: TimeInterval
     private let idleTimeProvider: IdleTimeProvider
     private let sleepFn: SleepFunction
     private var lastHarvestCompletedAt: Date?
@@ -389,23 +362,26 @@ public actor ClipboardGuard {
         harvestBreathingGapSeconds: TimeInterval = ClipboardGuard.defaultHarvestBreathingGapSeconds,
         copyPollTimeoutSeconds: TimeInterval = ClipboardGuard.defaultCopyPollTimeoutSeconds,
         copyPollIntervalSeconds: TimeInterval = 0.08,
+        stagingDirectory: URL = ImageTranscoder.defaultStagingDirectory,
+        stagedReferenceTTLSeconds: TimeInterval = ImageTranscoder.defaultStagedReferenceTTLSeconds,
         idleTimeProvider: @escaping IdleTimeProvider = ClipboardGuard.systemHIDIdleSeconds,
         sleepFn: @escaping SleepFunction = ClipboardGuard.defaultSleep
     ) {
-        self.pasteboard = pasteboard
-        self.maxSnapshotBytes = maxSnapshotBytes
-        self.idleThresholdSeconds = idleThresholdSeconds
-        self.maxIdleBackoffSeconds = maxIdleBackoffSeconds
-        self.harvestBreathingGapSeconds = harvestBreathingGapSeconds
-        self.copyPollTimeoutSeconds = copyPollTimeoutSeconds
-        self.copyPollIntervalSeconds = copyPollIntervalSeconds
-        self.idleTimeProvider = idleTimeProvider
-        self.sleepFn = sleepFn
+        (self.pasteboard, self.maxSnapshotBytes) = (pasteboard, maxSnapshotBytes)
+        (self.idleThresholdSeconds, self.maxIdleBackoffSeconds) = (idleThresholdSeconds, maxIdleBackoffSeconds)
+        (self.harvestBreathingGapSeconds, self.copyPollTimeoutSeconds) =
+            (harvestBreathingGapSeconds, copyPollTimeoutSeconds)
+        (self.copyPollIntervalSeconds, self.stagingDirectory) = (copyPollIntervalSeconds, stagingDirectory)
+        (self.stagedReferenceTTLSeconds, self.idleTimeProvider, self.sleepFn) =
+            (stagedReferenceTTLSeconds, idleTimeProvider, sleepFn)
     }
 
-    public static func systemHIDIdleSeconds() -> TimeInterval {
-        GeminiDriver.liveHIDIdleSeconds()
+    internal static func formatSnapshotLimitLabel(bytes: Int = defaultMaxSnapshotBytes) -> String {
+        let oneMB = 1024 * 1024
+        return bytes >= oneMB ? "\(bytes / oneMB)MB" : "\(max(1, bytes / 1024))KB"
     }
+
+    public static func systemHIDIdleSeconds() -> TimeInterval { GeminiDriver.liveHIDIdleSeconds() }
 
     public static func defaultSleep(_ seconds: TimeInterval) async throws {
         guard seconds > 0 else { return }
@@ -423,9 +399,7 @@ public actor ClipboardGuard {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled {
                     cont.resume(throwing: CancellationError())
-                    return
-                }
-                if !isLocked {
+                } else if !isLocked {
                     isLocked = true
                     cont.resume(returning: ())
                 } else {
@@ -443,23 +417,19 @@ public actor ClipboardGuard {
 
     private func cancelWaiter(_ id: UUID) {
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            let removed = waiters.remove(at: idx)
-            removed.cont.resume(throwing: CancellationError())
+            waiters.remove(at: idx).cont.resume(throwing: CancellationError())
         }
     }
 
     private func releaseLock() {
         if !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.cont.resume(returning: ())
+            waiters.removeFirst().cont.resume(returning: ())
         } else {
             isLocked = false
         }
     }
 
-    private func withClipboardLock<T: Sendable>(
-        _ body: () async throws -> T
-    ) async throws -> T {
+    private func withClipboardLock<T: Sendable>(_ body: () async throws -> T) async throws -> T {
         try await acquireLock()
         defer { releaseLock() }
         return try await body()
@@ -479,20 +449,6 @@ public actor ClipboardGuard {
         }
     }
 
-    /// Stage 1: Compress reference image outside the lock, then briefly take the
-    /// clipboard mutex to paste and restore only if the user did not copy something new.
-    @discardableResult
-    public nonisolated func withUploadClipboard(
-        imagePath: String,
-        maxLongEdge: Int = ClipboardGuard.defaultMaxReferenceLongEdge,
-        skipIdleWait: Bool = false,
-        performPaste: @Sendable () async throws -> Void
-    ) async throws -> Bool {
-        try Task.checkCancellation()
-        let pngData = try Self.prepareReferencePNG(atPath: imagePath, maxLongEdge: maxLongEdge)
-        return try await withUploadPNGData(pngData, skipIdleWait: skipIdleWait, performPaste: performPaste)
-    }
-
     private func snapshotProtectedClipboard() throws -> PasteboardSnapshot {
         let snapshot = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
         if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
@@ -501,16 +457,13 @@ public actor ClipboardGuard {
         return snapshot
     }
 
-    @discardableResult
-    public func withUploadPNGData(
-        _ pngData: Data,
-        skipIdleWait: Bool = false,
-        performPaste: @Sendable () async throws -> Void
+    private func withTemporaryPasteboardWrite(
+        skipIdleWait: Bool, write: () -> Int, performPaste: @Sendable () async throws -> Void
     ) async throws -> Bool {
         if !skipIdleWait { try await waitForUserIdleBeforeUI() }
         return try await withClipboardLock {
             let snapshot = try snapshotProtectedClipboard()
-            let expectedCount = pasteboard.writePNGData(pngData)
+            let expectedCount = write()
             var restored = false
             do {
                 try await performPaste()
@@ -523,28 +476,55 @@ public actor ClipboardGuard {
         }
     }
 
-    /// Stage 2: Briefly take the clipboard mutex to copy a generated image, immediately
-    /// restore the user's clipboard if untouched, then decode/validate/save outside lock.
+    @discardableResult
+    public func withUploadFileURL(
+        _ fileURL: URL, skipIdleWait: Bool = false, performPaste: @Sendable () async throws -> Void
+    ) async throws -> Bool {
+        try await withTemporaryPasteboardWrite(
+            skipIdleWait: skipIdleWait, write: { pasteboard.writeFileURL(fileURL) }, performPaste: performPaste)
+    }
+
+    @discardableResult
+    public func withUploadPNGData(
+        _ pngData: Data, skipIdleWait: Bool = false, performPaste: @Sendable () async throws -> Void
+    ) async throws -> Bool {
+        try await withTemporaryPasteboardWrite(
+            skipIdleWait: skipIdleWait, write: { pasteboard.writePNGData(pngData) }, performPaste: performPaste)
+    }
+
+    @discardableResult
+    public nonisolated func withUploadClipboard(
+        imagePath: String, maxLongEdge: Int = ImageTranscoder.defaultMaxReferenceLongEdge,
+        skipIdleWait: Bool = false, performPaste: @Sendable () async throws -> Void
+    ) async throws -> (clipboardRestored: Bool, stagedFileURL: URL) {
+        try Task.checkCancellation()
+        let prepared = try ImageTranscoder.prepareReferenceImage(atPath: imagePath, maxLongEdge: maxLongEdge)
+        let stagedURL = try ImageTranscoder.stagePreparedReferenceImage(
+            prepared, in: stagingDirectory, pruneOlderThan: stagedReferenceTTLSeconds)
+        do {
+            let restored = try await withUploadFileURL(
+                stagedURL, skipIdleWait: skipIdleWait, performPaste: performPaste)
+            return (restored, stagedURL)
+        } catch {
+            ImageTranscoder.cleanupStagedReferenceFiles([stagedURL])
+            throw error
+        }
+    }
+
     public nonisolated func extractImageToFile(
-        outputPath: String,
-        minShortEdge: Int = 1024,
-        skipIdleWait: Bool = false,
+        outputPath: String, minShortEdge: Int = 1024, skipIdleWait: Bool = false,
         performCopy: @Sendable () async throws -> Void
     ) async throws -> (result: ExtractedImageResult, clipboardRestored: Bool) {
         try Task.checkCancellation()
         let (rawImageData, restored) = try await captureClipboardImage(
             skipIdleWait: skipIdleWait, performCopy: performCopy)
-        let saved = try Self.transcodeAndSaveImage(
-            rawData: rawImageData,
-            outputPath: outputPath,
-            minShortEdge: minShortEdge
-        )
+        let saved = try ImageTranscoder.transcodeAndSaveImage(
+            rawData: rawImageData, outputPath: outputPath, minShortEdge: minShortEdge)
         return (saved, restored)
     }
 
-    private func captureClipboardImage(
-        skipIdleWait: Bool,
-        performCopy: @Sendable () async throws -> Void
+    internal func captureClipboardImage(
+        skipIdleWait: Bool, performCopy: @Sendable () async throws -> Void
     ) async throws -> (data: Data, restored: Bool) {
         if !skipIdleWait { try await waitForUserIdleBeforeUI() }
         return try await withClipboardLock {
@@ -552,9 +532,7 @@ public actor ClipboardGuard {
             let snapshot = try snapshotProtectedClipboard()
             let preCopyCount = pasteboard.clearContents()
             func restoreAfterFailedCopy() {
-                if pasteboard.changeCount == preCopyCount {
-                    _ = pasteboard.restore(snapshot)
-                }
+                if pasteboard.changeCount == preCopyCount { _ = pasteboard.restore(snapshot) }
                 lastHarvestCompletedAt = Date()
             }
             var copiedData: Data?
@@ -594,109 +572,5 @@ public actor ClipboardGuard {
             try Task.checkCancellation()
             try await sleepFn(harvestBreathingGapSeconds - elapsed)
         }
-    }
-
-    /// Downscales reference images to `<= maxLongEdge` and emits a clean lightweight PNG.
-    public static func prepareReferencePNG(
-        atPath imagePath: String,
-        maxLongEdge: Int = defaultMaxReferenceLongEdge
-    ) throws -> Data {
-        try autoreleasepool {
-            let url = URL(fileURLWithPath: imagePath)
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-                throw ClipboardGuardError.unreadableSourceImage(imagePath)
-            }
-            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-            let rawW = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
-            let rawH = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
-            let sourceLongEdge = max(rawW, rawH)
-            let targetMax = sourceLongEdge > 0 ? min(maxLongEdge, sourceLongEdge) : maxLongEdge
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(1, targetMax),
-            ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw ClipboardGuardError.unreadableSourceImage(imagePath)
-            }
-            return try encodeImage(cgImage, utType: UTType.png, quality: nil)
-        }
-    }
-
-    /// Validates target output path security & dimensions, transcodes to `.png`/`.jpg`,
-    /// and atomically writes the file to disk with zero temp residue.
-    public static func transcodeAndSaveImage(
-        rawData: Data,
-        outputPath: String,
-        minShortEdge: Int = 1024
-    ) throws -> ExtractedImageResult {
-        try autoreleasepool {
-            let validatedPath = try Security.validateOutputPath(outputPath)
-            let targetURL = URL(fileURLWithPath: validatedPath).standardizedFileURL
-            if Security.isSymlink(targetURL.path) {
-                throw SecurityError.symlinkRejected(targetURL.path)
-            }
-            let parentURL = targetURL.deletingLastPathComponent()
-            if Security.isSymlink(parentURL.path) {
-                throw SecurityError.symlinkRejected(parentURL.path)
-            }
-            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-                let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-            else {
-                throw ClipboardGuardError.encodingFailed("Unable to decode clipboard image bytes.")
-            }
-            let width = cgImage.width
-            let height = cgImage.height
-            if min(width, height) < minShortEdge {
-                throw ClipboardGuardError.thumbnailTooSmall(
-                    width: width, height: height, minShortEdge: minShortEdge)
-            }
-            let ext = targetURL.pathExtension.lowercased()
-            if !ext.isEmpty && !Security.isSupportedDesktopImageOutputExtension(targetURL.path) {
-                throw ClipboardGuardError.encodingFailed(
-                    "Unsupported image output format '.\(ext)'; use '.png', '.jpg', '.jpeg', or '.tiff'."
-                )
-            }
-            let (utType, quality): (UTType, Double?) =
-                switch ext {
-                case "jpg", "jpeg": (UTType.jpeg, 0.92)
-                case "tiff", "tif": (UTType.tiff, nil)
-                default: (UTType.png, nil)
-                }
-            let encoded = try encodeImage(cgImage, utType: utType, quality: quality)
-            do {
-                try GDDPaths.atomicWritePrivate(encoded, to: targetURL, preserveExistingParentPermissions: true)
-            } catch let secErr as SecurityError {
-                throw secErr
-            } catch {
-                throw ClipboardGuardError.outputWriteFailed(error.localizedDescription)
-            }
-            let digest = SHA256.hash(data: encoded)
-            let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-            return ExtractedImageResult(
-                savedTo: targetURL.path,
-                width: width,
-                height: height,
-                byteCount: encoded.count,
-                sha256Prefix: prefix
-            )
-        }
-    }
-
-    private static func encodeImage(_ image: CGImage, utType: UTType, quality: Double?) throws -> Data {
-        let buffer = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(buffer, utType.identifier as CFString, 1, nil) else {
-            throw ClipboardGuardError.encodingFailed("Unsupported output format '\(utType.identifier)'.")
-        }
-        var props: [CFString: Any] = [:]
-        if let quality {
-            props[kCGImageDestinationLossyCompressionQuality] = quality
-        }
-        CGImageDestinationAddImage(dest, image, props.isEmpty ? nil : props as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            throw ClipboardGuardError.encodingFailed("CGImageDestinationFinalize failed for '\(utType.identifier)'.")
-        }
-        return buffer as Data
     }
 }

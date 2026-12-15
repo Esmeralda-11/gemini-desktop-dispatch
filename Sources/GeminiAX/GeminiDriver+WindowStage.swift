@@ -307,7 +307,7 @@ extension GeminiDriver {
         if let stageController {
             let snap = await stageController.statusSnapshot(daemonRunning: true)
             if snap.activeMode == .virtualStage,
-                (snap.isGeminiParked || snap.windowState == .cloakedOnStage),
+                snap.isGeminiParked || snap.windowState == .cloakedOnStage,
                 snap.recallHoldReason == nil,
                 !windowPositioner.isGeminiFrontmost(),
                 let sDisp = snap.stageDisplay
@@ -432,75 +432,5 @@ extension GeminiDriver {
             return (nil, activeButton, token)
         }
         return (nil, activeButton, nil)
-    }
-
-    internal func enterPromptAndSend(
-        _ prompt: String, in window: AXUIElement, pid: pid_t, expectedAttachmentCount: Int = 0
-    ) async throws {
-        guard
-            let composer = try await Self.awaitCondition(
-                timeout: 3.0, pollNanoseconds: 60_000_000,
-                { () -> AXUIElement? in
-                    let pane = ax.findRightPaneElement(in: window) ?? window
-                    return findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window)
-                })
-        else { throw DriverError.unavailable("Could not find Gemini composer input ('AXTextArea').") }
-        if case .deliveredUnverified = try ax.setValue(prompt, on: composer) {
-            let sendReady = try await Self.awaitCondition(
-                timeout: 1.5, pollNanoseconds: 350_000_000, evaluateFirst: false
-            ) { () -> Bool? in
-                guard let btn = findSendLiveButton(in: ax.findRightPaneElement(in: window) ?? window),
-                    ax.readShallowNode(btn).enabled != false
-                else { return nil }
-                return true
-            }
-            if sendReady != true {
-                throw DriverError.submissionFailed(
-                    "Prompt delivery could not be verified (send button stayed disabled).")
-            }
-        }
-        let sendTimeout: TimeInterval = expectedAttachmentCount > 0 ? 12.0 : 1.8
-        guard
-            let sendBtn = try await Self.awaitCondition(
-                timeout: sendTimeout, pollNanoseconds: 80_000_000,
-                { () -> AXUIElement? in
-                    let pane = ax.findRightPaneElement(in: window) ?? window
-                    if expectedAttachmentCount > 0 {
-                        guard let snap = try? await ax.snapshotTree(
-                            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
-                        else { return nil }
-                        if GeminiSelectors.countComposerImageAttachments(in: snap) < expectedAttachmentCount {
-                            return nil
-                        }
-                        if GeminiSelectors.hasAttachmentUploadingIndicator(in: snap) {
-                            return nil
-                        }
-                    }
-                    guard let candidate = findSendLiveButton(in: pane),
-                        ax.readShallowNode(candidate).enabled != false
-                    else { return nil }
-                    return candidate
-                })
-        else {
-            throw DriverError.submissionFailed(
-                expectedAttachmentCount > 0
-                    ? "Gemini send button stayed disabled or reference images failed to finish uploading."
-                    : "Gemini send button ('send_button') not found or disabled.")
-        }
-        let pressErr = ax.press(sendBtn)
-        if pressErr != .success {
-            let confirmed = try await Self.awaitCondition(
-                timeout: 1.6, pollNanoseconds: 200_000_000, evaluateFirst: false
-            ) { () -> Bool? in
-                let pane = ax.findRightPaneElement(in: window) ?? window
-                return (findStopGeneratingButton(in: pane) != nil || findSendLiveButton(in: pane) == nil) ? true : nil
-            }
-            if confirmed != true {
-                throw DriverError.submissionFailed("Failed to click Gemini send button (AXError \(pressErr.rawValue)).")
-            }
-        } else {
-            _ = await TurnObserver.waitForChange(
-                pid: pid, element: ax.findRightPaneElement(in: window) ?? window, timeout: 0.4)
-        }
     }
 }

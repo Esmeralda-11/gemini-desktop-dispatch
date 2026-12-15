@@ -415,8 +415,7 @@ extension ExecutionPipeline {
             return BackgroundKeeperTickReport(shortCircuited: true)
         }
         let cfg = loadConfig()
-        await UpdateChecker.triggerBackgroundTickIfDue(
-            ledger: ledger, config: cfg.effectiveUpdateCheck, environment: environmentProvider(), now: now)
+        _ = await UpdateChecker.refreshIfDue(stateDir: configStateDir, now: now)
         let snapshotConfig = cfg.snapshotGC
         var diskDeletedCount = 0
         var diskReclaimedBytes: UInt64 = 0
@@ -560,7 +559,9 @@ extension ExecutionPipeline {
         }
         var hasActiveSidebarRun = false
         if !Task.isCancelled {
-            let sidebarRuns = ledger.listActiveRuns(strategy: .askImage) + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
+            let sidebarRuns =
+                ledger.listActiveRuns(strategy: .askImage)
+                + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
             hasActiveSidebarRun = !sidebarRuns.isEmpty
             if !sidebarRuns.isEmpty {
                 let snap = (try? await uiActor.withSerialUI {

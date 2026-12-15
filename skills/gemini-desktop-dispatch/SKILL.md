@@ -1,61 +1,74 @@
 ---
 name: gemini-desktop-dispatch
-description: Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进程插件（可执行文件 ./bin/gdd，版本 v5.5.0，零外部依赖）调度手册。通过派发工具 dispatch、续等工具 continue、检查工具 inspect 三项紧凑 MCP 工具、1..12 路统一 FIFO 队列与并发桌面对话生图池、单一热加载配置 config.json、零令牌后台等待命令 gdd wait、顶层虚拟舞台管理命令 gdd stage、零遥测更新检测与升级命令 gdd update、统一持久化侧边栏会话防串台、单一 SQLite WAL 共享账本与原生生命周期钩子，支持 Antigravity 与 Codex 协同调用本机桌面端应用 Gemini.app 6 槽位并发与自动排队执行重活。
+description: 调度本机 Mac Gemini.app（gdd v5.6.0）并发执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离代码改写与全仓盲审。提供 dispatch、continue、inspect 三个 MCP 工具，以及 gdd wait、gdd stage、gdd gc、gdd update 命令规范。
 ---
 
-# 桌面派单插件 `gemini-desktop-dispatch`（主程序 `gdd` v5.5.0）调度手册
+# `gemini-desktop-dispatch`（`gdd` v5.6.0）调度手册
 
-所有功能由面向 **Apple Silicon `macOS 15+`** 的纯原生 Swift 6 单引擎常驻守护进程可执行文件 **`./bin/gdd`**（宿主应用包 `~/Applications/gdd.app`，采用辅助进程策略 `.accessory`，绑定统一本地套接字 `gdd.sock`，纯本机桌面驱动、零云端付费 API 分支）执行：问答与任务全链路统一走普通持久化侧边栏会话（原生会话唯一编号 `c_...` 防串台，完工后按 5 护栏自动消未读小蓝点并分层延时回收：普通任务/问答完工交付 ≥30 分钟自动清理，生图会话默认保护 ≥24 小时且至少最近 15 条，严格仅清理账本登记会话、绝不触碰个人对话，全部策略收敛至 `<stateDir>/config.json` 热加载并支持应急命令 `gdd gc`）；单一 SQLite WAL 账本跨 Antigravity 与 Codex 共享且重启不丢单，支持 **6 个物理隔离槽位 `slot-1..6` + 动态过滤已授权目录 + 1..12 路统一 FIFO 自动排队（含生图池与多路 `detach: true` 亚秒级预入队） + 全机型 6 档高度自适应避角虚拟舞台与会话层事件拦截器 `CGEventTap` 8ms/2pt 节流零黏滞光标空气墙防抢焦（支持权限恢复自动热升级） + 2 次分层自动续跑与原生 APFS `clonefile` 半成品快照保底**。生命周期钩子快返 `~7 ms`（激活 `~10–14 ms`），文件总线通过内核事件源 `DispatchSource` 唤醒，后台等待期消耗 `0` 主控令牌。
+`gdd` 是运行在 **Apple Silicon `macOS 15+`** 上的原生后台守护程序（宿主包 `~/Applications/gdd.app`，命令软链 `./bin/gdd`，监听本地套接字 `gdd.sock`，纯本机驱动、无云端付费 API 分支）：
 
----
+- **会话隔离与静默防抢焦**：所有问答、关联应用与槽位任务均使用独立侧边栏会话（按唯一会话编号 `c_...` 绑定）。默认将 `Gemini.app` 停放在避开系统触发角的隐形虚拟副屏并开启光标空气墙（无虚拟屏时自动退回后台防抢焦模式 `keep_behind`）。
+- **共享队列与断点续跑**：Antigravity、Codex、Claude Desktop 与 Cursor 共享同一 SQLite WAL 账本与热加载配置文件 `<stateDir>/config.json`。单批支持 `1..12` 路任务（最多 6 个隔离槽位、6 路问答/关联应用或 6 路原生生图并发，超出部分按 FIFO 自动排队补位）；槽位意外中断时通过 APFS `clonefile` 秒级保存半成品快照并自动续跑最多 `2` 次。
+- **零令牌等待与后台自洁**：生命周期钩子响应约 `7–14 ms`；槽位完成信号通过内核文件事件 `DispatchSource` 唤醒，等待期消耗 `0` 主控令牌。完工后自动消未读蓝点，并在键鼠空闲时低速回收超期托管会话与重型磁盘快照，绝不触碰个人聊天。
 
-## 1. 标准工作流：直调派单 + 6 槽位整包入槽 + 满槽自动排队
+## 1. 标准工作流
 
-1. **直接调用 `gdd` MCP 服务的 `dispatch`（Antigravity 内前缀为 `gemini-desktop-dispatch_gdd`；无需现建子代理，满槽自动入队不报错）**：
-   - **短/中任务同步直调（按任务形态分级默认阻塞等待）**：未开启 `detach: true` 且未显式传 `wait_seconds` 时，普通 Ask 问答或 `1..6` 路单波次桌面生图默认等待 `100s`，`7..12` 路多波次桌面生图默认等待 `600s`，隔离槽位任务或开启独立盲审 `review_gate: true` 默认等待 `1800s`（续等工具 `continue` 默认等待 `100s`）。
-   - **长重活或多路并发（单次最多 `12` 路 `tasks`，6 槽位并发）**：直调 `dispatch({ ..., detach: true, output_file: "/path/to/out.md" })` 秒级拿到全部 `job_ids`（空闲且已授权槽位立即点火，超出部分以 `status: "queued"` 原子落盘 SQLite WAL，槽位一释放按 FIFO 自动顶上），然后按宿主客户端选择最优零令牌等回方式：
-     - **Antigravity（支持后台命令自动唤醒）**：用后台命令 `run_command`（设 `WaitMsBeforeAsync: 500`，并将宿主通知超时 `NotificationTimeoutSeconds` 设为与内层等待对齐或宿主允许上限；若宿主通知提前返回且 `all_terminal: false`，继续续等直至全部终态）执行：
+1. **直接调用 `dispatch` 派单（Antigravity 内工具前缀为 `gemini-desktop-dispatch_gdd`）**：
+   - **短中任务同步直调**：未传异步开关 `detach: true` 且未指定等待秒数 `wait_seconds` 时，按任务规模自动分级等待：
+     - 单路或 `1..6` 路普通 Ask / 关联应用 / 桌面生图：默认等待 `100s`
+     - `7..12` 路多波次 Ask / 关联应用 / 桌面生图：默认等待 `600s`
+     - 隔离槽位任务或开启独立盲审 `review_gate: true`：默认等待 `1800s`（续等工具 `continue` 默认等待 `100s`）
+   - **耗时重活或多路并发（单批 `1..12` 路 `tasks`）**：先调 `dispatch({ ..., detach: true })` 秒级拿到 `job_ids`（空闲授权槽位立即启动，其余以 `queued` 状态落盘排队），再按宿主客户端选择等回方式：
+     - **Antigravity（支持后台命令完成唤醒）**：用后台命令 `run_command`（设 `WaitMsBeforeAsync: 500`，通知超时对齐内层等待上限；若提前唤醒且 `all_terminal: false` 则继续续等）执行：
        ```bash
        "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd" wait --job-ids <id1,id2,...> --timeout 1200
        ```
-     - **Codex（无后台自动唤醒，已配 `tool_timeout_sec = 1800`）**：优先用**单条长阻塞 MCP 调用**一口气等齐全部并发路（0 轮询、0 令牌消耗、严禁在 `all_terminal: false` 时半路交卷）：
+     - **Codex（已配置 `tool_timeout_sec = 1800`）**：优先用单条阻塞 MCP 调用一次等齐全部任务（0 轮询、严禁在 `all_terminal: false` 时半途交卷）：
        ```json
        {"action": "wait", "job_ids": ["<id1>", "<id2>"], "wait_mode": "all", "wait_seconds": 1500}
        ```
-       仅在需要边等边并行做本地检查时改用终端 `gdd wait --timeout 1200`（上限 `1800`，每 60 秒向 stderr 输出进度心跳），且必须等到 `all_terminal: true` 再汇总交卷。
-     等待期间默认保持 `Gemini.app` 停靠避角虚拟舞台或底层常驻 `keep_behind` 不抢前台焦点，遇 `needs_approval` 或全部完成即刻返回并原子落盘 `output_file`。
-2. **主控限 2 步定界 → 隔离槽位池整包交付（日常切勿手传 `folder`）**：
-   - **防踩坑铁律**：日常代码与文档任务**留空 `folder`**，统一传 `slot_mode: "git"` + `source_repo`（或 `slot_mode: "pack"` + `files`/`repo`）走预授权隔离槽位池 `~/gemini-slots/slot-1..6`，切勿把未在 `Gemini.app` 单独授权的项目原目录传给 `folder`！
-   - **代码槽位 `slot_mode: "git"` 克隆与合入闭环**：代码槽位克隆源仓库最新已提交 `HEAD`（已追踪文件的未提交修改自动导出为 `inputs/WORKING_TREE.patch`，**未追踪新文件 `untracked` 不会进入槽位 `workspace/`**，派单前请先提交或通过 `files` 显式传入）；完工回收会将隔离分支 `gemini/slot-<n>-<slug>` 拉回源仓库本地分支并生成 `<stateDir>/runs/<job_id>/changes.patch`，确认无误后在源仓库执行 `git merge <branch>` 或 `git apply --3way <harvest.patch_path>` 即可合入当前工作区。
-   - 若 `slot-5`/`slot-6` 尚未在 `Gemini.app` 手动补授权，引擎会自动过滤并平稳调度已授权的 `slot-1..4`（零报错），补授权后自动解锁全部 6 槽并发。
-3. **2 次分层自动续跑 + 原生 APFS `clonefile` 半成品保底 + 一键断点 `resume`**：
-   - 槽位 `BRIEF.md` 内置 20 分钟阶段落盘契约；运行中若遇意外中断（`failed` / `conversationNotFound` / `emptyResponse`），引擎保留原槽位文件不清空，先通过原生 APFS `clonefile`（`CLONE_NOFOLLOW`）生成写时复制快照 `partial-attempt-<n>`、轮换 `run_nonce`，优先在原对话续跑（对话丢失则新开挂接同一槽位的 Task 对话接力），最多自动续跑 `2` 次。
-   - 遇限流/额度告警自动写入档位冷却表 `tier_cooldowns`（冷却 15 分钟）并保存半成品快照，不盲目死磕；若 2 次续跑仍失败，最终保存 `partial-final` 快照并在返回 JSON 中暴露 `partial_snapshot_path`，随时可通过 `continue({ action: "resume", job_id: "<id>" })` 将半成品恢复进空闲槽位（满槽自动入队）继续完成。
-4. **尊重用户路由档位，严守人工审批硬停**：
-   - 调用 `dispatch` 时不要私自传 `model: "hydrogen"` 或 `level: "low"`（仅人类原文写 `@g[...]` 方括号覆盖时放行）。
-   - 返回 `status: "needs_approval"` 时立即停止、绝不自动点击、绝不释槽，将 `approval_prompt`、`approval_buttons`、`job_id` 原样交用户拍板后再调 `continue({ action: "approve", job_id, approve_button })`。
-5. **本地核验并保留尾注**：
-   - 核查产出路径（`saved_to` / `outputs/` / `changes.patch` / `verify` / `blind_review.review_run_id`）后交付用户，保留桌面端原始状态尾注。
+       仅在需边等边并行做本地检查时改跑终端 `gdd wait --timeout 1200`（上限 `1800`，每 60 秒输出一次 stderr 进度心跳）。
+2. **主控限 2 步定界，日常留空 `folder` 走隔离槽位池**：
+   - 日常代码与文档任务**留空目录参数 `folder`**，统一传槽位模式 `slot_mode: "git"` + 源仓库 `source_repo`（或 `slot_mode: "pack"` + `files`/`repo`），复用预授权的 `~/gemini-slots/slot-1..6`。不要把未在 `Gemini.app` 单独授权的业务原目录传给 `folder`。
+   - **Git 槽位克隆与合入规则**：`slot_mode: "git"` 克隆源仓库最新已提交 `HEAD`（已追踪文件的未提交改动自动导出为 `inputs/WORKING_TREE.patch`，**未追踪文件不会进入槽位 `workspace/`**，派单前请先提交或用 `files` 传入）。完工后引擎将隔离分支 `gemini/slot-<n>-<slug>` 拉回源仓库本地并生成 `<stateDir>/runs/<job_id>/changes.patch`，核验无误后在源仓库执行 `git merge <branch>` 或 `git apply --3way <harvest.patch_path>` 即可合入。
+   - 若用户暂仅授权 `slot-1..4`，引擎自动过滤并平稳调度已授权槽位；补授权 `slot-5`/`slot-6` 后自动升至 6 路并发。
+3. **断点快照与最多 2 次自动续跑**：
+   - 槽位任务说明 `BRIEF.md` 约定 20 分钟内阶段落盘。运行中若遇异常中断（`failed` / `conversationNotFound` / `emptyResponse`），引擎保留槽位现场，先生成 APFS 写时复制快照 `partial-attempt-<n>` 并轮换校验令牌 `run_nonce`，优先在原对话续跑，会话丢失则新开 Task 会话接力，最多自动续跑 `2` 次。
+   - 命中限流或额度告警时写入档位冷却表 `tier_cooldowns`（冷却 15 分钟）并保存快照，不盲目重试。2 次续跑仍失败时保留 `partial-final` 快照并返回快照路径 `partial_snapshot_path`，后续可调 `continue({ action: "resume", job_id })` 恢复进空闲槽位继续完成。
+4. **尊重路由档位，严守人工审批硬停**：
+   - 调用 `dispatch` 时禁止私自降档传 `model: "hydrogen"` 或 `level: "low"`（仅用户原文显式写 `@g[...]` 方括号时放行）。
+   - 收到待审批状态 `status: "needs_approval"` 时立即停手（严禁自动点确认、严禁提前释槽），把弹窗说明 `approval_prompt`、按钮列表 `approval_buttons` 与任务编号 `job_id` 原样交给用户确认，再调用 `continue({ action: "approve", job_id, approve_button })` 按完整按钮名精确点击。
+5. **本地核验后交付并保留尾注**：
+   - 核查产出文件（`saved_to` / `outputs/` / `changes.patch`）、校验结果 `verify` 或独立盲审单号 `blind_review.review_run_id`，向用户交付时保留桌面端原始状态尾注。
 
----
+## 2. 三项 MCP 工具与配套命令速查
 
-## 2. 三项 MCP 工具速查（`dispatch` / `continue` / `inspect`）
+### 2.1 派发工具 `dispatch`
 
-### 2.1 `dispatch` — 统一本机桌面派单（支持 1..12 路与自动入队）
-
-- **核心参数**：
-  - `prompt` | `tasks`（`1..12` 路并行，超出当前空闲授权槽位的任务自动进入 SQLite FIFO 队列；`tasks` 元素支持纯提示词字符串，或单路独立配置对象 `{ prompt, output_file?, aspect_ratio?, input_files?, role? }`）
-  - `intent`（`auto` | `quick` | `deep` | `brainstorm` | `review` | `build`）
-  - `parallel`（`bool`）、`mode`（`ask` | `task`）、`model`、`level`（Task 模式自动跳过）
-  - `slot_mode`（`git` | `pack` | `none`）、`source_repo`（隔离 Git 克隆分支）、`repo`、`files`（支持路径字符串，或带行号切片与稳定别名的对象 `{ path, start_line?, end_line?, as_name? }`，支持文本切片及 `slot_mode: "pack"` 二进制图片/文档 APFS 零拷贝入槽）、`diff`
-    - **满槽大体积盲审必看**：未显式传 `slot_mode` 时，超 `16 KB` 自动升级入槽及 `intent: "review"` 自动多槽展开（空闲槽 `≥2` 展开 2 路、`==1` 派 1 路）**仅在当前有空闲已授权槽位时触发**；若调用瞬间 6 槽全满且未显式指定 `slot_mode`，任务会退化为 `90,000` 字符预算（其中 `diff` 上限 `40,000` 字符）截断的普通问答。因此**全仓代码或长文档盲审请显式传 `slot_mode: "pack"`（或 `"git"`）**，确保满槽时进入零截断槽位队列等槽。
-  - **桌面原生生图并发池与普通 Ask 看图问答**：`command: "image"` 纯本机驱动桌面端 Ask 模式原生「生成图片」（支持 `1..12` 路统一 FIFO 队列，最多 6 路并发、超出自动入队补位，零云端付费 API 分支）；配合 `aspect_ratio`（支持全部 **10 种标准画幅比例**：`1:1` | `16:9` | `9:16` | `21:9` | `4:3` | `3:4` | `3:2` | `2:3` | `4:5` | `5:4`）、`input_files`（最多 6 张参考图，单张 `≤20MB`，自动 `1536px` PNG 预处理与锁外空闲剪贴板守护）、`output_file`（单图，保存短边 `≥1024px` 原图：无损 `.png`/`.tiff` 或 `0.92` 高质量 `.jpg`/`.jpeg`）或 `output_dir`（批量自动输出 `cand-01.png..` + `manifest.json`）；普通文字 Ask（不传 `command: "image"`）亦支持直接传图片类 `input_files` 及原对话 `continue({ action: "reply", job_id, input_files })` 续图纯文本发问（不开生图芯片、不走提图分支，Task/槽位仍用 `files` 零拷贝入槽）。
-  - `folder`（**日常留空**！仅在显式直挂已在 `Gemini.app` 手动授权的特定目录时使用；普通仓库/文件请用 `slot_mode` + `source_repo`/`repo`/`files`）
-  - `verify`（闭集：`none` | `auto` | `build` | `test` | `html_check`；其中宿主机 `build` / `test` 严格仅限 `slot_mode: "git"`）、`review_gate`（先 APFS 快照释槽并触发队列补位，再异步派发独立 `Neon High` 盲审——`Neon` 冷却时自动切 `Carbon`——并在 `blind_review.review_run_id` 返回盲审单号）
-  - `detach`（`bool`：长任务或多路并发推荐开启）、`output_file`、`output_dir`、`session_id`、`wait_seconds`（Schema 范围 `15..1800`；未传时按任务分级默认：普通 Ask / `≤6` 路生图 `100s`、`7..12` 路生图 `600s`、隔离槽位或 `review_gate` `1800s`；Codex 单次等齐多路推荐传 `1500`）
+- **输入与多路任务**：
+  - `prompt` | `tasks`（`1..12` 路；元素可为提示词字符串，或单路配置对象 `{ prompt, output_file?, aspect_ratio?, input_files?, connected_app?, role? }`）
+  - `intent`（`auto` | `quick` | `deep` | `brainstorm` | `review` | `build`）、`parallel`（`bool`）、`mode`（`ask` | `task`）、`model`、`level`（`low` | `medium` | `high`，Task 模式自动忽略）
+- **槽位与上下文文件**：
+  - `slot_mode`（`git` | `pack` | `none`）、`source_repo`、`repo`、`diff`、`folder`（**日常留空**）
+  - `files`：路径字符串数组，或 `{ path, start_line?, end_line?, as_name? }`（支持文本行号切片，以及 `slot_mode: "pack"` 下二进制图片/文档 APFS 零拷贝入槽）
+  - **全仓盲审防截断要点**：未显式传 `slot_mode` 时，超 `16 KB` 自动升级入槽及 `intent: "review"` 多槽展开仅在当前有空闲授权槽位时生效；若 6 槽全满且未传 `slot_mode`，会退回 `90,000` 字符上限（其中 `diff` 上限 `40,000` 字符）的普通问答。**全仓代码或长文档盲审请显式传 `slot_mode: "pack"`（或 `"git"`）**，确保满槽时排队等候零截断槽位。
+- **桌面原生生图池（`command: "image"`）**：
+  - 支持 `1..12` 路统一 FIFO 队列（最多 6 路同时生成，超出自动排队）。
+  - `aspect_ratio`：支持 10 种标准画幅（`1:1` | `16:9` | `9:16` | `21:9` | `4:3` | `3:4` | `3:2` | `2:3` | `4:5` | `5:4`）。
+  - `input_files`：最多 6 张参考图（单张 `≤20 MB`，按是否含透明像素自动压缩为 JPEG 或无损 PNG 暂存）。
+  - `output_file`（单图，导出短边 `≥1024px` 原图：`.png` / `.tiff` 或 `0.92` 质量 `.jpg`/`.jpeg`）与 `output_dir`（**仅限 `command: "image"`**，批量输出 `cand-01.png..` 与清单文件 `manifest.json`）。
+- **关联应用（`connected_app`）与多模态 Ask**：
+  - `connected_app`：支持在 `dispatch`（顶层或 `1..12` 路 `tasks`，最多 6 路并发、超出 FIFO 排队）及 `continue(action: "reply")` 中调用桌面端 `@` 弹层内的关联应用（如 `Gemini Notebook`、`Google Workspace`、`Google Pomelli`、`Verify AI`），保留原生提及结构 `ToolMentionSpan`。
+  - **正交互斥边界**：`connected_app` 仅支持桌面 Ask 模式，与 `command: "image"`、`aspect_ratio`、`output_dir` 及 Task/槽位模式严格互斥；**生图会话与关联应用会话正交隔离，续聊时不可互相切换**（关联应用会话之间或与普通 Ask 之间可正常追问切换）。
+  - **诚实报错与提图降级**：目标应用不存在或未连接时直接返回 `CONNECTED_APP_UNAVAILABLE`（不静默回退）；授权弹窗、写入确认或「在浏览器中打开」外跳一律硬停返回 `needs_approval`；普通 Ask 与关联应用单轮回复若包含图片卡片会自动提图落盘（短边 `≥256px`），若仅返回文字或提图失败但有正文则干净交付正文（不生成伪生图批次 `manifest.json`）。
+  - 普通文字 Ask 也支持传入参考图 `input_files` 看图问答（Task/槽位传二进制附件请统一用 `files`）。
+- **校验、异步与超时**：
+  - `verify`（固定枚举：`none` | `auto` | `build` | `test` | `html_check`；宿主机 `build` / `test` 仅限 `slot_mode: "git"`）
+  - `review_gate`（`bool`：先快照释放槽位触发补位，再异步发起独立盲审，默认 `Neon`、冷却期切 `Carbon`，单号见 `blind_review.review_run_id`）
+  - `detach`（`bool`）、`output_file`、`session_id`、`wait_seconds`（`15..1800`）
 
 ```json
-// 示例 A：单页原型入槽 + 静态 HTML 校验 + 异步等回（留空 folder！）
+// 示例 A：单页原型入槽 + HTML 静态校验（留空 folder）
 {
   "prompt": "根据 inputs/ 需求简报制作可交互单页原型 HTML 并输出到 outputs/index.html",
   "intent": "build",
@@ -65,14 +78,14 @@ description: Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进�
   "detach": true
 }
 
-// 示例 B：6+ 路重活批量并发（空闲授权槽位立即执行，超出任务自动 SQLite FIFO 排队）
+// 示例 B：多路全仓分块盲审（空闲槽立即跑，超出自动入 SQLite FIFO 队列）
 {
   "tasks": [
     "模块 1 边界审计与修复方案",
     "模块 2 并发竞态排查",
-    "模块 3 SQLite 迁移兼容性核查",
+    "模块 3 SQLite 账本兼容性核查",
     "模块 4 CLI 参数解析检查",
-    "模块 5 安装脚本双端同步审计",
+    "模块 5 安装脚本同步审计",
     "模块 6 单元测试覆盖率补齐清单"
   ],
   "slot_mode": "pack",
@@ -92,45 +105,43 @@ description: Apple Silicon macOS 15+ 纯原生 Swift 6 单引擎常驻守护进�
 }
 ```
 
-### 2.2 `continue` 与 `gdd wait` — 续等、队列推进、断点 `resume`、多模态追问与精确审批
+### 2.2 续等工具 `continue` 与命令行 `gdd wait`
 
-- **CLI 零令牌后台等回（支持 1..12 个单号、默认 1200 秒、最长 1800 秒，每 60 秒输出 stderr 进度心跳并自动推进队列）**：
+- **命令行后台等待**（支持 `1..12` 个单号，默认 `1200` 秒、上限 `1800` 秒，每 60 秒输出进度心跳并推进队列）：
   ```bash
-  "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd" wait --job-ids job-1,job-2,job-3,job-4,job-5,job-6 --wait-mode all --timeout 1200
+  "$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd" wait --job-ids job-1,job-2 --wait-mode all --timeout 1200
   ```
-- **MCP `continue`（完整 14 项正式入参，另兼容 `detach` / `no_wait`）**：
-  `action`（`wait` | `reply` | `approve` | `tick` | `harvest` | `cancel` | `resume`）、`job_id`、`job_ids`、`wait_mode`（`all` | `any`）、`conversation_id`、`prompt`、`files`（支持路径字符串或 `{ path, start_line?, end_line?, as_name? }`）、`input_files`（最多 6 张参考图、单张 `≤20MB`）、`aspect_ratio`（10 种标准画幅比例）、`repo`、`diff`、`approve_button`、`output_file`、`wait_seconds`（Schema 范围 `15..1800`，默认 `100`；Codex 单条长阻塞等齐推荐 `1500`）。
-  - `action: "reply"`：在原持久化对话继续追问，支持同时传 `files` / `repo` / `diff` 补充文本上下文，或传 `input_files` 贴参考图追问、在原对话生图追改时传 `aspect_ratio` 切换画幅比例。
-  - `action: "resume"`：从失败或取消任务保存的 `partial_snapshot_path` 将半成品恢复至空闲授权槽位（满槽则自动入队）接力跑完。
-  - `action: "tick"`：自动巡检回收超过 1 小时失联的非槽位僵尸 `Ask` 记录，并推进 FIFO 待入槽队列。
+- **MCP `continue` 参数**（15 项正式参数，另兼容 `detach` / `no_wait`）：
+  `action`（`wait` | `reply` | `approve` | `tick` | `harvest` | `cancel` | `resume`）、`job_id`、`job_ids`、`wait_mode`（`all` | `any`）、`conversation_id`、`prompt`、`approve_button`、`files`、`input_files`、`connected_app`、`aspect_ratio`、`repo`、`diff`、`output_file`、`wait_seconds`（`15..1800`，默认 `100`）。
+  - `reply`：原会话追问，可补充文本 `files` / `repo` / `diff`、贴参考图 `input_files`、在 Ask/关联应用会话续调 `connected_app`，或在生图会话传 `aspect_ratio` 改画幅（生图会话与关联应用会话不可跨类互切）。
+  - `approve`：对 `needs_approval` 任务按用户确认的完整按钮标签 `approve_button` 精确放行。
+  - `resume`：把失败或取消任务留下的半成品快照 `partial_snapshot_path` 恢复进空闲槽位继续执行。
+  - `tick`：清理超过 1 小时失联的非槽位陈旧 Ask 记录，并推进待入槽队列。
 
-### 2.3 状态检查工具 `inspect` 与虚拟舞台管理命令 `gdd stage`
+### 2.3 检查工具 `inspect` 与运维子命令（`stage` / `gc` / `update`）
 
-- 检查范围参数 `scope`（总览 `summary` | 诊断 `doctor` | 槽位 `slots` | 配置档 `profile`）、模型列表开关 `include_models`、授权目录列表开关 `list_folders`、切换配置档参数 `set_profile`（均衡档 `balanced` | 高并发档 `power` | 快速档 `fast`）、槽位操作参数 `slot_action`（初始化 `init` | 状态 `status` | 释放 `release`）、目标槽位参数 `slot`（槽位编号 `slot-1..slot-6` 或具体租约编号 `lease_id`）。
-- 调用总览检查 `inspect({ scope: "summary" })` 自动清理超 1 小时失联的僵尸问答单，并输出排队计数字段 `counts.queued`、排队任务列表 `queued_tasks`、待审批任务列表 `needs_approval_tasks`、档位冷却状态 `tier_cooldowns` 与 6 槽实时状态。
-- **顶层虚拟舞台管理命令 `gdd stage`**（旧版冗余别名 `gdd daemon stage-*`、`gdd batch`、`gdd followup` 已移除）：
-  - 状态与诊断命令 `gdd stage status [--json]` / `gdd stage doctor [--json]`：展示辅助功能授权状态、自适应虚拟屏在线坐标与挂载边、四角纯物理硬墙留白、程序坞方向与四触发角状态、光标空气墙后端（会话拦截后端 `cgeventtap` / 全局监听降级后端 `nsevent_fallback` / 已停用 `disabled`）及熔断状态、统一配置文件 `config.json`。
-  - 持久化控制命令：启用舞台 `gdd stage on`、彻底持久化关闭舞台 `gdd stage off`（写入后端偏好 `backend = none`，后续自动停靠与重启守护进程均不再自动拉起）、原地无闪烁换边 `gdd stage edge <auto|right|left|top|corner>`、开关光标空气墙 `gdd stage wall <on|off>`、设置穿透热键 `gdd stage hotkey <ctrl+opt|opt|none>`、手动停靠 `gdd stage park` 与召回主屏 `gdd stage recall`。
-- **全自动零打扰回收与应急命令 `gdd gc`**：
-  - **磁盘快照自动回收（纯文件、零界面、每 10 分钟）**：永久保留 `outputs/` 与 `changes.patch` 及运行中/待审批任务，自动清理已完结重型副本（≥24 小时）、失败断点快照（≥72 小时）并守住总上限 4 GB。
-  - **侧栏会话自动回收（零水位线、空闲低速流控）**：严格仅处理账本登记的 `c_...` 托管会话（绝不触碰个人对话）；普通任务/问答 ≥30 分钟、生图 ≥24 小时且保护最新 15 条；消蓝点须键鼠空闲 ≥10 秒，删对话须键鼠空闲 ≥5 分钟、每轮仅 1 条、轮间冷却 60 秒，点击程序坞秒级抢占退场且切走后不抢回副屏。
-  - 极客应急命令：`gdd gc [--dry-run] [--older-than <30m|2h|24h|0s>] [--include-images] [--limit <1..200>] [--json]`（同时预览/回收侧栏会话与磁盘重型快照）。
-- **零遥测新版本自动检测与安全升级命令 `gdd update`**：
-  - 守护进程冷启动首跳与后台每 12 小时异步检查远端版本（优先直读 `raw.githubusercontent.com/<repo>/main/plugin.json` 防 API 限流，状态存于既有 SQLite `kv_meta` 表、零新增状态目录文件、零阻塞 ~7ms 钩子），有新版本时在 Antigravity 钩子、Codex 钩子、MCP `inspect`/`dispatch` 及 `gdd doctor`/`gdd version` 共用 24 小时冷却提醒。
-  - 常用命令：`gdd update --check [--json]`（只读联网查验）、`gdd update --apply`（先校验无在途/排队/待审批任务与非空闲槽位、核对 `main` 分支与 `origin` 仓库及拉取后 `install.sh` 非软链再安全升级）、`gdd update --skip <ver>` / `--clear-skip` / `--on` / `--off` / `--repo <owner/repo>`。
+- **`inspect` 参数**：`scope`（`summary` | `doctor` | `slots` | `profile`）、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6` 或 `lease_id`）。其中 `summary` 会一并输出排队计数 `counts.queued`、排队列表 `queued_tasks`、待审批列表 `needs_approval_tasks`、限流冷却 `tier_cooldowns`、6 槽状态与只读更新快照 `update`。
+- **虚拟副屏管理 `gdd stage`**：
+  - 诊断：`gdd stage status [--json]`、`gdd stage doctor [--json]`（查看虚拟屏坐标、挂载边、四角留白、程序坞与触发角、空气墙后端 `cgeventtap` / `nsevent_fallback` / `disabled`）。
+  - 控制：`gdd stage on`、`gdd stage off`（持久化写入 `backend = none`，重启也不自动拉起）、`gdd stage edge <auto|right|left|top|corner>`、`gdd stage wall <on|off>`、`gdd stage hotkey <ctrl+opt|opt|none>`、`gdd stage park`、`gdd stage recall`。
+- **垃圾回收 `gdd gc`**：
+  - 后台默认自动运行：磁盘快照每 10 分钟清理（保留 `outputs/` 与 `changes.patch`，完结副本 ≥24 小时、失败快照 ≥72 小时、总上限 4 GB）；侧栏仅清理账本登记的 `c_...` 会话（问答/任务 ≥30 分钟，生图 ≥24 小时且保留最近 15 条；消蓝点需键鼠空闲 ≥10 秒，删会话需空闲 ≥5 分钟、每 60 秒最多 1 条，点程序坞即刻退让）。
+  - 手动预览或触发：`gdd gc [--dry-run] [--older-than <30m|2h|24h|0s>] [--include-images] [--limit <1..200>] [--json]`。
+- **静默更新检测与升级 `gdd update`**：
+  - 守护进程启动时及此后每 24 小时静默拉取一次官方清单 `plugin.json`（零遥测，独立保存在私有文件 `<stateDir>/update_state.json`，不耦合 SQLite 表、不写钩子输出；可在 `config.json` 设 `"update_check": { "enabled": false }` 关闭）。
+  - 检测到新版后，仅在成功完成的 `dispatch` 返回值中附带 1 次 `update_notice`（提示用户说「帮我升级 gdd」）；`inspect`、`gdd doctor` 与 `gdd version` 仅只读展示版本状态。
+  - 手动核查与升级：`gdd update --check [--json]` 强制联网核查；空闲时直接运行 `gdd update [--json]`（先校验无活跃/排队/待审批任务与占用槽位，若本地官方 `main` 源码目录干净完好则执行 `git pull --ff-only` 与 `./install.sh --upgrade`，若原源码目录已删除则自动浅克隆官方 `main` 到私有临时目录完成升级并清理；也可用 `gdd update --set-source <dir>` 更新源码路径）。
 
----
+## 3. 路由档位与安全红线
 
-## 3. 路由档位、双端同步与安全边界
+统一配置文件：`<stateDir>/config.json`（默认 `~/.gemini/antigravity/plugin_data/gemini-desktop-dispatch/config.json`，支持 `GDD_STATE_DIR` 覆盖，修改按文件时间戳热生效）。引导定位环境变量仅保留 4 个：`GDD_STATE_DIR`、`GDD_SLOTS_ROOT`、`GDD_CLIENT_KIND`、`GDD_SESSION_ID`（另自动识别宿主 `CODEX_*` / `ANTIGRAVITY_*` 会话变量）。
 
-配置真相源：`<stateDir>/config.json`（默认展开路径为 `~/.gemini/antigravity/plugin_data/gemini-desktop-dispatch/config.json`，可通过 `GDD_STATE_DIR` 覆盖；按修改时间热加载生效，默认均衡档 `balanced`，可通过 `gdd profile` / `gdd stage` 修改；`GDD_*` 运行时配置环境变量收敛为 4 个引导定位变量 `GDD_STATE_DIR` / `GDD_SLOTS_ROOT` / `GDD_CLIENT_KIND` / `GDD_SESSION_ID`，另自动识别宿主注入的 `CODEX_*` / `ANTIGRAVITY_*` 会话标识变量）。
-
-| 配置档 | 默认并发 | `quick` | `deep` | `brainstorm` | `review` | `build`（Task 模式，不传 `level`） |
+| 档位 | 默认并发 | `quick` | `deep` | `brainstorm` | `review` | `build`（Task 模式，无 `level`） |
 |---|---|---|---|---|---|---|
-| **`balanced`** | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3 路 `Neon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
+| **`balanced`**（默认） | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3 路 `Neon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
 | **`power`** | `6` | `Carbon` · `medium` | `Neon` · `high` | 3 路 `Carbon` + `Neon` + `Carbon` · `high` | 2 路 `Carbon` + `Neon` · `high` | `Carbon`（自动入槽） |
 | **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2 路 `Hydrogen` · `medium` | 1 路 `Carbon` · `medium` | `Hydrogen`（自动入槽） |
 
-- **Antigravity + Codex 双端自动同步**：运行 `./install.sh` 部署插件时，若检测到 `${HOME}/.codex`，会自动创建或刷新 `${HOME}/.codex/skills/gemini-desktop-dispatch` 软链指向最新安装目录（自建非软链目录自动跳过不误删），双端共享同一 `./bin/gdd`（指向唯一宿主包 `~/Applications/gdd.app`）与 SQLite WAL 队列。
-- **Ask vs Task 边界**：Ask 选模型＋思考深度（`auto` 无深度）；Task 模式与 6 槽位仅选模型、永远跳过 `level`。
-- **安全红线**：MCP 表面拒绝 `bin_path`/`shell_command`/`detect_py`；回收拦截 `.env` 与符号链接；在 `Gemini.app` 中仅逐个授权 `slot-1..6` 独立子目录与必要工作目录，不授权整个用户主目录 `~`。
+- **双端技能自动同步**：运行 `./install.sh` 时若存在 `~/.codex`，自动创建或刷新 `~/.codex/skills/gemini-desktop-dispatch` 软链（用户自建非软链目录自动跳过不覆盖）。
+- **模式边界**：Ask 模式设置模型与思考深度（`auto` 无深度）；Task 模式与槽位仅选模型、跳过 `level`。
+- **安全红线**：MCP 接口拒绝 `bin_path`、`shell_command`、`detect_py`；严禁传入真实 `.env`、私钥与受限系统/工具链软链；在 `Gemini.app` 中仅逐个授权 `slot-1..6` 子目录，切勿授权整个用户主目录 `~`。

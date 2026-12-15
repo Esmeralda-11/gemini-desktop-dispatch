@@ -25,7 +25,7 @@ func printUsage() {
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
           gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release]
           gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
-          gdd update [--check|--apply|--skip <ver>|--clear-skip|--on|--off|--repo <owner/repo>] [--json]
+          gdd update [--check | --set-source <dir> [--if-unset]] [--state-dir <path>] [--json]
           gdd version [--state-dir <path>] [--json]
         """)
 }
@@ -285,15 +285,14 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
     let shown = incPriv ? r.authorizedFolders : r.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
     let localSnap = GDDConfigStore.loadSnapshot(stateDir: customStateDir)
     let effectiveConfigJSON = remoteConfig ?? localSnap.toJSON()
-    let resolvedUpdate = UpdateChecker.resolveDoctorUpdate(
-        remoteUpdate: remoteUpdate, stateDir: customStateDir,
-        localConfig: localSnap.config.effectiveUpdateCheck, currentVersion: r.version)
+    let localUpdate = UpdateChecker.cachedSnapshot(stateDir: customStateDir, currentVersion: r.version)
+    let updateJSON = remoteUpdate ?? localUpdate.toInspectJSON()
     if json {
         let mode = r.notes.contains("daemon_unreachable_local_readonly_fallback") ? "local_fallback" : "daemon"
         print(
             JSONValue.object([
                 "ok": .bool(r.ok), "version": .string(r.version), "scope": .string("doctor"),
-                "execution_mode": .string(mode), "update": resolvedUpdate.json,
+                "execution_mode": .string(mode), "update": updateJSON,
                 "app_installed": .bool(r.appInstalled),
                 "app_running": .bool(r.appRunning), "ax_trusted": .bool(r.axTrusted),
                 "focus_preserved": .bool(r.focusPreserved),
@@ -324,8 +323,10 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         }
         if listF { for e in shown { print("  folder \(e.name): \(e.path)") } }
         for n in r.notes { print("  note: \(Security.scrubSecrets(n))") }
-        if let notice = resolvedUpdate.notice {
-            print("  \(notice)")
+        if updateJSON["update_available"]?.boolValue == true,
+            let latest = updateJSON["latest_version"]?.stringValue, !latest.isEmpty
+        {
+            print("  [gdd] 检测到新版本 v\(latest)（当前 v\(r.version)），运行 `gdd update` 即可自动升级。")
         }
     }
     return r.ok ? 0 : 1
@@ -627,15 +628,10 @@ case "slot":
     }
     exit(emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(map))))
 case "update":
-    let wantJSON = subArgs.contains("--json")
-    do {
-        let opts = try UpdateCLIParser.parse(args: subArgs)
-        let out = try await UpdateCommandRunner.execute(options: opts)
-        print(out.stdoutText)
-        exit(out.exitCode)
-    } catch {
-        exit(emitCLIError(error.localizedDescription, json: wantJSON))
-    }
+    let res = await UpdateChecker.runCLI(args: subArgs)
+    if !res.stdout.isEmpty { print(res.stdout) }
+    if !res.stderr.isEmpty { StderrLog.write(res.stderr) }
+    exit(res.exitCode)
 case "version", "--version", "-v":
     let wantJSON = subArgs.contains("--json")
     do {
@@ -650,9 +646,7 @@ case "version", "--version", "-v":
             exit(emitCLIError("Unexpected argument '\(p.positional[0])' for `gdd version`.", json: wantJSON))
         }
         let stDir = GDDPaths.resolveStateDirURL(stateDirPath: p.expandedPath("--state-dir"))
-        let uc = GDDConfigStore.load(stateDir: stDir).effectiveUpdateCheck
-        let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stDir, busyTimeoutMs: 50)
-        let snap = UpdateChecker.cachedStatus(ledger: ro, config: uc)
+        let snap = UpdateChecker.cachedSnapshot(stateDir: stDir)
         if p.has("--json") {
             print(
                 JSONValue.object([
@@ -660,8 +654,8 @@ case "version", "--version", "-v":
                 ]).prettyPrintedJSONString())
         } else {
             print("gdd v\(Tools.version)")
-            if uc.enabled, snap.updateAvailable, let latest = snap.latestVersion {
-                print(UpdateChecker.formatUpdateNotice(latestVersion: latest, currentVersion: Tools.version))
+            if snap.enabled, snap.updateAvailable, let latest = snap.latestVersion {
+                print("[gdd] 检测到新版本 v\(latest)（当前 v\(Tools.version)），运行 `gdd update` 即可自动升级。")
             }
         }
         exit(0)

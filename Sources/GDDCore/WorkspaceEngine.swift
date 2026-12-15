@@ -545,12 +545,15 @@ public struct WorkspaceEngine: Sendable {
         return slotStatus(authorizedFolders: authorizedFolders).filter { $0.isClaimable(at: now) }.count
     }
 
-    private func mutateSlot(_ slotId: String, _ body: (inout SlotLeaseRecord) -> Void) {
+    private func mutateSlot(
+        _ slotId: String, expectedLeaseId: String? = nil, _ body: (inout SlotLeaseRecord) -> Void
+    ) {
         try? ledger.withSlotTransaction { map in
-            if var rec = map[slotId] {
-                body(&rec)
-                map[slotId] = rec
+            guard var rec = map[slotId], expectedLeaseId == nil || rec.leaseId == expectedLeaseId else {
+                return
             }
+            body(&rec)
+            map[slotId] = rec
         }
     }
 
@@ -1098,7 +1101,7 @@ public struct WorkspaceEngine: Sendable {
 
     public func harvest(
         slotPath: String, slotId: String, mode: String, sourceRepo: String?, baseCommit: String?, branch: String?,
-        runId: String, expectedNonce: String
+        runId: String, expectedNonce: String, expectedLeaseId: String? = nil
     ) async throws -> HarvestReport {
         var warnings: [String] = []
         var changedFiles: [String] = []
@@ -1212,7 +1215,12 @@ public struct WorkspaceEngine: Sendable {
                 }
             }
         }
-        mutateSlot(slotId) { $0.status = "harvested" }
+        mutateSlot(slotId, expectedLeaseId: expectedLeaseId) { rec in
+            guard rec.status != "idle", rec.status != "releasing",
+                rec.runId == nil || rec.runId == runId
+            else { return }
+            rec.status = "harvested"
+        }
         return HarvestReport(
             slotId: slotId, mode: mode, branch: branch, aheadCommits: aheadCommits, changedFiles: changedFiles,
             patchPath: patchPath, cleanMergeable: cleanMergeable, outputFiles: outputFiles, beacon: beacon,

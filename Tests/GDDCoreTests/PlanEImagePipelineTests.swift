@@ -1070,6 +1070,11 @@ struct PlanEImagePipelineTests {
         #expect(!FileManager.default.fileExists(atPath: escapeDir.appendingPathComponent("inject.png").path))
 
         // P1-5: Plain Ask run with binary .png output_file MUST NOT overwrite with plain text; .gif rejected on image.
+        let nextPlainAskConvId = "conv-img-\(await driver.getSubmittedRequests().count + 1)"
+        await driver.setResponses(
+            for: nextPlainAskConvId,
+            states: [.done(markdown: "Just text answer", steps: [], imageCardCount: 0)]
+        )
         let badAskPng = root.appendingPathComponent("plain-ask.png")
         let askArgs: JSONValue = .object([
             "prompt": .string("Just text answer"),
