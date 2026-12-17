@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="5.6.0"
+VERSION="5.7.0"
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
@@ -421,46 +421,18 @@ else
   fi
 fi
 
-# 6. Coordinate resident unified `gdd daemon` (`gdd.sock`) and legacy virtual stage daemon (`stage.sock`) transitions (zero Python dependency)
+# 6. Coordinate resident unified `gdd daemon` (`gdd.sock`) rollover (zero Python dependency)
 CURRENT_UID="$(id -u)"
 
 LOADED_DAEMON_LABEL=""
-UNIFIED_DAEMON_LABELS=" "
 for plist_candidate in "${HOME}/Library/LaunchAgents/"*gdd*daemon*.plist; do
-  [[ -f "${plist_candidate}" && "${plist_candidate}" != *stage* ]] || continue
+  [[ -f "${plist_candidate}" ]] || continue
   CANDIDATE_LABEL="$(/usr/bin/plutil -extract Label raw "${plist_candidate}" 2>/dev/null || true)"
   if [[ -n "${CANDIDATE_LABEL}" ]]; then
-    UNIFIED_DAEMON_LABELS="${UNIFIED_DAEMON_LABELS}${CANDIDATE_LABEL} "
     if [[ -z "${LOADED_DAEMON_LABEL}" ]] && launchctl print "gui/${CURRENT_UID}/${CANDIDATE_LABEL}" >/dev/null 2>&1; then
       LOADED_DAEMON_LABEL="${CANDIDATE_LABEL}"
     fi
   fi
-done
-
-# Unconditionally bootout and retire ALL legacy `*gdd-virtual-stage*.plist` / `*gdd*stage*.plist` LaunchAgents
-# into `~/.gemini/gdd/retired-launchagents/` so macOS reboot never resurrects legacy stage daemons.
-HAD_LEGACY_STAGE_AGENT="false"
-RETIRED_LAUNCHAGENTS_DIR="${HOME}/.gemini/gdd/retired-launchagents"
-for plist_candidate in \
-  "${HOME}/Library/LaunchAgents/"*gdd-virtual-stage*.plist \
-  "${HOME}/Library/LaunchAgents/"*gdd*stage*.plist; do
-  [[ -f "${plist_candidate}" ]] || continue
-  CANDIDATE_LABEL="$(/usr/bin/plutil -extract Label raw "${plist_candidate}" 2>/dev/null || true)"
-  if [[ -n "${CANDIDATE_LABEL}" ]] && [[ "${CANDIDATE_LABEL}" == "${LOADED_DAEMON_LABEL}" || "${UNIFIED_DAEMON_LABELS}" == *" ${CANDIDATE_LABEL} "* ]]; then
-    continue
-  fi
-  HAD_LEGACY_STAGE_AGENT="true"
-  if [[ -n "${CANDIDATE_LABEL}" ]]; then
-    launchctl bootout "gui/${CURRENT_UID}" "${plist_candidate}" >/dev/null 2>&1 \
-      || launchctl bootout "gui/${CURRENT_UID}/${CANDIDATE_LABEL}" >/dev/null 2>&1 \
-      || true
-  else
-    launchctl bootout "gui/${CURRENT_UID}" "${plist_candidate}" >/dev/null 2>&1 || true
-  fi
-  mkdir -p "${RETIRED_LAUNCHAGENTS_DIR}"
-  chmod 0700 "${HOME}/.gemini/gdd" "${RETIRED_LAUNCHAGENTS_DIR}" 2>/dev/null || true
-  mv -f "${plist_candidate}" "${RETIRED_LAUNCHAGENTS_DIR}/$(basename "${plist_candidate}")"
-  echo "✓ 已平滑下线并归档旧版虚拟舞台 LaunchAgent (${CANDIDATE_LABEL:-$(basename "${plist_candidate}")}) -> ${RETIRED_LAUNCHAGENTS_DIR}/"
 done
 
 DEFERRED_IN_FLIGHT_UPGRADE="false"
@@ -512,7 +484,7 @@ if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1
   fi
 fi
 
-if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}" == "true" ) && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
+if [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
   "${TARGET_DIR}/bin/gdd" stage on >/dev/null 2>&1 || true
   echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
 fi

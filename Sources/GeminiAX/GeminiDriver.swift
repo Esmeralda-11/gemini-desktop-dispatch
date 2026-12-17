@@ -6,7 +6,7 @@ import GDDCore
 
 /// Single-engine macOS `AXUIElement` driver for `/Applications/Gemini.app`.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "5.6.0", sidebarOutlineRowLimit = 50
+    public static let driverVersion = "5.7.0", sidebarOutlineRowLimit = 50
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
     internal static let followupMountGateWindowSeconds: TimeInterval = 30.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0, attachedFolderCacheTTL: TimeInterval = 45.0
@@ -187,7 +187,7 @@ public struct GeminiDriver: GeminiDriving {
             displayController: nil, windowPositioner: nil,
             stageController: stageController, stagePrefsStore: stagePrefsStore,
             environmentProvider: { ProcessInfo.processInfo.environment },
-            stageMoveVerifyDelayNanoseconds: 30_000_000, automationState: automationState)
+            automationState: automationState)
     }
 
     internal init(
@@ -198,9 +198,8 @@ public struct GeminiDriver: GeminiDriving {
         windowPositioner: (any GeminiWindowPositioning)? = nil, stageController: (any StageControlling)? = nil,
         stagePrefsStore: StageUserPrefsStore? = nil,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
-        stageMoveVerifyDelayNanoseconds: UInt64 = 30_000_000, automationState: StageAutomationState = .shared
+        automationState: StageAutomationState = .shared
     ) {
-        _ = stageMoveVerifyDelayNanoseconds
         self.ax = ax
         self.clipboardGuard = clipboardGuard
         self.folderProvider = folderProvider
@@ -327,10 +326,7 @@ public struct GeminiDriver: GeminiDriving {
                 "Accessibility trust is missing. Grant Accessibility permission to Antigravity/terminal in System Settings."
             )
         }
-        let opLabel =
-            req.approvalButton != nil
-            ? "submit_approval" : (req.conversation != nil ? "submit_followup" : "submit_\(req.mode.rawValue)")
-        return try await withAutomationCriticalSection(op: opLabel) {
+        return try await withAutomationCriticalSection {
             let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
             do {
                 let pid = try await ax.ensureRunningInBackground()
@@ -376,7 +372,7 @@ public struct GeminiDriver: GeminiDriving {
 
     public func read(_ conv: ConversationRef) async throws -> TurnState {
         guard ax.isAXTrusted() else { throw DriverError.unavailable("Accessibility trust is missing.") }
-        return try await withAutomationCriticalSection(op: "read") {
+        return try await withAutomationCriticalSection {
             let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
             return try await Self.executeReadWithTransientReconnect(
@@ -394,7 +390,7 @@ public struct GeminiDriver: GeminiDriving {
         try Task.checkCancellation()
         guard conv.id.hasPrefix("pending-") else { return conv }
         guard ax.isAXTrusted(), let running = ax.runningApp() else { return nil }
-        return try await withAutomationCriticalSection(op: "resolve_pending_conv") {
+        return try await withAutomationCriticalSection {
             try Task.checkCancellation()
             let focusSnap = FocusGuard.capture(geminiApp: running)
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }

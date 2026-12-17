@@ -16,25 +16,13 @@ public enum VerifyProfile: String, Codable, Sendable, CaseIterable, Equatable {
     case htmlCheck = "html_check"
     public static func parse(_ raw: JSONValue?) throws -> VerifyProfile {
         guard let raw, raw != .null else { return .none }
-        if let s = raw.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            if s.isEmpty || s == "none" { return .none }
-            guard let p = VerifyProfile(rawValue: s == "code_test" ? "test" : s) else {
-                throw SecurityError.invalidPath(
-                    "Unsupported verify profile '\(s)'. Allowed: none, auto, build, test, html_check.")
-            }
-            return p
+        guard let s = raw.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            throw SecurityError.invalidPath("Parameter 'verify' must be a closed-set string profile.")
         }
-        guard let obj = raw.objectValue else {
-            throw SecurityError.invalidPath("Parameter 'verify'/'qc' must be a closed-set string profile.")
-        }
-        for k in ["shell_command", "command", "cmd", "detect_py", "bin_path"] where obj[k] != nil && obj[k] != .null {
+        if s.isEmpty || s == "none" { return .none }
+        guard let p = VerifyProfile(rawValue: s) else {
             throw SecurityError.invalidPath(
-                "Security redline: custom '\(k)' is forbidden. Use closed-set verify profile: none, auto, build, test, or html_check."
-            )
-        }
-        let t = (obj["type"]?.stringValue ?? "none").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let p = VerifyProfile(rawValue: t == "code_test" ? "test" : t) else {
-            throw SecurityError.invalidPath("Unsupported verify type '\(t)'.")
+                "Unsupported verify profile '\(s)'. Allowed: none, auto, build, test, html_check.")
         }
         return p
     }
@@ -361,11 +349,6 @@ public struct StatusBeacon: Codable, Sendable, Equatable {
         case blockingIssues = "blocking_issues"
     }
 
-    private enum LegacyKeys: String, CodingKey {
-        case state, artifacts
-        case openQuestions = "open_questions"
-    }
-
     public init(
         schema: String? = nil, runNonce: String? = nil, status: String? = nil, summary: String? = nil,
         outputs: [String]? = nil, blockingIssues: [String]? = nil
@@ -380,22 +363,14 @@ public struct StatusBeacon: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let leg = try decoder.container(keyedBy: LegacyKeys.self)
         schema = try c.decodeIfPresent(String.self, forKey: .schema)
         runNonce = try c.decodeIfPresent(String.self, forKey: .runNonce)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
-        let rawStatus =
-            (try (c.decodeIfPresent(String.self, forKey: .status) ?? leg.decodeIfPresent(String.self, forKey: .state)))?
+        let rawStatus = (try c.decodeIfPresent(String.self, forKey: .status))?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         status = (rawStatus == "completed") ? "done" : rawStatus
-        outputs =
-            try
-            (c.decodeIfPresent([String].self, forKey: .outputs)
-            ?? leg.decodeIfPresent([String].self, forKey: .artifacts))
-        blockingIssues =
-            try
-            (c.decodeIfPresent([String].self, forKey: .blockingIssues)
-            ?? leg.decodeIfPresent([String].self, forKey: .openQuestions))
+        outputs = try c.decodeIfPresent([String].self, forKey: .outputs)
+        blockingIssues = try c.decodeIfPresent([String].self, forKey: .blockingIssues)
     }
 }
 
@@ -424,6 +399,8 @@ public struct HarvestReport: Codable, Sendable, Equatable {
 /// `kqueue` `STATUS.json` beacon watching, and safe git harvesting.
 public struct WorkspaceEngine: Sendable {
     public static let defaultSlotCount = 6, defaultTTLSeconds: Double = 1800, smallPackBudgetChars = 90_000
+    public static let quarantineRetrySeconds: Double = 180
+    public static let maxQuarantineDurationSeconds: Double = 600
     private static let standardSlotIds: Set<String> = Set((1...defaultSlotCount).map { "slot-\($0)" })
     public static let ignoredDirs: Set<String> = [
         ".git", "node_modules", ".build", ".swiftpm", "dist", "build", "target", ".venv", "venv", "__pycache__",
@@ -590,8 +567,10 @@ public struct WorkspaceEngine: Sendable {
             else {
                 throw SecurityError.invalidPath("All \(eligible.count) slots are busy; wait for a slot or release one.")
             }
-            if let prev = map[targetId], prev.isExpired(at: now), let rid = prev.runId { expiredRuns.append(rid) }
-            for (k, rec) in map where k != targetId && rec.isExpired(at: now) {
+            if let prev = map[targetId], prev.status != "idle", prev.isClaimable(at: now), let rid = prev.runId {
+                expiredRuns.append(rid)
+            }
+            for (k, rec) in map where k != targetId && rec.status != "idle" && rec.isClaimable(at: now) {
                 let rLease = "reclaim-\(UUID().uuidString.prefix(8).lowercased())"
                 otherExpired.append((k, rLease, URL(fileURLWithPath: rec.path, isDirectory: true)))
                 if let rid = rec.runId { expiredRuns.append(rid) }
@@ -950,11 +929,40 @@ public struct WorkspaceEngine: Sendable {
         now: Double = Date().timeIntervalSince1970
     ) {
         mutateSlot(slotId) {
-            guard $0.status != "idle", $0.status != "releasing", expectedLeaseId == nil || $0.leaseId == expectedLeaseId
+            guard $0.status != "idle", $0.status != "releasing", $0.status != "quarantined",
+                expectedLeaseId == nil || $0.leaseId == expectedLeaseId
             else { return }
             if restoreLeased { $0.status = "leased" }
             $0.expiresAt = now + max(300, ttlSec)
         }
+    }
+
+    @discardableResult
+    public func quarantineSlot(
+        _ slotId: String,
+        expectedLeaseId: String? = nil,
+        runId: String? = nil,
+        convId: String? = nil,
+        now: Double = Date().timeIntervalSince1970,
+        ttlSec: Double = quarantineRetrySeconds
+    ) -> SlotLeaseRecord? {
+        (try? ledger.withSlotTransaction { map -> SlotLeaseRecord? in
+            guard var rec = map[slotId], rec.status != "idle",
+                expectedLeaseId == nil || rec.leaseId == expectedLeaseId
+            else { return nil }
+            let qStart = (rec.status == "quarantined" ? rec.quarantinedAt : nil) ?? now
+            rec.status = "quarantined"
+            rec.quarantinedAt = qStart
+            if rec.leaseId == nil {
+                rec.leaseId = "lease-q-\(UUID().uuidString.prefix(8).lowercased())"
+            }
+            if let runId, !runId.isEmpty { rec.runId = runId }
+            if let convId, !convId.isEmpty { rec.convId = convId }
+            let hardCap = qStart + Self.maxQuarantineDurationSeconds
+            rec.expiresAt = min(hardCap, now + max(1, ttlSec))
+            map[slotId] = rec
+            return rec
+        }) ?? nil
     }
 
     /// Verifies via `Darwin.lstat` that `expectedParent`, `wsURL`, and `wsURL/.git` are ALL genuine

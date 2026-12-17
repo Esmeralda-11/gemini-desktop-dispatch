@@ -1,79 +1,56 @@
 import Foundation
 
 public struct SidebarGCConfig: Codable, Sendable, Equatable {
-    public static let defaultTaskTTLSeconds: TimeInterval = 1800
-    public static let defaultAskTTLSeconds: TimeInterval = 1800
-    public static let defaultImageTTLSeconds: TimeInterval = 86_400
+    public static let defaultAskKeepCount = 10
     public static let defaultImageMinKeepCount = 15
-    public static let defaultBackgroundMaxDeletesPerTick = 1
-    public static let defaultBackgroundIdleSeconds: TimeInterval = 300
-    public static let defaultBackgroundCooldownSeconds: TimeInterval = 60
-    public static let defaultUnreadClearIdleSeconds: TimeInterval = 10
+    public static let defaultAskGraceSeconds: TimeInterval = 300
+    public static let defaultImageGraceSeconds: TimeInterval = 600
+    public static let defaultFailedSlotGraceSeconds: TimeInterval = 1800
 
     public var enabled: Bool
-    public var taskTTLSeconds: TimeInterval
-    public var askTTLSeconds: TimeInterval
-    public var imageTTLSeconds: TimeInterval
+    public var askKeepCount: Int
     public var imageMinKeepCount: Int
-    public var backgroundMaxDeletesPerTick: Int
-    public var backgroundIdleSeconds: TimeInterval
-    public var backgroundCooldownSeconds: TimeInterval
-    public var unreadClearIdleSeconds: TimeInterval
+    public var askGraceSeconds: TimeInterval
+    public var imageGraceSeconds: TimeInterval
+    public var failedSlotGraceSeconds: TimeInterval
 
     public init(
         enabled: Bool = true,
-        taskTTLSeconds: TimeInterval = SidebarGCConfig.defaultTaskTTLSeconds,
-        askTTLSeconds: TimeInterval = SidebarGCConfig.defaultAskTTLSeconds,
-        imageTTLSeconds: TimeInterval = SidebarGCConfig.defaultImageTTLSeconds,
+        askKeepCount: Int = SidebarGCConfig.defaultAskKeepCount,
+        askGraceSeconds: TimeInterval = SidebarGCConfig.defaultAskGraceSeconds,
         imageMinKeepCount: Int = SidebarGCConfig.defaultImageMinKeepCount,
-        backgroundMaxDeletesPerTick: Int = SidebarGCConfig.defaultBackgroundMaxDeletesPerTick,
-        backgroundIdleSeconds: TimeInterval = SidebarGCConfig.defaultBackgroundIdleSeconds,
-        backgroundCooldownSeconds: TimeInterval = SidebarGCConfig.defaultBackgroundCooldownSeconds,
-        unreadClearIdleSeconds: TimeInterval = SidebarGCConfig.defaultUnreadClearIdleSeconds
+        imageGraceSeconds: TimeInterval = SidebarGCConfig.defaultImageGraceSeconds,
+        failedSlotGraceSeconds: TimeInterval = SidebarGCConfig.defaultFailedSlotGraceSeconds
     ) {
         self.enabled = enabled
-        self.taskTTLSeconds = max(0, taskTTLSeconds)
-        self.askTTLSeconds = max(0, askTTLSeconds)
-        self.imageTTLSeconds = max(0, imageTTLSeconds)
+        self.askKeepCount = max(0, askKeepCount)
         self.imageMinKeepCount = max(0, imageMinKeepCount)
-        self.backgroundMaxDeletesPerTick = min(max(1, backgroundMaxDeletesPerTick), 10)
-        self.backgroundIdleSeconds = max(0, backgroundIdleSeconds)
-        self.backgroundCooldownSeconds = max(0, backgroundCooldownSeconds)
-        self.unreadClearIdleSeconds = max(0, unreadClearIdleSeconds)
+        self.askGraceSeconds = max(0, askGraceSeconds)
+        self.imageGraceSeconds = max(0, imageGraceSeconds)
+        self.failedSlotGraceSeconds = max(0, failedSlotGraceSeconds)
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled
-        case taskTTLSeconds = "task_ttl_seconds"
-        case askTTLSeconds = "ask_ttl_seconds"
-        case imageTTLSeconds = "image_ttl_seconds"
+        case askKeepCount = "ask_keep_count"
+        case askGraceSeconds = "ask_grace_seconds"
         case imageMinKeepCount = "image_min_keep"
-        case backgroundMaxDeletesPerTick = "max_per_tick"
-        case backgroundIdleSeconds = "idle_seconds"
-        case backgroundCooldownSeconds = "cooldown_seconds"
-        case unreadClearIdleSeconds = "unread_clear_idle_seconds"
+        case imageGraceSeconds = "image_grace_seconds"
+        case failedSlotGraceSeconds = "failed_slot_grace_seconds"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        func val<T: Decodable>(_ k: CodingKeys, _ d: T) -> T {
+            (try? c.decodeIfPresent(T.self, forKey: k)) ?? d
+        }
         self.init(
-            enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true,
-            taskTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .taskTTLSeconds))
-                ?? Self.defaultTaskTTLSeconds,
-            askTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .askTTLSeconds))
-                ?? Self.defaultAskTTLSeconds,
-            imageTTLSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .imageTTLSeconds))
-                ?? Self.defaultImageTTLSeconds,
-            imageMinKeepCount: (try? c.decodeIfPresent(Int.self, forKey: .imageMinKeepCount))
-                ?? Self.defaultImageMinKeepCount,
-            backgroundMaxDeletesPerTick: (try? c.decodeIfPresent(Int.self, forKey: .backgroundMaxDeletesPerTick))
-                ?? Self.defaultBackgroundMaxDeletesPerTick,
-            backgroundIdleSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .backgroundIdleSeconds))
-                ?? Self.defaultBackgroundIdleSeconds,
-            backgroundCooldownSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .backgroundCooldownSeconds))
-                ?? Self.defaultBackgroundCooldownSeconds,
-            unreadClearIdleSeconds: (try? c.decodeIfPresent(TimeInterval.self, forKey: .unreadClearIdleSeconds))
-                ?? Self.defaultUnreadClearIdleSeconds
+            enabled: val(.enabled, true),
+            askKeepCount: val(.askKeepCount, Self.defaultAskKeepCount),
+            askGraceSeconds: val(.askGraceSeconds, Self.defaultAskGraceSeconds),
+            imageMinKeepCount: val(.imageMinKeepCount, Self.defaultImageMinKeepCount),
+            imageGraceSeconds: val(.imageGraceSeconds, Self.defaultImageGraceSeconds),
+            failedSlotGraceSeconds: val(.failedSlotGraceSeconds, Self.defaultFailedSlotGraceSeconds)
         )
     }
 }
@@ -97,10 +74,7 @@ public struct SidebarGCRequest: Codable, Sendable, Equatable {
     }
 
     public func toJSON() -> JSONValue {
-        var obj: [String: JSONValue] = [
-            "dry_run": .bool(dryRun),
-            "include_images": .bool(includeImages),
-        ]
+        var obj: [String: JSONValue] = ["dry_run": .bool(dryRun), "include_images": .bool(includeImages)]
         if let olderThanSeconds { obj["older_than_seconds"] = .double(olderThanSeconds) }
         if let limit { obj["limit"] = .int(limit) }
         return .object(obj)
@@ -110,15 +84,13 @@ public struct SidebarGCRequest: Codable, Sendable, Equatable {
         let obj = value?.objectValue ?? [:]
         let older: TimeInterval? = {
             if case .double(let d) = obj["older_than_seconds"], d.isFinite, d >= 0 { return d }
-            if let i = obj["older_than_seconds"]?.intValue, i >= 0 { return Double(i) }
-            return nil
+            return obj["older_than_seconds"]?.intValue.flatMap { $0 >= 0 ? Double($0) : nil }
         }()
-        let lim = obj["limit"]?.intValue.map { max(1, min($0, 200)) }
         return SidebarGCRequest(
             dryRun: obj["dry_run"]?.boolValue ?? false,
             olderThanSeconds: older,
             includeImages: obj["include_images"]?.boolValue ?? false,
-            limit: lim
+            limit: obj["limit"]?.intValue.map { max(1, min($0, 200)) }
         )
     }
 }
@@ -160,31 +132,47 @@ public struct SidebarGCCandidate: Codable, Sendable, Equatable {
     }
 }
 
+public struct SidebarGCProtectedCounts: Codable, Sendable, Equatable {
+    public var active: Int
+    public var protectedImages: Int
+    public var withinTTL: Int
+    public var alreadyCleaned: Int
+
+    public init(
+        active: Int = 0,
+        protectedImages: Int = 0,
+        withinTTL: Int = 0,
+        alreadyCleaned: Int = 0
+    ) {
+        self.active = active
+        self.protectedImages = protectedImages
+        self.withinTTL = withinTTL
+        self.alreadyCleaned = alreadyCleaned
+    }
+
+    public func toJSON() -> JSONValue {
+        .object([
+            "active": .int(active),
+            "protected_images": .int(protectedImages),
+            "within_ttl": .int(withinTTL),
+            "already_cleaned": .int(alreadyCleaned),
+        ])
+    }
+}
+
 public struct SidebarGCPlan: Sendable, Equatable {
     public var candidates: [SidebarGCCandidate]
     public var totalEligibleBeforeLimit: Int
-    public var skippedActiveCount: Int
-    public var skippedPendingDeliveryCount: Int
-    public var skippedProtectedImageCount: Int
-    public var skippedWithinTTLCount: Int
-    public var alreadyCleanedCount: Int
+    public var protectedCounts: SidebarGCProtectedCounts
 
     public init(
         candidates: [SidebarGCCandidate] = [],
         totalEligibleBeforeLimit: Int = 0,
-        skippedActiveCount: Int = 0,
-        skippedPendingDeliveryCount: Int = 0,
-        skippedProtectedImageCount: Int = 0,
-        skippedWithinTTLCount: Int = 0,
-        alreadyCleanedCount: Int = 0
+        protectedCounts: SidebarGCProtectedCounts = SidebarGCProtectedCounts()
     ) {
         self.candidates = candidates
         self.totalEligibleBeforeLimit = totalEligibleBeforeLimit
-        self.skippedActiveCount = skippedActiveCount
-        self.skippedPendingDeliveryCount = skippedPendingDeliveryCount
-        self.skippedProtectedImageCount = skippedProtectedImageCount
-        self.skippedWithinTTLCount = skippedWithinTTLCount
-        self.alreadyCleanedCount = alreadyCleanedCount
+        self.protectedCounts = protectedCounts
     }
 }
 
@@ -196,42 +184,25 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
     public var alreadyMissingIds: [String]
     public var notVisibleInSidebarIds: [String]
     public var failedOrYieldedIds: [String]
-    public var skippedActiveCount: Int
-    public var skippedPendingDeliveryCount: Int
-    public var skippedProtectedImageCount: Int
-    public var skippedWithinTTLCount: Int
-    public var alreadyCleanedCount: Int
+    public var protectedCounts: SidebarGCProtectedCounts
     public var personalChatsUntouched: Bool
     public var diskSnapshots: RunSnapshotGCResult?
 
     public init(
         dryRun: Bool,
-        candidates: [SidebarGCCandidate] = [],
-        totalEligibleBeforeLimit: Int = 0,
-        deletedIds: [String] = [],
-        alreadyMissingIds: [String] = [],
-        notVisibleInSidebarIds: [String] = [],
-        failedOrYieldedIds: [String] = [],
-        skippedActiveCount: Int = 0,
-        skippedPendingDeliveryCount: Int = 0,
-        skippedProtectedImageCount: Int = 0,
-        skippedWithinTTLCount: Int = 0,
-        alreadyCleanedCount: Int = 0,
+        plan: SidebarGCPlan = SidebarGCPlan(),
+        outcome: SidebarSweepOutcome = SidebarSweepOutcome(),
         personalChatsUntouched: Bool = true,
         diskSnapshots: RunSnapshotGCResult? = nil
     ) {
         self.dryRun = dryRun
-        self.candidates = candidates
-        self.totalEligibleBeforeLimit = totalEligibleBeforeLimit
-        self.deletedIds = deletedIds
-        self.alreadyMissingIds = alreadyMissingIds
-        self.notVisibleInSidebarIds = notVisibleInSidebarIds
-        self.failedOrYieldedIds = failedOrYieldedIds
-        self.skippedActiveCount = skippedActiveCount
-        self.skippedPendingDeliveryCount = skippedPendingDeliveryCount
-        self.skippedProtectedImageCount = skippedProtectedImageCount
-        self.skippedWithinTTLCount = skippedWithinTTLCount
-        self.alreadyCleanedCount = alreadyCleanedCount
+        self.candidates = plan.candidates
+        self.totalEligibleBeforeLimit = plan.totalEligibleBeforeLimit
+        self.deletedIds = outcome.deletedIds
+        self.alreadyMissingIds = outcome.alreadyMissingIds
+        self.notVisibleInSidebarIds = outcome.notVisibleInSidebarIds
+        self.failedOrYieldedIds = outcome.failedOrYieldedIds
+        self.protectedCounts = plan.protectedCounts
         self.personalChatsUntouched = personalChatsUntouched
         self.diskSnapshots = diskSnapshots
     }
@@ -252,13 +223,7 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
             "not_visible_in_sidebar": .array(notVisibleInSidebarIds.map(JSONValue.string)),
             "failed_or_yielded_count": .int(failedOrYieldedIds.count),
             "failed_or_yielded": .array(failedOrYieldedIds.map(JSONValue.string)),
-            "skipped_protected": .object([
-                "active": .int(skippedActiveCount),
-                "pending_delivery": .int(skippedPendingDeliveryCount),
-                "protected_images": .int(skippedProtectedImageCount),
-                "within_ttl": .int(skippedWithinTTLCount),
-                "already_cleaned": .int(alreadyCleanedCount),
-            ]),
+            "skipped_protected": protectedCounts.toJSON(),
             "personal_chats_untouched": .bool(personalChatsUntouched),
         ]
         if let diskSnapshots { obj["disk_snapshots"] = diskSnapshots.toJSON() }
@@ -269,30 +234,18 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
 public enum SidebarGCPlanner {
     public static func isManagedSidebarConversationId(_ raw: String) -> Bool {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.hasPrefix("c_") && clean.count > 2
-            && !clean.contains(where: { $0.isWhitespace || $0.isNewline })
+        return clean.hasPrefix("c_") && clean.count > 2 && !clean.contains(where: { $0.isWhitespace || $0.isNewline })
     }
 
     public static func parseDuration(_ raw: String) -> TimeInterval? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
-        if let plain = Double(trimmed), plain.isFinite, plain >= 0 {
-            return min(plain, 365 * 86_400)
-        }
-        guard let unit = trimmed.last, ["s", "m", "h", "d"].contains(unit) else { return nil }
-        let numStr = String(trimmed.dropLast())
-        guard !numStr.isEmpty, let value = Double(numStr), value.isFinite, value >= 0 else { return nil }
-        let multiplier: Double =
-            switch unit {
-            case "s": 1
-            case "m": 60
-            case "h": 3600
-            case "d": 86_400
-            default: 1
-            }
-        let seconds = value * multiplier
-        guard seconds.isFinite, seconds >= 0 else { return nil }
-        return min(seconds, 365 * 86_400)
+        if let plain = Double(trimmed), plain.isFinite, plain >= 0 { return min(plain, 365 * 86_400) }
+        guard let unit = trimmed.last, let mult: Double = ["s": 1, "m": 60, "h": 3600, "d": 86_400][unit],
+            let val = Double(trimmed.dropLast()), val.isFinite, val >= 0
+        else { return nil }
+        let sec = val * mult
+        return sec.isFinite && sec >= 0 ? min(sec, 365 * 86_400) : nil
     }
 
     public static func selectCandidates(
@@ -300,23 +253,24 @@ public enum SidebarGCPlanner {
         now: Double,
         config: SidebarGCConfig,
         request: SidebarGCRequest,
-        isBackgroundAuto: Bool = false,
-        excludedConversationIds: Set<String> = []
+        inFlightHarvestRunIds: Set<String> = [],
+        activeSlotRunIds: Set<String> = [],
+        activeSlotConversationIds: Set<String> = []
     ) -> SidebarGCPlan {
-        if isBackgroundAuto && !config.enabled {
-            return SidebarGCPlan()
-        }
         var grouped: [String: [RunRecord]] = [:]
         for run in runs {
             let cid = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isManagedSidebarConversationId(cid) else { continue }
-            grouped[cid, default: []].append(run)
+            if isManagedSidebarConversationId(cid) {
+                grouped[cid, default: []].append(run)
+            }
         }
         struct ConvMeta {
             let convId: String
             let runIds: [String]
             let isImage: Bool
             let isTask: Bool
+            let hasFailedOrCancelled: Bool
+            let hasUnsavedImage: Bool
             let lastActivityAt: Double
             let ageSeconds: Double
             let title: String?
@@ -324,91 +278,141 @@ public enum SidebarGCPlanner {
         var plan = SidebarGCPlan()
         var readyConvs: [ConvMeta] = []
         for (cid, group) in grouped {
-            if group.contains(where: { !$0.status.isTerminal }) {
-                plan.skippedActiveCount += 1
+            if activeSlotConversationIds.contains(cid)
+                || group.contains(where: {
+                    !$0.status.isTerminal || inFlightHarvestRunIds.contains($0.runId)
+                        || activeSlotRunIds.contains($0.runId)
+                })
+            {
+                plan.protectedCounts.active += 1
                 continue
             }
-            if group.contains(where: { $0.status == .done && $0.deliveryState == .pendingDelivery }) {
-                plan.skippedPendingDeliveryCount += 1
+            if group.allSatisfy({ $0.sidebarCleanedAt != nil }) {
+                plan.protectedCounts.alreadyCleaned += 1
                 continue
             }
             let lastAct = group.map { max($0.updatedAt, $0.createdAt) }.max() ?? 0
-            let allCleaned = group.allSatisfy { run in
-                guard let cleanedAt = run.sidebarCleanedAt else { return false }
-                return cleanedAt >= max(run.updatedAt, run.createdAt)
+            let isImg = group.contains { $0.strategy == .askImage }
+            let isTask = !isImg && group.contains { $0.strategy.usesSlot }
+            let latestStatus = group.max(by: { $0.updatedAt < $1.updatedAt })?.status
+            let hasFail = (latestStatus == .failed || latestStatus == .cancelled)
+            let unsavedImg = group.contains {
+                $0.strategy == .askImage && $0.status == .done && $0.imageGenerated == true
+                    && ($0.savedTo?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             }
-            if allCleaned {
-                plan.alreadyCleanedCount += 1
-                continue
-            }
-            let isImage = group.contains { $0.strategy == .askImage }
-            let isTask = !isImage && group.contains { $0.strategy.usesSlot || $0.mode == .task }
             let latestTitle = group.sorted { $0.updatedAt > $1.updatedAt }.compactMap(\.title).first {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
-            let sortedRunIds = group.sorted { $0.createdAt < $1.createdAt }.map(\.runId)
             readyConvs.append(
                 ConvMeta(
                     convId: cid,
-                    runIds: sortedRunIds,
-                    isImage: isImage,
+                    runIds: group.sorted { $0.createdAt < $1.createdAt }.map(\.runId),
+                    isImage: isImg,
                     isTask: isTask,
+                    hasFailedOrCancelled: hasFail,
+                    hasUnsavedImage: unsavedImg,
                     lastActivityAt: lastAct,
                     ageSeconds: max(0, now - lastAct),
                     title: latestTitle
                 ))
         }
 
-        let imageConvsDesc = readyConvs.filter(\.isImage).sorted {
-            if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt > $1.lastActivityAt }
-            return $0.convId > $1.convId
+        let byNewest: (ConvMeta, ConvMeta) -> Bool = {
+            $0.lastActivityAt != $1.lastActivityAt ? $0.lastActivityAt > $1.lastActivityAt : $0.convId > $1.convId
         }
-        let protectedImageIds = Set(imageConvsDesc.prefix(config.imageMinKeepCount).map(\.convId))
-
+        let keptImages = Set(
+            readyConvs.filter(\.isImage).sorted(by: byNewest).prefix(config.imageMinKeepCount).map(\.convId))
+        let keptAsks = Set(
+            readyConvs.filter { !$0.isImage && !$0.isTask }.sorted(by: byNewest).prefix(config.askKeepCount)
+                .map(\.convId))
+        let manualOlder = request.olderThanSeconds
         var eligible: [SidebarGCCandidate] = []
         for item in readyConvs {
-            if excludedConversationIds.contains(item.convId) { continue }
             let category: String
             if item.isImage {
-                let liftImageShield = !isBackgroundAuto && request.includeImages
-                let ttl = liftImageShield ? (request.olderThanSeconds ?? config.imageTTLSeconds) : config.imageTTLSeconds
-                let protectedByKeepWindow = !liftImageShield && protectedImageIds.contains(item.convId)
-                if protectedByKeepWindow || item.ageSeconds < ttl {
-                    plan.skippedProtectedImageCount += 1
+                let lift = request.includeImages
+                let grace =
+                    lift
+                    ? (manualOlder ?? config.imageGraceSeconds)
+                    : max(config.imageGraceSeconds, manualOlder ?? 0)
+                if item.hasUnsavedImage || (!lift && keptImages.contains(item.convId)) || item.ageSeconds < grace {
+                    plan.protectedCounts.protectedImages += 1
                     continue
                 }
                 category = "ask_image"
-            } else {
-                let defaultTTL = item.isTask ? config.taskTTLSeconds : config.askTTLSeconds
-                let ttl = isBackgroundAuto ? defaultTTL : (request.olderThanSeconds ?? defaultTTL)
-                if item.ageSeconds < ttl {
-                    plan.skippedWithinTTLCount += 1
+            } else if item.isTask {
+                if item.ageSeconds < (manualOlder ?? (item.hasFailedOrCancelled ? config.failedSlotGraceSeconds : 0)) {
+                    plan.protectedCounts.withinTTL += 1
                     continue
                 }
-                category = item.isTask ? "task" : "ask"
+                category = "task"
+            } else {
+                if manualOlder.map({ item.ageSeconds < $0 })
+                    ?? (keptAsks.contains(item.convId) || item.ageSeconds < config.askGraceSeconds)
+                {
+                    plan.protectedCounts.withinTTL += 1
+                    continue
+                }
+                category = "ask"
             }
             eligible.append(
                 SidebarGCCandidate(
-                    conversationId: item.convId, runIds: item.runIds, category: category,
-                    lastActivityAt: item.lastActivityAt, ageSeconds: item.ageSeconds, title: item.title))
+                    conversationId: item.convId,
+                    runIds: item.runIds,
+                    category: category,
+                    lastActivityAt: item.lastActivityAt,
+                    ageSeconds: item.ageSeconds,
+                    title: item.title
+                ))
         }
         // Sort eligible candidates newest-eligible-first (DESC) to match Gemini.app's top-down sidebar order,
-        // so both auto-GC and `gdd gc --limit N` immediately hit visible rows and pull deeper old rows up into view.
+        // so `gdd gc --limit N` immediately hits visible rows and pulls deeper old rows up into view.
         eligible.sort {
-            if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt > $1.lastActivityAt }
-            return $0.conversationId > $1.conversationId
+            $0.lastActivityAt != $1.lastActivityAt
+                ? $0.lastActivityAt > $1.lastActivityAt : $0.conversationId > $1.conversationId
         }
         plan.totalEligibleBeforeLimit = eligible.count
-        let effectiveLimit: Int? =
-            isBackgroundAuto
-            ? min(request.limit ?? config.backgroundMaxDeletesPerTick, config.backgroundMaxDeletesPerTick)
-            : request.limit
-        if let cap = effectiveLimit {
-            plan.candidates = Array(eligible.prefix(max(0, cap)))
-        } else {
-            plan.candidates = eligible
-        }
+        plan.candidates = request.limit.map { Array(eligible.prefix(max(0, $0))) } ?? eligible
         return plan
+    }
+
+    public static func previewOfflineGC(
+        request: SidebarGCRequest,
+        stateDir: URL?,
+        now: Double = Date().timeIntervalSince1970
+    ) -> SidebarGCResult {
+        let cfg = GDDConfigStore.load(stateDir: stateDir)
+        let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)
+        let activeSlots = (roLedger?.loadAllSlots() ?? []).filter { $0.status != "idle" }
+        let slotRunIds = Set(activeSlots.compactMap(\.runId))
+        let plan = selectCandidates(
+            runs: roLedger?.listAllManagedSidebarRuns() ?? [],
+            now: now,
+            config: cfg.sidebarGC,
+            request: request,
+            activeSlotRunIds: slotRunIds,
+            activeSlotConversationIds: Set(activeSlots.compactMap(\.convId))
+        )
+        var diskRes: RunSnapshotGCResult?
+        if cfg.snapshotGC.enabled {
+            let runsDir =
+                stateDir?.appendingPathComponent("runs", isDirectory: true) ?? GDDPaths.defaultRunsDirectoryURL
+            var runsById: [String: RunRecord] = [:]
+            for r in (roLedger?.listRuns(limit: 10_000) ?? [])
+                + (roLedger?.listRuns(limit: 10_000, activeOnly: true) ?? [])
+            {
+                runsById[r.runId] = r
+            }
+            diskRes = RunSnapshotGC.execute(
+                runsRoot: runsDir,
+                runsById: runsById,
+                activeLeasedRunIds: slotRunIds,
+                now: now,
+                config: cfg.snapshotGC,
+                dryRun: true
+            )
+        }
+        return SidebarGCResult(dryRun: true, plan: plan, diskSnapshots: diskRes)
     }
 }
 
@@ -453,10 +457,7 @@ public enum SidebarGCCLIParser {
         if let extra = parsed.positional.first {
             throw CommandParseError.invalidInput("Unknown option or argument '\(extra)' for `gdd gc`.")
         }
-        var req = SidebarGCRequest(
-            dryRun: parsed.has("--dry-run"),
-            includeImages: parsed.has("--include-images")
-        )
+        var req = SidebarGCRequest(dryRun: parsed.has("--dry-run"), includeImages: parsed.has("--include-images"))
         if let rawOlder = parsed.last("--older-than") {
             guard let sec = SidebarGCPlanner.parseDuration(rawOlder) else {
                 throw CommandParseError.invalidInput(
@@ -471,7 +472,7 @@ public enum SidebarGCCLIParser {
             }
             req.limit = n
         }
-        func requireNonEmptyPath(_ flag: String, label: String) throws -> String? {
+        func requirePath(_ flag: String, _ label: String) throws -> String? {
             guard let raw = parsed.last(flag) else { return nil }
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else {
@@ -480,8 +481,11 @@ public enum SidebarGCCLIParser {
             return clean
         }
         return ParsedOptions(
-            request: req, json: parsed.has("--json"), help: false,
-            stateDirPath: try requireNonEmptyPath("--state-dir", label: "directory"),
-            socketPath: try requireNonEmptyPath("--socket", label: "socket"))
+            request: req,
+            json: parsed.has("--json"),
+            help: false,
+            stateDirPath: try requirePath("--state-dir", "directory"),
+            socketPath: try requirePath("--socket", "socket")
+        )
     }
 }

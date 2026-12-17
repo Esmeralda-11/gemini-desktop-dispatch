@@ -5,11 +5,8 @@ import Foundation
 import GDDCore
 
 extension GeminiDriver {
-    internal func withAutomationCriticalSection<T>(
-        op: String, isBackgroundMaintenance: Bool = false, _ body: () async throws -> T
-    ) async rethrows -> T {
-        _ = op
-        return try await automationState.withAutomation(isBackgroundMaintenance: isBackgroundMaintenance, body)
+    internal func withAutomationCriticalSection<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await automationState.withAutomation(body)
     }
 
     public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
@@ -88,17 +85,46 @@ extension GeminiDriver {
         (await stageController?.handle(.status))?.status?.recallHoldReason != nil
     }
 
-    public func systemHIDIdleSeconds() async -> Double? { Self.liveHIDIdleSecondsOrNil() }
+    public func isGeminiParkedOnVirtualStage() async -> Bool {
+        guard let snap = (await stageController?.handle(.status))?.status else { return false }
+        return snap.activeMode == .virtualStage && snap.isGeminiParked && snap.windowState == .cloakedOnStage
+    }
 
     public func isWindowUnparkedOnMainWithStageEnabled() async -> Bool {
         guard let snap = (await stageController?.handle(.status))?.status else { return false }
         return snap.activeMode == .virtualStage && !snap.isGeminiParked && snap.windowState != .cloakedOnStage
     }
 
+    internal enum SidebarDraftDisposition: Sendable, Equatable {
+        case clear
+        case skipConversation(String)
+        case yieldAllWithoutEscape
+    }
+
+    internal static func evaluateSidebarDraftDisposition(
+        hasUnsentDraft: Bool, selectedConversationId: String?
+    ) -> SidebarDraftDisposition {
+        guard hasUnsentDraft else { return .clear }
+        let selected = selectedConversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return selected.isEmpty ? .yieldAllWithoutEscape : .skipConversation(selected)
+    }
+
+    internal func currentSidebarDraftDisposition(
+        in window: AXUIElement, fallbackSelectedConversationId: String? = nil
+    ) -> SidebarDraftDisposition {
+        guard hasUnsentUserComposerDraft(in: window) else { return .clear }
+        let sel = readSelectedSidebarConversationId(in: window) ?? fallbackSelectedConversationId
+        return Self.evaluateSidebarDraftDisposition(hasUnsentDraft: true, selectedConversationId: sel)
+    }
+
+    internal func shouldDeferGlobalSidebarCleanup(in window: AXUIElement) -> Bool {
+        isRightPaneShowingUserTemporaryChat(in: window)
+            || currentSidebarDraftDisposition(in: window) == .yieldAllWithoutEscape
+    }
+
     internal func shouldAbortSidebarCleanup(_ shouldAbort: (@Sendable () async -> Bool)?) async -> Bool {
         if Task.isCancelled || windowPositioner.isGeminiFrontmost() { return true }
-        if let shouldAbort, await shouldAbort() { return true }
-        return false
+        return (await shouldAbort?()) == true
     }
 
     internal func recordSubmissionForTesting(
@@ -134,18 +160,9 @@ extension GeminiDriver {
         return GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(composer))
     }
 
-    /// Defers background sidebar cleanup (unread-dot clearing / optional managed Ask deletion) when `Gemini.app`
-    /// is not running, hidden, or minimized, or when the user opened a Temporary Chat or left an unsent draft.
-    public func shouldDeferBackgroundSidebarCleanup() async -> Bool {
-        guard ax.isAXTrusted() else { return false }
-        guard let window = await liveVisibleGeminiWindow() else {
-            return windowPositioner is LiveGeminiWindowPositioner
-        }
-        return hasForegroundTempChatOrDraft(in: window)
-    }
 
     internal func canPerformBackgroundSidebarCleanupLocked(in window: AXUIElement) async -> Bool {
-        await evaluateBackgroundSidebarCleanupAllowed { self.hasForegroundTempChatOrDraft(in: window) }
+        await evaluateBackgroundSidebarCleanupAllowed { self.shouldDeferGlobalSidebarCleanup(in: window) }
     }
 
     internal func evaluateForegroundUserActivity(hidIdleSeconds: Double, probeDraft: () async -> Bool) async -> Bool {

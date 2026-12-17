@@ -56,11 +56,28 @@ struct RouteAndVerifyTests {
         #expect(protoPlan.tracks[0].model == "carbon")
         #expect(protoPlan.tracks[0].level == nil)
 
-        // 2. >16KB repo context on review auto-escalates to File Bus slot AND keeps 2-track parallel fan-out (v4.1)!
+        // 2. >16KB repo context on review auto-escalates to File Bus slot even when 0 slots are idle
+        //    (queues FIFO, 1 track by default), and fans out to 2 tracks when `parallel: true` is passed.
+        let bigRepoSingle = try RouteCompiler.compile(
+            prompt: "全面盲审整个仓库的架构与安全边界",
+            requestedIntent: .review,
+            profile: .power,
+            repoDir: "/tmp/example-repo",
+            estimatedContextBytes: 64_000,
+            hasIdleSlot: false,
+            idleSlotCount: 0,
+            isGitRepoDir: true
+        )
+        #expect(bigRepoSingle.escalatedToSlot == true)
+        #expect(bigRepoSingle.tracks.count == 1)
+        #expect(bigRepoSingle.tracks[0].strategy == .slotReadOnly)
+        #expect(bigRepoSingle.tracks[0].mode == .task && bigRepoSingle.tracks[0].level == nil)
+
         let bigRepoPlan = try RouteCompiler.compile(
             prompt: "全面盲审整个仓库的架构与安全边界",
             requestedIntent: .review,
             profile: .power,
+            parallel: true,
             repoDir: "/tmp/example-repo",
             estimatedContextBytes: 64_000,
             hasIdleSlot: true,
@@ -73,11 +90,12 @@ struct RouteAndVerifyTests {
         #expect(bigRepoPlan.tracks.allSatisfy { $0.strategy.usesSlot })
         #expect(bigRepoPlan.tracks.allSatisfy { $0.mode == .task && $0.level == nil })
 
-        // 2b. Slot-mode brainstorm respects idleSlotCount cap (e.g. 2 idle slots -> 2 tracks, never over-commits).
+        // 2b. Explicit `parallel: true` slot-mode brainstorm respects idleSlotCount cap (2 idle slots -> 2 tracks).
         let bigBrainstormCap = try RouteCompiler.compile(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
             profile: .power,
+            parallel: true,
             slotMode: "pack",
             hasIdleSlot: true,
             idleSlotCount: 2
@@ -178,12 +196,23 @@ struct RouteAndVerifyTests {
         #expect(bypassAttempt.tracks[0].level == "high")
     }
 
-    @Test("Desktop-first quota policy keeps pure-text Ask brainstorm tracks on Gemini.app")
+    @Test("Desktop-first quota keeps single-request brainstorm to 1 track and fans out on parallel: true")
     func desktopFirstQuotaPolicy() throws {
-        let plan = try RouteCompiler.compile(
+        let defaultSingle = try RouteCompiler.compile(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
             profile: .power
+        )
+        #expect(defaultSingle.tracks.count == 1)
+        #expect(defaultSingle.tracks[0].strategy == .ask)
+        #expect(defaultSingle.tracks[0].model == "carbon")
+        #expect(defaultSingle.tracks[0].level == "high")
+
+        let plan = try RouteCompiler.compile(
+            prompt: "头脑风暴三套产品改版方案",
+            requestedIntent: .brainstorm,
+            profile: .power,
+            parallel: true
         )
         #expect(plan.tracks.count == 3)
         #expect(plan.tracks.allSatisfy { $0.strategy == .ask })
@@ -194,7 +223,7 @@ struct RouteAndVerifyTests {
     @Test("VerifyGate enforces closed-set profiles, rejects arbitrary shell_command/detect_py, and validates HTML")
     func verifyGateClosedSetAndHtmlCheck() async throws {
         #expect(try VerifyProfile.parse(.string("test")) == .test)
-        #expect(try VerifyProfile.parse(.string("code_test")) == .test)
+        #expect(throws: SecurityError.self) { _ = try VerifyProfile.parse(.string("code_test")) }
         #expect(try VerifyProfile.parse(.string("html_check")) == .htmlCheck)
         #expect(try VerifyProfile.parse(nil) == .none)
         #expect(throws: SecurityError.self) { _ = try VerifyProfile.parse(.string("ai_tone")) }

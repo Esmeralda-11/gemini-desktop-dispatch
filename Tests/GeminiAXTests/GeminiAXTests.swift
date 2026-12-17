@@ -2,9 +2,10 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import GDDCore
-@testable import GeminiAX
-import os
 import Testing
+import os
+
+@testable import GeminiAX
 
 @Suite("GeminiAX Fixtures, BookmarkReader, Selectors & Runtime Hardening")
 struct GeminiAXTests {
@@ -87,7 +88,8 @@ struct GeminiAXTests {
                     role: "AXGroup",
                     subrole: "AXHostingView",
                     children: [
-                        AXNode(role: "AXButton", description: "Auto, Adapts to your needs", enabled: true, selected: true),
+                        AXNode(
+                            role: "AXButton", description: "Auto, Adapts to your needs", enabled: true, selected: true),
                         AXNode(role: "AXButton", description: "Everyday help, 4 Hydrogen", enabled: true),
                         AXNode(role: "AXButton", description: "Deeper analysis, 4 Neon", enabled: true),
                         AXNode(role: "AXButton", description: "Code & complex work, 4 Carbon", enabled: true),
@@ -142,18 +144,30 @@ struct GeminiAXTests {
         let rows = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXHeading", description: "Compare A vs B")
-                    ])
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXStaticText", value: "Streaming partial table..."),
-                        AXNode(role: "AXButton", identifier: "copy-button", title: "Copy table", description: "Copy table", enabled: true),
-                        AXNode(role: "AXButton", identifier: "copy-button", title: "复制表格", description: "复制表格", enabled: true),
-                    ])
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Compare A vs B")
+                            ])
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "Streaming partial table..."),
+                                AXNode(
+                                    role: "AXButton", identifier: "copy-button", title: "Copy table",
+                                    description: "Copy table", enabled: true),
+                                AXNode(
+                                    role: "AXButton", identifier: "copy-button", title: "复制表格", description: "复制表格",
+                                    enabled: true),
+                            ])
+                    ]),
             ]
         )
         let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Compare A vs B", elapsed: 2.0)
@@ -165,19 +179,31 @@ struct GeminiAXTests {
         let rows = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXHeading", description: "Run local check")
-                    ])
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXStaticText", value: "正在等待输入"),
-                        AXNode(role: "AXStaticText", value: "Run `swift test` in workspace?"),
-                        AXNode(role: "AXButton", identifier: "tab_stop_allow", title: "允许，键盘快捷键为 ⌘↩", enabled: true),
-                        AXNode(role: "AXButton", identifier: "tab_stop_always_allow", title: "Always allow, keyboard shortcut ⇧⌘↩", enabled: true),
-                    ])
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Run local check")
+                            ])
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "正在等待输入"),
+                                AXNode(role: "AXStaticText", value: "Run `swift test` in workspace?"),
+                                AXNode(
+                                    role: "AXButton", identifier: "tab_stop_allow", title: "允许，键盘快捷键为 ⌘↩", enabled: true
+                                ),
+                                AXNode(
+                                    role: "AXButton", identifier: "tab_stop_always_allow",
+                                    title: "Always allow, keyboard shortcut ⇧⌘↩", enabled: true),
+                            ])
+                    ]),
             ]
         )
         let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Run local check", elapsed: 3.0)
@@ -192,20 +218,30 @@ struct GeminiAXTests {
         let runningStatusRows = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXHeading", description: "Build project")
-                    ])
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXButton", identifier: "tab_stop_tool_status", title: "Running...", enabled: true),
-                        AXNode(role: "AXButton", title: "Running tests", enabled: true),
-                        AXNode(role: "AXButton", title: "Continuing...", enabled: true),
-                        AXNode(role: "AXButton", title: "运行中...", enabled: true),
-                        AXNode(role: "AXButton", title: "正在运行", enabled: true),
-                    ])
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Build project")
+                            ])
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(
+                                    role: "AXButton", identifier: "tab_stop_tool_status", title: "Running...",
+                                    enabled: true),
+                                AXNode(role: "AXButton", title: "Running tests", enabled: true),
+                                AXNode(role: "AXButton", title: "Continuing...", enabled: true),
+                                AXNode(role: "AXButton", title: "运行中...", enabled: true),
+                                AXNode(role: "AXButton", title: "正在运行", enabled: true),
+                            ])
+                    ]),
             ]
         )
         let runningState = GeminiSelectors.extractTurnState(
@@ -243,11 +279,17 @@ struct GeminiAXTests {
         let singleFail = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Something went wrong. Please try again.")
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(
+                                    role: "AXGroup", identifier: "chat.failedTurnErrorView",
+                                    description: "Something went wrong. Please try again.")
+                            ])
                     ])
-                ])
             ]
         )
         #expect(
@@ -259,19 +301,29 @@ struct GeminiAXTests {
         let multiTurnRecovered = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 1 prompt")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Old network timeout")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 2 prompt")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "Fresh Turn 2 answer"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response", enabled: true),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 1 prompt")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Old network timeout")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 2 prompt")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "Fresh Turn 2 answer"),
+                        AXNode(
+                            role: "AXButton", identifier: "copy-button", description: "Copy response", enabled: true),
+                    ]),
             ]
         )
         let recoveredState = GeminiSelectors.extractTurnState(
@@ -285,15 +337,22 @@ struct GeminiAXTests {
         let multiTurnStillRunning = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 1 prompt")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Old network timeout")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 2 prompt")
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 1 prompt")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Old network timeout")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 2 prompt")
+                    ]),
             ]
         )
         let pendingState = GeminiSelectors.extractTurnState(
@@ -310,24 +369,42 @@ struct GeminiAXTests {
         let rows = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXHeading", identifier: "copy-button-copy-button", description: "Very long prompt...")
-                    ])
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(role: "AXStaticText", identifier: "thinkingBubbleHeader", value: "Analyzed request"),
-                        AXNode(role: "AXButton", identifier: "code-widget", title: longCode, description: "Copy code", enabled: true),
-                        AXNode(role: "AXGroup", children: [
-                            AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response", enabled: true)
-                        ]),
-                    ])
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(
+                                    role: "AXHeading", identifier: "copy-button-copy-button",
+                                    description: "Very long prompt...")
+                            ])
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXCell",
+                            children: [
+                                AXNode(
+                                    role: "AXStaticText", identifier: "thinkingBubbleHeader", value: "Analyzed request"),
+                                AXNode(
+                                    role: "AXButton", identifier: "code-widget", title: longCode,
+                                    description: "Copy code", enabled: true),
+                                AXNode(
+                                    role: "AXGroup",
+                                    children: [
+                                        AXNode(
+                                            role: "AXButton", identifier: "copy-button", description: "Copy response",
+                                            enabled: true)
+                                    ]),
+                            ])
+                    ]),
             ]
         )
 
-        let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Prefix not in elided heading", elapsed: 4.0)
+        let state = GeminiSelectors.extractTurnState(
+            from: rows, expectedPromptPrefix: "Prefix not in elided heading", elapsed: 4.0)
         guard case .done(let markdown, let steps, _) = state else {
             Issue.record("Expected .done, got \(state)")
             return
@@ -343,7 +420,8 @@ struct GeminiAXTests {
             children: [
                 AXNode(role: "AXButton", identifier: "chat-input-mode-assign", selected: true),
                 AXNode(role: "AXButton", identifier: "chat-input-mode-ask", selected: false),
-                AXNode(role: "AXButton", identifier: "tempChat_button", description: "Exit temporary chat", selected: true),
+                AXNode(
+                    role: "AXButton", identifier: "tempChat_button", description: "Exit temporary chat", selected: true),
                 AXNode(role: "AXButton", description: "Remove", enabled: true),
                 AXNode(role: "AXButton", description: "my-repo", enabled: true),
             ]
@@ -368,7 +446,7 @@ struct GeminiAXTests {
         let zhTempPane = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXTextArea", description: "在临时对话中提问"),
+                AXNode(role: "AXTextArea", description: "在临时对话中提问")
             ]
         )
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: zhTempPane) == true)
@@ -377,7 +455,7 @@ struct GeminiAXTests {
         let enTempPane = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXTextArea", description: "Ask questions in a temporary chat"),
+                AXNode(role: "AXTextArea", description: "Ask questions in a temporary chat")
             ]
         )
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: enTempPane) == true)
@@ -386,7 +464,7 @@ struct GeminiAXTests {
         let zhLivePostSendTempPane = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXTextArea", description: "通过临时对话提问", value: ""),
+                AXNode(role: "AXTextArea", description: "通过临时对话提问", value: "")
             ]
         )
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: zhLivePostSendTempPane) == true)
@@ -396,7 +474,7 @@ struct GeminiAXTests {
         let persistentDraftPane = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXTextArea", description: "问问 Gemini", value: "请帮我写一个临时对话功能"),
+                AXNode(role: "AXTextArea", description: "问问 Gemini", value: "请帮我写一个临时对话功能")
             ]
         )
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: persistentDraftPane) == false)
@@ -406,8 +484,10 @@ struct GeminiAXTests {
         // static banner detection, and empty sidebar conversation ID filtering:
         let zhExitShortcutBtn = AXNode(role: "AXButton", identifier: "tempChat_button", description: "关闭临时对话，键盘快捷键为 ⌘T")
         let enExitShortcutBtn = AXNode(role: "AXButton", description: "Exit temporary chat (⇧⌘T)")
-        let unselectedTempBtn = AXNode(role: "AXButton", identifier: "tempChat_button", description: "开启临时对话，键盘快捷键为 ⌘T", selected: false)
-        let sidebarTitledExit = AXNode(role: "AXButton", identifier: "sidebar.conversation.c_fake", description: "关闭临时对话")
+        let unselectedTempBtn = AXNode(
+            role: "AXButton", identifier: "tempChat_button", description: "开启临时对话，键盘快捷键为 ⌘T", selected: false)
+        let sidebarTitledExit = AXNode(
+            role: "AXButton", identifier: "sidebar.conversation.c_fake", description: "关闭临时对话")
         #expect(GeminiSelectors.isActiveExitTempChatButton(zhExitShortcutBtn) == true)
         #expect(GeminiSelectors.isActiveExitTempChatButton(enExitShortcutBtn) == true)
         #expect(GeminiSelectors.isActiveExitTempChatButton(unselectedTempBtn) == false)
@@ -431,8 +511,18 @@ struct GeminiAXTests {
                     role: "AXOutline",
                     children: [
                         AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", title: "临时对话")]),
-                        AXNode(role: "AXRow", children: [AXNode(role: "AXButton", identifier: "sidebar.conversation.", description: "Empty ID")]),
-                        AXNode(role: "AXRow", children: [AXNode(role: "AXButton", identifier: "sidebar.conversation.c_valid_1", description: "Valid Chat")]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXButton", identifier: "sidebar.conversation.", description: "Empty ID")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(
+                                    role: "AXButton", identifier: "sidebar.conversation.c_valid_1",
+                                    description: "Valid Chat")
+                            ]),
                     ]
                 ),
                 AXNode(role: "AXTextArea", description: "问问 Gemini"),
@@ -444,7 +534,7 @@ struct GeminiAXTests {
         let bannerTempPane = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXStaticText", value: "Temporary chats won't appear in recent chats"),
+                AXNode(role: "AXStaticText", value: "Temporary chats won't appear in recent chats")
             ]
         )
         #expect(GeminiSelectors.isUserOpenedTemporaryChatView(in: bannerTempPane) == true)
@@ -581,7 +671,8 @@ struct GeminiAXTests {
         let authorized = [AuthorizedFolderEntry(path: BookmarkReader.normalizePath(authorizedDir.path))]
 
         // Exact path (including trailing slash) succeeds.
-        let matched = try BookmarkReader.validateAuthorizedFolder(authorizedDir.path + "/", authorizedFolders: authorized)
+        let matched = try BookmarkReader.validateAuthorizedFolder(
+            authorizedDir.path + "/", authorizedFolders: authorized)
         #expect(matched.path == BookmarkReader.normalizePath(authorizedDir.path))
 
         // Basename-only MUST throw DriverError.unauthorizedFolder.
@@ -595,7 +686,8 @@ struct GeminiAXTests {
             Issue.record("Expected unauthorizedFolder for same-basename impostor path")
         } catch let err as DriverError {
             #expect(err.errorCode == "FOLDER_NOT_AUTHORIZED")
-            if case .unauthorizedFolder = err {} else {
+            if case .unauthorizedFolder = err {
+            } else {
                 Issue.record("Wrong DriverError case: \(err)")
             }
         }
@@ -611,24 +703,27 @@ struct GeminiAXTests {
     }
 
     @Test(
-        "GeminiDriver doctor(includeModels:includeFolders:) v5.6.0 zero-popover passive report & unauthorized guard"
+        "GeminiDriver doctor(includeModels:includeFolders:) v5.7.0 zero-popover passive report & unauthorized guard"
     )
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
-            AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha"),
+            AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha")
         ]
-        #expect(GeminiDriver.driverVersion == "5.6.0")
+        #expect(GeminiDriver.driverVersion == "5.7.0")
 
         // Default zero-popover doctor(includeModels: true): on cold cache, never actively pops open
         // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
         let passiveDriver = GeminiDriver(folderProvider: { mockFolders })
         let seeded = await passiveDriver.resolveModelCapabilities(for: 9876) {
-            (models: ["auto", "hydrogen", "carbon"], levelsByModel: ["auto": [], "hydrogen": ["low", "medium", "high"], "carbon": ["low", "high"]])
+            (
+                models: ["auto", "hydrogen", "carbon"],
+                levelsByModel: ["auto": [], "hydrogen": ["low", "medium", "high"], "carbon": ["low", "high"]]
+            )
         }
         #expect(seeded.models == ["auto", "hydrogen", "carbon"])
         await passiveDriver.clearCachedCapabilities()
         let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(passiveReport.version == "5.6.0")
+        #expect(passiveReport.version == "5.7.0")
         #expect(passiveReport.focusPreserved == true)
         #expect(passiveReport.availableModels.contains("auto"))
         #expect(passiveReport.availableModels.contains("hydrogen"))
@@ -643,7 +738,7 @@ struct GeminiAXTests {
         }
 
         let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "5.6.0")
+        #expect(reportWithoutFolders.version == "5.7.0")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
@@ -659,7 +754,8 @@ struct GeminiAXTests {
             Issue.record("Expected DriverError.unauthorizedFolder")
         } catch let err as DriverError {
             #expect(err.errorCode == "FOLDER_NOT_AUTHORIZED")
-            if case .unauthorizedFolder = err {} else {
+            if case .unauthorizedFolder = err {
+            } else {
                 Issue.record("Expected .unauthorizedFolder, got \(err)")
             }
         } catch {
@@ -696,7 +792,7 @@ struct GeminiAXTests {
                                 AXNode(
                                     role: "AXMenu",
                                     children: [
-                                        AXNode(role: "AXMenuItem", title: "Window", value: normReal, enabled: true),
+                                        AXNode(role: "AXMenuItem", title: "Window", value: normReal, enabled: true)
                                     ]
                                 )
                             ]
@@ -710,7 +806,9 @@ struct GeminiAXTests {
                         AXNode(role: "AXMenuItem", title: "Window", value: normOther, enabled: true),
                         AXNode(role: "AXMenuItem", title: "Window", value: normReal, enabled: true),
                         AXNode(role: "AXMenuItem", title: "Add new folder...", enabled: true),
-                        AXNode(role: "AXMenuItem", identifier: "performAction", title: "Window", value: normReal, enabled: true),
+                        AXNode(
+                            role: "AXMenuItem", identifier: "performAction", title: "Window", value: normReal,
+                            enabled: true),
                     ]
                 ),
             ]
@@ -762,7 +860,7 @@ struct GeminiAXTests {
         #expect(AXClient.selectBestWindowIndex(from: candidates) == 2)
 
         let allMinimized: [AXClient.WindowCandidate] = [
-            .init(index: 0, size: CGSize(width: 1200, height: 800), isMinimized: true),
+            .init(index: 0, size: CGSize(width: 1200, height: 800), isMinimized: true)
         ]
         #expect(AXClient.selectBestWindowIndex(from: allMinimized) == nil)
     }
@@ -825,7 +923,7 @@ struct GeminiAXTests {
         } catch let err as DriverError {
             #expect(err.errorCode == "WINDOW_NOT_FOUND")
             #expect(err.isRecoverableTransient == true)
-            #expect(failAttempts.withLock { $0 } == 4) // 1 initial + 3 retries
+            #expect(failAttempts.withLock { $0 } == 4)  // 1 initial + 3 retries
         }
 
         // 3. Non-transient errors do NOT retry.
@@ -970,7 +1068,8 @@ struct GeminiAXTests {
         // 3. Inject stop_button into window_skeleton rightPane -> short-circuits to .generating!
         var streamingPane = baseRightPane
         var streamingChildren = streamingPane.children ?? []
-        streamingChildren.append(AXNode(role: "AXButton", identifier: "stop_button", description: "Stop generating", enabled: true))
+        streamingChildren.append(
+            AXNode(role: "AXButton", identifier: "stop_button", description: "Stop generating", enabled: true))
         streamingPane.children = streamingChildren
         #expect(GeminiSelectors.quickTurnProbe(in: streamingPane) == .generating)
 
@@ -979,17 +1078,23 @@ struct GeminiAXTests {
             role: "AXGroup",
             children: [
                 AXNode(role: "AXButton", description: "停止生成", enabled: true),
-                AXNode(role: "AXGroup", children: [
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXHeading", description: "分析日志")
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXHeading", description: "分析日志")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "正在分析中..."),
+                                AXNode(role: "AXButton", title: "Running...", enabled: true),
+                                AXNode(role: "AXButton", title: "Continuing...", enabled: true),
+                                AXNode(role: "AXButton", title: "运行中...", enabled: true),
+                            ]),
                     ]),
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXStaticText", value: "正在分析中..."),
-                        AXNode(role: "AXButton", title: "Running...", enabled: true),
-                        AXNode(role: "AXButton", title: "Continuing...", enabled: true),
-                        AXNode(role: "AXButton", title: "运行中...", enabled: true),
-                    ]),
-                ]),
             ]
         )
         #expect(GeminiSelectors.quickTurnProbe(in: zhStreamingPane, expectedPromptPrefix: "分析日志") == .generating)
@@ -999,19 +1104,27 @@ struct GeminiAXTests {
             role: "AXGroup",
             children: [
                 AXNode(role: "AXButton", identifier: "stop_button", description: "Stop", enabled: true),
-                AXNode(role: "AXGroup", children: [
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXHeading", description: "Run local check")
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Run local check")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "Run command?"),
+                                AXNode(role: "AXButton", title: "允许，键盘快捷键为 ⌘↩", enabled: true),
+                                AXNode(role: "AXButton", title: "Always allow, keyboard shortcut ⇧⌘↩", enabled: true),
+                            ]),
                     ]),
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXStaticText", value: "Run command?"),
-                        AXNode(role: "AXButton", title: "允许，键盘快捷键为 ⌘↩", enabled: true),
-                        AXNode(role: "AXButton", title: "Always allow, keyboard shortcut ⇧⌘↩", enabled: true),
-                    ]),
-                ]),
             ]
         )
-        #expect(GeminiSelectors.quickTurnProbe(in: approvalInRowPane, expectedPromptPrefix: "Run local check") == .needsFullRead)
+        #expect(
+            GeminiSelectors.quickTurnProbe(in: approvalInRowPane, expectedPromptPrefix: "Run local check")
+                == .needsFullRead)
 
         // 6. Stop button present + direct approval button (row-less shallow snap) -> .needsFullRead!
         let approvalDirectPane = AXNode(
@@ -1038,25 +1151,40 @@ struct GeminiAXTests {
             role: "AXGroup",
             children: [
                 AXNode(role: "AXButton", identifier: "stop_button", description: "Stop", enabled: true),
-                AXNode(role: "AXGroup", children: [
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXHeading", description: "Turn 1 prompt")
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Turn 1 prompt")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXButton", title: "Allow", enabled: true),
+                                AXNode(
+                                    role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Old error"),
+                                AXNode(
+                                    role: "AXButton", identifier: "copy-button", description: "Copy response",
+                                    enabled: true),
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Turn 2 prompt")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "Streaming Turn 2...")
+                            ]),
                     ]),
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXButton", title: "Allow", enabled: true),
-                        AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "Old error"),
-                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response", enabled: true),
-                    ]),
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXHeading", description: "Turn 2 prompt")
-                    ]),
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXStaticText", value: "Streaming Turn 2..."),
-                    ]),
-                ]),
             ]
         )
-        #expect(GeminiSelectors.quickTurnProbe(in: multiTurnStreamingPane, expectedPromptPrefix: "Turn 2 prompt") == .generating)
+        #expect(
+            GeminiSelectors.quickTurnProbe(in: multiTurnStreamingPane, expectedPromptPrefix: "Turn 2 prompt")
+                == .generating)
 
         // 9. Attached Task-mode folder literally named "Run" (after Remove button) must NOT defeat .generating!
         let runFolderChipPane = AXNode(
@@ -1074,18 +1202,28 @@ struct GeminiAXTests {
             role: "AXGroup",
             children: [
                 AXNode(role: "AXButton", identifier: "stop_button", description: "Stop", enabled: true),
-                AXNode(role: "AXGroup", children: [
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXHeading", description: "Turn 2 prompt")
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Turn 2 prompt")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "Done answer"),
+                                AXNode(
+                                    role: "AXButton", identifier: "copy-button", description: "Copy response",
+                                    enabled: true),
+                            ]),
                     ]),
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXStaticText", value: "Done answer"),
-                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response", enabled: true),
-                    ]),
-                ]),
             ]
         )
-        #expect(GeminiSelectors.quickTurnProbe(in: finishedWithCopyPane, expectedPromptPrefix: "Turn 2 prompt") == .needsFullRead)
+        #expect(
+            GeminiSelectors.quickTurnProbe(in: finishedWithCopyPane, expectedPromptPrefix: "Turn 2 prompt")
+                == .needsFullRead)
     }
 
     @Test("PID-scoped model capability cache hits within 600s TTL and invalidates on PID change or TTL expiry")
@@ -1164,7 +1302,9 @@ struct GeminiAXTests {
         #expect(probeCount.withLock { $0 } == 4)
     }
 
-    @Test("TurnObserver multi-element wait and GeminiDriver.waitForTurnSignal watch all 4 AX events and respect cancellation")
+    @Test(
+        "TurnObserver multi-element wait and GeminiDriver.waitForTurnSignal watch all 4 AX events and respect cancellation"
+    )
     func turnObserverMultiElementAndWaitForTurnSignal() async {
         // Verify GeminiDriver watches all 4 required AX notifications for event-driven wakeup.
         #expect(GeminiDriver.turnSignalNotifications.contains(kAXUIElementDestroyedNotification))
@@ -1226,23 +1366,32 @@ struct GeminiAXTests {
                 AXNode(role: "AXButton", description: "超级详尽", enabled: true),
             ]
         )
-        #expect(GeminiSelectors.extractThinkingLevelOptions(from: zhKeywordOnlyPopover).map(\.canonical) == ["low", "medium", "high"])
+        #expect(
+            GeminiSelectors.extractThinkingLevelOptions(from: zhKeywordOnlyPopover).map(\.canonical) == [
+                "low", "medium", "high",
+            ])
 
         // 2. Chinese AI tool disclaimer "Gemini 是一款 AI 工具，其回答未必正确无误。" must be stripped cleanly.
         let zhDisclaimerRows = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "请只回复两个字母：OK")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "OK"),
-                    AXNode(role: "AXStaticText", value: "Gemini 是一款 AI 工具，其回答未必正确无误。"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "复制回答", enabled: true),
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "Gemini 是一款 AI 工具，其回答未必正确无误。"),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "请只回复两个字母：OK")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "OK"),
+                        AXNode(role: "AXStaticText", value: "Gemini 是一款 AI 工具，其回答未必正确无误。"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "复制回答", enabled: true),
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "Gemini 是一款 AI 工具，其回答未必正确无误。")
+                    ]),
             ]
         )
         let zhState = GeminiSelectors.extractTurnState(
@@ -1262,11 +1411,15 @@ struct GeminiAXTests {
                 AXNode(
                     role: "AXMenuBar",
                     children: [
-                        AXNode(role: "AXMenuBarItem", title: "Window", children: [
-                            AXNode(role: "AXMenu", children: [
-                                AXNode(role: "AXMenuItem", title: "slot-1", value: slot1Raw, enabled: true)
+                        AXNode(
+                            role: "AXMenuBarItem", title: "Window",
+                            children: [
+                                AXNode(
+                                    role: "AXMenu",
+                                    children: [
+                                        AXNode(role: "AXMenuItem", title: "slot-1", value: slot1Raw, enabled: true)
+                                    ])
                             ])
-                        ])
                     ]
                 ),
                 AXNode(
@@ -1292,9 +1445,17 @@ struct GeminiAXTests {
                                                                 AXNode(
                                                                     role: "AXScrollArea",
                                                                     children: [
-                                                                        AXNode(role: "AXMenuItem", title: "slot-1", value: slot1Raw, enabled: true),
-                                                                        AXNode(role: "AXMenuItem", title: "slot-2", value: slot2Raw, enabled: true),
-                                                                        AXNode(role: "AXMenuItem", identifier: "performAction", title: "slot-1", value: slot1Raw, enabled: true),
+                                                                        AXNode(
+                                                                            role: "AXMenuItem", title: "slot-1",
+                                                                            value: slot1Raw, enabled: true),
+                                                                        AXNode(
+                                                                            role: "AXMenuItem", title: "slot-2",
+                                                                            value: slot2Raw, enabled: true),
+                                                                        AXNode(
+                                                                            role: "AXMenuItem",
+                                                                            identifier: "performAction",
+                                                                            title: "slot-1", value: slot1Raw,
+                                                                            enabled: true),
                                                                     ]
                                                                 )
                                                             ]
@@ -1328,14 +1489,24 @@ struct GeminiAXTests {
 
     @Test("matchesExactApprovalButton requires exact normalized equality and never clicks Always allow for Allow")
     func exactApprovalButtonMatching() {
-        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "允许，键盘快捷键为 ⌘↩", requestedLabel: "允许") == true)
-        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Allow, keyboard shortcut ⌘↩", requestedLabel: "Allow") == true)
-        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "始终允许，键盘快捷键为 ⇧⌘↩", requestedLabel: "始终允许") == true)
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(candidateLabel: "允许，键盘快捷键为 ⌘↩", requestedLabel: "允许") == true)
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(
+                candidateLabel: "Allow, keyboard shortcut ⌘↩", requestedLabel: "Allow") == true)
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(candidateLabel: "始终允许，键盘快捷键为 ⇧⌘↩", requestedLabel: "始终允许")
+                == true)
 
         // CRITICAL SAFETY: "允许" / "Allow" MUST NEVER match "始终允许" / "Always allow"!
-        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "始终允许，键盘快捷键为 ⇧⌘↩", requestedLabel: "允许") == false)
-        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Always allow, keyboard shortcut ⇧⌘↩", requestedLabel: "Allow") == false)
-        #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Allow once", requestedLabel: "Allow") == false)
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(candidateLabel: "始终允许，键盘快捷键为 ⇧⌘↩", requestedLabel: "允许") == false
+        )
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(
+                candidateLabel: "Always allow, keyboard shortcut ⇧⌘↩", requestedLabel: "Allow") == false)
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(candidateLabel: "Allow once", requestedLabel: "Allow") == false)
     }
 
     @Test("quickTurnProbe sees approval cards inside gdd.shallowTrailingRows even when AXScrollArea is empty")
@@ -1343,19 +1514,23 @@ struct GeminiAXTests {
         let shallowSnap = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXScrollArea", children: []), // empty because skipMessageListRows: true!
+                AXNode(role: "AXScrollArea", children: []),  // empty because skipMessageListRows: true!
                 AXNode(role: "AXButton", identifier: "stop_button", description: "Stop generating", enabled: true),
                 AXNode(
                     role: "AXGroup",
                     identifier: "gdd.shallowTrailingRows",
                     children: [
-                        AXNode(role: "AXRow", children: [
-                            AXNode(role: "AXHeading", description: "Run tests")
-                        ]),
-                        AXNode(role: "AXRow", children: [
-                            AXNode(role: "AXStaticText", value: "Run `swift test`?"),
-                            AXNode(role: "AXButton", title: "允许，键盘快捷键为 ⌘↩", enabled: true),
-                        ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXHeading", description: "Run tests")
+                            ]),
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "Run `swift test`?"),
+                                AXNode(role: "AXButton", title: "允许，键盘快捷键为 ⌘↩", enabled: true),
+                            ]),
                     ]
                 ),
             ]
@@ -1368,18 +1543,26 @@ struct GeminiAXTests {
         let rows = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Show example")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "此任务的关联文件夹已备份。当你跟进任务或 24 小时后，备份将自动删除。"),
-                    AXNode(role: "AXStaticText", value: "info"),
-                    AXNode(role: "AXGroup", children: [
-                        AXNode(role: "AXStaticText", value: "第一段说明：\n\u{FFFC}\n第二段结论。"),
-                        AXNode(role: "AXButton", identifier: "code-widget", title: "```swift\nlet x = 1\n```", enabled: true),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Show example")
                     ]),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "复制回答", enabled: true),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "此任务的关联文件夹已备份。当你跟进任务或 24 小时后，备份将自动删除。"),
+                        AXNode(role: "AXStaticText", value: "info"),
+                        AXNode(
+                            role: "AXGroup",
+                            children: [
+                                AXNode(role: "AXStaticText", value: "第一段说明：\n\u{FFFC}\n第二段结论。"),
+                                AXNode(
+                                    role: "AXButton", identifier: "code-widget", title: "```swift\nlet x = 1\n```",
+                                    enabled: true),
+                            ]),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "复制回答", enabled: true),
+                    ]),
             ]
         )
         let state = GeminiSelectors.extractTurnState(from: rows, expectedPromptPrefix: "Show example", elapsed: 1.0)
@@ -1483,13 +1666,17 @@ struct GeminiAXTests {
         #expect(noop.shouldRaisePreviousWindow == false)
         #expect(noop.shouldHideGemini == false)
 
-        #expect(FocusGuard.extractWindowFrame(from: ["X": 40, "Y": 50, "Width": 1280, "Height": 800]) == CGRect(x: 40, y: 50, width: 1280, height: 800))
+        #expect(
+            FocusGuard.extractWindowFrame(from: ["X": 40, "Y": 50, "Width": 1280, "Height": 800])
+                == CGRect(x: 40, y: 50, width: 1280, height: 800))
         if let liveFront = FocusGuard.liveFrontmostApp() {
             #expect(liveFront.processIdentifier > 0)
         }
     }
 
-    @Test("FocusGuard runtime keepBehind zero-raise, batch scope reuse, spectator guard, and original hidden-state anti-bounce")
+    @Test(
+        "FocusGuard runtime keepBehind zero-raise, batch scope reuse, spectator guard, and original hidden-state anti-bounce"
+    )
     func focusGuardBatchScopeAndAntiBounceRuntime() async {
         struct SimState {
             var frontmost: FocusGuard.AppIdentity?
@@ -1541,7 +1728,8 @@ struct GeminiAXTests {
         await FocusGuard.$testHooks.withValue(hooks) {
             let snap = FocusGuard.capture(geminiApp: nil)
             #expect(snap.previousAppPID == 4242)
-            await FocusGuard.restoreIfStolenAsync(snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
+            await FocusGuard.restoreIfStolenAsync(
+                snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
             let quietState = sim.withLock { $0 }
             #expect(quietState.hideCount == 0)
             #expect(quietState.restoredFrontmostPIDs.isEmpty)
@@ -1556,7 +1744,8 @@ struct GeminiAXTests {
                 let slot1Snap = FocusGuard.capture(geminiApp: nil)
                 #expect(slot1Snap.previousAppPID == 4242)
                 sim.withLock { $0.frontmost = gemini }
-                await FocusGuard.restoreIfStolenAsync(slot1Snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
+                await FocusGuard.restoreIfStolenAsync(
+                    slot1Snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
                 #expect(sim.withLock { $0.hideCount } == 0)
 
                 sim.withLock { $0.frontmost = gemini }
@@ -1582,7 +1771,8 @@ struct GeminiAXTests {
         await FocusGuard.$testHooks.withValue(hooks) {
             let spectatorSnap = FocusGuard.capture(geminiApp: nil)
             #expect(spectatorSnap.previousAppPID == nil)
-            await FocusGuard.restoreIfStolenAsync(spectatorSnap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
+            await FocusGuard.restoreIfStolenAsync(
+                spectatorSnap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
             let state = sim.withLock { $0 }
             #expect(state.hideCount == 0)
             #expect(state.geminiHidden == false)
@@ -1599,7 +1789,8 @@ struct GeminiAXTests {
                 $0.geminiHidden = false
                 $0.frontmost = safari
             }
-            await FocusGuard.restoreIfStolenAsync(snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
+            await FocusGuard.restoreIfStolenAsync(
+                snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 5_000_000)
             let state = sim.withLock { $0 }
             #expect(state.geminiHidden == true)
             #expect(state.hideCount == 1)
@@ -1617,7 +1808,8 @@ struct GeminiAXTests {
                 $0.geminiHidden = false
                 $0.frontmost = gemini
             }
-            await FocusGuard.restoreIfStolenAsync(snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 10_000_000)
+            await FocusGuard.restoreIfStolenAsync(
+                snap, geminiApp: nil, rehideIfWasHidden: true, verifyDelayNanoseconds: 10_000_000)
             let state = sim.withLock { $0 }
             #expect(state.bouncedOnce == true)
             #expect(state.hideCount == 2)
@@ -1627,27 +1819,35 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("chat.failedTurnErrorView ignores pure warning/error icon labels and extracts real Chinese/English failure text + retry button")
+    @Test(
+        "chat.failedTurnErrorView ignores pure warning/error icon labels and extracts real Chinese/English failure text + retry button"
+    )
     func failedTurnWarningIconFilteredAndRealReasonExtracted() throws {
         // 1. Real Gemini.app shape: chat.failedTurnErrorView description is "warning", child AXStaticText holds Chinese error.
         let zhChildErrorRows = [
-            AXNode(role: "AXRow", children: [
-                AXNode(role: "AXHeading", description: "执行重构任务"),
-            ]),
-            AXNode(role: "AXRow", children: [
-                AXNode(role: "AXCell", children: [
-                    AXNode(
-                        role: "AXGroup",
-                        identifier: "chat.failedTurnErrorView",
-                        description: "warning",
-                        children: [
-                            AXNode(role: "AXImage", description: "警告"),
-                            AXNode(role: "AXStaticText", value: "出了点问题，系统暂时无法响应该请求。"),
-                            AXNode(role: "AXButton", title: "重试", enabled: true),
-                        ]
-                    ),
+            AXNode(
+                role: "AXRow",
+                children: [
+                    AXNode(role: "AXHeading", description: "执行重构任务")
                 ]),
-            ]),
+            AXNode(
+                role: "AXRow",
+                children: [
+                    AXNode(
+                        role: "AXCell",
+                        children: [
+                            AXNode(
+                                role: "AXGroup",
+                                identifier: "chat.failedTurnErrorView",
+                                description: "warning",
+                                children: [
+                                    AXNode(role: "AXImage", description: "警告"),
+                                    AXNode(role: "AXStaticText", value: "出了点问题，系统暂时无法响应该请求。"),
+                                    AXNode(role: "AXButton", title: "重试", enabled: true),
+                                ]
+                            )
+                        ])
+                ]),
         ]
         let zhTree = AXNode(role: "AXGroup", children: zhChildErrorRows)
         #expect(
@@ -1658,21 +1858,27 @@ struct GeminiAXTests {
 
         // 2. English child AXTextArea inside chat.failedTurnErrorView with description == "error" and "Try again" button.
         let enChildErrorRows = [
-            AXNode(role: "AXRow", children: [
-                AXNode(role: "AXHeading", description: "Analyze architecture"),
-            ]),
-            AXNode(role: "AXRow", children: [
-                AXNode(
-                    role: "AXGroup",
-                    identifier: "chat.failedTurnErrorView",
-                    description: "error",
-                    children: [
-                        AXNode(role: "AXImage", description: "warning"),
-                        AXNode(role: "AXTextArea", value: "You've reached your usage limit for Carbon. Try again at 2:15 PM."),
-                        AXNode(role: "AXButton", description: "Try again", enabled: true),
-                    ]
-                ),
-            ]),
+            AXNode(
+                role: "AXRow",
+                children: [
+                    AXNode(role: "AXHeading", description: "Analyze architecture")
+                ]),
+            AXNode(
+                role: "AXRow",
+                children: [
+                    AXNode(
+                        role: "AXGroup",
+                        identifier: "chat.failedTurnErrorView",
+                        description: "error",
+                        children: [
+                            AXNode(role: "AXImage", description: "warning"),
+                            AXNode(
+                                role: "AXTextArea",
+                                value: "You've reached your usage limit for Carbon. Try again at 2:15 PM."),
+                            AXNode(role: "AXButton", description: "Try again", enabled: true),
+                        ]
+                    )
+                ]),
         ]
         let enTree = AXNode(role: "AXGroup", children: enChildErrorRows)
         #expect(
@@ -1687,22 +1893,25 @@ struct GeminiAXTests {
             identifier: "chat.failedTurnErrorView",
             description: "warning",
             children: [
-                AXNode(role: "AXImage", description: "错误"),
+                AXNode(role: "AXImage", description: "错误")
             ]
         )
         let rowWithSiblingError = AXNode(
             role: "AXRow",
             children: [
-                AXNode(role: "AXCell", children: [
-                    iconOnlyErrNode,
-                    AXNode(role: "AXStaticText", value: "Network connection lost while streaming."),
-                    AXNode(role: "AXStaticText", value: "Network connection lost while streaming."), // duplicate filtered
-                    AXNode(role: "AXStaticText", value: "错误代码：ERR_NETWORK_CHANGED"),
-                    AXNode(role: "AXButton", title: "Retry, keyboard shortcut ⌘R", enabled: true),
-                ]),
+                AXNode(
+                    role: "AXCell",
+                    children: [
+                        iconOnlyErrNode,
+                        AXNode(role: "AXStaticText", value: "Network connection lost while streaming."),
+                        AXNode(role: "AXStaticText", value: "Network connection lost while streaming."),  // duplicate filtered
+                        AXNode(role: "AXStaticText", value: "错误代码：ERR_NETWORK_CHANGED"),
+                        AXNode(role: "AXButton", title: "Retry, keyboard shortcut ⌘R", enabled: true),
+                    ])
             ]
         )
-        let rowFallbackReason = GeminiSelectors.extractFailedTurnReason(from: iconOnlyErrNode, inRow: rowWithSiblingError)
+        let rowFallbackReason = GeminiSelectors.extractFailedTurnReason(
+            from: iconOnlyErrNode, inRow: rowWithSiblingError)
         #expect(rowFallbackReason == "Network connection lost while streaming.\n错误代码：ERR_NETWORK_CHANGED")
         #expect(GeminiSelectors.hasRetryButton(in: [rowWithSiblingError]) == true)
 
@@ -1732,7 +1941,9 @@ struct GeminiAXTests {
         #expect(GeminiSelectors.hasRetryButton(in: completedRows) == false)
     }
 
-    @Test("Sidebar supports 30+ conversations (up to 50 outlineRowLimit) for 6-slot high concurrency extraction and lookup")
+    @Test(
+        "Sidebar supports 30+ conversations (up to 50 outlineRowLimit) for 6-slot high concurrency extraction and lookup"
+    )
     func sidebarHighConcurrencyThirtyPlusConversationsExtractionAndLookup() throws {
         #expect(GeminiDriver.sidebarOutlineRowLimit == 50)
         #expect(
@@ -1768,15 +1979,17 @@ struct GeminiAXTests {
                 role: "AXRow",
                 selected: isSelected,
                 children: [
-                    AXNode(role: "AXCell", children: [
-                        AXNode(
-                            role: "AXButton",
-                            identifier: "sidebar.conversation.\(id)",
-                            description: "Slot Task #\(idx)\(statusSuffix)",
-                            enabled: true,
-                            selected: isSelected
-                        ),
-                    ]),
+                    AXNode(
+                        role: "AXCell",
+                        children: [
+                            AXNode(
+                                role: "AXButton",
+                                identifier: "sidebar.conversation.\(id)",
+                                description: "Slot Task #\(idx)\(statusSuffix)",
+                                enabled: true,
+                                selected: isSelected
+                            )
+                        ])
                 ]
             )
         }
@@ -1790,13 +2003,13 @@ struct GeminiAXTests {
                         AXNode(
                             role: "AXScrollArea",
                             children: [
-                                AXNode(role: "AXOutline", children: rows),
+                                AXNode(role: "AXOutline", children: rows)
                             ]
                         ),
                         AXNode(role: "AXSplitter"),
                         AXNode(role: "AXGroup"),
                     ]
-                ),
+                )
             ]
         )
 
@@ -1818,7 +2031,9 @@ struct GeminiAXTests {
         #expect(extracted.first { $0.id == "conv-slot-999" } == nil)
     }
 
-    @Test("BookmarkReader masks non-slot personal authorized folders in error messages and hidden-mode read skips 950ms retry sleep")
+    @Test(
+        "BookmarkReader masks non-slot personal authorized folders in error messages and hidden-mode read skips 950ms retry sleep"
+    )
     func privacyMaskingAndHiddenFastTransientReturn() async throws {
         let authList = [
             AuthorizedFolderEntry(path: "/tmp/gemini-slots/slot-1", name: "slot-1"),
@@ -1856,7 +2071,9 @@ struct GeminiAXTests {
 
     // MARK: - Defect A & B Regression Tests (Task Mode New-Chat Relay + Zero Bare "warning" Guarantee)
 
-    @Test("driveModeTransition recovers from locked existing conversation rows & delayed SwiftUI refresh, switches to Task mode, and records diagnostics on failure")
+    @Test(
+        "driveModeTransition recovers from locked existing conversation rows & delayed SwiftUI refresh, switches to Task mode, and records diagnostics on failure"
+    )
     func driveModeTransitionDelayedRefreshAndBlankChatRecovery() async throws {
         // 1. Simulates New Chat relay when window initially stays on an existing conversation (hasExistingMessageRows=true,
         //    no mode button), triggers recoverBlankChat, waits for delayed SwiftUI blank composer mount, drops 1st press
@@ -1925,10 +2142,12 @@ struct GeminiAXTests {
         let radioTaskPane = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRadioGroup", children: [
-                    AXNode(role: "AXRadioButton", title: "对话 (⇧⌘A)", value: "0", enabled: true),
-                    AXNode(role: "AXRadioButton", title: "任务模式 (⇧⌘T)", value: "1", enabled: true),
-                ]),
+                AXNode(
+                    role: "AXRadioGroup",
+                    children: [
+                        AXNode(role: "AXRadioButton", title: "对话 (⇧⌘A)", value: "0", enabled: true),
+                        AXNode(role: "AXRadioButton", title: "任务模式 (⇧⌘T)", value: "1", enabled: true),
+                    ]),
                 AXNode(role: "AXTextArea", description: "分配任务"),
             ]
         )
@@ -1970,9 +2189,13 @@ struct GeminiAXTests {
                 let rec = oldTaskRecovered.withLock { $0 }
                 if rec == 0 {
                     // Stranded on old Task conversation: detectedMode == .task, but hasExistingMessageRows == true!
-                    return .init(detectedMode: .task, targetButtonAvailable: false, anyModeToggleAvailable: false, hasExistingMessageRows: true)
+                    return .init(
+                        detectedMode: .task, targetButtonAvailable: false, anyModeToggleAvailable: false,
+                        hasExistingMessageRows: true)
                 }
-                return .init(detectedMode: .task, targetButtonAvailable: true, anyModeToggleAvailable: true, hasExistingMessageRows: false)
+                return .init(
+                    detectedMode: .task, targetButtonAvailable: true, anyModeToggleAvailable: true,
+                    hasExistingMessageRows: false)
             },
             recoverBlankChat: {
                 oldTaskRecovered.withLock { $0 += 1 }
@@ -1998,17 +2221,24 @@ struct GeminiAXTests {
                 AXNode(role: "AXButton", description: "Gemini", enabled: true, help: "New chat (⇧⌘O)"),
             ]
         )
-        #expect(collapsedHeader.firstDescendant(where: GeminiSelectors.isFallbackNewChatHelpNode)?.description == "Gemini")
+        #expect(
+            collapsedHeader.firstDescendant(where: GeminiSelectors.isFallbackNewChatHelpNode)?.description == "Gemini")
 
         // Sidebar conversation literally titled "Task" inside AXOutline MUST NEVER be mistaken for mode toggle button!
         let outlineWithTaskTitle = AXNode(
             role: "AXWindow",
             children: [
-                AXNode(role: "AXOutline", children: [
-                    AXNode(role: "AXRow", children: [
-                        AXNode(role: "AXButton", identifier: "sidebar.conversation.c_1", title: "Task", enabled: true),
-                    ]),
-                ]),
+                AXNode(
+                    role: "AXOutline",
+                    children: [
+                        AXNode(
+                            role: "AXRow",
+                            children: [
+                                AXNode(
+                                    role: "AXButton", identifier: "sidebar.conversation.c_1", title: "Task",
+                                    enabled: true)
+                            ])
+                    ])
             ]
         )
         #expect(GeminiSelectors.findModeButton(in: outlineWithTaskTitle, mode: .task) == nil)
@@ -2023,12 +2253,15 @@ struct GeminiAXTests {
                 maxPressAttempts: 1,
                 pollDelayNanoseconds: 0,
                 inspect: {
-                    .init(detectedMode: nil, targetButtonAvailable: false, anyModeToggleAvailable: false, hasExistingMessageRows: true)
+                    .init(
+                        detectedMode: nil, targetButtonAvailable: false, anyModeToggleAvailable: false,
+                        hasExistingMessageRows: true)
                 },
                 recoverBlankChat: {},
                 pressTargetButton: { false },
                 diagnostics: {
-                    GeminiSelectors.summarizeModeDiagnostics(in: lockedConvPaneSnapshot, hidden: false, hasSplitGroup: true)
+                    GeminiSelectors.summarizeModeDiagnostics(
+                        in: lockedConvPaneSnapshot, hidden: false, hasSplitGroup: true)
                 }
             )
             Issue.record("Expected DriverError.unavailable")
@@ -2040,7 +2273,9 @@ struct GeminiAXTests {
         }
     }
 
-    @Test("All AX failure extraction & sanitizer paths block bare warning/error/SF-Symbol tokens and recover multi-row or diagnostic context")
+    @Test(
+        "All AX failure extraction & sanitizer paths block bare warning/error/SF-Symbol tokens and recover multi-row or diagnostic context"
+    )
     func exhaustiveWarningTokenBlockingAndSiblingRowExtraction() {
         let forbiddenBareOutputs: Set<String> = [
             "", "warning", "warnings", "warn", "error", "errors", "err", "alert", "info", "caution",
@@ -2059,8 +2294,11 @@ struct GeminiAXTests {
 
         for sample in noisyInputs {
             // 1. Direct sanitizer check
-            let sanitized = FailureReasonSanitizer.sanitize(sample, stage: "unit_audit", runId: "job-audit1", slotId: "slot-2", conversationId: "c_audit")
-            #expect(!forbiddenBareOutputs.contains(sanitized.lowercased()), "Sanitizer leaked bare token for \(sample): \(sanitized)")
+            let sanitized = FailureReasonSanitizer.sanitize(
+                sample, stage: "unit_audit", runId: "job-audit1", slotId: "slot-2", conversationId: "c_audit")
+            #expect(
+                !forbiddenBareOutputs.contains(sanitized.lowercased()),
+                "Sanitizer leaked bare token for \(sample): \(sanitized)")
             #expect(sanitized.contains("桌面端错误视图无可读文案"))
             #expect(sanitized.contains("stage=unit_audit"))
             #expect(sanitized.contains("slot=slot-2"))
@@ -2086,12 +2324,15 @@ struct GeminiAXTests {
                     row,
                 ]
             )
-            let state = GeminiSelectors.extractTurnState(from: turnTree, expectedPromptPrefix: "Audit prompt", elapsed: 1.0)
+            let state = GeminiSelectors.extractTurnState(
+                from: turnTree, expectedPromptPrefix: "Audit prompt", elapsed: 1.0)
             guard case .failed(let extracted) = state else {
                 Issue.record("Expected .failed for sample '\(sample)', got \(state)")
                 continue
             }
-            #expect(!forbiddenBareOutputs.contains(extracted.lowercased()), "extractTurnState leaked '\(extracted)' for input '\(sample)'")
+            #expect(
+                !forbiddenBareOutputs.contains(extracted.lowercased()),
+                "extractTurnState leaked '\(extracted)' for input '\(sample)'")
             #expect(extracted.contains("桌面端错误视图无可读文案"))
             #expect(extracted.contains("id=chat.failedTurnErrorView"))
             #expect(extracted.contains("retry_button=true"))
@@ -2103,18 +2344,25 @@ struct GeminiAXTests {
             role: "AXGroup",
             children: [
                 AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Run multi-row check")]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "warning", children: [
-                        AXNode(role: "AXImage", description: "exclamationmark.triangle.fill"),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "warning",
+                            children: [
+                                AXNode(role: "AXImage", description: "exclamationmark.triangle.fill")
+                            ])
                     ]),
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "会话异常结束。请重试。可从之前的消息重新开始对话。"),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "会话异常结束。请重试。可从之前的消息重新开始对话。")
+                    ]),
             ]
         )
         #expect(
-            GeminiSelectors.extractTurnState(from: multiRowFailedTurn, expectedPromptPrefix: "Run multi-row check", elapsed: 2.0)
+            GeminiSelectors.extractTurnState(
+                from: multiRowFailedTurn, expectedPromptPrefix: "Run multi-row check", elapsed: 2.0)
                 == .failed(reason: "会话异常结束。请重试。可从之前的消息重新开始对话。")
         )
 
@@ -2123,14 +2371,20 @@ struct GeminiAXTests {
             role: "AXGroup",
             children: [
                 AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Stream then fail")]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "这是报错前已经流式输出的一段正常回复正文，不应被误当成报错原因。"),
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "warning", children: [
-                        AXNode(role: "AXImage", description: "exclamationmark.triangle.fill"),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "这是报错前已经流式输出的一段正常回复正文，不应被误当成报错原因。")
                     ]),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXGroup", identifier: "chat.failedTurnErrorView", description: "warning",
+                            children: [
+                                AXNode(role: "AXImage", description: "exclamationmark.triangle.fill")
+                            ])
+                    ]),
             ]
         )
         let streamFailState = GeminiSelectors.extractTurnState(
@@ -2195,7 +2449,9 @@ struct GeminiAXTests {
         func revealAndRaiseGeminiWindow() -> Bool { true }
     }
 
-    @Test("selectFolderFromPopupMenu coordinator clamps x=1498 & <24px secondary-stage windows before AXPress and retries once on empty swallowed menu")
+    @Test(
+        "selectFolderFromPopupMenu coordinator clamps x=1498 & <24px secondary-stage windows before AXPress and retries once on empty swallowed menu"
+    )
     func folderPopupPreClampsOutOfBoundsWindowAndRetriesOnceOnEmptyMenu() async throws {
         let mainDisplay = DisplayInfo(
             id: 1,
@@ -2210,8 +2466,8 @@ struct GeminiAXTests {
             frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
             isMain: false,
             isBuiltin: false,
-            vendorNumber: StageDisplayConstants.crispVendorID,
-            name: "GeminiStage"
+            vendorNumber: StageDisplayConstants.gddVendorID,
+            name: "GDD Virtual Stage"
         )
 
         // 1. Half-hanging x=1498 window: MUST clamp to x=1944 (24px safe inset on stageDisplay) and refresh button BEFORE 1st AXPress!
@@ -2336,7 +2592,9 @@ struct GeminiAXTests {
         #expect(persistentEmptyOpens.withLock { $0 } == 2)
     }
 
-    @Test("V5.1 FollowupMountGate blocks stale Turn-1 done/failed before Turn-2 mounts and stripShortcutSuffix handles all 4 comma variants")
+    @Test(
+        "V5.1 FollowupMountGate blocks stale Turn-1 done/failed before Turn-2 mounts and stripShortcutSuffix handles all 4 comma variants"
+    )
     func v51FollowupMountGateAndShortcutSuffix() throws {
         func makeUserRow(_ heading: String) -> AXNode {
             AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", title: heading)])
@@ -2376,13 +2634,18 @@ struct GeminiAXTests {
         let unmountedSame = GeminiDriver.evaluateTurnStateWithMountGate(
             snapshot: turn1DoneSnap, expectedPromptPrefix: "问题1", elapsed: 0.4, gate: gate)
         #expect(unmountedSame.shouldClearGate == false)
-        if case .running = unmountedSame.turn {} else { Issue.record("Expected .running for identical repeat prompt before mount") }
+        if case .running = unmountedSame.turn {
+        } else {
+            Issue.record("Expected .running for identical repeat prompt before mount")
+        }
 
         // Adding only a disclaimer footer row does NOT falsely trip the mount gate.
         let withDisclaimer = makeList([
             makeUserRow("问题1"),
             makeAssistantRow("旧回答1", completed: true),
-            AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Gemini can make mistakes, so double-check it.")]),
+            AXNode(
+                role: "AXRow",
+                children: [AXNode(role: "AXStaticText", value: "Gemini can make mistakes, so double-check it.")]),
         ])
         #expect(GeminiSelectors.hasFollowupTurnMounted(in: withDisclaimer, gate: gate) == false)
 
@@ -2392,7 +2655,10 @@ struct GeminiAXTests {
         let unmountedFailed = GeminiDriver.evaluateTurnStateWithMountGate(
             snapshot: turn1FailedSnap, expectedPromptPrefix: "请重试", elapsed: 0.3, gate: failedGate)
         #expect(unmountedFailed.shouldClearGate == false)
-        if case .running = unmountedFailed.turn {} else { Issue.record("Expected .running while failed Turn 1 is still mounted") }
+        if case .running = unmountedFailed.turn {
+        } else {
+            Issue.record("Expected .running while failed Turn 1 is still mounted")
+        }
 
         // 2. Once Turn 2 user row mounts (same OR different prompt), gate clears and returns `.running` (not Turn 1).
         let turn2UserMounted = makeList([
@@ -2401,7 +2667,10 @@ struct GeminiAXTests {
         let mountedPending = GeminiDriver.evaluateTurnStateWithMountGate(
             snapshot: turn2UserMounted, expectedPromptPrefix: "问题1", elapsed: 0.6, gate: gate)
         #expect(mountedPending.shouldClearGate == true)
-        if case .running = mountedPending.turn {} else { Issue.record("Expected .running once Turn 2 user row mounted") }
+        if case .running = mountedPending.turn {
+        } else {
+            Issue.record("Expected .running once Turn 2 user row mounted")
+        }
 
         // 3. Once Turn 2 assistant completes, gate clears and extracts Turn 2's fresh answer.
         let turn2DoneSnap = makeList([
@@ -2437,11 +2706,350 @@ struct GeminiAXTests {
             Issue.record("Expected .failed on FollowupMountGate expiry, got \(expired.turn)")
         }
 
-        // 6. `stripShortcutSuffix` delegates to `UnreadSidebarInspector` covering all 4 full/half-width comma markers.
+        // 6. `stripShortcutSuffix` covers all 4 full/half-width comma markers.
         #expect(GeminiSelectors.stripShortcutSuffix("退出临时对话，键盘快捷键为 ⌘J") == "退出临时对话")
         #expect(GeminiSelectors.stripShortcutSuffix("退出临时对话, 键盘快捷键为 ⌘J") == "退出临时对话")
-        #expect(GeminiSelectors.stripShortcutSuffix("Exit Temporary Chat, keyboard shortcut ⌘J") == "Exit Temporary Chat")
-        #expect(GeminiSelectors.stripShortcutSuffix("Exit Temporary Chat，keyboard shortcut ⌘J") == "Exit Temporary Chat")
+        #expect(
+            GeminiSelectors.stripShortcutSuffix("Exit Temporary Chat, keyboard shortcut ⌘J") == "Exit Temporary Chat")
+        #expect(
+            GeminiSelectors.stripShortcutSuffix("Exit Temporary Chat，keyboard shortcut ⌘J") == "Exit Temporary Chat")
         #expect(GeminiSelectors.stripShortcutSuffix("New Chat\u{FFFC}, keyboard shortcut ⌘N") == "New Chat")
+    }
+
+    @Test(
+        "v5.7.0 executeSidebarSweep: multi-page scroll, defer reset to 0.0, no false missing, and fine-grained draft guard"
+    )
+    func v570SidebarSweepScrollResetNoFalseMissingAndDraftProtection() async {
+        // 1. Fine-grained draft disposition truth table:
+        #expect(
+            GeminiDriver.evaluateSidebarDraftDisposition(hasUnsentDraft: false, selectedConversationId: nil) == .clear)
+        #expect(
+            GeminiDriver.evaluateSidebarDraftDisposition(hasUnsentDraft: true, selectedConversationId: nil)
+                == .yieldAllWithoutEscape)
+        #expect(
+            GeminiDriver.evaluateSidebarDraftDisposition(hasUnsentDraft: true, selectedConversationId: "  ")
+                == .yieldAllWithoutEscape)
+        #expect(
+            GeminiDriver.evaluateSidebarDraftDisposition(hasUnsentDraft: true, selectedConversationId: "c_sel_1")
+                == .skipConversation("c_sel_1"))
+
+        // 2. Abolish false `missing`: even when `totalRowCount <= 50`, `allowScroll == false` or `maxDeletes != nil`
+        //    MUST report unseen IDs as `notVisibleInSidebarIds` (NEVER `alreadyMissingIds`)!
+        let noScrollOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_vis_1", "c_unseen_1"], allowScroll: false, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: ["c_vis_1", "c_personal"], totalRowCount: 12, scrollValue: 0.0,
+                    hasVerticalScrollBar: false, draftDisposition: .clear)
+            },
+            scrollTo: { _ in false }, resetScrollToTop: {}, canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, _ in cid == "c_vis_1" })
+        #expect(noScrollOut.deletedIds == ["c_vis_1"])
+        #expect(noScrollOut.alreadyMissingIds.isEmpty)
+        #expect(noScrollOut.notVisibleInSidebarIds == ["c_unseen_1"])
+
+        // When `maxDeletes` is NOT hit (`hitDeleteLimit == false`) on a complete top-to-bottom scan,
+        // genuinely absent targets converge cleanly to `alreadyMissingIds`; when `maxDeletes` IS hit,
+        // remaining unseen targets stay in `notVisibleInSidebarIds`.
+        let uncappedHitOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_unseen_2"], allowScroll: true, maxDeletes: 8,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: ["c_personal"], totalRowCount: 1, scrollValue: 0.0,
+                    hasVerticalScrollBar: true, draftDisposition: .clear)
+            },
+            scrollTo: { _ in false }, resetScrollToTop: {}, canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { _, _ in true })
+        #expect(uncappedHitOut.alreadyMissingIds == ["c_unseen_2"])
+        #expect(uncappedHitOut.notVisibleInSidebarIds.isEmpty)
+
+        let cappedHitOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_vis_hit", "c_unseen_after_cap"], allowScroll: true, maxDeletes: 1,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: ["c_vis_hit", "c_personal"], totalRowCount: 2, scrollValue: nil,
+                    hasVerticalScrollBar: false, draftDisposition: .clear)
+            },
+            scrollTo: { _ in false }, resetScrollToTop: {}, canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, _ in cid == "c_vis_hit" })
+        #expect(cappedHitOut.deletedIds == ["c_vis_hit"])
+        #expect(cappedHitOut.alreadyMissingIds.isEmpty)
+        #expect(cappedHitOut.notVisibleInSidebarIds == ["c_unseen_after_cap"])
+
+        // 3. Full multi-page scroll sweep: skips draft-selected `c_draft_sel` (passing `forbidEscape == true` on
+        //    other deletes), scrolls across pages to delete `c_page_3`, confirms stable bottom (`>= 0.99` twice),
+        //    marks truly absent `c_gone_forever` as `alreadyMissingIds`, and resets scrollbar back to `0.0`!
+        let scrollPos = OSAllocatedUnfairLock(initialState: 0.0)
+        let resetCount = OSAllocatedUnfairLock(initialState: 0)
+        let aliveRows = OSAllocatedUnfairLock(initialState: [
+            "c_draft_sel", "c_page_1", "c_user_a", "c_user_b", "c_user_c",
+            "c_user_d", "c_user_e", "c_user_f", "c_page_3", "c_tail_anchor",
+        ])
+        let recordedForbidEscape = OSAllocatedUnfairLock(initialState: [Bool]())
+
+        let fullOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_draft_sel", "c_page_1", "c_page_3", "c_gone_forever", "conv-not-managed"],
+            allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                let rows = aliveRows.withLock { $0 }
+                let pos = scrollPos.withLock { $0 }
+                let windowSize = 4
+                let maxStart = max(0, rows.count - windowSize)
+                let start = min(maxStart, Int((pos * Double(maxStart)).rounded()))
+                let visible = Array(rows[start..<min(rows.count, start + windowSize)])
+                return GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: visible, totalRowCount: rows.count, scrollValue: pos,
+                    hasVerticalScrollBar: true, draftDisposition: .skipConversation("c_draft_sel"))
+            },
+            scrollTo: { next in
+                scrollPos.withLock { $0 = next }
+                return true
+            },
+            resetScrollToTop: {
+                scrollPos.withLock { $0 = 0.0 }
+                resetCount.withLock { $0 += 1 }
+            },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, forbidEsc in
+                recordedForbidEscape.withLock { $0.append(forbidEsc) }
+                aliveRows.withLock { $0.removeAll { $0 == cid } }
+                return true
+            })
+        #expect(fullOut.deletedIds == ["c_page_1", "c_page_3"])
+        #expect(fullOut.alreadyMissingIds == ["c_gone_forever"])
+        #expect(fullOut.notVisibleInSidebarIds.isEmpty)
+        #expect(Set(fullOut.failedOrYieldedIds) == Set(["conv-not-managed", "c_draft_sel"]))
+        #expect(recordedForbidEscape.withLock { $0 } == [true, true])
+        #expect(resetCount.withLock { $0 } == 1)
+        #expect(scrollPos.withLock { $0 } == 0.0)
+
+        // 4. Mid-scroll abort / global draft yield (`yieldAllWithoutEscape`) MUST still trigger `defer` scroll reset
+        //    to `0.0` and NEVER mark unseen targets as `alreadyMissingIds`!
+        let abortScrollPos = OSAllocatedUnfairLock(initialState: 0.0)
+        let abortResetCount = OSAllocatedUnfairLock(initialState: 0)
+        let abortedOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_deep_target"], allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                let pos = abortScrollPos.withLock { $0 }
+                return GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: ["c_other_1", "c_other_2", "c_other_3", "c_other_4"],
+                    totalRowCount: 20, scrollValue: pos, hasVerticalScrollBar: true,
+                    draftDisposition: pos > 0 ? .yieldAllWithoutEscape : .clear)
+            },
+            scrollTo: { next in
+                abortScrollPos.withLock { $0 = next }
+                return true
+            },
+            resetScrollToTop: {
+                abortScrollPos.withLock { $0 = 0.0 }
+                abortResetCount.withLock { $0 += 1 }
+            },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { _, _ in true })
+        #expect(abortedOut.alreadyMissingIds.isEmpty)
+        #expect(abortedOut.failedOrYieldedIds == ["c_deep_target"])
+        #expect(abortResetCount.withLock { $0 } == 1)
+        #expect(abortScrollPos.withLock { $0 } == 0.0)
+    }
+
+    @Test(
+        "v5.7.0 blind-review P0/P1/P2 regressions: initial non-top scroll reset, 220-row no-skip step, static fallback, and live mid-page draft"
+    )
+    func v570BlindReviewSweepRegressions() async {
+        // 1. P0-1: Starting at bottom (`scrollValue == 1.0`) MUST reset to `0.0` before sweeping so top rows are found
+        //    and NEVER falsely marked `alreadyMissing`.
+        let rows20 = (0..<20).map { "c_row_\($0)" }
+        let startAtBottomPos = OSAllocatedUnfairLock(initialState: 1.0)
+        let startAtBottomRows = OSAllocatedUnfairLock(initialState: rows20)
+        let bottomStartOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_row_0", "c_row_19", "c_truly_gone"], allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                let rows = startAtBottomRows.withLock { $0 }
+                let pos = startAtBottomPos.withLock { $0 }
+                let maxStart = max(0, rows.count - 5)
+                let start = min(maxStart, Int((pos * Double(maxStart)).rounded()))
+                return GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: Array(rows[start..<min(rows.count, start + 5)]),
+                    totalRowCount: rows.count, scrollValue: pos, hasVerticalScrollBar: true, draftDisposition: .clear)
+            },
+            scrollTo: { next in
+                startAtBottomPos.withLock { $0 = next }
+                return true
+            },
+            resetScrollToTop: { startAtBottomPos.withLock { $0 = 0.0 } },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, _ in
+                startAtBottomRows.withLock { $0.removeAll { $0 == cid } }
+                return true
+            })
+        #expect(bottomStartOut.deletedIds == ["c_row_0", "c_row_19"])
+        #expect(bottomStartOut.alreadyMissingIds == ["c_truly_gone"])
+        #expect(startAtBottomPos.withLock { $0 } == 0.0)
+
+        // 2. P0-2: 220-row sidebar with 12-row viewport MUST step below 0.10 so middle rows are never skipped!
+        let rows220 = (0..<220).map { "c_long_\($0)" }
+        let longPos = OSAllocatedUnfairLock(initialState: 0.0)
+        let longRows = OSAllocatedUnfairLock(initialState: rows220)
+        let longTargets = ["c_long_15", "c_long_87", "c_long_143", "c_long_205", "c_long_missing"]
+        let longOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: longTargets, allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                let rows = longRows.withLock { $0 }
+                let pos = longPos.withLock { $0 }
+                let maxStart = max(0, rows.count - 12)
+                let start = min(maxStart, Int((pos * Double(maxStart)).rounded()))
+                return GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: Array(rows[start..<min(rows.count, start + 12)]),
+                    totalRowCount: rows.count, scrollValue: pos, hasVerticalScrollBar: true, draftDisposition: .clear)
+            },
+            scrollTo: { next in
+                longPos.withLock { $0 = next }
+                return true
+            },
+            resetScrollToTop: { longPos.withLock { $0 = 0.0 } },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, _ in
+                longRows.withLock { $0.removeAll { $0 == cid } }
+                return true
+            })
+        #expect(Set(longOut.deletedIds) == Set(["c_long_15", "c_long_87", "c_long_143", "c_long_205"]))
+        #expect(longOut.alreadyMissingIds == ["c_long_missing"])
+        #expect(longPos.withLock { $0 } == 0.0)
+
+        // 3. P1-1: Static fallback (`usedNativeVisibleRows: false`) exits after 2 stagnant steps and NEVER fakes missing!
+        let staticPos = OSAllocatedUnfairLock(initialState: 0.0)
+        let staticScrollCalls = OSAllocatedUnfairLock(initialState: 0)
+        let staticOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_deep_hidden"], allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: ["c_top_1", "c_top_2", "c_top_3"], totalRowCount: 120,
+                    scrollValue: staticPos.withLock { $0 }, hasVerticalScrollBar: true,
+                    draftDisposition: .clear, usedNativeVisibleRows: false)
+            },
+            scrollTo: { next in
+                staticPos.withLock { $0 = next }
+                staticScrollCalls.withLock { $0 += 1 }
+                return true
+            },
+            resetScrollToTop: { staticPos.withLock { $0 = 0.0 } },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { _, _ in false })
+        #expect(staticScrollCalls.withLock { $0 } <= 2)
+        #expect(staticOut.alreadyMissingIds.isEmpty)
+        #expect(staticOut.notVisibleInSidebarIds == ["c_deep_hidden"])
+
+        // 4. P1-5: Per-row `checkLiveDraft` catches a draft appearing mid-page between row 1 and row 2!
+        let deleteCount = OSAllocatedUnfairLock(initialState: 0)
+        let liveDraftOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_m1", "c_m2"], allowScroll: false, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: ["c_m1", "c_m2"], totalRowCount: 2, scrollValue: 0.0,
+                    hasVerticalScrollBar: false, draftDisposition: .clear)
+            },
+            scrollTo: { _ in false }, resetScrollToTop: {},
+            checkLiveDraft: {
+                deleteCount.withLock { $0 } >= 1 ? .skipConversation("c_m2") : .clear
+            },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { _, _ in
+                deleteCount.withLock { $0 += 1 }
+                return true
+            })
+        #expect(liveDraftOut.deletedIds == ["c_m1"])
+        #expect(liveDraftOut.failedOrYieldedIds == ["c_m2"])
+
+        // 5. Real-hardware perf regression: `executeSidebarSweep` reuses post-scroll snapshots (no duplicate
+        //    `inspectPage()` per scroll step) and sizes steps from `visibleRowCount` even when header rows occupy
+        //    the top of the sidebar (`visibleIds.count < visibleRowCount`).
+        let rows300 = (0..<8).map { "header_\($0)" } + (0..<292).map { "c_deep_\($0)" }
+        let perfPos = OSAllocatedUnfairLock(initialState: 0.0)
+        let perfRows = OSAllocatedUnfairLock(initialState: rows300)
+        let inspectCalls = OSAllocatedUnfairLock(initialState: 0)
+        let scrollCalls = OSAllocatedUnfairLock(initialState: 0)
+        let perfOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_deep_130", "c_deep_250", "c_deep_absent"], allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                inspectCalls.withLock { $0 += 1 }
+                let rows = perfRows.withLock { $0 }
+                let pos = perfPos.withLock { $0 }
+                let windowSize = 15
+                let maxStart = max(0, rows.count - windowSize)
+                let start = min(maxStart, Int((pos * Double(maxStart)).rounded()))
+                let slice = Array(rows[start..<min(rows.count, start + windowSize)])
+                let convIds = slice.filter { $0.hasPrefix("c_") }
+                return GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: convIds, totalRowCount: rows.count, scrollValue: pos, hasVerticalScrollBar: true,
+                    draftDisposition: .clear, usedNativeVisibleRows: true, visibleRowCount: slice.count)
+            },
+            scrollTo: { next in
+                scrollCalls.withLock { $0 += 1 }
+                perfPos.withLock { $0 = next }
+                return true
+            },
+            resetScrollToTop: { perfPos.withLock { $0 = 0.0 } },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, _ in
+                perfRows.withLock { $0.removeAll { $0 == cid } }
+                return true
+            })
+        #expect(perfOut.deletedIds == ["c_deep_130", "c_deep_250"])
+        #expect(perfOut.alreadyMissingIds == ["c_deep_absent"])
+        #expect(scrollCalls.withLock { $0 } <= 26)
+        // Single inspect per page (1 initial + scrollCalls + 2 post-delete re-reads + 1 bottom confirm).
+        #expect(inspectCalls.withLock { $0 } <= scrollCalls.withLock { $0 } + 6)
+
+        // 6. Real-hardware virtualization regression: when the selected conversation (`c_top_draft`) scrolls offscreen
+        //    and AppKit virtualizes its row (so live visible selection returns nil), retaining `knownSelectedId`
+        //    preserves `.skipConversation("c_top_draft")` + `forbidEscape == true` instead of falsely aborting deep deletes!
+        let virtRows = ["c_top_draft"] + (1..<40).map { "c_v_\($0)" }
+        let virtPos = OSAllocatedUnfairLock(initialState: 0.0)
+        let virtList = OSAllocatedUnfairLock(initialState: virtRows)
+        let virtForbid = OSAllocatedUnfairLock(initialState: [Bool]())
+        let knownSelected = "c_top_draft"
+        let virtOut = await GeminiDriver.executeSidebarSweep(
+            targetIds: ["c_top_draft", "c_v_35"], allowScroll: true, maxDeletes: nil,
+            scrollSettleNanoseconds: 0, bottomConfirmDelayNanoseconds: 0,
+            inspectPage: {
+                let rows = virtList.withLock { $0 }
+                let pos = virtPos.withLock { $0 }
+                let windowSize = 6
+                let maxStart = max(0, rows.count - windowSize)
+                let start = min(maxStart, Int((pos * Double(maxStart)).rounded()))
+                return GeminiDriver.SidebarPageSnapshot(
+                    visibleIds: Array(rows[start..<min(rows.count, start + windowSize)]),
+                    totalRowCount: rows.count, scrollValue: pos, hasVerticalScrollBar: true,
+                    draftDisposition: .clear, usedNativeVisibleRows: true, visibleRowCount: windowSize)
+            },
+            scrollTo: { next in
+                virtPos.withLock { $0 = next }
+                return true
+            },
+            resetScrollToTop: { virtPos.withLock { $0 = 0.0 } },
+            checkLiveDraft: {
+                let liveVisibleSelection: String? = virtPos.withLock { $0 } <= 0.05 ? knownSelected : nil
+                return GeminiDriver.evaluateSidebarDraftDisposition(
+                    hasUnsentDraft: true, selectedConversationId: liveVisibleSelection ?? knownSelected)
+            },
+            canDelete: nil, shouldAbort: nil,
+            deleteVisibleRow: { cid, forbidEsc in
+                virtForbid.withLock { $0.append(forbidEsc) }
+                virtList.withLock { $0.removeAll { $0 == cid } }
+                return true
+            })
+        #expect(virtOut.deletedIds == ["c_v_35"])
+        #expect(virtOut.failedOrYieldedIds == ["c_top_draft"])
+        #expect(virtForbid.withLock { $0 } == [true])
     }
 }

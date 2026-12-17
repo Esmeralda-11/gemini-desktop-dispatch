@@ -378,21 +378,6 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             (displayController.onlineDisplays().first(where: \.isMain) ?? displayController.onlineDisplays().first)?
             .frame
         setTask(.recheck)
-        if automationState.isOnlyBackgroundMaintenanceActive() {
-            let keyAge = min(
-                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
-                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged))
-            let recentHumanInput =
-                (clickAge.isFinite && clickAge >= 0 && clickAge <= 1.5)
-                || (keyAge.isFinite && keyAge >= 0 && keyAge <= 1.5)
-            if recentHumanInput {
-                automationState.recordHumanSummon()
-                Task.detached(priority: .userInitiated) { [manager] in
-                    _ = await manager.summonToMainDisplay(source: "preempt_bg_cleanup")
-                }
-                return
-            }
-        }
         switch StageActivationClassifier.classify(
             gateState: automationState.probeState(), secondsSinceLastLeftClick: clickAge, cursorLocation: cursor,
             mainFrame: mainFrame, mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,

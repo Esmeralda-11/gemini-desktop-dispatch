@@ -113,6 +113,8 @@ extension ExecutionPipeline {
         (rec.runNonce, rec.queuedSpecJSON, rec.errorReason, rec.note) = (nonce, nil, nil, note)
         (rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds, rec.ignoredDomDoneCount) =
             (startedAt, startedAt, 0, 0)
+        rec.sidebarCleanedAt = nil
+        rec.sidebarCleanupState = nil
     }
 
     private static func activateNonSlotRun(
@@ -208,17 +210,49 @@ extension ExecutionPipeline {
         }
     }
 
-    private func rollbackFailedBatchLaunch(_ launched: [RunRecord]) {
+    private func rollbackFailedBatchLaunch(_ launched: [RunRecord]) async {
         let allSlots = ledger.loadAllSlots()
+        let now = nowProvider()
         for prev in launched {
             let live = ledger.getRun(prev.runId) ?? prev
-            releaseSlotsOwnedByRun(
-                runId: prev.runId, knownLeaseId: live.leaseId ?? prev.leaseId, allSlots: allSlots)
+            var needsQuarantine = false
+            if !live.conversationId.isEmpty && live.strategy.usesSlot {
+                let stopped =
+                    (try? await uiActor.withSerialUI {
+                        await self.driver.stopTurn(live.conversationId)
+                    }) ?? false
+                needsQuarantine = !stopped
+            }
+            if needsQuarantine {
+                var quarantinedAny = false
+                for slot in allSlots where slot.status != "idle" && Self.slotOwnsRun(slot, live) {
+                    if workspace.quarantineSlot(
+                        slot.slotId,
+                        expectedLeaseId: slot.leaseId,
+                        runId: live.runId,
+                        convId: live.conversationId,
+                        now: now,
+                        ttlSec: WorkspaceEngine.quarantineRetrySeconds
+                    ) != nil {
+                        quarantinedAny = true
+                    }
+                }
+                if !quarantinedAny {
+                    releaseSlotsOwnedByRun(
+                        runId: prev.runId, knownLeaseId: live.leaseId ?? prev.leaseId, allSlots: allSlots)
+                }
+            } else {
+                releaseSlotsOwnedByRun(
+                    runId: prev.runId, knownLeaseId: live.leaseId ?? prev.leaseId, allSlots: allSlots)
+            }
             _ = try? ledger.mutateRun(prev.runId) {
                 if !$0.status.isTerminal {
-                    ($0.status, $0.errorReason) = (.cancelled, "Rolled back after sibling track launch failed.")
+                    $0.status = .cancelled
+                    $0.errorReason = "Rolled back after sibling track launch failed."
                 }
-                ($0.slotId, $0.leaseId, $0.queuedSpecJSON) = (nil, nil, nil)
+                $0.slotId = nil
+                $0.leaseId = nil
+                $0.queuedSpecJSON = nil
             }
         }
     }
@@ -483,7 +517,7 @@ extension ExecutionPipeline {
                     }
                 }
             } catch {
-                self.rollbackFailedBatchLaunch(launched)
+                await self.rollbackFailedBatchLaunch(launched)
                 throw error
             }
             if queuedCountInBatch > 0 {

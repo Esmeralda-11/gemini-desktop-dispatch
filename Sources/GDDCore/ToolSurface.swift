@@ -30,7 +30,8 @@ public struct ToolCallOutcome: Sendable, Equatable {
         guard let d = err as? DriverError else { return .error(err.localizedDescription) }
         var msg = d.localizedDescription
         if case .unauthorizedFolder = d, !msg.contains("slot_mode") {
-            msg += "\nRemediation: Omit 'folder' and pass slot_mode='git' with source_repo='<repo>' "
+            msg +=
+                "\nRemediation: Omit 'folder' and pass slot_mode='git' with source_repo='<repo>' "
                 + "(or slot_mode='pack' with files/repo) to run inside pre-authorized isolated slots."
         }
         return .error(msg, errorCode: d.errorCode, recoverable: d.isRecoverableTransient)
@@ -38,7 +39,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
 }
 
 public enum Tools {
-    public static let version = "5.6.0"
+    public static let version = "5.7.0"
     private static let strOrObjItems: JSONValue = .object([
         "anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])
     ])
@@ -96,7 +97,9 @@ public enum Tools {
                     "Connected App name to invoke via Gemini.app '@' popover "
                         + "(e.g. 'Gemini Notebook', 'Google Pomelli', 'Verify AI'). "
                         + "Mutually exclusive with command='image' and Task/slot modes."),
-                "aspect_ratio": p("string", "Image generation aspect ratio (e.g. 1:1, 16:9, 9:16, 4:3, 3:4)."),
+                "aspect_ratio": p(
+                    "string",
+                    "Image generation aspect ratio (1:1, 16:9, 9:16, 21:9, 4:3, 3:4, 3:2, 2:3, 4:5, 5:4)."),
                 "input_files": p(
                     "array", "Reference image paths for desktop Ask/image/connected_app (max 6, <=20MB each).",
                     items: "string"),
@@ -104,7 +107,8 @@ public enum Tools {
                     "string", "Directory for desktop image generation batch outputs and manifest.json."),
                 "verify": p(
                     "string", "Verification profile.", values: ["none", "auto", "build", "test", "html_check"]),
-                "review_gate": p("boolean", "Run Neon High blind review after verify."),
+                "review_gate": p(
+                    "boolean", "Run independent blind review after slot verify (Neon; Carbon fallback on cooldown)."),
                 "detach": p("boolean", "Run detached without waiting."),
                 "files": p(
                     "array", "Context file paths or {path, start_line?, end_line?, as_name?}.",
@@ -138,6 +142,7 @@ public enum Tools {
                 "aspect_ratio": p("string", "Aspect ratio override for image follow-up."),
                 "repo": p("string", "Local repo path."), "diff": p(nil, "Git diff selector.", anyOf: strOrBoolAnyOf),
                 "output_file": p("string", "Explicit output path."),
+                "detach": p("boolean", "Return immediately after submitting reply/approve/resume without waiting."),
                 "wait_seconds": p("integer", "Wait timeout (15..1800s).", min: 15, max: 1800),
             ]),
         tool(
@@ -167,11 +172,12 @@ public struct ToolExecutor: Sendable {
         workspace: WorkspaceEngine? = nil,
         automationState: StageAutomationState = .shared,
         pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
-        progressHeartbeatSeconds: TimeInterval? = nil, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000,
+        progressHeartbeatSeconds: TimeInterval? = nil,
         profileStateDir: URL? = nil, slotsRoot: URL? = nil,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         defaultIdentity: DaemonClientIdentity? = nil,
-        isProcessAlive: @escaping @Sendable (Int32) -> Bool = ToolExecutor.defaultIsProcessAlive
+        isProcessAlive: @escaping @Sendable (Int32) -> Bool = ToolExecutor.defaultIsProcessAlive,
+        nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }
     ) throws {
         let resolvedLedger = try ledger ?? LedgerStore.persistent(stateDir: profileStateDir)
         let resolvedWS =
@@ -184,8 +190,8 @@ public struct ToolExecutor: Sendable {
             driver: driver, uiActor: uiActor, ledger: resolvedLedger, workspace: resolvedWS,
             automationState: automationState,
             pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds,
-            progressHeartbeatSeconds: progressHeartbeatSeconds,
-            unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, environmentProvider: environmentProvider)
+            progressHeartbeatSeconds: progressHeartbeatSeconds, environmentProvider: environmentProvider,
+            nowProvider: nowProvider)
         self.profileStateDir = profileStateDir
         self.environmentProvider = environmentProvider
         self.defaultIdentity = defaultIdentity
@@ -197,13 +203,6 @@ public struct ToolExecutor: Sendable {
     {
         if arguments.containsNulDeep { return .error("Security error: arguments contain an illegal NUL byte.") }
         guard case .object(let args) = arguments else { return .error("Tool arguments must be a JSON object.") }
-        for key in ["bin_path", "shell_command", "detect_py"]
-        where (args[key] != nil && args[key] != .null)
-            || (args["args"]?.objectValue?[key] != nil && args["args"]?.objectValue?[key] != .null)
-        {
-            return .error(
-                "Security redline: parameter '\(key)' is forbidden on MCP surface.", errorCode: "security_blocked")
-        }
         let id = boundIdentity ?? defaultIdentity
         return switch name {
         case "dispatch": await handleDispatch(args: args, boundIdentity: id)
@@ -269,15 +268,14 @@ public struct ToolExecutor: Sendable {
             if let slotMode, !["git", "pack", "none"].contains(slotMode) {
                 return .error("Invalid slot_mode '\(slotMode)'.")
             }
-            let verifyProfile = try VerifyProfile.parse(args["verify"])
-            let reviewGate = args["review_gate"]?.boolValue ?? false
-            let detach = (args["detach"]?.boolValue ?? false) || (args["no_wait"]?.boolValue ?? false)
-            if trim(args["engine"])?.lowercased() == "api" || args["dry_run"]?.boolValue == true {
+            if args["no_wait"] != nil && args["no_wait"] != .null {
                 return .error(
-                    "Paid API dispatch ('engine=api' / 'dry_run') was removed in v5.4.0; "
-                        + "gdd dispatches exclusively to desktop Gemini.app.",
+                    "Parameter 'no_wait' was removed in v5.7.0; use 'detach' instead.",
                     errorCode: "validation_error")
             }
+            let verifyProfile = try VerifyProfile.parse(args["verify"])
+            let reviewGate = args["review_gate"]?.boolValue ?? false
+            let detach = args["detach"]?.boolValue ?? false
             let desktopCommand = trim(args["command"])?.lowercased()
             if let desktopCommand, desktopCommand != "image" {
                 return .error(
@@ -495,9 +493,8 @@ public struct ToolExecutor: Sendable {
             }
             let routing = routingJSON(plan: plan, warnings: warnings)
             if detach {
-                return attachDispatchUpdateNoticeIfDue(
-                    formatRunsOutcome(
-                        launched, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId))
+                return formatRunsOutcome(
+                    launched, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId)
             }
             let isMultiWaveBatch =
                 (plan.tracks.contains(where: { $0.strategy == .askImage })
@@ -512,29 +509,9 @@ public struct ToolExecutor: Sendable {
                 waitSeconds: min(
                     1_800, max(15, DaemonClient.parseRequestedWaitSeconds(from: .object(args)) ?? defWait)),
                 verifyProfile: verifyProfile)
-            return attachDispatchUpdateNoticeIfDue(
-                formatRunsOutcome(
-                    waited.runs, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId))
+            return formatRunsOutcome(
+                waited.runs, routing: routing, outputFile: outputFile, outputDir: outputDir, sessionId: sessionId)
         } catch { return .fromError(error) }
-    }
-
-    private func attachDispatchUpdateNoticeIfDue(_ outcome: ToolCallOutcome) -> ToolCallOutcome {
-        guard !outcome.isError, var obj = outcome.payload.objectValue, obj["ok"]?.boolValue != false else {
-            return outcome
-        }
-        if obj["status"]?.stringValue == RunStatus.needsApproval.rawValue { return outcome }
-        if let approvals = obj["approval_required"]?.arrayValue, !approvals.isEmpty { return outcome }
-        if let results = obj["results"]?.arrayValue,
-            results.contains(where: { $0["status"]?.stringValue == RunStatus.needsApproval.rawValue })
-        {
-            return outcome
-        }
-        guard
-            let notice = UpdateChecker.consumeDispatchUpdateNoticeIfDue(
-                stateDir: profileStateDir ?? pipeline.configStateDir, currentVersion: Tools.version)
-        else { return outcome }
-        obj["update_notice"] = .string(notice)
-        return ToolCallOutcome(payload: .object(obj), isError: outcome.isError)
     }
 
     private func handleContinue(args: [String: JSONValue], boundIdentity: DaemonClientIdentity?) async
@@ -544,13 +521,18 @@ public struct ToolExecutor: Sendable {
             let scopedSid = resolveScopedSessionId(for: boundIdentity)
             let jobId = trim(args["job_id"])
             let jobIds = (args["job_ids"]?.arrayValue ?? []).compactMap(trim)
-            let convId = trim(args["conversation_id"]) ?? trim(args["conv_id"])
+            let convId = trim(args["conversation_id"])
             let prompt = trim(args["prompt"])
             let approveBtn = trim(args["approve_button"])
             let waitMode = (trim(args["wait_mode"]) ?? "all").lowercased()
             let waitSec = min(1_800, max(15, DaemonClient.parseRequestedWaitSeconds(from: .object(args)) ?? 100))
             let outputFile = try trim(args["output_file"]).map(Security.validateOutputPath)
-            let noWait = (args["no_wait"]?.boolValue ?? false) || (args["detach"]?.boolValue ?? false)
+            if args["no_wait"] != nil && args["no_wait"] != .null {
+                return .error(
+                    "Parameter 'no_wait' was removed in v5.7.0; use 'detach' instead.",
+                    errorCode: "validation_error")
+            }
+            let noWait = args["detach"]?.boolValue ?? false
 
             if let scopedSid {
                 for existing in ([jobId].compactMap { $0 } + jobIds).compactMap(pipeline.ledger.getRun)
@@ -650,7 +632,8 @@ public struct ToolExecutor: Sendable {
                     hasConnectedApp: replyConnectedApp != nil, hasAspectRatio: replyRatio != nil)
                 if let out = outputFile {
                     let ext = URL(fileURLWithPath: out).pathExtension.lowercased()
-                    let existingRun = singleId.flatMap(pipeline.ledger.getRun)
+                    let existingRun =
+                        singleId.flatMap(pipeline.ledger.getRun)
                         ?? convId.flatMap(pipeline.ledger.findRun(byConversationId:))
                     let isExistingImgRun = existingRun?.strategy == .askImage
                     let isUnrecordedConv = existingRun == nil && singleId == nil && convId != nil
@@ -662,7 +645,8 @@ public struct ToolExecutor: Sendable {
                                 + "use a text path (.md/.txt) or pass 'aspect_ratio'/'connected_app' for image output.",
                             errorCode: "validation_error")
                     }
-                    let wantsImageOut = replyRatio != nil
+                    let wantsImageOut =
+                        replyRatio != nil
                         || (replyConnectedApp != nil && WorkspaceEngine.isKnownBinaryExtension(out))
                         || (isExistingImgRun && WorkspaceEngine.isKnownBinaryExtension(out))
                         || (isUnrecordedConv && WorkspaceEngine.isKnownBinaryExtension(out))
@@ -718,7 +702,19 @@ public struct ToolExecutor: Sendable {
         case "summary":
             _ = pipeline.reapStaleRuns()
             let stateDir = profileStateDir ?? pipeline.configStateDir
-            let profile = GDDConfigStore.load(stateDir: profileStateDir).profile
+            let cfg = GDDConfigStore.load(stateDir: profileStateDir)
+            let profile = cfg.profile
+            let now = pipeline.nowProvider()
+            let activeSlots = pipeline.ledger.loadAllSlots().filter { $0.status != "idle" }
+            let reclaimableSidebarChats = SidebarGCPlanner.selectCandidates(
+                runs: pipeline.ledger.listAllManagedSidebarRuns(),
+                now: now,
+                config: cfg.sidebarGC,
+                request: SidebarGCRequest(dryRun: true),
+                inFlightHarvestRunIds: pipeline.uiActor.inFlightHarvestRunIds(),
+                activeSlotRunIds: Set(activeSlots.compactMap(\.runId)),
+                activeSlotConversationIds: Set(activeSlots.compactMap(\.convId))
+            ).totalEligibleBeforeLimit
             let updateSnap = UpdateChecker.cachedSnapshot(stateDir: stateDir, currentVersion: Tools.version)
             let sum = pipeline.ledger.summary(limit: 20, sessionId: scopedSid)
             var obj: [String: JSONValue] = [
@@ -728,7 +724,6 @@ public struct ToolExecutor: Sendable {
                 "profile": .object([
                     "active": .string(profile.rawValue), "default_concurrency": .int(profile.defaultConcurrency),
                     "default_desktop_model": .string(profile.defaultDesktopModel),
-                    "quota_policy": .string("desktop_first"),
                 ]),
                 "needs_approval_tasks": .array(sum.approvalRuns.map { runToJSON($0, summaryOnly: false) }),
                 "queued_tasks": .array(
@@ -739,6 +734,7 @@ public struct ToolExecutor: Sendable {
                     "total": .int(sum.totalRuns), "queued": .int(sum.queuedRuns), "running": .int(sum.runningRuns),
                     "needs_approval": .int(sum.needsApprovalRuns), "pending_delivery": .int(sum.pendingDeliveryRuns),
                 ]),
+                "reclaimable_sidebar_chats": .int(reclaimableSidebarChats),
                 "slots": .object(slotSummaryDict(scopedSessionId: scopedSid)),
                 "tier_cooldowns": .object(pipeline.ledger.activeCooldowns().mapValues(JSONValue.string)),
                 "recent_runs": .array(sum.recentRuns.prefix(10).map { runToJSON($0, summaryOnly: true) }),
@@ -855,12 +851,14 @@ public struct ToolExecutor: Sendable {
 
     private func slotSummaryDict(scopedSessionId: String?) -> [String: JSONValue] {
         let slots = pipeline.workspace.slotStatus()
-        let now = Date().timeIntervalSince1970
+        let now = pipeline.nowProvider()
         let idle = slots.filter { $0.effectiveState(at: now) == "idle" }.count
         let exp = slots.filter { $0.effectiveState(at: now) == "expired" }.count
+        let quarantined = slots.filter { $0.effectiveState(at: now) == "quarantined" }.count
+        let busy = slots.filter { $0.effectiveState(at: now) == "busy" }.count
         return [
             "total": .int(slots.count), "idle": .int(idle), "expired": .int(exp), "available": .int(idle + exp),
-            "busy": .int(slots.filter { $0.effectiveState(at: now) == "busy" }.count),
+            "busy": .int(busy), "quarantined": .int(quarantined),
             "slots": .array(slots.map { slotToJSON($0, scopedSessionId: scopedSessionId) }),
         ]
     }
@@ -886,7 +884,7 @@ public struct ToolExecutor: Sendable {
         let isImageBatch = !runs.isEmpty && runs.allSatisfy { $0.strategy == .askImage }
         let effectiveOutputDir = isImageBatch ? (outputDir ?? runs.compactMap(\.batchOutputDir).first) : nil
         if runs.count == 1, var r = runs.first {
-            if (!isImageBatch || r.imageGenerated == false),
+            if !isImageBatch || r.imageGenerated == false,
                 let outPath = outputFile ?? r.outputFile, !outPath.isEmpty,
                 !WorkspaceEngine.isKnownBinaryExtension(outPath),
                 r.status == .done, r.savedTo == nil, let md = r.markdown, !md.isEmpty,
@@ -974,7 +972,6 @@ public struct ToolExecutor: Sendable {
     private func routingJSON(plan: CompiledPlan, warnings: [String]) -> JSONValue {
         var obj: [String: JSONValue] = [
             "intent": .string(plan.resolvedIntent.rawValue), "profile": .string(plan.profile.rawValue),
-            "quota_policy": .string("desktop_first"),
             "mode": .string(plan.tracks.first?.mode.rawValue ?? "ask"),
             "strategy": .string(plan.tracks.first?.strategy.rawValue ?? "ask"), "track_count": .int(plan.tracks.count),
             "roles": .array(plan.tracks.compactMap { $0.roleLabel.map(JSONValue.string) }),
@@ -993,7 +990,7 @@ public struct ToolExecutor: Sendable {
     private func runToDict(_ r: RunRecord, summaryOnly: Bool) -> [String: JSONValue] {
         var obj: [String: JSONValue] = [
             "ok": .bool(r.status != .failed), "version": .string(Tools.version), "job_id": .string(r.runId),
-            "conversation_id": .string(r.conversationId), "conv_id": .string(r.conversationId),
+            "conversation_id": .string(r.conversationId),
             "status": .string(r.status.rawValue), "delivery_state": .string(r.deliveryState.rawValue),
             "strategy": .string(r.strategy.rawValue), "stage": .string(r.stage), "mode": .string(r.mode.rawValue),
             "model": .string(r.model), "elapsed_seconds": .double((r.elapsedSeconds * 10).rounded() / 10),

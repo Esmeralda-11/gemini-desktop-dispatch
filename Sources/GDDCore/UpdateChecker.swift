@@ -6,29 +6,40 @@ import os
 private func updateStatePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 public struct UpdateCheckState: Codable, Sendable, Equatable {
-    public var latestVersion, notifiedVersion, sourceRepoPath: String?
+    public var latestVersion: String?
+    public var notifiedVersion: String?
+    public var sourceRepoPath: String?
     public var checkedAt: Double?
+
     public init(
-        latestVersion: String? = nil, checkedAt: Double? = nil,
-        notifiedVersion: String? = nil, sourceRepoPath: String? = nil
+        latestVersion: String? = nil,
+        checkedAt: Double? = nil,
+        notifiedVersion: String? = nil,
+        sourceRepoPath: String? = nil
     ) {
-        (self.latestVersion, self.checkedAt) = (latestVersion, checkedAt)
-        (self.notifiedVersion, self.sourceRepoPath) = (notifiedVersion, sourceRepoPath)
+        self.latestVersion = latestVersion
+        self.checkedAt = checkedAt
+        self.notifiedVersion = notifiedVersion
+        self.sourceRepoPath = sourceRepoPath
     }
 }
 
 public struct UpdateStatusSnapshot: Sendable, Equatable {
-    public var enabled, updateAvailable: Bool
+    public var enabled: Bool
+    public var updateAvailable: Bool
     public var currentVersion: String
     public var latestVersion: String?
     public var checkedAt: Double?
+
     public func toInspectJSON() -> JSONValue {
         let iso = checkedAt.map { ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: $0)) }
         return .object([
-            "enabled": .bool(enabled), "current_version": .string(currentVersion),
+            "enabled": .bool(enabled),
+            "current_version": .string(currentVersion),
             "latest_version": latestVersion.map(JSONValue.string) ?? .null,
             "update_available": .bool(enabled && updateAvailable),
-            "checked_at": iso.map(JSONValue.string) ?? .null, "update_command": .string("gdd update"),
+            "checked_at": iso.map(JSONValue.string) ?? .null,
+            "update_command": .string("gdd update"),
         ])
     }
 }
@@ -37,6 +48,7 @@ public struct UpdateCLIResult: Sendable, Equatable {
     public var exitCode: Int32
     public var stdout: String
     public var stderr: String
+
     public init(exitCode: Int32, stdout: String = "", stderr: String = "") {
         self.exitCode = exitCode
         self.stdout = stdout
@@ -263,37 +275,9 @@ public enum UpdateChecker {
         return true
     }
 
-    private static func legacyValidSourceRepoPath(stateDir: URL?) -> String? {
-        let cfgPath = GDDPaths.configFileURL(stateDir: stateDir).path
-        guard let data = GDDPaths.readPrivateRegularFile(atPath: cfgPath, maxBytes: maxManifestBytes),
-            let json = try? JSONDecoder().decode(JSONValue.self, from: data)
-        else { return nil }
-        let uc = json["update_check"] ?? json["updateCheck"]
-        guard let raw = (uc?["source_repo_path"]?.stringValue ?? uc?["sourceRepoPath"]?.stringValue)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            !raw.isEmpty,
-            let resolved = resolveNonSymlinkDirectoryPath(raw),
-            isValidCheckout(resolved)
-        else { return nil }
-        return resolved
-    }
-
     public static func resolveEffectiveSourceRepoPath(stateDir: URL? = nil) -> String? {
-        if let cur = loadState(stateDir: stateDir)?.sourceRepoPath, !cur.isEmpty {
-            return cur
-        }
-        guard let legacy = legacyValidSourceRepoPath(stateDir: stateDir) else { return nil }
-        var effective = legacy
-        if let saved = try? mutateState(stateDir: stateDir, { st in
-            if let existing = st.sourceRepoPath, !existing.isEmpty {
-                effective = existing
-            } else {
-                st.sourceRepoPath = legacy
-            }
-        }), let persisted = saved.sourceRepoPath, !persisted.isEmpty {
-            return persisted
-        }
-        return effective
+        guard let cur = loadState(stateDir: stateDir)?.sourceRepoPath, !cur.isEmpty else { return nil }
+        return cur
     }
 
     public static func recordSourceRepoPath(
@@ -303,13 +287,7 @@ public enum UpdateChecker {
             throw CommandParseError.invalidInput("Invalid source repo '\(rawPath)'.")
         }
         try mutateState(stateDir: stateDir) { st in
-            if ifUnset {
-                if let existing = st.sourceRepoPath, !existing.isEmpty { return }
-                if let legacy = legacyValidSourceRepoPath(stateDir: stateDir) {
-                    st.sourceRepoPath = legacy
-                    return
-                }
-            }
+            if ifUnset, let existing = st.sourceRepoPath, !existing.isEmpty { return }
             st.sourceRepoPath = dir
         }
     }
@@ -321,8 +299,12 @@ public enum UpdateChecker {
         let st = loadState(stateDir: stateDir)
         let avail = st?.latestVersion.map { isNewerVersion($0, than: currentVersion) } ?? false
         return UpdateStatusSnapshot(
-            enabled: enabled, updateAvailable: avail, currentVersion: currentVersion,
-            latestVersion: st?.latestVersion, checkedAt: (st?.checkedAt ?? 0) > 0 ? st?.checkedAt : nil)
+            enabled: enabled,
+            updateAvailable: avail,
+            currentVersion: currentVersion,
+            latestVersion: st?.latestVersion,
+            checkedAt: (st?.checkedAt ?? 0) > 0 ? st?.checkedAt : nil
+        )
     }
 
     public static func consumeDispatchUpdateNoticeIfDue(
@@ -355,7 +337,8 @@ public enum UpdateChecker {
         let custom = fetcher ?? testFetchers.withLock { $0[stateFileURL(stateDir: stateDir).path] }
         let load: @Sendable (URL) async throws -> Data = custom ?? { url in
             let cfg = URLSessionConfiguration.ephemeral
-            (cfg.timeoutIntervalForRequest, cfg.timeoutIntervalForResource) = (6.0, 6.0)
+            cfg.timeoutIntervalForRequest = 6.0
+            cfg.timeoutIntervalForResource = 6.0
             let session = URLSession(configuration: cfg)
             defer { session.invalidateAndCancel() }
             let (data, resp) = try await session.data(from: url)
@@ -400,7 +383,8 @@ public enum UpdateChecker {
         try Task.checkCancellation()
         let normalizedVer = "\(v.0).\(v.1).\(v.2)"
         try mutateState(stateDir: stateDir) {
-            ($0.latestVersion, $0.checkedAt) = (normalizedVer, now)
+            $0.latestVersion = normalizedVer
+            $0.checkedAt = now
         }
         let enabled = GDDConfigStore.load(stateDir: stateDir).effectiveUpdateCheck.enabled
         return UpdateStatusSnapshot(
@@ -414,8 +398,11 @@ public enum UpdateChecker {
 
     @discardableResult
     public static func refreshIfDue(
-        stateDir: URL? = nil, now: Double = Date().timeIntervalSince1970, force: Bool = false,
-        currentVersion: String = Tools.version, fetcher: (@Sendable (URL) async throws -> Data)? = nil
+        stateDir: URL? = nil,
+        now: Double = Date().timeIntervalSince1970,
+        force: Bool = false,
+        currentVersion: String = Tools.version,
+        fetcher: (@Sendable (URL) async throws -> Data)? = nil
     ) async -> UpdateStatusSnapshot {
         let enabled = GDDConfigStore.load(stateDir: stateDir).effectiveUpdateCheck.enabled
         let isFresh = loadState(stateDir: stateDir)?.checkedAt.map { now >= $0 && now - $0 < checkIntervalSeconds }
@@ -437,7 +424,9 @@ public enum UpdateChecker {
     }
 
     public static func applyUpdate(
-        stateDir: URL? = nil, ledger: LedgerStore? = nil, runner: UpdateSubprocessRunner? = nil
+        stateDir: URL? = nil,
+        ledger: LedgerStore? = nil,
+        runner: UpdateSubprocessRunner? = nil
     ) async throws -> String {
         if let stateDir, Security.isSymlink(stateDir.path) {
             throw CommandParseError.invalidInput("状态目录为符号链接。")
@@ -453,8 +442,12 @@ public enum UpdateChecker {
         let cleanEnv = sanitizedUpgradeEnvironment()
         let exec: UpdateSubprocessRunner = runner ?? { bin, args, cwd in
             try await SubprocessRunner.run(
-                executable: bin, arguments: args, currentDirectory: cwd,
-                environment: cleanEnv, timeoutSeconds: 600)
+                executable: bin,
+                arguments: args,
+                currentDirectory: cwd,
+                environment: cleanEnv,
+                timeoutSeconds: 600
+            )
         }
         func step(_ bin: String, _ args: [String], _ cwd: URL) async throws -> String {
             let res = try await exec(bin, args, cwd)
@@ -497,7 +490,8 @@ public enum UpdateChecker {
         _ = try await step(
             "/usr/bin/git",
             ["clone", "--depth", "1", "--branch", "main", "--single-branch", repoCloneURL, cloneDir.path],
-            tmp)
+            tmp
+        )
         guard isValidCheckout(cloneDir.path) else {
             throw CommandParseError.invalidInput("临时克隆目录未通过安全校验（软链、权限或清单异常），已中止升级。")
         }
@@ -556,7 +550,8 @@ public enum UpdateChecker {
                 return UpdateCLIResult(
                     exitCode: 0,
                     stdout: p.has("--json")
-                        ? obj.prettyPrintedJSONString() : "[gdd] 已登记本地源码仓库路径：\(saved)")
+                        ? obj.prettyPrintedJSONString() : "[gdd] 已登记本地源码仓库路径：\(saved)"
+                )
             }
             if hasCheck {
                 let snap = try await checkRemoteVersionStrict(
@@ -570,7 +565,8 @@ public enum UpdateChecker {
                 dict["update_available"] = .bool(snap.updateAvailable)
                 return UpdateCLIResult(
                     exitCode: 0,
-                    stdout: p.has("--json") ? JSONValue.object(dict).prettyPrintedJSONString() : txt)
+                    stdout: p.has("--json") ? JSONValue.object(dict).prettyPrintedJSONString() : txt
+                )
             }
             let msg = try await applyUpdate(stateDir: stDir, runner: runner)
             let out = JSONValue.object(["ok": .bool(true), "applied": .bool(true), "message": .string(msg)])

@@ -7,12 +7,11 @@ import os
 public struct ExecutionPipeline: Sendable {
     public let driver: any GeminiDriving, uiActor: UIActor, ledger: LedgerStore, workspace: WorkspaceEngine,
         automationState: StageAutomationState
-    public let pollIntervalNanoseconds, relayRetryDelayNanoseconds, unreadVerifyDelayNanoseconds: UInt64
+    public let pollIntervalNanoseconds, relayRetryDelayNanoseconds: UInt64
     public let deadlineOverrideSeconds, progressHeartbeatSeconds: TimeInterval?, maxIgnoredDomDoneChecks: Int,
-        pendingConversationTimeoutSeconds: TimeInterval, unreadReconcileIntervalSeconds: TimeInterval
+        pendingConversationTimeoutSeconds: TimeInterval
     public let environmentProvider: @Sendable () -> [String: String]
     public let nowProvider: @Sendable () -> Double
-    public let hidIdleSecondsProvider: (@Sendable () async -> Double?)?
     public static let maxConcurrentDesktopImageRuns = 6
     public static let maxConcurrentDesktopAskRuns = 6
     internal struct AutoDrainGateState: Sendable {
@@ -45,11 +44,9 @@ public struct ExecutionPipeline: Sendable {
         pollIntervalNanoseconds: UInt64 = 400_000_000,
         relayRetryDelayNanoseconds: UInt64 = 350_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, maxIgnoredDomDoneChecks: Int = 3,
-        pendingConversationTimeoutSeconds: TimeInterval = 20.0, unreadVerifyDelayNanoseconds: UInt64 = 150_000_000,
-        unreadReconcileIntervalSeconds: TimeInterval = 60.0,
+        pendingConversationTimeoutSeconds: TimeInterval = 20.0,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
-        hidIdleSecondsProvider: (@Sendable () async -> Double?)? = nil,
         shouldAutoDrainProvider: @escaping @Sendable () -> Bool = { true }
     ) {
         self.driver = driver
@@ -59,13 +56,10 @@ public struct ExecutionPipeline: Sendable {
         self.automationState = automationState
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
         self.relayRetryDelayNanoseconds = relayRetryDelayNanoseconds
-        self.unreadVerifyDelayNanoseconds = unreadVerifyDelayNanoseconds
-        self.unreadReconcileIntervalSeconds = max(0, unreadReconcileIntervalSeconds)
         self.deadlineOverrideSeconds = deadlineOverrideSeconds
         self.progressHeartbeatSeconds = progressHeartbeatSeconds
         self.environmentProvider = environmentProvider
         self.nowProvider = nowProvider
-        self.hidIdleSecondsProvider = hidIdleSecondsProvider
         self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
         self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
         self.autoDrainGate = OSAllocatedUnfairLock(initialState: AutoDrainGateState(provider: shouldAutoDrainProvider))
@@ -173,6 +167,7 @@ public struct ExecutionPipeline: Sendable {
             return
         }
         await driver.releaseRecallHold(reason: "needs_approval")
+        await driver.parkWindowOnStageIfEnabled()
     }
 
     internal func parkStageUnlessApprovalPending() async {
@@ -186,7 +181,6 @@ public struct ExecutionPipeline: Sendable {
     }
     internal var configStateDir: URL { ledger.databaseURL.deletingLastPathComponent() }
     internal func loadConfig() -> GDDConfig { GDDConfigStore.load(stateDir: configStateDir) }
-    internal var isKeepUnreadDotEnabled: Bool { loadConfig().keepUnreadDot }
 
 
     internal func submitBoundSlotRequest<T: Sendable>(

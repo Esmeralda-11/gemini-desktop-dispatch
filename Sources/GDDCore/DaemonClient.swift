@@ -447,14 +447,11 @@ public struct DaemonClient: Sendable {
     }
 
     public static func parseRequestedWaitSeconds(from arguments: JSONValue) -> Int? {
-        guard let obj = arguments.objectValue else { return nil }
-        for key in ["wait_seconds", "timeout", "timeout_seconds"] {
-            guard let val = obj[key] else { continue }
-            if let i = val.intValue { return min(max(i, 1), 86_400) }
-            if case .double(let d) = val, d.isFinite { return Int(min(max(d, 1.0), 86_400.0).rounded()) }
-            if let s = val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), let d = Double(s), d.isFinite {
-                return Int(min(max(d, 1.0), 86_400.0).rounded())
-            }
+        guard let val = arguments.objectValue?["wait_seconds"] else { return nil }
+        if let i = val.intValue { return min(max(i, 1), 86_400) }
+        if case .double(let d) = val, d.isFinite { return Int(min(max(d, 1.0), 86_400.0).rounded()) }
+        if let s = val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), let d = Double(s), d.isFinite {
+            return Int(min(max(d, 1.0), 86_400.0).rounded())
         }
         return nil
     }
@@ -467,7 +464,7 @@ public struct DaemonClient: Sendable {
             return Int32(min(2_100_000, max(Int(baseTimeoutMs), (sec + 60) * 1_000)))
         }
         let longMs = Int32(min(2_100_000, max(Int(baseTimeoutMs), (defaultLongWaitSeconds + 60) * 1_000)))
-        let noWait = (obj["detach"]?.boolValue == true) || (obj["no_wait"]?.boolValue == true)
+        let noWait = (obj["detach"]?.boolValue == true)
         switch method {
         case .dispatch: return noWait ? Int32(max(Int(baseTimeoutMs), 130_000)) : longMs
         case .continueTool:
@@ -490,53 +487,18 @@ public struct DaemonClient: Sendable {
 
     public func gc(_ request: SidebarGCRequest, timeoutOverrideMs: Int32? = nil) async -> ToolCallOutcome {
         let args = request.toJSON()
-        func runOfflineDryRun() -> ToolCallOutcome {
-            let now = Date().timeIntervalSince1970
-            let cfg = GDDConfigStore.load(stateDir: stateDir)
-            let config = cfg.sidebarGC
-            let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)
-            let runs = roLedger?.listAllManagedSidebarRuns() ?? []
-            let plan = SidebarGCPlanner.selectCandidates(
-                runs: runs, now: now, config: config, request: request,
-                isBackgroundAuto: false)
-            let snapshotConfig = cfg.snapshotGC
-            let diskRes: RunSnapshotGCResult?
-            if snapshotConfig.enabled {
-                let runsDir = stateDir?.appendingPathComponent("runs", isDirectory: true)
-                    ?? GDDPaths.defaultRunsDirectoryURL
-                var runsById: [String: RunRecord] = [:]
-                for r in roLedger?.listRuns(limit: 10_000) ?? [] { runsById[r.runId] = r }
-                for r in roLedger?.listRuns(limit: 10_000, activeOnly: true) ?? [] { runsById[r.runId] = r }
-                let activeLeased = Set((roLedger?.loadAllSlots() ?? []).compactMap {
-                    $0.status != "idle" ? $0.runId : nil
-                })
-                diskRes = RunSnapshotGC.execute(
-                    runsRoot: runsDir, runsById: runsById, activeLeasedRunIds: activeLeased,
-                    now: now, config: snapshotConfig, dryRun: true)
-            } else {
-                diskRes = nil
-            }
-            let res = SidebarGCResult(
-                dryRun: true,
-                candidates: plan.candidates,
-                totalEligibleBeforeLimit: plan.totalEligibleBeforeLimit,
-                skippedActiveCount: plan.skippedActiveCount,
-                skippedPendingDeliveryCount: plan.skippedPendingDeliveryCount,
-                skippedProtectedImageCount: plan.skippedProtectedImageCount,
-                skippedWithinTTLCount: plan.skippedWithinTTLCount,
-                alreadyCleanedCount: plan.alreadyCleanedCount,
-                personalChatsUntouched: true,
-                diskSnapshots: diskRes
-            )
-            return ToolCallOutcome(payload: res.toJSON(), isError: false)
-        }
         let req = DaemonRPCRequest(method: .gc, identity: identity, toolName: "gc", arguments: args)
         let effMs =
             timeoutOverrideMs
             ?? Self.resolveEffectiveTimeoutMilliseconds(
                 method: .gc, toolName: "gc", arguments: args, baseTimeoutMs: timeoutMilliseconds)
         if request.dryRun && transportOverride == nil {
-            guard FileManager.default.fileExists(atPath: socketPath) else { return runOfflineDryRun() }
+            let offlineDryRun = {
+                ToolCallOutcome(
+                    payload: SidebarGCPlanner.previewOfflineGC(request: request, stateDir: stateDir).toJSON(),
+                    isError: false)
+            }
+            guard FileManager.default.fileExists(atPath: socketPath) else { return offlineDryRun() }
             let probe = await Self.sendOverFilesystemSocketAsync(
                 req, socketPath: socketPath, timeoutMilliseconds: effMs)
             switch probe {
@@ -544,9 +506,9 @@ public struct DaemonClient: Sendable {
                 if let payload = resp.toolPayload {
                     return ToolCallOutcome(payload: payload, isError: resp.toolIsError ?? !resp.ok)
                 }
-                return runOfflineDryRun()
+                return offlineDryRun()
             case .failure(.socketAbsent), .failure(.connectionRefused):
-                return runOfflineDryRun()
+                return offlineDryRun()
             case .failure(let err):
                 return Self.transportErrorOutcome(err)
             }

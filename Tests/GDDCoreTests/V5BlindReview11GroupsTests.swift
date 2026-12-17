@@ -406,10 +406,10 @@ struct V5BlindReview11GroupsTests {
         #expect(pingTimeoutOut.payload["error_code"]?.stringValue == "daemon_timeout")
         #expect(timeoutAttemptCount.withLock { $0 } == 1)
 
-        // 8A. `parseRequestedWaitSeconds` & `resolveEffectiveTimeoutMilliseconds` (int, float, aliases, 1800s wait -> 1860s socket budget):
+        // 8A. `parseRequestedWaitSeconds` & `resolveEffectiveTimeoutMilliseconds` (int, float, string `wait_seconds`, 1800s wait -> 1860s socket budget):
         #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["wait_seconds": .double(1500.0)])) == 1500)
-        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["timeout": .int(900)])) == 900)
-        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["timeout_seconds": .double(1200.4)])) == 1200)
+        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["wait_seconds": .string("900")])) == 900)
+        #expect(DaemonClient.parseRequestedWaitSeconds(from: .object(["timeout": .int(900)])) == nil)
 
         let syncDispatchTimeout = DaemonClient.resolveEffectiveTimeoutMilliseconds(
             method: .dispatch,
@@ -483,7 +483,7 @@ struct V5BlindReview11GroupsTests {
 
     // MARK: - Group 3 (Engine) & Group 7 (Stage Off & Zombie Stage Fallback)
 
-    @Test("Group 3 & 7: beginDrainingForUpgrade immediately wakes active continue(wait) in <200ms without blocking waitForInFlightDrain, and stage(.stop) preserves running gdd daemon")
+    @Test("Group 3 & 7: beginDraining(forUpgrade: true) immediately wakes active continue(wait) in <200ms without blocking waitForInFlightDrain, and stage(.stop) preserves running gdd daemon")
     func group3ImmediateWaiterDrainAndGroup7StageOffPreservation() async throws {
         let root = try makeTempDir("gdd-grp3-7")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -537,7 +537,7 @@ struct V5BlindReview11GroupsTests {
         #expect(engine.inFlightOperationCount == 0)
 
         let drainStartNs = DispatchTime.now().uptimeNanoseconds
-        engine.beginDrainingForUpgrade()
+        engine.beginDraining(forUpgrade: true)
         let drained = await engine.waitForInFlightDrain(timeoutNanoseconds: 1_000_000_000)
         let waiterResp = await waiterRPC.value
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - drainStartNs) / 1_000_000
@@ -692,7 +692,7 @@ struct V5BlindReview11GroupsTests {
         let scriptText = try String(contentsOf: repoInstallSh, encoding: .utf8)
         #expect(scriptText.contains("daemon status --json"))
         #expect(scriptText.contains("UNIFIED_DAEMON_RUNNING"))
-        #expect(scriptText.contains("gdd-virtual-stage"))
+        #expect(!scriptText.contains("gdd-virtual-stage"))
     }
 
     // MARK: - Group 5: CLI Shared Global Scope, MCP Synthetic Session Hook Linkage & Scoped Implicit Continue

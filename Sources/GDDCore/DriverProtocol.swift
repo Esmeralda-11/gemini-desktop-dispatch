@@ -57,11 +57,24 @@ public struct ExtractedImageResult: Codable, Sendable, Equatable {
     }
 }
 
-public enum SidebarDeletionOutcome: String, Codable, Sendable, Equatable {
-    case deleted
-    case absentFromFullSidebar = "absent_from_full_sidebar"
-    case notVisibleInSidebar = "not_visible_in_sidebar"
-    case yieldedOrFailed = "yielded_or_failed"
+
+public struct SidebarSweepOutcome: Codable, Sendable, Equatable {
+    public var deletedIds: [String]
+    public var alreadyMissingIds: [String]
+    public var notVisibleInSidebarIds: [String]
+    public var failedOrYieldedIds: [String]
+
+    public init(
+        deletedIds: [String] = [],
+        alreadyMissingIds: [String] = [],
+        notVisibleInSidebarIds: [String] = [],
+        failedOrYieldedIds: [String] = []
+    ) {
+        self.deletedIds = deletedIds
+        self.alreadyMissingIds = alreadyMissingIds
+        self.notVisibleInSidebarIds = notVisibleInSidebarIds
+        self.failedOrYieldedIds = failedOrYieldedIds
+    }
 }
 
 public struct SubmitRequest: Codable, Sendable, Equatable {
@@ -163,7 +176,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.6.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.7.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {
@@ -257,27 +270,19 @@ public protocol GeminiDriving: Sendable {
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
     func hasRecallHold() async -> Bool
-    func shouldDeferBackgroundSidebarCleanup() async -> Bool
-    func systemHIDIdleSeconds() async -> Double?
+    func isGeminiParkedOnVirtualStage() async -> Bool
     func isWindowUnparkedOnMainWithStageEnabled() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
     func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
     func rescueWindowIfOffscreen() async
-    func readSidebarConversationDescription(_ convId: String) async -> String?
-    func listUnreadSidebarConversationIds() async -> [String]
-    func markSidebarConversationAsRead(_ convId: String) async -> Bool
-    func markSidebarConversationAsRead(
-        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> Bool
-    func deleteManagedConversation(_ convId: String) async -> Bool
-    func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome
-    func deleteManagedConversationDetailed(
-        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> SidebarDeletionOutcome
-    func deleteManagedConversationDetailed(
-        _ convId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> SidebarDeletionOutcome
+    func sweepManagedConversationsInSidebar(
+        targetIds: [String],
+        allowScroll: Bool,
+        maxDeletes: Int?,
+        canDelete: (@Sendable (String) async -> Bool)?,
+        shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarSweepOutcome
     func extractLatestImage(
         _ conv: ConversationRef,
         beforeCardCount: Int,
@@ -287,6 +292,16 @@ public protocol GeminiDriving: Sendable {
     func listReadySidebarConversationIds() async throws -> Set<String>
     func readSidebarReadySnapshot() async -> SidebarReadySnapshot
     func prepareForClipboardOperation() async throws
+    func stopTurn(_ conversationId: String) async -> Bool
+    func stopTurn(_ conversationId: String, allowUnminimize: Bool) async -> Bool
+    func isConversationGenerating(_ conversationId: String) async -> Bool
+    func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe
+}
+
+public enum ConversationGenerationProbe: Sendable, Equatable {
+    case generating
+    case notGenerating
+    case deferredForeground
 }
 
 extension GeminiDriving {
@@ -319,9 +334,7 @@ extension GeminiDriving {
 
     public func hasRecallHold() async -> Bool { false }
 
-    public func shouldDeferBackgroundSidebarCleanup() async -> Bool { false }
-
-    public func systemHIDIdleSeconds() async -> Double? { nil }
+    public func isGeminiParkedOnVirtualStage() async -> Bool { false }
 
     public func isWindowUnparkedOnMainWithStageEnabled() async -> Bool { false }
 
@@ -333,37 +346,14 @@ extension GeminiDriving {
 
     public func rescueWindowIfOffscreen() async {}
 
-    public func readSidebarConversationDescription(_ convId: String) async -> String? { nil }
-
-    public func listUnreadSidebarConversationIds() async -> [String] { [] }
-
-    public func markSidebarConversationAsRead(_ convId: String) async -> Bool { false }
-
-    public func markSidebarConversationAsRead(
-        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> Bool {
-        if let shouldAbort, await shouldAbort() { return false }
-        return await markSidebarConversationAsRead(convId)
-    }
-
-    public func deleteManagedConversation(_ convId: String) async -> Bool { false }
-
-    public func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome {
-        await deleteManagedConversation(convId) ? .deleted : .yieldedOrFailed
-    }
-
-    public func deleteManagedConversationDetailed(
-        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> SidebarDeletionOutcome {
-        if let shouldAbort, await shouldAbort() { return .yieldedOrFailed }
-        return await deleteManagedConversationDetailed(convId)
-    }
-
-    public func deleteManagedConversationDetailed(
-        _ convId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> SidebarDeletionOutcome {
-        _ = rowLimit
-        return await deleteManagedConversationDetailed(convId, shouldAbort: shouldAbort)
+    public func sweepManagedConversationsInSidebar(
+        targetIds: [String],
+        allowScroll: Bool,
+        maxDeletes: Int?,
+        canDelete: (@Sendable (String) async -> Bool)?,
+        shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarSweepOutcome {
+        SidebarSweepOutcome(failedOrYieldedIds: targetIds)
     }
 
     public func extractLatestImage(
@@ -385,6 +375,18 @@ extension GeminiDriving {
     }
 
     public func prepareForClipboardOperation() async throws {}
+
+    public func stopTurn(_ conversationId: String) async -> Bool { true }
+
+    public func stopTurn(_ conversationId: String, allowUnminimize: Bool) async -> Bool {
+        await stopTurn(conversationId)
+    }
+
+    public func isConversationGenerating(_ conversationId: String) async -> Bool { false }
+
+    public func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe {
+        await isConversationGenerating(conversationId) ? .generating : .notGenerating
+    }
 }
 
 public enum FailureReasonSanitizer {

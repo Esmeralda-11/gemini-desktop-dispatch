@@ -355,7 +355,7 @@ struct V560FixSlotARegressionTests {
                 "job_id": .string(slotJobId),
                 "prompt": .string("Generate image"),
                 "aspect_ratio": .string("16:9"),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ]))
         #expect(badSlotReply.isError == true)
         #expect(badSlotReply.payload["error_code"]?.stringValue == "validation_error")

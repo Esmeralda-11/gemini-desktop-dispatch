@@ -65,17 +65,17 @@ extension VirtualStageManager {
     nonisolated internal func refreshCursorFenceGeometry(adding: UUID? = nil, resetCircuitBreaker: Bool = false) {
         let snap = cursorFenceSync.withLock {
             (
-                $0.activeMode, $0.reusedExternalDisplay, $0.stageDisplayID, $0.ownedPrimaryDisplayID,
+                $0.activeMode, $0.stageDisplayID, $0.ownedPrimaryDisplayID,
                 $0.expectedMainDisplayID, $0.attachedEdge, $0.hostDisplayID, $0.stagePrefs, $0.sleepPaused,
                 $0.generation
             )
         }
         let fresh = computeCursorFenceGeometry(
-            activeMode: snap.0, reused: snap.1, stageID: snap.2, ownedPrimaryID: snap.3,
-            expectedMainID: snap.4, attachedEdgeHint: snap.5, hostIDHint: snap.6)
+            activeMode: snap.0, stageID: snap.1, ownedPrimaryID: snap.2,
+            expectedMainID: snap.3, attachedEdgeHint: snap.4, hostIDHint: snap.5)
         let sinkAndFast = cursorFenceSync.withLock { s -> ((@Sendable (CursorWallFastSnapshot, Bool) -> Void)?, CursorWallFastSnapshot) in
             if let adding { s.subscribers.insert(adding) }
-            if s.generation == snap.9 { s.geometry = fresh }
+            if s.generation == snap.8 { s.geometry = fresh }
             let fast = CursorWallFastSnapshot(
                 geometry: s.sleepPaused ? nil : s.geometry,
                 cursorWallEnabled: s.stagePrefs.cursorWall && !s.sleepPaused,
@@ -86,10 +86,10 @@ extension VirtualStageManager {
     }
 
     private nonisolated func computeCursorFenceGeometry(
-        activeMode: StageMode, reused: Bool, stageID: UInt32?, ownedPrimaryID: UInt32?,
+        activeMode: StageMode, stageID: UInt32?, ownedPrimaryID: UInt32?,
         expectedMainID: UInt32?, attachedEdgeHint: StageAttachedEdge?, hostIDHint: UInt32?
     ) -> CursorFenceGeometry? {
-        guard activeMode == .virtualStage, !reused, let stageID else { return nil }
+        guard activeMode == .virtualStage, let stageID else { return nil }
         let displays = displayController.onlineDisplays()
         // Pause cursor air-wall when zero real physical displays are online (e.g. headless pair or clamshell transition).
         let physicalDisplays = StageTopologyPlanner.extractPhysicalDisplays(
@@ -147,7 +147,7 @@ extension VirtualStageManager {
             )
         }
         let resolved = StageTopologyPlanner.resolvePlacement(
-            displays: [primaryDisp], windowSize: targetSize, preferReuseExternal: false,
+            displays: [primaryDisp], windowSize: targetSize,
             virtualDisplayAvailable: true, context: currentPlacementContext(for: [primaryDisp]))
         let (stageSize, stageOrigin, attachedEdge, cornerMargins): (
             StageSize, StagePoint, StageAttachedEdge, StageCornerMargins
@@ -261,7 +261,7 @@ extension VirtualStageManager {
             restoredOthers[idx].isMain = true
         }
         let placement = StageTopologyPlanner.resolvePlacement(
-            displays: restoredOthers, windowSize: targetSize, preferReuseExternal: false,
+            displays: restoredOthers, windowSize: targetSize,
             virtualDisplayAvailable: displayController.isVirtualDisplayAvailable,
             context: currentPlacementContext(for: restoredOthers))
         let stageOrigin: StagePoint =
@@ -290,7 +290,7 @@ extension VirtualStageManager {
         {
             recordPlacementMetadata(placement, fallbackHostID: targetMain.id)
             var res = setStage(
-                id: stageDisp.id, mainID: targetMain.id, reused: reusedExternalDisplay,
+                id: stageDisp.id, mainID: targetMain.id,
                 msg: "Restored primary display and kept virtual stage isolated.")
             if wasParked, let newStage = isolatedStage(in: displayController.onlineDisplays()),
                 let curWin = windowPositioner.readGeminiWindowFrame() ?? winBefore
@@ -354,14 +354,12 @@ extension VirtualStageManager {
     }
 
     @discardableResult internal func setStage(
-        id: UInt32? = nil, mainID: UInt32?, reused: Bool = false, degraded: StageFallbackReason? = nil,
+        id: UInt32? = nil, mainID: UInt32?, degraded: StageFallbackReason? = nil,
         clearHold: Bool = false, msg: String? = nil
     ) -> StageOutcome {
         let mode: StageMode = (id != nil) ? .virtualStage : .keepBehind
-        let isReused = (id != nil && reused)
         activeStageDisplayID = id
         expectedMainDisplayID = mainID
-        reusedExternalDisplay = isReused
         activeMode = mode
         if id != nil {
             degradedReason = nil
@@ -390,7 +388,6 @@ extension VirtualStageManager {
         cursorFenceSync.withLock {
             $0.generation = $0.generation &+ 1
             $0.activeMode = mode
-            $0.reusedExternalDisplay = isReused
             $0.stageDisplayID = id
             $0.ownedPrimaryDisplayID = ownedPrimaryID
             $0.expectedMainDisplayID = mainID

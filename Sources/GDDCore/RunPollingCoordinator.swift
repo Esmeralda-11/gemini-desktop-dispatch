@@ -191,10 +191,35 @@ extension ExecutionPipeline {
         } ?? target
     }
 
+    private static let browserOrOAuthRecallPromptCues: [String] = [
+        "open in browser", "open in your browser", "open in default browser",
+        "open this chat in your browser", "continue in browser",
+        "sign in in your browser", "sign in with browser", "log in in your browser",
+        "login in browser", "authorize in browser", "oauth",
+        "在浏览器中打开", "在默认浏览器中打开", "前往网页版",
+        "在浏览器中登录", "浏览器登录", "浏览器中完成登录", "浏览器中授权",
+    ]
+
+    internal static func approvalRequiresMainDisplayRecall(prompt: String, buttons: [String]) -> Bool {
+        if buttons.contains(where: Security.isExternalBrowserHandoffButton) {
+            return true
+        }
+        let lowerPrompt = prompt.lowercased()
+        return browserOrOAuthRecallPromptCues.contains { lowerPrompt.contains($0) }
+    }
+
     internal func transitionToNeedsApproval(
-        _ current: RunRecord, prompt: String, buttons: [String], wallElapsed: Double, now: Double
+        _ current: RunRecord, prompt: String, buttons: [String], wallElapsed: Double, now: Double,
+        requiresMainDisplayRecall: Bool = false, allowAutoRecall: Bool = true
     ) async throws -> RunRecord {
         let (scrubbed, scrubbedButtons) = (Security.scrubSecrets(prompt), buttons.map(Security.scrubSecrets))
+        let shouldRecall =
+            requiresMainDisplayRecall
+            || (allowAutoRecall && Self.approvalRequiresMainDisplayRecall(prompt: scrubbed, buttons: scrubbedButtons))
+        let wasAlreadyRecalled =
+            current.status == .needsApproval
+            && Self.approvalRequiresMainDisplayRecall(
+                prompt: current.approvalPrompt ?? "", buttons: current.approvalButtons)
         if current.status == .needsApproval && current.approvalPrompt == scrubbed
             && current.approvalButtons == scrubbedButtons && (now - (current.lastProgressAt ?? 0)) < 60
         {
@@ -216,7 +241,7 @@ extension ExecutionPipeline {
             ($0.lastProgressAt, $0.ignoredDomDoneCount) = (now, 0)
             ($0.approvalPrompt, $0.approvalButtons) = (scrubbed, scrubbedButtons)
         }
-        if didEnterApproval {
+        if (didEnterApproval || !wasAlreadyRecalled) && shouldRecall {
             await driver.recallWindowToMainDisplay(reason: "needs_approval")
             if !hasPendingApprovalRuns() { await releaseApprovalHoldIfCleared(wasNeedsApproval: true) }
         }
@@ -226,11 +251,12 @@ extension ExecutionPipeline {
     internal func failNonSlotRun(
         _ run: RunRecord, reason: String, wallElapsed: Double, autoDrain: Bool = true
     ) async throws -> RunRecord {
+        let wasNeedsApproval = (run.status == .needsApproval)
         let failed = try mutateActiveGeneration(run) {
             ($0.status, $0.errorReason, $0.elapsedSeconds) = (.failed, reason, wallElapsed)
         }
         if failed.status == .failed && failed.createdAt == run.createdAt {
-            await schedulePostCompletionSidebarCleanup(for: failed)
+            await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
             if failed.strategy == .askImage || failed.strategy == .ask { await autoDrainIfAllowed(autoDrain) }
         }
         return failed
@@ -331,9 +357,12 @@ extension ExecutionPipeline {
                     autoDrain: ctx.autoDrain)
             }
             if st == "needs_approval" || st == "blocked" {
+                let beaconPrompt = freshBeacon.summary ?? "Slot task reported '\(st)' in STATUS.json."
+                let beaconButtons = freshBeacon.blockingIssues ?? []
                 return try await transitionToNeedsApproval(
-                    active, prompt: freshBeacon.summary ?? "Slot task reported '\(st)' in STATUS.json.",
-                    buttons: freshBeacon.blockingIssues ?? [], wallElapsed: ctx.wallElapsed, now: ctx.now)
+                    active, prompt: beaconPrompt, buttons: beaconButtons,
+                    wallElapsed: ctx.wallElapsed, now: ctx.now,
+                    requiresMainDisplayRecall: false, allowAutoRecall: false)
             }
             return active
         }
@@ -485,6 +514,7 @@ extension ExecutionPipeline {
         _ active: RunRecord, cleaned: String, steps: [String], ctx: RunPollContext,
         applySpecific: (inout RunRecord) -> Void
     ) async throws -> RunRecord {
+        let wasNeedsApproval = (active.status == .needsApproval)
         let done = try mutateActiveGeneration(active) {
             ($0.status, $0.deliveryState, $0.markdown, $0.steps) = (.done, .pendingDelivery, cleaned, steps)
             ($0.elapsedSeconds, $0.lastProgressAt, $0.ignoredDomDoneCount) = (ctx.wallElapsed, ctx.now, 0)
@@ -492,7 +522,7 @@ extension ExecutionPipeline {
             applySpecific(&$0)
         }
         if done.status == .done && done.createdAt == active.createdAt {
-            await schedulePostCompletionSidebarCleanup(for: done)
+            await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
             await autoDrainIfAllowed(ctx.autoDrain)
         }
         return done
@@ -671,7 +701,9 @@ extension ExecutionPipeline {
             }
         case .needsApproval(let prompt, let buttons):
             return try await transitionToNeedsApproval(
-                active, prompt: prompt, buttons: buttons, wallElapsed: ctx.wallElapsed, now: now)
+                active, prompt: prompt, buttons: buttons, wallElapsed: ctx.wallElapsed, now: now,
+                requiresMainDisplayRecall: Self.approvalRequiresMainDisplayRecall(
+                    prompt: prompt, buttons: buttons))
         case .failed(let rawReason):
             let reason = FailureReasonSanitizer.sanitize(
                 rawReason, stage: "ax_turn_failed", runId: active.runId, slotId: active.slotId,

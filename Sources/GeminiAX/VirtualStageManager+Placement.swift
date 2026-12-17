@@ -227,7 +227,7 @@ extension VirtualStageManager {
                 let targetWinSize = winBefore?.size ?? StageDisplayConstants.defaultWindowSize
                 let placementHosts = resolvePlacementHosts(in: displays, excludingStageID: stageID)
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
-                    displays: placementHosts, windowSize: targetWinSize, preferReuseExternal: false,
+                    displays: placementHosts, windowSize: targetWinSize,
                     virtualDisplayAvailable: true,
                     context: currentPlacementContext(for: placementHosts))
                 let migrationTarget: (mainID: UInt32, mainOrigin: StagePoint, size: StageSize, origin: StagePoint)? =
@@ -327,8 +327,6 @@ extension VirtualStageManager {
         let isSummon = (summonSource != nil)
         if isSummon {
             automationState.recordHumanSummon()
-        } else {
-            automationState.preemptBackgroundCleanup()
         }
         let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let tag = summonSource ?? reason ?? "manual"

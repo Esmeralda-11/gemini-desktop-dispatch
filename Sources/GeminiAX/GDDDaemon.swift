@@ -8,6 +8,16 @@ import os
 @_silgen_name("flock")
 private func daemonPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
+public enum GDDDaemonError: Error, LocalizedError, Sendable, Equatable {
+    case daemonAlreadyRunning(String)
+    case daemonSocketBindFailed(String)
+    public var errorDescription: String? {
+        switch self {
+        case .daemonAlreadyRunning(let m), .daemonSocketBindFailed(let m): m
+        }
+    }
+}
+
 /// Unified macOS single-instance resident daemon hosting `GDDEngine` + `VirtualStageManager`
 /// over a private `0600` `AF_UNIX` socket (`gdd.sock`) with bidirectional `getpeereid` UID auth,
 /// bounded connection/wait pools (`64` total / `16` reserved control-plane), and `kqueue` disconnect cancel.
@@ -293,8 +303,7 @@ public final class GDDDaemon: Sendable {
         }
     }
 
-    public func run(installSignalHandlers: Bool = true, useAppKitRunLoop: Bool = false) async throws {
-        _ = useAppKitRunLoop
+    public func run(installSignalHandlers: Bool = true) async throws {
         let svc = try startDaemonServices(installSignalHandlers: installSignalHandlers)
         defer { teardownServices(svc.signals) }
         await withTaskCancellationHandler {
@@ -324,15 +333,15 @@ public final class GDDDaemon: Sendable {
         try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: lockPath).deletingLastPathComponent())
         let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
-            throw VirtualStageError.daemonAlreadyRunning("Unable to open lock '\(lockPath)' (errno=\(errno)).")
+            throw GDDDaemonError.daemonAlreadyRunning("Unable to open lock '\(lockPath)' (errno=\(errno)).")
         }
         var locked = false
         defer { if !locked { _ = Darwin.close(fd) } }
         guard Darwin.fchmod(fd, 0o600) == 0 else {
-            throw VirtualStageError.daemonSocketBindFailed("fchmod(0600) failed on '\(lockPath)' (errno=\(errno)).")
+            throw GDDDaemonError.daemonSocketBindFailed("fchmod(0600) failed on '\(lockPath)' (errno=\(errno)).")
         }
         guard daemonPosixFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw VirtualStageError.daemonAlreadyRunning(
+            throw GDDDaemonError.daemonAlreadyRunning(
                 "gdd daemon already running (lock '\(lockPath)' busy, errno=\(errno)).")
         }
         _ = Darwin.ftruncate(fd, 0)
@@ -346,16 +355,16 @@ public final class GDDDaemon: Sendable {
         var existing = Darwin.stat()
         if Darwin.lstat(socketPath, &existing) == 0 {
             guard (existing.st_mode & S_IFMT) == S_IFSOCK else {
-                throw VirtualStageError.daemonSocketBindFailed("Non-socket file at '\(socketPath)'.")
+                throw GDDDaemonError.daemonSocketBindFailed("Non-socket file at '\(socketPath)'.")
             }
             _ = Darwin.unlink(socketPath)
         }
         guard var addr = UnixSocketIO.makeSockAddr(path: socketPath) else {
-            throw VirtualStageError.daemonSocketBindFailed("Socket path exceeds sun_path.")
+            throw GDDDaemonError.daemonSocketBindFailed("Socket path exceeds sun_path.")
         }
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            throw VirtualStageError.daemonSocketBindFailed("socket(AF_UNIX) failed (errno=\(errno)).")
+            throw GDDDaemonError.daemonSocketBindFailed("socket(AF_UNIX) failed (errno=\(errno)).")
         }
         var bound = false
         var ok = false
@@ -375,12 +384,12 @@ public final class GDDDaemon: Sendable {
                     }
                 }) == 0
         else {
-            throw VirtualStageError.daemonSocketBindFailed("bind('\(socketPath)') failed (errno=\(errno)).")
+            throw GDDDaemonError.daemonSocketBindFailed("bind('\(socketPath)') failed (errno=\(errno)).")
         }
         bound = true
         guard Darwin.chmod(socketPath, 0o600) == 0, Darwin.listen(fd, Int32(Self.maxConcurrentClientConnections)) == 0
         else {
-            throw VirtualStageError.daemonSocketBindFailed("chmod/listen failed on '\(socketPath)' (errno=\(errno)).")
+            throw GDDDaemonError.daemonSocketBindFailed("chmod/listen failed on '\(socketPath)' (errno=\(errno)).")
         }
         UnixSocketIO.setNonBlocking(fd)
         ok = true
@@ -478,7 +487,7 @@ public final class GDDDaemon: Sendable {
             return false
         }
         let obj = req.arguments?.objectValue ?? [:]
-        if (obj["detach"]?.boolValue == true) || (obj["no_wait"]?.boolValue == true) { return false }
+        if obj["detach"]?.boolValue == true { return false }
         return req.method == .dispatch
             || (req.method == .continueTool
                 && ["wait", "reply", "approve", "resume"].contains(

@@ -469,7 +469,7 @@ extension GeminiDriver {
         guard ax.isAXTrusted() else {
             throw DriverError.unavailable("Accessibility trust is missing.")
         }
-        return try await withAutomationCriticalSection(op: "extract_latest_image") {
+        return try await withAutomationCriticalSection {
             let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
             defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
             guard let running = ax.runningApp() else {

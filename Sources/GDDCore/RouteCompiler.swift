@@ -521,12 +521,23 @@ public enum RouteCompiler {
             let requestedCount = max(1, cleanedTasks?.count ?? 1)
             if requestedCount > maxDesktopImageTracks {
                 throw CommandParseError.invalidInput(
-                    "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch " +
-                    "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO)."
+                    "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch "
+                        + "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO)."
                 )
             }
             strategy = .askImage
-        } else if let sm = slotMode?.lowercased(), ["none", "git", "pack"].contains(sm) {
+        } else if let sm = slotMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            ["none", "git", "pack"].contains(sm)
+        {
+            if (sm == "pack" || sm == "none") && sourceRepo != nil {
+                throw CommandParseError.invalidInput(
+                    "Parameter 'source_repo' requires slot_mode='git' (got slot_mode='\(sm)').")
+            }
+            if sm == "pack" && repoDir != nil && !hasDiff && !hasFiles {
+                throw CommandParseError.invalidInput(
+                    "slot_mode='pack' with 'repo' requires 'files' or 'diff' "
+                        + "(use slot_mode='git' with 'source_repo' for full-repo access).")
+            }
             strategy = sm == "none" ? .ask : (sm == "git" ? .slotGit : .slotPack)
             if strategy == .slotGit && resolvedSourceRepo == nil { resolvedSourceRepo = repoDir }
         } else if resolvedSourceRepo != nil {
@@ -545,13 +556,13 @@ public enum RouteCompiler {
                 resolvedSourceRepo = useGit ? repoDir : nil
                 escalated = true
                 escalationReason = "task mode auto-routed to isolated slot"
-            } else if explicitMode != .ask && !hasReferenceImages && !hasConnectedApp && effIdle > 0
+            } else if explicitMode != .ask && !hasReferenceImages && !hasConnectedApp
                 && estimatedContextBytes > autoSlotEscalationBytes && (repoDir != nil || hasFiles)
             {
                 (strategy, resolvedSourceRepo, escalated, escalationReason) = (
                     useGit ? .slotReadOnly : .slotPack, useGit ? repoDir : nil, true,
-                    "context \(estimatedContextBytes / 1024)KB > \(autoSlotEscalationBytes / 1024)KB " +
-                    "auto-escalated to zero-truncation File Bus slot"
+                    "context \(estimatedContextBytes / 1024)KB > \(autoSlotEscalationBytes / 1024)KB "
+                        + "auto-escalated to zero-truncation File Bus slot"
                 )
             }
         }
@@ -612,7 +623,8 @@ public enum RouteCompiler {
         let attachDiff = hasDiff || resolvedIntent == .review
 
         let tracks = try seeds.enumerated().map { (idx, seed) -> CompiledTrack in
-            let trackSpec = (cleanedTrackInputs != nil && idx < cleanedTrackInputs!.count)
+            let trackSpec =
+                (cleanedTrackInputs != nil && idx < cleanedTrackInputs!.count)
                 ? cleanedTrackInputs![idx] : nil
             var notes: [String] = []
             var downgradeBlocked = false
@@ -627,8 +639,8 @@ public enum RouteCompiler {
                     && ["hydrogen", "auto"].contains(chosenModel)
                 {
                     notes.append(
-                        "Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' " +
-                        "(\(profile.rawValue) profile)"
+                        "Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' "
+                            + "(\(profile.rawValue) profile)"
                     )
                     chosenModel = seed.model
                     downgradeBlocked = true
@@ -638,8 +650,8 @@ public enum RouteCompiler {
                 {
                     let floor = seed.level ?? "medium"
                     notes.append(
-                        "Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' " +
-                        "(\(profile.rawValue) profile)")
+                        "Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' "
+                            + "(\(profile.rawValue) profile)")
                     chosenLevel = floor
                     downgradeBlocked = true
                 }
@@ -708,7 +720,7 @@ public enum RouteCompiler {
             }
         }
         let canExpand =
-            strategy != .askImage && !hasFolder && (parallel != false)
+            strategy != .askImage && !hasFolder && (parallel == true)
             && (mode == .ask || (strategy.usesSlot && idleSlotCount >= 2))
         let zh = containsCJK(prompt)
         if canExpand && intent == .brainstorm {

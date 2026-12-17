@@ -203,7 +203,7 @@ struct V5BlindReviewDaemonAndDriverTests {
             autoEnsureOnStart: false,
             recoverOnStart: false
         )
-        #expect(throws: VirtualStageError.self) {
+        #expect(throws: GDDDaemonError.self) {
             try duplicateDaemon.acquireSingleInstanceLock()
         }
 
@@ -310,8 +310,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageController: manager,
-            stageMoveVerifyDelayNanoseconds: 0
+            stageController: manager
         )
         await driver.parkWindowOnStageIfEnabled()
         let stageDisp = try #require((await manager.statusSnapshot(daemonRunning: true)).stageDisplay)
@@ -401,7 +400,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(beforeSnap.activeMode == .keepBehind)
         #expect(beforeSnap.virtualDisplayAvailable == true)
 
-        let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, environmentProvider: { [:] }, stageMoveVerifyDelayNanoseconds: 0)
+        let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, environmentProvider: { [:] })
         await driver.parkWindowOnStageIfEnabled()
         let afterSnap = await manager.statusSnapshot(daemonRunning: true)
         #expect(afterSnap.activeMode == .virtualStage)
@@ -599,7 +598,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         let mainDisp = DisplayInfo(id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true, isBuiltin: true, name: "Main")
         let harness = ReviewDaemonDisplayHarness(displays: [mainDisp], windowFrame: StageRect(x: 120, y: 120, width: 1280, height: 760))
         let manager = VirtualStageManager(displayController: harness, windowPositioner: harness, moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0, daemonPID: 9090)
-        let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
+        let driver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager)
 
         // 1. migrateConversationId preserves promptPrefix across pending -> confirmed sidebar ID migration:
         await driver.recordSubmissionForTesting(conversationId: "pending-bg-task", promptPrefix: "Audit VirtualStageManager", folder: "/tmp/gemini-slots/slot-3", pid: 7001, beforeSidebarIDs: ["c_old"])
@@ -607,7 +606,7 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(await driver.metaPromptPrefixForTesting("c_confirmed_bg_task") == "Audit VirtualStageManager")
 
         // 2. Background sidebar cleanup allowed when not frontmost, no recall hold, and no user temp chat / unsent draft:
-        let freshDriver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager, stageMoveVerifyDelayNanoseconds: 0)
+        let freshDriver = GeminiDriver(displayController: harness, windowPositioner: harness, stageController: manager)
         #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == true)
         #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed(isUserTempChatOrDraft: { true }) == false)
         #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed(isUserTempChatOrDraft: { false }) == true)

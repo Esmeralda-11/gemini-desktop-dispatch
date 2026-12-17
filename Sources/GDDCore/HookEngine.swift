@@ -84,7 +84,6 @@ public enum HookEngine {
         return (hasAtG, lower.contains("/swarm"), lower.contains("/grill-me"), isFinalize, isQuickExempt, isHeavy)
     }
 
-
     private static func loadSticky(convId: String, ledger: LedgerStore?, now: Double) -> SessionStickyRecord {
         ledger?.getStickySession(convId)
             ?? SessionStickyRecord(conversationId: convId, stickyActive: false, phase: "explore", updatedAt: now)
@@ -178,7 +177,8 @@ public enum HookEngine {
                 let idsTag = attention.pendingDeliveryRunIds.joined(separator: ",")
                 dParts.append("pending:\(attention.pendingDeliveryRuns):\(idsTag)")
                 gParts.append(
-                    "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。")
+                    "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，"
+                        + "请调用 continue(action: \"harvest\") 验收读取结果。")
             }
             globalDigest = dParts.joined(separator: "+")
             globalHint = gParts.joined(separator: " ")
@@ -193,7 +193,8 @@ public enum HookEngine {
                 let ids = global.pendingDeliveryRuns.map(\.runId)
                 dParts.append("global-done:\(ids.joined(separator: ","))")
                 gParts.append(
-                    "[gdd] 离线期间后台已完成 \(ids.count) 个任务（\(ids.joined(separator: ", "))）待验收，请调用 inspect/continue 查看结果。")
+                    "[gdd] 离线期间后台已完成 \(ids.count) 个任务（\(ids.joined(separator: ", "))）待交付验收，"
+                        + "请调用 continue(action: \"harvest\") 验收读取结果。")
             }
             if !gParts.isEmpty {
                 globalDigest = dParts.joined(separator: "+")
@@ -417,7 +418,9 @@ public enum HookEngine {
         return decisionJSON(
             "continue",
             reason: first.status == .needsApproval
-                ? stopApprovalReason(first) : "桌面端任务 \(first.runId) 已完成待交付，请调用 inspect/continue 核查结果后回复用户。")
+                ? stopApprovalReason(first)
+                : "桌面端任务 \(first.runId) 已完成待交付验收，请调用 "
+                    + "continue(action: \"harvest\", job_id: \"\(first.runId)\") 验收读取结果后回复用户。")
     }
 
     private static func decisionJSON(_ decision: String, reason: String? = nil) -> Data {

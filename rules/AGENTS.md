@@ -1,4 +1,4 @@
-# 桌面端自动派单规则（`gdd` v5.6.0）
+# 桌面端自动派单规则（`gdd` v5.7.0）
 
 在 Apple Silicon `macOS 15+` 环境启用 `gdd`（命令入口 `./bin/gdd` + 生命周期钩子 `hooks.json`）时，统一走**纯本机桌面驱动**（无云端付费 API 依赖），把耗时重活整包交给本机 `Gemini.app` 并发执行（6 个隔离槽位 `slot-1..6` + 本地 SQLite WAL 队列 `1..12` 路 FIFO 排队 + 隐形虚拟副屏与光标空气墙防抢焦，可通过 `gdd stage [status|doctor|on|off|edge|wall|hotkey|park|recall]` 查看或调节）：
 
@@ -8,7 +8,7 @@
 - **异步等待方式**：短任务同步直调；长任务或多路并发传 `detach: true`：
   - **Antigravity**：通过后台命令 `run_command`（`WaitMsBeforeAsync: 500`，通知超时设为宿主上限；提前返回且 `all_terminal: false` 时继续续等）执行 `"$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd" wait --job-ids <逗号分隔单号> --timeout 1200`。
   - **Codex 或无终端客户端**：调用单条阻塞 MCP `continue({ action: "wait", job_ids: [...], wait_mode: "all", wait_seconds: 1500 })` 等齐全部终态。
-- **状态查询**：直接调用检查工具 `inspect`（`summary` 自动清理超 1 小时失联问答单并返回 `queued_tasks`、`needs_approval_tasks`、`tier_cooldowns` 与槽位状态）。
+- **状态查询**：直接调用检查工具 `inspect`（`summary` 自动清理超 1 小时失联问答单并返回 `queued_tasks`、`needs_approval_tasks`、`tier_cooldowns`、只读可回收侧边栏会话数 `reclaimable_sidebar_chats` 与槽位状态）。
 
 ## 2. 整包外包分工（主控限 2 步定界，日常留空 `folder`）
 
@@ -16,8 +16,8 @@
 
 1. **交互原型 / 单页 HTML / 可视化长页**：传 `slot_mode: "pack"` + `verify: "html_check"`。
 2. **跨 `≥3` 文件或 `≥100` 行代码重构与脚本**：传 `slot_mode: "git"` + `verify: "test"`。代码槽位克隆源仓库已提交 `HEAD`（未追踪新文件请先提交或用 `files` 传入），完工后在源仓库执行 `git merge <branch>` 或 `git apply --3way <harvest.patch_path>` 合入。
-3. **全仓代码或长文档盲审**：传 `intent: "review"` 并**显式指定 `slot_mode: "pack"` 或 `"git"`**，确保满槽时进入零截断槽位队列等候（不传 `slot_mode` 时仅在有空闲槽时才超 `16 KB` 自动入槽，满槽会退回 `90,000` 字符截断问答）。
-4. **`≥1500` 字深度方案、调研或架构对比**：传 `intent: "deep"` 或 `"brainstorm"`（多视角比稿）。
+3. **全仓代码或长文档盲审**：传 `intent: "review"` 并建议显式指定 `slot_mode: "git"`（配 `source_repo`）或 `"pack"`（附带 `repo` 或 `files` 且超 `16 KB` 时会自动升级入槽，满槽时诚实进入 SQLite FIFO 队列等候零截断槽位，绝不静默退回 `90,000` 字符截断问答；单条提示词默认单路执行，需双视角并发盲审时显式传 `parallel: true`）。
+4. **`≥1500` 字深度方案、调研或架构对比**：传 `intent: "deep"`，或传 `intent: "brainstorm"`（默认单路，显式传 `parallel: true` 或 `@g compare A vs B` 展开多视角比稿）。
 5. **桌面原生批量生图（`command: "image"`）**：`dispatch({ command: "image", tasks: [...], output_dir, aspect_ratio, input_files })` 支持 `1..12` 路队列（最多 6 路并发）、10 种画幅与最多 6 张参考图（单张 `≤20 MB`），本机导出短边 `≥1024px` 原图（`.png` / `.tiff` 或 `0.92` `.jpg`/`.jpeg`）与批量清单 `manifest.json`（`output_dir` 仅限生图模式）。
 6. **关联应用（`connected_app`）与多模态看图问答**：
    - 调用桌面端 `@` 关联应用（如 `Gemini Notebook`、`Google Workspace`、`Google Pomelli`、`Verify AI`）时传 `connected_app`（支持 `dispatch` 1..12 路队列及 `continue({ action: "reply" })`）。
@@ -29,11 +29,11 @@
 
 - **断点快照与最多 2 次自动续跑**：槽位意外中断时自动保留现场、生成 APFS `clonefile` 快照并续跑最多 `2` 次（优先原会话，丢失则新窗挂接同一槽位；遇限流写入 `tier_cooldowns` 冷却 15 分钟）。仍失败时返回快照路径 `partial_snapshot_path`，可用 `continue({ action: "resume", job_id })` 恢复。
 - **无 `@g` 主动外包与多技能配合**：单条查询、小幅单文件修改与简短问答由主控直接完成。无 `@g` 首步重活提醒与第 5 步中段钩子默认在 `power` 档开启（`balanced` / `fast` 档可在 `config.json` 设 `"proactive_hook": true` 开启；若因依赖本地实时环境无法外包，先一句话说明原因）。`@g + /swarm` 将独立重活分片派入 6 槽池；`@g + /grill-me` 先收敛关键决策再整包派单。
-- **后台无感回收**：键鼠停手 ≥10 秒自动消未读蓝点；键鼠空闲 ≥5 分钟按每 60 秒 1 条低速清理过期托管会话（问答/任务 ≥30 分钟、生图 ≥24 小时且保留最新 15 条，绝不碰个人对话）；每 10 分钟清理超期重型快照（总上限 4 GB，保留 `outputs/` 与 `changes.patch`）。手动预览或清理用 `gdd gc [--dry-run]`。
+- **后台零界面自洁与按需 `gdd gc`**：5 秒后台心跳**不做任何侧边栏自动删除或右键消未读蓝点操作**，仅执行每 10 分钟纯磁盘超期重型快照清理（总上限 4 GB，完结副本 24 小时、半成品 72 小时，永久保留 `outputs/` 与 `changes.patch`）、超 7 天历史记录重字段原地剥离、队列推进，以及孤儿/隔离槽位巡检（正在生成的长时只读审计自动续租上限 3 小时；退槽前先点 `stop_button`，未确认停妥则置为 `quarantined` 每 180 秒重试恢复、上限 10 分钟）。侧边栏 `c_*` 托管会话统一通过 `gdd gc [--dry-run]` 按需清理（执行前自动停靠至自有虚拟副屏，完结槽位 `0s`、失败/取消槽位保留 30 分钟、普通问答留最近 10 条 + 5 分钟、生图留最近 15 张 + 10 分钟，未落盘生图与个人对话永不删除），`inspect(summary)` 通过只读字段 `reclaimable_sidebar_chats` 安静提示可回收数量。
 
 ## 4. 防降档、审批硬停、更新升级与安全红线
 
 - **严禁私自降档**：调用 `dispatch` 不得私传 `model: "hydrogen"` 或 `level: "low"`（仅用户原文写 `@g[...]` 方括号时放行）。Ask 选模型＋深度，Task 与槽位仅选模型、跳过 `level`。
-- **审批严格硬停**：返回 `needs_approval` 时立即停止（绝不代点确认、绝不提前释槽），将弹窗文本与按钮原样交用户拍板后再调 `continue({ action: "approve", job_id, approve_button })`。
-- **静默更新提醒与一键升级**：后台每 24 小时检查一次官方 `plugin.json`（状态存于独立文件 `update_state.json`，不污染钩子与数据库），仅在成功完成的 `dispatch` 返回 `update_notice` 时每新版温和提醒用户 1 次（提示说「帮我升级 gdd」）。用户要求升级或手动执行时，在空闲状态运行 `gdd update` 即可自动升级（支持 `gdd update --check` 联网核查；原源码目录已删时会自动浅克隆官方 `main` 完成升级）。
-- **凭据与交付核验**：严禁外发私钥、凭据、真实 `.env` 或非法命令字段（`bin_path` / `shell_command` / `detect_py`）；回收结果先在本地核验，交付时保留桌面端原始状态尾注。
+- **审批默认静默挂起与严格硬停**：常规工具调用或文件写入确认默认在后台静默挂起为 `needs_approval`（自动续租槽位、不把 `Gemini.app` 拽回主屏抢焦点），仅浏览器外跳或 OAuth 登录授权弹窗召回主屏；收到 `needs_approval` 时立即停手（绝不代点确认、绝不提前释槽），将弹窗文本与按钮原样交用户拍板后再调 `continue({ action: "approve", job_id, approve_button })`。
+- **按需核查与一键升级**：后台不做 24 小时定时联网轮询，也不在 `dispatch` 注入 `update_notice`。需要检查更新时运行 `gdd update --check`（结果写入独立私有文件 `update_state.json`，供 `inspect` / `gdd doctor` / `gdd version` 只读展示）；用户要求升级或手动执行时，在空闲状态运行 `gdd update` 即可自动升级（原源码目录已删时自动浅克隆官方 `main` 完成升级）。
+- **凭据与交付核验**：严禁外发私钥、凭据与真实 `.env`，校验参数 `verify` 仅接受固定枚举（`none` | `auto` | `build` | `test` | `html_check`）；回收结果先在本地核验，交付时保留桌面端原始状态尾注。

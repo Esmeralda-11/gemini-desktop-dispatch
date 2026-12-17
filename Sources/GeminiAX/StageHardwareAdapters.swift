@@ -70,14 +70,11 @@ public enum VirtualStageError: Error, LocalizedError, Sendable, Equatable {
     case displayConfigurationFailed(String)
     case usurpedMainDisplayRolledBack(String)
     case windowMoveVerificationFailed(String)
-    case daemonAlreadyRunning(String)
-    case daemonSocketBindFailed(String)
     public var errorDescription: String? {
         switch self {
         case .virtualDisplayUnavailable(let m), .virtualDisplayCreateFailed(let m),
             .virtualDisplayReconfigureFailed(let m), .displayConfigurationFailed(let m),
-            .usurpedMainDisplayRolledBack(let m), .windowMoveVerificationFailed(let m), .daemonAlreadyRunning(let m),
-            .daemonSocketBindFailed(let m):
+            .usurpedMainDisplayRolledBack(let m), .windowMoveVerificationFailed(let m):
             m
         }
     }

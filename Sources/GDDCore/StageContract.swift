@@ -59,11 +59,8 @@ public final class StageAutomationState: Sendable {
 
     private struct Inner: Sendable {
         var activeDepth = 0
-        var backgroundMaintenanceDepth = 0
         var lastReleasedMs: Int64?
         var latestHumanSummonMs: Int64?
-        var backgroundPreemptGeneration: UInt64 = 0
-        var backgroundCancelHandlers: [UUID: @Sendable () -> Void] = [:]
         var idleReleaseHandlers: [UUID: @Sendable () -> Void] = [:]
     }
     private let lock = OSAllocatedUnfairLock<Inner>(initialState: Inner())
@@ -71,26 +68,18 @@ public final class StageAutomationState: Sendable {
 
     public static func currentEpochMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1_000.0).rounded()) }
 
-    public func begin(
-        nowMs: Int64 = StageAutomationState.currentEpochMs(), isBackgroundMaintenance: Bool = false
-    ) {
+    public func begin(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
         lock.withLock {
             if nowMs != .min {
                 $0.activeDepth += 1
-                if isBackgroundMaintenance { $0.backgroundMaintenanceDepth += 1 }
             }
         }
     }
 
-    public func end(
-        nowMs: Int64 = StageAutomationState.currentEpochMs(), isBackgroundMaintenance: Bool = false
-    ) {
+    public func end(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
         let releaseHandlers: [@Sendable () -> Void] = lock.withLock { s in
             let wasActive = s.activeDepth > 0
             s.activeDepth = max(0, s.activeDepth - 1)
-            if isBackgroundMaintenance {
-                s.backgroundMaintenanceDepth = max(0, s.backgroundMaintenanceDepth - 1)
-            }
             s.lastReleasedMs = nowMs
             return (wasActive && s.activeDepth == 0) ? Array(s.idleReleaseHandlers.values) : []
         }
@@ -107,16 +96,10 @@ public final class StageAutomationState: Sendable {
         _ = lock.withLock { $0.idleReleaseHandlers.removeValue(forKey: id) }
     }
 
-    public func withAutomation<T>(
-        isBackgroundMaintenance: Bool = false, _ body: () async throws -> T
-    ) async rethrows -> T {
-        begin(isBackgroundMaintenance: isBackgroundMaintenance)
-        defer { end(isBackgroundMaintenance: isBackgroundMaintenance) }
+    public func withAutomation<T>(_ body: () async throws -> T) async rethrows -> T {
+        begin()
+        defer { end() }
         return try await body()
-    }
-
-    public func isOnlyBackgroundMaintenanceActive() -> Bool {
-        lock.withLock { $0.activeDepth > 0 && $0.activeDepth == $0.backgroundMaintenanceDepth }
     }
 
     public func probeState(
@@ -132,45 +115,8 @@ public final class StageAutomationState: Sendable {
         }
     }
 
-    public func currentBackgroundPreemptGeneration() -> UInt64 {
-        lock.withLock { $0.backgroundPreemptGeneration }
-    }
-
-    public func registerBackgroundCleanupCancelHandler(
-        expectedGeneration: UInt64? = nil, _ handler: @escaping @Sendable () -> Void
-    ) -> UUID? {
-        let id = UUID()
-        let registered: Bool = lock.withLock { s in
-            if let exp = expectedGeneration, s.backgroundPreemptGeneration != exp { return false }
-            s.backgroundCancelHandlers[id] = handler
-            return true
-        }
-        return registered ? id : nil
-    }
-
-    public func unregisterBackgroundCleanupCancelHandler(_ id: UUID) {
-        _ = lock.withLock { $0.backgroundCancelHandlers.removeValue(forKey: id) }
-    }
-
-    public func preemptBackgroundCleanup() {
-        let handlers: [@Sendable () -> Void] = lock.withLock { s in
-            s.backgroundPreemptGeneration &+= 1
-            let active = Array(s.backgroundCancelHandlers.values)
-            s.backgroundCancelHandlers.removeAll()
-            return active
-        }
-        for cancel in handlers { cancel() }
-    }
-
     public func recordHumanSummon(atMs: Int64 = StageAutomationState.currentEpochMs()) {
-        let handlers: [@Sendable () -> Void] = lock.withLock { s in
-            s.latestHumanSummonMs = atMs
-            s.backgroundPreemptGeneration &+= 1
-            let active = Array(s.backgroundCancelHandlers.values)
-            s.backgroundCancelHandlers.removeAll()
-            return active
-        }
-        for cancel in handlers { cancel() }
+        lock.withLock { $0.latestHumanSummonMs = atMs }
     }
 
     public func latestHumanSummonMs() -> Int64? { lock.withLock { $0.latestHumanSummonMs } }
@@ -435,7 +381,7 @@ public enum StageMode: String, Codable, Sendable, Equatable, CaseIterable {
 }
 
 public enum StageDisplayConstants {
-    public static let gddVendorID: UInt32 = 0x4744, crispVendorID: UInt32 = 0xEEEE,
+    public static let gddVendorID: UInt32 = 0x4744,
         unknownEDIDVendorID: UInt32 = 0x756E_6B6E, gddPrimaryProductID: UInt32 = 0x4401,
         gddStageProductID: UInt32 = 0x4402, gddPrimarySerialNumber: UInt32 = 0x4744_0001,
         gddStageSerialNumber: UInt32 = 0x4744_0002
@@ -476,7 +422,6 @@ public enum StageFallbackReason: String, Codable, Sendable, Equatable {
 }
 
 public enum StageTopologyAction: Codable, Sendable, Equatable {
-    case reuseExistingStage(display: DisplayInfo, parkOrigin: StagePoint)
     case createSingleStage(mainDisplay: DisplayInfo, stageSize: StageSize, stageOrigin: StagePoint)
     case createHeadlessPair(primarySize: StageSize, stageSize: StageSize, stageOrigin: StagePoint)
     case fallbackKeepBehind(reason: StageFallbackReason)

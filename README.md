@@ -1,4 +1,4 @@
-# Gemini Desktop Dispatch (`gdd` v5.6.0)
+# Gemini Desktop Dispatch (`gdd` v5.7.0)
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -24,13 +24,13 @@ gdd (~7 MB native Swift 6 daemon · local SQLite WAL queue · no Python or Node)
 ## Why `gdd`
 
 - **Tiny native binary, zero runtime dependencies**: Compiles to a single ~7 MB Swift 6 app (`~/Applications/gdd.app`) with no Python or Node runtime. Lifecycle hooks finish in **~7–14 ms**, and the background daemon idles near zero CPU.
-- **Never steals your screen or cursor**: Parks `Gemini.app` on an off-corner virtual display guarded by a low-latency cursor barrier that leaves macOS hot corners intact. Click Gemini in the Dock anytime to bring it back to your main display. If virtual displays are unavailable, `gdd` falls back automatically to `keep_behind` focus preservation.
+- **Never steals your screen or cursor**: Parks `Gemini.app` on its own off-corner virtual display (leaving third-party virtual monitors untouched) guarded by a low-latency cursor barrier that keeps macOS hot corners intact. Click Gemini in the Dock anytime to bring it back to your main display. If virtual displays are unavailable, `gdd` falls back automatically to `keep_behind` focus preservation.
 - **6 parallel workers, 12-task FIFO batches**: Run up to 6 isolated workspace slots, 6 concurrent Ask / Connected App threads, or 6 native image generations at once. Submit up to 12 tasks per call—overflow tasks queue in SQLite WAL and start automatically as workers finish.
 - **Native desktop image pool & multimodal Ask**: Drives `Gemini.app`'s built-in image generator directly on your Mac with **10 aspect ratios** and up to **6 reference images** (`≤20 MB` each, auto-staged as compact JPEG or lossless transparent PNG). Exports full-resolution files (`≥1024px` short edge as `.png`, `.tiff`, or `0.92` `.jpg`/`.jpeg`) plus `manifest.json` for image batches without clobbering your clipboard. Plain Ask chats also accept `input_files` reference images, and `slot_mode: "pack"` stages binary assets into Task slots with zero-copy APFS clones.
 - **Connected Apps (`@` mentions)**: Pass `connected_app` (e.g. `Gemini Notebook`, `Google Workspace`, `Google Pomelli`, `Verify AI`) on `dispatch` (1–12 FIFO `tasks`) or `continue(action: "reply")`. `gdd` selects the app from `Gemini.app`'s `@` popover while preserving its native mention token, extracts returned image cards (or delivers text replies cleanly when no image is returned), stops for human approval on auth/write/browser dialogs, and returns `CONNECTED_APP_UNAVAILABLE` immediately if an app is missing or unconnected. Image-generation chats and Connected App chats stay separate and cannot switch into each other mid-thread.
 - **Recovers from interrupted runs**: Slot tasks save progress within 20 minutes. If a run drops mid-flight, `gdd` snapshots partial work with APFS `clonefile` and retries up to **2 times** (reusing the thread first, then opening a relay chat on the same slot). Rate limits trigger a 15-minute model cooldown instead of retry loops, and failed runs can be restored anytime with `continue({ action: "resume", job_id })`.
-- **Quiet cleanup that never touches personal chats**: Only `gdd`-created threads recorded in the local `0600` SQLite ledger are eligible for cleanup. `gdd` clears unread badges after ≥10s of input idle, removes expired managed threads one at a time after ≥5 min idle (Ask/Task ≥30 min; images ≥24h while keeping the latest 15; 60s cooldown), and trims old disk snapshots every 10 min under a 4 GB cap while keeping `outputs/` and `changes.patch`. Preview anytime with `gdd gc --dry-run`.
-- **One shared daemon & quiet update checks**: All connected clients share one daemon, one FIFO queue, and one hot-reloaded `config.json`. Once every 24 hours, the daemon checks the official `plugin.json` manifest (no telemetry, stored in a standalone `0600` `update_state.json` without touching hooks or SQLite) and adds a one-time note to a completed `dispatch` result when a new version ships—just ask your agent to upgrade `gdd` or run `gdd update`.
+- **Zero-UI background maintenance & on-demand sidebar GC**: The 5s background heartbeat never clicks sidebar menus or right-clicks unread dots. Disk snapshots trim automatically every 10 min under a 4 GB cap (`24h` completed / `72h` partial TTL, keeping `outputs/` and `changes.patch`) and `>7d` ledger heavy fields strip in place without touching `Gemini.app`. Sidebar cleanup runs strictly on demand via `gdd gc` (auto-parking `Gemini.app` onto its virtual display first; `gdd gc --dry-run` to preview; `inspect(scope: "summary")` reports read-only `reclaimable_sidebar_chats`), sweeping only `gdd`-recorded `c_*` threads (completed slots `0s`, failed/cancelled slots `30m`, Ask latest 10 + `5m` grace, image latest 15 + `10m` grace; unsaved image chats and personal chats are never deleted).
+- **One shared daemon & on-demand updates**: All connected clients share one daemon, one FIFO queue, and one hot-reloaded `config.json` with zero background network polling. Check for new releases anytime via `gdd update --check` (cached in a standalone `0600` `update_state.json` and surfaced read-only in `inspect` / `gdd doctor` / `gdd version`) and upgrade when idle with `gdd update`.
 
 ## Quick Start (Apple Silicon · macOS 15+)
 
@@ -74,7 +74,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 "$GDD" stage doctor     # Check virtual display placement, corner margins & cursor barrier
 "$GDD" stage edge left  # Move virtual display edge: auto | right | left | top | corner
 "$GDD" stage wall on    # Toggle cursor barrier (also: hotkey ctrl+opt|opt|none, on|off, park, recall)
-"$GDD" inspect summary  # View active profile, slot leases, FIFO queue & model cooldowns
+"$GDD" inspect summary  # View active profile, slot leases, FIFO queue, cooldowns & reclaimable chats
 "$GDD" update --check   # Check GitHub for a new release (run "$GDD" update when idle to upgrade)
 "$GDD" gc --dry-run     # Preview expired managed threads & disk snapshots without deleting
 ```
@@ -161,23 +161,23 @@ Optional lifecycle hooks (~7 ms) in `~/.codex/hooks.json` bind session IDs and k
 | Tool | Key Parameters | What It Does |
 |---|---|---|
 | **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder` *(leave empty for slots)*, `command` (`image`), `connected_app`, `aspect_ratio`, `input_files`, `output_file`, `output_dir` *(image batches)*, `verify`, `review_gate`, `detach`, `session_id`, `wait_seconds` | Run Ask chats, `@` Connected App queries, native image batches (10 aspect ratios + up to 6 reference images), or isolated 6-slot `git`/`pack` jobs with FIFO queueing, tiered default waits (`100s` / `600s` / `1800s`), up to 2 auto-resumes, build/test verification & optional blind review |
-| **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `approve_button`, `files`, `input_files`, `connected_app`, `aspect_ratio`, `repo`, `diff`, `output_file`, `wait_seconds` *(also accepts `detach` / `no_wait`)* | Wait on single or batch runs (draining the FIFO queue), send follow-ups with context files, reference images, `@` Connected Apps, or new image aspect ratios, click exact human-approved dialog buttons, `resume` partial snapshots, harvest, or cancel |
-| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action` (`init`\|`status`\|`release`), `slot` (`slot-1..slot-6` or `lease_id`) | Query ledger & queue status (auto-reaping >1h stale Ask runs), check `Gemini.app` health and authorized folders directly from disk, manage slot leases, or switch routing profiles |
+| **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `approve_button`, `files`, `input_files`, `connected_app`, `aspect_ratio`, `repo`, `diff`, `output_file`, `detach`, `wait_seconds` | Wait on single or batch runs (draining the FIFO queue), send follow-ups with context files, reference images, `@` Connected Apps, or new image aspect ratios, click exact human-approved dialog buttons, `resume` partial snapshots, harvest, or cancel |
+| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action` (`init`\|`status`\|`release`), `slot` (`slot-1..slot-6` or `lease_id`) | Query ledger, queue & `reclaimable_sidebar_chats` counts (auto-reaping >1h stale Ask runs), check `Gemini.app` health and authorized folders directly from disk, manage slot leases, or switch routing profiles |
 
 **Three habits that save time**:
 - **Leave `folder` empty**: Use `slot_mode: "git" | "pack"` with `source_repo`, `repo`, or `files` so jobs run inside your pre-authorized `slot-1..6` pool instead of requiring per-repo folder grants.
-- **Set `slot_mode` explicitly on full-repo audits**: Automatic `>16 KB` slot escalation only triggers when an authorized slot is idle right now. Passing `slot_mode: "pack"` (or `"git"`) queues the full context without truncation even when all 6 slots are busy, rather than falling back to a 90,000-char Ask prompt.
+- **Zero silent truncation on `>16 KB` context**: Payloads over `16 KB` (with `repo` or `files`) auto-escalate to a zero-truncation slot and queue honestly in SQLite FIFO even when all authorized slots are busy—never silently degrading to a truncated 90,000-char Ask prompt. Pass `slot_mode: "git"` (with `source_repo`) or `slot_mode: "pack"` explicitly when you want full-repo git clones vs. zero-copy workpacks.
 - **Merge `slot_mode: "git"` output cleanly**: Git slots clone committed `HEAD` and attach tracked uncommitted edits as `inputs/WORKING_TREE.patch` (commit untracked files first or pass them via `files`). Merge finished work back into your repo with `git merge <branch>` or `git apply --3way <harvest.patch_path>`.
 
 ### Routing Profiles & `@g` Shorthand
 
 Configuration lives in `~/.gemini/antigravity/plugin_data/gemini-desktop-dispatch/config.json` (override with `GDD_STATE_DIR`; hot-reloaded on save). Default profile is `balanced`; switch anytime via `gdd profile <balanced|power|fast>`:
 
-| Profile | Default Concurrency | `quick` | `deep` | `brainstorm` | `review` | `build` (Task mode, no `level`) |
+| Profile | Default Concurrency | `quick` | `deep` | `brainstorm` *(1x default; `parallel: true` expands)* | `review` *(1x default; `parallel: true` expands)* | `build` (Task mode, no `level`) |
 |---|---|---|---|---|---|---|
-| **`balanced`** *(default)* | `2` | `Hydrogen` · `medium` | `Neon` · `high` | 3x `Neon` · `high` | 2x `Carbon` + `Neon` · `high` | `Carbon` (auto-slot) |
-| **`power`** | `6` | `Carbon` · `medium` | `Neon` · `high` | 3x `Carbon` + `Neon` + `Carbon` · `high` | 2x `Carbon` + `Neon` · `high` | `Carbon` (auto-slot) |
-| **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | 2x `Hydrogen` · `medium` | 1x `Carbon` · `medium` | `Hydrogen` (auto-slot) |
+| **`balanced`** *(default)* | `2` | `Hydrogen` · `medium` | `Neon` · `high` | `Neon` · `high` *(3x `Neon`)* | `Carbon` · `high` *(2x `Carbon` + `Neon`)* | `Carbon` (auto-slot) |
+| **`power`** | `6` | `Carbon` · `medium` | `Neon` · `high` | `Carbon` · `high` *(3x `Carbon` + `Neon` + `Carbon`)* | `Carbon` · `high` *(2x `Carbon` + `Neon`)* | `Carbon` (auto-slot) |
+| **`fast`** | `2` | `Hydrogen` · `low` | `Hydrogen` · `medium` | `Hydrogen` · `medium` *(2x `Hydrogen`)* | `Carbon` · `medium` *(2x `Carbon` + `Neon`)* | `Hydrogen` (auto-slot) |
 
 - **`@g` shorthand**: Prefix prompts with `@g` for intent-based routing, or pin a model/level with `@g[carbon high] ...` / `@g[neon high] review staged ...`. Without explicit human brackets, `gdd` blocks unrequested model or thinking-level downgrades.
 - **Proactive hooks**: Automatic heavy-task hints (without `@g`) and step-5 mid-turn nudges default to on in `power`; set `"proactive_hook": true` in `config.json` to enable them in `balanced` or `fast`.
@@ -185,16 +185,16 @@ Configuration lives in `~/.gemini/antigravity/plugin_data/gemini-desktop-dispatc
 
 ### Updating `gdd`
 
-Run `gdd update --check` for an immediate online version check, or run `gdd update` when no runs or slots are active. If your original clean `main` git checkout is still on disk (or registered via `gdd update --set-source <dir>`), `gdd` fast-forwards it and runs `./install.sh --upgrade`; if that folder was moved or deleted, `gdd` automatically shallow-clones the official `main` branch into a temporary directory, upgrades, and cleans up. Set `"update_check": { "enabled": false }` in `config.json` to disable background checks.
+`gdd` performs no automatic background network polling. Run `gdd update --check` anytime for an on-demand version check against the official `plugin.json` manifest, or run `gdd update` when no runs or slots are active. If your original clean `main` git checkout is still on disk (or registered via `gdd update --set-source <dir>`), `gdd` fast-forwards it and runs `./install.sh --upgrade`; if that folder was moved or deleted, `gdd` automatically shallow-clones the official `main` branch into a temporary directory, upgrades, and cleans up.
 
 ## Safety & Isolation
 
-- **Human approval hard-stops**: Any tool, write, auth, or browser-handoff dialog in `Gemini.app` pauses the run immediately (`needs_approval`) and returns the exact prompt and button labels. `gdd` clicks only the exact label you approve—never substituting *"Always allow"* for *"Allow"*.
+- **Silent approval suspension & stop-before-release**: Routine tool/write approval dialogs in `Gemini.app` pause the run silently in the background (`needs_approval`, renewing slot leases without yanking `Gemini.app` onto your main display); only browser/OAuth handoff dialogs (`Open in browser`, OAuth sign-in) recall the window to the main display. `gdd` clicks only the exact label you approve—never substituting *"Always allow"* for *"Allow"*. Cancelling or reaping an orphaned slot clicks `stop_button` first and quarantines the slot (`quarantined`, 180s retry up to 10 min) if stopping cannot be confirmed, preventing queued jobs from colliding with a still-writing agent.
 - **Isolated git clones**: Code edits run on fresh `gemini/slot-*` branches inside `~/gemini-slots/slot-1..6`, leaving your working tree and `main` untouched.
 - **Secret filtering & redaction**: Rejects `.ssh`, `.aws`, `.kube`, `.gcloud`, private keys, and `.env*` files (allowing only `.env.example`, `.env.sample`, and `.env.template`), and redacts detected tokens to `[REDACTED]` in patches and `0600` local logs.
 - **Symlink & path boundaries**: Uses `lstat` checks to block symlink escapes, overlapping slots, system directories, `LaunchAgents`, shell startup files, and the 7 Seatbelt-readable toolchain paths (`~/.local`, `~/.npm`, `~/.nvm`, `~/.cache`, `~/.cargo`, `~/.bun`, `~/.deno`).
 - **Fixed verification profiles**: `verify` accepts only `none`, `auto`, `build`, `test`, or `html_check`—never arbitrary shell strings. Host `build`/`test` runs only on `slot_mode: "git"` with stripped secret env vars and manifest tamper checks (inspect patches before running host tests on untrusted repos). Enabling `review_gate: true` snapshots and frees the slot first, then runs an async blind review (`Neon`, or `Carbon` during cooldown) returned under `blind_review.review_run_id`.
-- **Minimal daemon environment**: Daemon bootstrap forwards only `GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, `GDD_CLIENT_KIND`, `GDD_SESSION_ID`, and host `CODEX_*` / `ANTIGRAVITY_*` session identifiers.
+- **Minimal daemon environment**: Daemon bootstrap forwards only standard system variables plus 4 locator vars (`GDD_STATE_DIR`, `GDD_SLOTS_ROOT`, `GDD_CLIENT_KIND`, `GDD_SESSION_ID`); host `CODEX_*` / `ANTIGRAVITY_*` session identifiers are resolved locally inside the thin client for request scoping rather than injected into the daemon environment.
 
 ## Stop & Uninstall
 

@@ -5,10 +5,6 @@ public enum StageTopologyPlanner {
     private static let headlessMarkers = [
         "headless", "dummy", "placeholder", "offline", "unplugged", "virtual framebuffer", "none",
     ]
-    private static let virtualMarkers = [
-        "crisp", "geministage", "gdd virtual stage", "virtual stage", "virtual display", "virtual", "deskpad",
-        "fluffydisplay", "betterdisplay virtual",
-    ]
     private static func finite(_ v: Double, fallback: Double = 0.0, min minV: Double = 0.0) -> Double {
         v.isFinite ? max(minV, v) : fallback
     }
@@ -64,27 +60,18 @@ public enum StageTopologyPlanner {
     }
 
     public static func isHeadlessPlaceholderDisplay(_ d: DisplayInfo) -> Bool {
-        if d.isBuiltin || d.vendorNumber == StageDisplayConstants.gddVendorID
-            || d.vendorNumber == StageDisplayConstants.crispVendorID
-        {
+        if d.isBuiltin || d.vendorNumber == StageDisplayConstants.gddVendorID {
             return false
         }
         if d.id == 0 || d.frame.width <= 0 || d.frame.height <= 0 || (d.frame.width <= 640 && d.frame.height <= 480) {
             return true
         }
-        if let n = d.name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !n.isEmpty,
-            (headlessMarkers.contains(where: n.contains) || virtualMarkers.contains(where: n.contains))
-        {
-            return headlessMarkers.contains(where: n.contains)
+        if let n = d.name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !n.isEmpty {
+            if headlessMarkers.contains(where: n.contains) { return true }
+            if n != "display" && n != "color lcd" && n != "unknown" { return false }
         }
         return d.vendorNumber == 0 || d.vendorNumber == StageDisplayConstants.unknownEDIDVendorID
             || d.vendorNumber == 0xFFFF_FFFF
-    }
-
-    public static func minimumReusableStageSize(windowSize: StageSize) -> StageSize {
-        StageSize(
-            width: max(StageDisplayConstants.minimumStageSize.width, ceil(finite(windowSize.width) + 64.0)),
-            height: max(StageDisplayConstants.minimumStageSize.height, ceil(finite(windowSize.height) + 48.0)))
     }
 
     public static func computeStageSize(windowSize: StageSize) -> StageSize {
@@ -137,36 +124,13 @@ public enum StageTopologyPlanner {
             }
     }
 
-    public static func isReusableVirtualStageDisplay(_ d: DisplayInfo) -> Bool {
-        !d.isBuiltin
-            && (d.vendorNumber == StageDisplayConstants.gddVendorID
-                || d.vendorNumber == StageDisplayConstants.crispVendorID
-                || (d.name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).map {
-                    !($0.isEmpty) && virtualMarkers.contains(where: $0.contains)
-                } == true)
-    }
-
-    public static func findReusableExternalStage(displays: [DisplayInfo], minSize: StageSize) -> DisplayInfo? {
-        displays.filter {
-            !$0.isMain && !$0.isBuiltin && $0.frame.width >= minSize.width && $0.frame.height >= minSize.height
-                && isReusableVirtualStageDisplay($0)
-        }
-        .sorted { a, b in
-            (a.vendorNumber == StageDisplayConstants.gddVendorID)
-                != (b.vendorNumber == StageDisplayConstants.gddVendorID)
-                ? (a.vendorNumber == StageDisplayConstants.gddVendorID)
-                : ((a.frame.width * a.frame.height != b.frame.width * b.frame.height)
-                    ? (a.frame.width * a.frame.height > b.frame.width * b.frame.height) : (a.id < b.id))
-        }.first
-    }
-
-    /// Extracts real physical displays (deduplicating exact-frame mirrored displays, filtering placeholders & virtual stages).
+    /// Extracts real physical displays (deduplicating mirrored frames, filtering placeholders & owned stages).
     public static func extractPhysicalDisplays(from displays: [DisplayInfo], excludingIDs: Set<UInt32> = [])
         -> [DisplayInfo]
     {
         let candidates = displays.filter {
             !excludingIDs.contains($0.id) && $0.frame.isValidPositive && !isHeadlessPlaceholderDisplay($0)
-                && !isReusableVirtualStageDisplay($0)
+                && $0.vendorNumber != StageDisplayConstants.gddVendorID
         }.sorted { a, b in
             if a.isMain != b.isMain { return a.isMain }
             if a.isBuiltin != b.isBuiltin { return a.isBuiltin }
@@ -338,11 +302,10 @@ public enum StageTopologyPlanner {
     public static func resolvePlacement(
         displays: [DisplayInfo],
         windowSize: StageSize = StageDisplayConstants.defaultWindowSize,
-        preferReuseExternal: Bool = true,
         virtualDisplayAvailable: Bool,
         context: StagePlacementContext = StagePlacementContext()
     ) -> StageResolvedPlacement {
-        let legacyStageSize = computeStageSize(windowSize: windowSize)
+        let diagonalStageSize = computeStageSize(windowSize: windowSize)
         if isHeadlessEnvironment(displays: displays) {
             if !virtualDisplayAvailable {
                 return StageResolvedPlacement(action: .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
@@ -351,10 +314,10 @@ public enum StageTopologyPlanner {
             let primaryFrame = StageRect(origin: StagePoint(x: 0, y: 0), size: primarySize)
             if context.edgePreference == .corner {
                 let origin = StagePoint(x: primarySize.width, y: primarySize.height)
-                let rect = StageRect(origin: origin, size: legacyStageSize)
+                let rect = StageRect(origin: origin, size: diagonalStageSize)
                 return StageResolvedPlacement(
                     action: .createHeadlessPair(
-                        primarySize: primarySize, stageSize: legacyStageSize, stageOrigin: origin),
+                        primarySize: primarySize, stageSize: diagonalStageSize, stageOrigin: origin),
                     attachedEdge: .diagonalCorner,
                     stageFrame: rect,
                     cornerMargins: StageCornerMargins())
@@ -387,32 +350,16 @@ public enum StageTopologyPlanner {
                     cornerMargins: vSpan.margins)
             }
             let origin = StagePoint(x: primarySize.width, y: primarySize.height)
-            let rect = StageRect(origin: origin, size: legacyStageSize)
+            let rect = StageRect(origin: origin, size: diagonalStageSize)
             return StageResolvedPlacement(
                 action: .createHeadlessPair(
-                    primarySize: primarySize, stageSize: legacyStageSize, stageOrigin: origin),
+                    primarySize: primarySize, stageSize: diagonalStageSize, stageOrigin: origin),
                 attachedEdge: .diagonalCorner,
                 stageFrame: rect,
                 cornerMargins: StageCornerMargins())
         }
         guard let main = displays.first(where: \.isMain) ?? displays.first else {
             return StageResolvedPlacement(action: .fallbackKeepBehind(reason: .primaryDisplayMissing))
-        }
-        if preferReuseExternal,
-            let reusable = findReusableExternalStage(
-                displays: displays, minSize: minimumReusableStageSize(windowSize: windowSize))
-        {
-            let phys = extractPhysicalDisplays(from: displays, excludingIDs: [reusable.id])
-            let inferred = inferAttachedEdge(
-                stageFrame: reusable.frame, hostFrames: (phys.isEmpty ? [main] : phys).map(\.frame))
-            return StageResolvedPlacement(
-                action: .reuseExistingStage(
-                    display: reusable,
-                    parkOrigin: computeParkWindowOrigin(stageFrame: reusable.frame, windowSize: windowSize)),
-                attachedEdge: inferred?.edge ?? .diagonalCorner,
-                hostDisplay: phys.first(where: { $0.frame == inferred?.hostFrame }) ?? main,
-                stageFrame: reusable.frame,
-                cornerMargins: inferred?.margins)
         }
         guard virtualDisplayAvailable else {
             return StageResolvedPlacement(action: .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
@@ -424,12 +371,12 @@ public enum StageTopologyPlanner {
 
         func buildDiagonalFallback() -> StageResolvedPlacement {
             let origin = computeDiagonalStageOrigin(avoiding: obstacles, fallbackMain: main.frame)
-            let rect = StageRect(origin: origin, size: legacyStageSize)
+            let rect = StageRect(origin: origin, size: diagonalStageSize)
             if obstacles.contains(where: { rect.intersects($0.frame) }) {
                 return StageResolvedPlacement(action: .fallbackKeepBehind(reason: .displayConfigurationFailed))
             }
             return StageResolvedPlacement(
-                action: .createSingleStage(mainDisplay: main, stageSize: legacyStageSize, stageOrigin: origin),
+                action: .createSingleStage(mainDisplay: main, stageSize: diagonalStageSize, stageOrigin: origin),
                 attachedEdge: .diagonalCorner,
                 hostDisplay: main,
                 stageFrame: rect,

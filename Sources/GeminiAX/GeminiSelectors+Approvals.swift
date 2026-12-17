@@ -49,6 +49,21 @@ extension GeminiSelectors {
         "allow", "approve", "connect", "authorize", "link", "grant",
     ]
     private static let chineseConnectPrefixes: [String] = ["关联", "连接", "授权"]
+    private static let sidebarDeleteModalTextCues: [String] = [
+        "delete chat", "delete this chat", "delete conversation", "delete this conversation",
+        "删除对话", "删除此对话", "删除此聊天", "删除聊天",
+        "刪除對話", "刪除此對話", "刪除此聊天", "刪除聊天",
+    ]
+    private static let sidebarDeleteModalExplicitButtons: Set<String> = [
+        "delete chat", "delete conversation",
+        "删除对话", "删除聊天", "刪除對話", "刪除聊天",
+    ]
+    private static let sidebarDeleteModalCancelLabels: Set<String> = ["cancel", "取消"]
+    private static let sidebarDeleteModalConfirmLabels: Set<String> = [
+        "delete", "delete chat", "delete conversation",
+        "删除", "确认删除", "删除对话", "删除聊天",
+        "刪除", "確認刪除", "刪除對話", "刪除聊天",
+    ]
     private static let browserHandoffContextCues: [String] = [
         "open this chat in your browser", "only supported on the web",
         "aren’t available in the app", "aren't available in the app",
@@ -282,21 +297,53 @@ extension GeminiSelectors {
         classifyApprovalLabel(rawLabel) != nil
     }
 
+    private static func isSidebarDeleteConfirmationModal(texts: [String], buttons: [String]) -> Bool {
+        let trimmedTexts = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let combinedLower = trimmedTexts.joined(separator: "\n").lowercased()
+        if sidebarDeleteModalTextCues.contains(where: { combinedLower.contains($0) }) {
+            return true
+        }
+        let normalizedButtons = Set(
+            buttons.map { stripShortcutSuffix($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        guard !normalizedButtons.isEmpty else { return false }
+        if !normalizedButtons.isDisjoint(with: sidebarDeleteModalExplicitButtons) {
+            return true
+        }
+        // Only infer a sidebar delete modal from generic [Cancel, Delete] buttons when the sheet has no body text;
+        // non-empty modals without chat-deletion cues may be real business/Connected App delete confirmations.
+        guard trimmedTexts.isEmpty else { return false }
+        let allowedUnion = sidebarDeleteModalCancelLabels.union(sidebarDeleteModalConfirmLabels)
+        return !normalizedButtons.isDisjoint(with: sidebarDeleteModalCancelLabels)
+            && !normalizedButtons.isDisjoint(with: sidebarDeleteModalConfirmLabels)
+            && normalizedButtons.isSubset(of: allowedUnion)
+    }
+
     /// Extracts human-readable prompt text and enabled action buttons from open modal containers
-    /// (`AXSheet` / `AXDialog`) so mid-turn Connected App OAuth/write confirmations hard-stop.
+    /// (`AXSheet` / `AXDialog`) so mid-turn Connected App OAuth/write confirmations hard-stop,
+    /// while explicitly ignoring sidebar conversation delete confirmation dialogs.
     public static func extractModalApprovalInfo(from modals: [AXNode]) -> (prompt: String, buttons: [String])? {
         guard !modals.isEmpty else { return nil }
         var promptParts: [String] = []
         var buttons: [String] = []
         for modal in modals {
-            for line in collectApprovalPromptTexts(in: modal, includeContainerTitle: true) {
-                appendUnique(line, to: &promptParts)
-            }
+            let modalTexts = collectApprovalPromptTexts(in: modal, includeContainerTitle: true)
+            var modalButtons: [String] = []
             for btn in modal.descendants(where: {
                 ($0.role == "AXButton" || $0.role == "AXLink") && $0.enabled != false
                     && !modalWindowChromeSubroles.contains($0.subrole ?? "")
             }) {
-                appendUnique(stripShortcutSuffix(buttonCandidateLabel(btn)), to: &buttons)
+                appendUnique(stripShortcutSuffix(buttonCandidateLabel(btn)), to: &modalButtons)
+            }
+            if isSidebarDeleteConfirmationModal(texts: modalTexts, buttons: modalButtons) {
+                continue
+            }
+            for line in modalTexts {
+                appendUnique(line, to: &promptParts)
+            }
+            for label in modalButtons {
+                appendUnique(label, to: &buttons)
             }
         }
         guard !buttons.isEmpty || !promptParts.isEmpty else { return nil }

@@ -38,15 +38,6 @@ private final class MockPasteboardAccess: PasteboardAccessing, @unchecked Sendab
     }
 
     @discardableResult
-    func writePNGData(_ data: Data) -> Int {
-        lock.withLock { s in
-            s.changeCount += 1
-            s.imageData = data
-            return s.changeCount
-        }
-    }
-
-    @discardableResult
     func writeFileURL(_ url: URL) -> Int {
         lock.withLock { s in
             s.changeCount += 1

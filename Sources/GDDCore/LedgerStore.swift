@@ -298,11 +298,12 @@ public struct RunRecord: Codable, Sendable, Equatable {
 public struct SlotLeaseRecord: Codable, Sendable, Equatable {
     public var slotId, path: String, inode: UInt64?, status: String, leaseId, mode, owner, runId, convId, sourceRepo,
         baseRef, baseCommit, branch, workDir: String?, acquiredAt, expiresAt: Double?
+    public var quarantinedAt: Double?
     public init(
         slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil, mode: String? = nil,
         owner: String? = nil, runId: String? = nil, convId: String? = nil, sourceRepo: String? = nil,
         baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil, workDir: String? = nil,
-        acquiredAt: Double? = nil, expiresAt: Double? = nil
+        acquiredAt: Double? = nil, expiresAt: Double? = nil, quarantinedAt: Double? = nil
     ) {
         self.slotId = slotId
         self.path = path
@@ -320,6 +321,7 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
         self.workDir = workDir
         self.acquiredAt = acquiredAt
         self.expiresAt = expiresAt
+        self.quarantinedAt = quarantinedAt
     }
 
     public func isExpired(at now: Double = Date().timeIntervalSince1970) -> Bool {
@@ -327,11 +329,20 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
     }
 
     public func isClaimable(at now: Double = Date().timeIntervalSince1970) -> Bool {
-        status == "idle" || isExpired(at: now)
+        if status == "idle" { return true }
+        if status == "quarantined" {
+            let qStart = quarantinedAt ?? acquiredAt ?? now
+            return (now - qStart) >= WorkspaceEngine.maxQuarantineDurationSeconds
+        }
+        return isExpired(at: now)
     }
 
     public func effectiveState(at now: Double = Date().timeIntervalSince1970) -> String {
-        status == "idle" ? "idle" : (isExpired(at: now) ? "expired" : "busy")
+        if status == "idle" { return "idle" }
+        if status == "quarantined" {
+            return isClaimable(at: now) ? "expired" : "quarantined"
+        }
+        return isExpired(at: now) ? "expired" : "busy"
     }
 }
 
@@ -716,6 +727,10 @@ public final class LedgerStore: @unchecked Sendable {
     public static func sanitizedForPersistence(_ record: RunRecord) -> RunRecord {
         var safe = record
         if safe.status != .done && safe.deliveryState != .running { safe.deliveryState = .running }
+        if !safe.status.isTerminal {
+            safe.sidebarCleanedAt = nil
+            safe.sidebarCleanupState = nil
+        }
         (safe.title, safe.roleLabel, safe.note) = (
             safe.title.map(Security.scrubSecrets), safe.roleLabel.map(Security.scrubSecrets),
             safe.note.map(Security.scrubSecrets)
@@ -758,15 +773,15 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     /// Periodically prunes expired ledger rows without touching the filesystem inside the DB mutex.
-    /// Managed sidebar conversations that have not yet been cleaned from Gemini.app's sidebar retain
-    /// their whitelist identity for up to 30 days so deep-sidebar rows never become uncollectable orphans.
+    /// Managed `c_*` rows older than 7 days with `sidebarCleanedAt == nil` strip heavy payload fields in place
+    /// instead of expiring after 30 days so uncleaned sidebar threads never become uncollectable orphans;
+    /// `liveRunIds` protects only active or `< 7d` rows so expired `runs/<id>/` disk directories still reclaim.
     /// Returns `nil` when the database cannot be queried or mutated so callers fail closed.
     @discardableResult
     public func pruneExpiredDatabaseRecords(now: Double = Date().timeIntervalSince1970) -> (
         prunedRunIds: [String], liveRunIds: Set<String>
     )? {
         let sevenDaysAgo = now - (7 * 86_400)
-        let thirtyDaysAgo = now - (30 * 86_400)
         let outcome: (prunedRunIds: [String], liveRunIds: Set<String>)? = try? withTransaction { handle in
             let dec = JSONDecoder()
             let expiredCandidates: [(runId: String, record: RunRecord?)] = queryUnlocked(
@@ -779,9 +794,27 @@ public final class LedgerStore: @unchecked Sendable {
             }
             var prunedIds: [String] = []
             for item in expiredCandidates {
-                if let rec = item.record {
-                    let isManagedSidebar = SidebarGCPlanner.isManagedSidebarConversationId(rec.conversationId)
-                    if isManagedSidebar && rec.sidebarCleanedAt == nil && rec.updatedAt >= thirtyDaysAgo { continue }
+                if var rec = item.record,
+                    SidebarGCPlanner.isManagedSidebarConversationId(rec.conversationId),
+                    rec.sidebarCleanedAt == nil
+                {
+                    let needsStrip =
+                        rec.markdown != nil || !rec.steps.isEmpty || rec.queuedSpecJSON != nil
+                        || rec.harvestJSON != nil || rec.verifyJSON != nil || rec.reviewJSON != nil
+                        || rec.deliveryState == .pendingDelivery
+                    if needsStrip {
+                        rec.markdown = nil
+                        rec.steps = []
+                        rec.queuedSpecJSON = nil
+                        rec.harvestJSON = nil
+                        rec.verifyJSON = nil
+                        rec.reviewJSON = nil
+                        if rec.deliveryState == .pendingDelivery {
+                            rec.deliveryState = .delivered
+                        }
+                        try writeRunUnlocked(handle, Self.sanitizedForPersistence(rec))
+                    }
+                    continue
                 }
                 try stepDoneUnlocked(handle, "DELETE FROM runs WHERE run_id = ?", [item.runId])
                 prunedIds.append(item.runId)
@@ -791,7 +824,12 @@ public final class LedgerStore: @unchecked Sendable {
                 ("DELETE FROM tier_cooldowns WHERE until_epoch < ?", now),
                 ("DELETE FROM session_sticky WHERE updated_at < ?", sevenDaysAgo),
             ] { try stepDoneUnlocked(handle, sql, [cutoff]) }
-            let liveIds = Set(queryUnlocked(handle, "SELECT run_id FROM runs") { $0.text(0) })
+            let liveIds = Set(
+                queryUnlocked(
+                    handle,
+                    "SELECT run_id FROM runs WHERE status IN ('queued','running','needs_approval') OR updated_at >= ?",
+                    [sevenDaysAgo]
+                ) { $0.text(0) })
             return (prunedIds, liveIds)
         }
         if outcome != nil {
@@ -868,11 +906,13 @@ public final class LedgerStore: @unchecked Sendable {
             .first
     }
 
-    public func isManagedConversationSafeForGC(_ convId: String) -> Bool {
+    public func isManagedConversationSafeForGC(
+        _ convId: String, inFlightHarvestRunIds: Set<String> = []
+    ) -> Bool {
         let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return false }
-        let rows: [RunRecord]? =
-            (try? withDB { handle -> [RunRecord]? in
+        let snapshot: ([RunRecord], [SlotLeaseRecord])? =
+            (try? withDB { handle -> ([RunRecord], [SlotLeaseRecord])? in
                 guard
                     queryIntUnlocked(
                         handle,
@@ -884,11 +924,22 @@ public final class LedgerStore: @unchecked Sendable {
                     handle,
                     "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC",
                     [clean])
-                return found.isEmpty ? nil : found
+                guard !found.isEmpty else { return nil }
+                let activeSlots: [SlotLeaseRecord] = queryJSONUnlocked(
+                    handle, "SELECT payload_json FROM slot_leases WHERE status != 'idle'")
+                return (found, activeSlots)
             }) ?? nil
-        guard let rows else { return false }
-        return rows.allSatisfy {
-            $0.status.isTerminal && !($0.status == .done && $0.deliveryState == .pendingDelivery)
+        guard let (rows, activeSlots) = snapshot else { return false }
+        let runIds = Set(rows.map(\.runId))
+        guard runIds.isDisjoint(with: inFlightHarvestRunIds) else { return false }
+        let holdsActiveSlot = activeSlots.contains { slot in
+            slot.status != "idle" && (slot.convId == clean || slot.runId.map(runIds.contains) == true)
+        }
+        guard !holdsActiveSlot else { return false }
+        return rows.allSatisfy { row in
+            row.status.isTerminal
+                && !(row.strategy == .askImage && row.status == .done && row.imageGenerated == true
+                    && (row.savedTo?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
         }
     }
 
@@ -898,6 +949,7 @@ public final class LedgerStore: @unchecked Sendable {
                 + "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
             [max(1, limit)])
     }
+
 
     /// Fast indexed column-only query for all known `c_*` conversation IDs without decoding `payload_json`.
     public func allKnownManagedConversationIds(excludingRunId: String? = nil) -> Set<String> {
@@ -971,25 +1023,6 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? 0
     }
 
-    public func managedUnreadClearableUpdatedAt(_ convId: String) -> Double? {
-        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.hasPrefix("pending-") else { return nil }
-        return
-            (try? withDB { handle -> Double? in
-                let hasActive = queryIntUnlocked(
-                    handle,
-                    "SELECT 1 FROM runs WHERE conversation_id = ? AND status IN ('queued','running','needs_approval') LIMIT 1",
-                    [clean])
-                guard hasActive == 0 else { return nil }
-                let latest: RunRecord? = queryJSONUnlocked(
-                    handle,
-                    "SELECT payload_json FROM runs WHERE conversation_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    [clean]
-                ).first
-                guard let latest, latest.status.isTerminal else { return nil }
-                return latest.updatedAt
-            }) ?? nil
-    }
 
     public func findRuns(byBatchId batchId: String) -> [RunRecord] {
         queryRuns(
@@ -1000,6 +1033,12 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func hasPendingApprovalRuns() -> Bool {
         queryInt("SELECT 1 FROM runs WHERE status = 'needs_approval' LIMIT 1") > 0
+    }
+
+    public func listPendingApprovalRuns(limit: Int = 16) -> [RunRecord] {
+        queryRuns(
+            "SELECT payload_json FROM runs WHERE status = 'needs_approval' ORDER BY updated_at ASC LIMIT ?",
+            [max(1, limit)])
     }
 
     public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {

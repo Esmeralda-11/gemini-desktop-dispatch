@@ -66,6 +66,9 @@ extension GeminiDriver {
     {
         try Self.validateSubmissionConnectedAppCompatibility(req: req, mode: req.mode)
         _ = try await ensureSidebarExpandedIfNeeded(in: window)
+        if resetSidebarScrollIfDisplaced(in: window, threshold: 0.05) {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
         var beforeSidebarIDs = Set(
             readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit + 16).map(\.id))
         try await triggerNewChatAction(in: window, appEl: appEl, pid: pid)
@@ -198,6 +201,9 @@ extension GeminiDriver {
         _ = try? await ensureSidebarExpandedIfNeeded(in: window)
         let savedBefore = await state.meta(for: conv.id)?.beforeSidebarIDs
         guard savedBefore != nil || !extraClaimedIds.isEmpty else { return nil }
+        if resetSidebarScrollIfDisplaced(in: window, threshold: 0.05) {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
         let currentConvs = readSidebarConversations(in: window, rowLimit: Self.sidebarOutlineRowLimit)
         let claimed = (await state.registeredConfirmedConversationIds(excluding: conv.id)).union(extraClaimedIds)
         guard
@@ -384,6 +390,147 @@ extension GeminiDriver {
         return SubmitResult(
             conversation: resolvedConv, appliedModel: req.model, appliedLevel: detectedMode == .task ? nil : req.level,
             appliedMode: detectedMode, appliedFolder: appliedFolder)
+    }
+
+    internal enum StopTurnSelectionOutcome: Sendable, Equatable {
+        case selected
+        case conversationNotFound
+        case unreachable
+    }
+
+    internal static func driveStopTurn(
+        conversationId: String,
+        timeout: TimeInterval = 2.0,
+        pollNanoseconds: UInt64 = 100_000_000,
+        now: () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 },
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        selectConversation: (String) async -> StopTurnSelectionOutcome,
+        hasStopButton: () -> Bool,
+        pressStopButton: () -> Bool
+    ) async -> Bool {
+        let cleanId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanId.isEmpty { return true }
+        if cleanId.hasPrefix("pending-") { return false }
+        switch await selectConversation(cleanId) {
+        case .conversationNotFound:
+            return true
+        case .unreachable:
+            return false
+        case .selected:
+            break
+        }
+        guard hasStopButton() else { return true }
+        guard pressStopButton() else { return !hasStopButton() }
+        let deadline = now() + max(0, timeout)
+        while now() < deadline {
+            if Task.isCancelled { return false }
+            if !hasStopButton() { return true }
+            if pollNanoseconds > 0 {
+                do {
+                    try await sleep(pollNanoseconds)
+                } catch {
+                    return false
+                }
+            }
+            if Task.isCancelled { return false }
+            if !hasStopButton() { return true }
+        }
+        return !hasStopButton()
+    }
+
+    public func stopTurn(_ conversationId: String) async -> Bool {
+        await stopTurn(conversationId, allowUnminimize: true)
+    }
+
+    public func stopTurn(_ conversationId: String, allowUnminimize: Bool) async -> Bool {
+        let cleanId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanId.isEmpty { return true }
+        if cleanId.hasPrefix("pending-") { return false }
+        if !allowUnminimize && windowPositioner.isGeminiFrontmost() { return false }
+        guard ax.isAXTrusted(), let running = ax.runningApp() else { return false }
+        return await withAutomationCriticalSection {
+            if !allowUnminimize && windowPositioner.isGeminiFrontmost() { return false }
+            let focusSnap = FocusGuard.capture(geminiApp: running)
+            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+            guard let liveRunning = ax.runningApp() else { return false }
+            let pid = liveRunning.processIdentifier
+            guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: allowUnminimize) else {
+                return false
+            }
+            return await Self.driveStopTurn(
+                conversationId: cleanId,
+                selectConversation: { targetId in
+                    do {
+                        try await self.ensureConversationSelected(targetId, in: window, pid: pid)
+                        return .selected
+                    } catch DriverError.conversationNotFound {
+                        if self.resetSidebarScrollIfDisplaced(in: window, threshold: 0.02) {
+                            do {
+                                try await self.ensureConversationSelected(targetId, in: window, pid: pid)
+                                return .selected
+                            } catch DriverError.conversationNotFound {
+                                // Continue to hidden-outline check below.
+                            } catch {
+                                return .unreachable
+                            }
+                        }
+                        if FocusGuard.isAppHidden(self.ax.runningApp()) && !self.hasSidebarOutline(in: window) {
+                            return .unreachable
+                        }
+                        return .conversationNotFound
+                    } catch {
+                        return .unreachable
+                    }
+                },
+                hasStopButton: {
+                    let rightPane = self.ax.findRightPaneElement(in: window) ?? window
+                    return self.findStopGeneratingButton(in: rightPane) != nil
+                },
+                pressStopButton: {
+                    let rightPane = self.ax.findRightPaneElement(in: window) ?? window
+                    guard let stopBtn = self.findStopGeneratingButton(in: rightPane) else { return false }
+                    self.ax.setMessagingTimeout(stopBtn, seconds: 1.0)
+                    return Self.isPressAccepted(self.ax.press(stopBtn))
+                }
+            )
+        }
+    }
+
+    public func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe {
+        let cleanId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanId.isEmpty || cleanId.hasPrefix("pending-") {
+            return .notGenerating
+        }
+        guard ax.isAXTrusted(), let running = ax.runningApp() else { return .notGenerating }
+        return await withAutomationCriticalSection {
+            let focusSnap = FocusGuard.capture(geminiApp: running)
+            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+            guard let liveRunning = ax.runningApp() else { return .notGenerating }
+            let pid = liveRunning.processIdentifier
+            guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false) else {
+                return .notGenerating
+            }
+            if !isRightPaneShowingUserTemporaryChat(in: window),
+                readSelectedSidebarConversationId(in: window, visibleOnly: true) == cleanId
+            {
+                let rightPane = ax.findRightPaneElement(in: window) ?? window
+                return findStopGeneratingButton(in: rightPane) != nil ? .generating : .notGenerating
+            }
+            if windowPositioner.isGeminiFrontmost() || shouldDeferGlobalSidebarCleanup(in: window) {
+                return .deferredForeground
+            }
+            do {
+                try await ensureConversationSelected(cleanId, in: window, pid: pid)
+            } catch {
+                return .notGenerating
+            }
+            let rightPane = ax.findRightPaneElement(in: window) ?? window
+            return findStopGeneratingButton(in: rightPane) != nil ? .generating : .notGenerating
+        }
+    }
+
+    public func isConversationGenerating(_ conversationId: String) async -> Bool {
+        await probeConversationGeneration(conversationId) == .generating
     }
 
     // MARK: - Mode, Model & Folder Controls

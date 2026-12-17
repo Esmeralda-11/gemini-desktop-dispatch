@@ -436,7 +436,7 @@ struct SlotAffinityAndRecallTests {
         #expect(drainedSnap.first?.slotId == "slot-3")
     }
 
-    @Test("File Bus needs_approval/blocked and AX .needsApproval both trigger recallWindowToMainDisplay(reason: 'needs_approval') while keeping lease & hard-stopping")
+    @Test("Normal File Bus/AX approvals suspend silently without recall, while browser/OAuth recalls main display")
     func approvalRecallOnFileBusAndAXPreservesLeaseAndNeverAutoApproves() async throws {
         let root = try makeTempDir("gdd-approval-recall")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -455,11 +455,11 @@ struct SlotAffinityAndRecallTests {
             deadlineOverrideSeconds: 1.0
         )
 
-        let slots = try ws.initSlots(count: 3)
+        let slots = try ws.initSlots(count: 4)
         let authAll = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
         await driver.setAuthorizedFolders(authAll)
 
-        // 1. File Bus `STATUS.json` -> `"status": "needs_approval"`
+        // 1. File Bus `STATUS.json` -> `"status": "needs_approval"` (normal confirmation: silent, 0 recall!)
         let (launched1, _) = try await pipeline.launchPlan(
             tracks: [makePackTrack("File bus approval task")],
             detach: true
@@ -485,13 +485,13 @@ struct SlotAffinityAndRecallTests {
         let settled1 = try #require(wait1.runs.first)
         #expect(settled1.status == .needsApproval)
         #expect(settled1.approvalButtons == ["Approve overwrite", "Cancel"])
-        #expect(await driver.getRecallReasons() == ["needs_approval"])
+        #expect(await driver.getRecallReasons().isEmpty)
         // Slot MUST stay leased (never released, never auto-approved!).
         let slot1Lease = try #require(ws.slotStatus().first(where: { $0.slotId == fileBusRun.slotId }))
         #expect(slot1Lease.status == "leased")
         #expect(await driver.getSubmittedCount() == 1)
 
-        // 2. File Bus `STATUS.json` -> `"status": "blocked"`
+        // 2. File Bus `STATUS.json` -> `"status": "blocked"` (normal block: silent, 0 recall!)
         let (launched2, _) = try await pipeline.launchPlan(
             tracks: [makePackTrack("File bus blocked task")],
             detach: true
@@ -514,12 +514,12 @@ struct SlotAffinityAndRecallTests {
 
         let wait2 = try await pipeline.awaitRuns(runIds: [blockedRun.runId], waitMode: "all", waitSeconds: 15)
         #expect(wait2.runs.first?.status == .needsApproval)
-        #expect(await driver.getRecallReasons() == ["needs_approval", "needs_approval"])
+        #expect(await driver.getRecallReasons().isEmpty)
         let slot2Lease = try #require(ws.slotStatus().first(where: { $0.slotId == blockedRun.slotId }))
         #expect(slot2Lease.status == "leased")
         #expect(await driver.getSubmittedCount() == 2)
 
-        // 3. Accessibility `.needsApproval` turn state on 3rd slot (no STATUS.json written yet)
+        // 3. Accessibility `.needsApproval` normal tool approval card -> silent (0 recall!)
         let (launched3, _) = try await pipeline.launchPlan(
             tracks: [makePackTrack("AX approval card task")],
             detach: true
@@ -535,13 +535,27 @@ struct SlotAffinityAndRecallTests {
         #expect(settled3.status == .needsApproval)
         #expect(settled3.approvalPrompt == "Allow command execution?")
         #expect(settled3.approvalButtons == ["Allow", "Deny"])
-        #expect(await driver.getRecallReasons() == ["needs_approval", "needs_approval", "needs_approval"])
+        #expect(await driver.getRecallReasons().isEmpty)
         let slot3Lease = try #require(ws.slotStatus().first(where: { $0.slotId == axApprovalRun.slotId }))
         #expect(slot3Lease.status == "leased")
-        // Still strictly 3 initial submissions total -> ZERO auto-approval clicks!
         #expect(await driver.getSubmittedCount() == 3)
 
-        // 4. P0-2 regression guard: while ANY run is `.needsApproval`, empty/background queue draining
+        // 4. External browser handoff / OAuth login approval -> recalls main display on demand!
+        let (launched4, _) = try await pipeline.launchPlan(
+            tracks: [makePackTrack("Browser handoff approval task")],
+            detach: true
+        )
+        let browserRun = try #require(launched4.first)
+        await driver.setTurnStates(
+            for: browserRun.conversationId,
+            states: [.needsApproval(prompt: "此功能需在浏览器中完成 OAuth 登录授权。", buttons: ["在浏览器中打开"])]
+        )
+        let wait4 = try await pipeline.awaitRuns(runIds: [browserRun.runId], waitMode: "all", waitSeconds: 15)
+        #expect(wait4.runs.first?.status == .needsApproval)
+        #expect(await driver.getRecallReasons() == ["needs_approval"])
+        #expect(await driver.getSubmittedCount() == 4)
+
+        // 5. While ANY run is `.needsApproval`, empty/background queue draining
         // and sibling launches MUST NOT re-park the recalled Gemini.app window back onto the hidden virtual stage!
         let parksBeforeApprovalWait = await driver.parkCallCount
         _ = await pipeline.drainQueueIfPossible()

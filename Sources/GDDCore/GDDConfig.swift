@@ -12,19 +12,12 @@ public enum GDDConfigSource: String, Codable, Sendable, Equatable {
     case parseErrorFallback = "parse_error_fallback"
 }
 
-/// Persistent auto-update check preference nested under `update_check` in `<stateDir>/config.json`.
-///
-/// Legacy fields (`repo`, `source_repo_path`, `skipped_version`, `check_interval_hours`, `remind_interval_hours`)
-/// in existing user `config.json` files are silently ignored during decoding.
+/// Persistent on-demand update check preference nested under `update_check` in `<stateDir>/config.json`.
 public struct UpdateCheckConfig: Codable, Sendable, Equatable {
     public var enabled: Bool
 
     public init(enabled: Bool = true) {
         self.enabled = enabled
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case enabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -35,16 +28,15 @@ public struct UpdateCheckConfig: Codable, Sendable, Equatable {
 
 /// Unified, strongly typed persistent runtime configuration stored in `0600` `<stateDir>/config.json`.
 ///
-/// Consolidates routing profile, virtual stage preferences, sidebar GC settings, disk snapshot GC
-/// settings, unread-dot policy, proactive hook toggle, preview URL, and update check settings into
-/// one hot-reloaded file so resident `gdd daemon` changes take effect immediately without restarts.
+/// Consolidates routing profile, virtual stage preferences, sidebar GC retention settings, disk snapshot GC
+/// settings, proactive hook toggle, preview URL, and update check settings into one hot-reloaded file so
+/// resident `gdd daemon` changes take effect immediately without restarts.
 /// High-frequency window geometry (`stage_window_prefs.json`) remains separate to avoid write amplification.
 public struct GDDConfig: Codable, Sendable, Equatable {
     public var profile: RoutingProfile
     public var stage: StageUserPrefs
     public var sidebarGC: SidebarGCConfig
     public var snapshotGC: RunSnapshotGCConfig
-    public var keepUnreadDot: Bool
     public var proactiveHook: Bool?
     public var previewURL: String?
     public var updateCheck: UpdateCheckConfig?
@@ -55,7 +47,6 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         stage: StageUserPrefs = StageUserPrefs(updatedAtMs: 0),
         sidebarGC: SidebarGCConfig = SidebarGCConfig(),
         snapshotGC: RunSnapshotGCConfig = RunSnapshotGCConfig(),
-        keepUnreadDot: Bool = false,
         proactiveHook: Bool? = nil,
         previewURL: String? = nil,
         updateCheck: UpdateCheckConfig? = nil,
@@ -65,7 +56,6 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         self.stage = stage
         self.sidebarGC = sidebarGC
         self.snapshotGC = snapshotGC
-        self.keepUnreadDot = keepUnreadDot
         self.proactiveHook = proactiveHook
         self.previewURL = previewURL
         self.updateCheck = updateCheck
@@ -77,33 +67,24 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         case stage
         case sidebarGC = "sidebar_gc"
         case snapshotGC = "snapshot_gc"
-        case keepUnreadDot = "keep_unread_dot"
         case proactiveHook = "proactive_hook"
         case previewURL = "preview_url"
         case updateCheck = "update_check"
         case updatedAtMs = "updated_at_ms"
     }
 
-    private enum CamelCodingKeys: String, CodingKey {
-        case updateCheck
-    }
-
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let camel = try? decoder.container(keyedBy: CamelCodingKeys.self)
         self.profile = (try? c.decodeIfPresent(RoutingProfile.self, forKey: .profile)) ?? .balanced
         self.stage = (try? c.decodeIfPresent(StageUserPrefs.self, forKey: .stage)) ?? StageUserPrefs(updatedAtMs: 0)
         self.sidebarGC = (try? c.decodeIfPresent(SidebarGCConfig.self, forKey: .sidebarGC)) ?? SidebarGCConfig()
         self.snapshotGC =
             (try? c.decodeIfPresent(RunSnapshotGCConfig.self, forKey: .snapshotGC)) ?? RunSnapshotGCConfig()
-        self.keepUnreadDot = (try? c.decodeIfPresent(Bool.self, forKey: .keepUnreadDot)) ?? false
         self.proactiveHook = try? c.decodeIfPresent(Bool.self, forKey: .proactiveHook)
         let rawPreview = (try? c.decodeIfPresent(String.self, forKey: .previewURL))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.previewURL = (rawPreview?.isEmpty == false) ? rawPreview : nil
-        self.updateCheck =
-            (try? c.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck))
-            ?? (try? camel?.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck))
+        self.updateCheck = try? c.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck)
         self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
     }
 
@@ -134,7 +115,6 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
             "source": .string(source.rawValue),
             "profile": .string(config.profile.rawValue),
             "proactive_hook": .bool(config.effectiveProactiveHook),
-            "keep_unread_dot": .bool(config.keepUnreadDot),
             "preview_url": config.previewURL.map(JSONValue.string) ?? .null,
             "stage": .object([
                 "backend": .string(config.stage.backend.rawValue),
@@ -144,14 +124,11 @@ public struct GDDConfigSnapshot: Sendable, Equatable {
             ]),
             "sidebar_gc": .object([
                 "enabled": .bool(config.sidebarGC.enabled),
-                "task_ttl_seconds": .double(config.sidebarGC.taskTTLSeconds),
-                "ask_ttl_seconds": .double(config.sidebarGC.askTTLSeconds),
-                "image_ttl_seconds": .double(config.sidebarGC.imageTTLSeconds),
+                "ask_keep_count": .int(config.sidebarGC.askKeepCount),
+                "ask_grace_seconds": .double(config.sidebarGC.askGraceSeconds),
                 "image_min_keep": .int(config.sidebarGC.imageMinKeepCount),
-                "idle_seconds": .double(config.sidebarGC.backgroundIdleSeconds),
-                "cooldown_seconds": .double(config.sidebarGC.backgroundCooldownSeconds),
-                "max_per_tick": .int(config.sidebarGC.backgroundMaxDeletesPerTick),
-                "unread_clear_idle_seconds": .double(config.sidebarGC.unreadClearIdleSeconds),
+                "image_grace_seconds": .double(config.sidebarGC.imageGraceSeconds),
+                "failed_slot_grace_seconds": .double(config.sidebarGC.failedSlotGraceSeconds),
             ]),
             "snapshot_gc": .object([
                 "enabled": .bool(config.snapshotGC.enabled),
@@ -261,8 +238,8 @@ public enum GDDConfigStore {
                 } catch {
                     cacheLock.withLock { _ = $0.removeValue(forKey: path) }
                     StderrLog.write(
-                        "Warning: failed to parse config.json at '\(path)' (\(error.localizedDescription)); using defaults without overwriting file."
-                    )
+                        "Warning: failed to parse config.json at '\(path)' (\(error.localizedDescription)); "
+                            + "using defaults without overwriting file.")
                     return GDDConfigSnapshot(config: GDDConfig(), fileURL: url, source: .parseErrorFallback)
                 }
             }

@@ -157,7 +157,7 @@ struct QueueKeeperAndOrphanTests {
         #expect(tick3.approvalIds == [job2])
         #expect(tick3.dequeuedIds.isEmpty)
         #expect(exec.pipeline.ledger.getRun(job2)?.status == .needsApproval)
-        #expect(await driver.counts().recalls.contains("needs_approval"))
+        #expect(await driver.counts().recalls.isEmpty)
 
         // When host agent reconnects and calls `continue(job_id: job1)`, `deliveryState` transitions to `.delivered`!
         let contOut = await exec.execute(name: "continue", arguments: .object([

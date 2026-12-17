@@ -114,8 +114,8 @@ struct StageContractTests {
         #expect(recalledWindow.minY >= 38.0) // Respects macOS menu bar inset
     }
 
-    @Test("Topology planner reuses sufficiently large Crisp external virtual display, ignores real physical monitors, and degrades cleanly when private API is absent")
-    func externalCrispReuseAndGracefulFallback() {
+    @Test("Topology planner never hijacks external displays, places virtual stage on outer free edges, and degrades cleanly when private API is absent")
+    func physicalMonitorOuterPlacementHeadlessPairAndGracefulFallback() throws {
         let mainScreen = DisplayInfo(
             id: 1,
             frame: StageRect(x: 0, y: 0, width: 1728, height: 1117),
@@ -123,14 +123,6 @@ struct StageContractTests {
             isBuiltin: true,
             vendorNumber: 0x0610,
             name: "Built-in Retina Display"
-        )
-        let crispVirtual = DisplayInfo(
-            id: 55,
-            frame: StageRect(x: 1728, y: 1117, width: 1920, height: 1080),
-            isMain: false,
-            isBuiltin: false,
-            vendorNumber: 0xC215,
-            name: "Crisp Virtual Display"
         )
         let physicalDell = DisplayInfo(
             id: 66,
@@ -143,23 +135,26 @@ struct StageContractTests {
 
         let winSize = StageSize(width: 1286, height: 820)
 
-        // 1. Crisp virtual display >= 1456x944 is reused automatically (even if CGVirtualDisplay API were unavailable!).
-        let reusePlan = StageTopologyPlanner.resolvePlacement(
-            displays: [mainScreen, physicalDell, crispVirtual],
-            windowSize: winSize,
-            preferReuseExternal: true,
-            virtualDisplayAvailable: false
-        ).action
-        let expectedOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: crispVirtual.frame, windowSize: winSize)
-        #expect(reusePlan == .reuseExistingStage(display: crispVirtual, parkOrigin: expectedOrigin))
+        // 1. StageStatusSnapshot preserves `reusedExternalDisplay == false` in JSON for external audit compatibility.
+        let snap = StageStatusSnapshot(
+            daemonRunning: true,
+            daemonPID: 99,
+            virtualDisplayAvailable: true,
+            activeMode: .virtualStage,
+            isHeadless: false,
+            isGeminiParked: true,
+            onlineDisplayCount: 2
+        )
+        #expect(snap.reusedExternalDisplay == false)
+        let snapJSON = String(decoding: try JSONEncoder().encode(snap), as: UTF8.self)
+        #expect(snapJSON.contains("\"reusedExternalDisplay\":false"))
 
-        // 2. Physical second monitor alone (without Crisp) is NEVER hijacked as a hidden stage;
+        // 2. Physical second monitor is NEVER hijacked as a hidden stage;
         // in v5.2.0 adaptive `.auto` mode, attaches to exposed right free edge of `mainScreen` leaving 118pt/119pt hard corners,
         // while explicit `.corner` preference preserves union diagonal vertex `(1728, 1440)`.
         let dualPhysicalPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: true
         ).action
         #expect(
@@ -172,7 +167,6 @@ struct StageContractTests {
         let explicitCornerDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(edgePreference: .corner)
         ).action
@@ -196,7 +190,6 @@ struct StageContractTests {
         let rightDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, rightPhysicalDell],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: true
         ).action
         #expect(
@@ -212,66 +205,11 @@ struct StageContractTests {
             #expect(!newStageRect.intersects(rightPhysicalDell.frame))
         }
 
-        // 3. Undersized Crisp display (e.g. 1280x800 < 1440x900) at x=1728 is NOT reused for a 1286px window;
-        // solver avoids colliding with tinyCrisp on the right and attaches cleanly to `mainScreen`'s exposed left free edge!
-        let tinyCrisp = DisplayInfo(
-            id: 56,
-            frame: StageRect(x: 1728, y: 0, width: 1280, height: 800),
-            isMain: false,
-            isBuiltin: false,
-            vendorNumber: 0xC215,
-            name: "Crisp"
-        )
-        let resizePlan = StageTopologyPlanner.resolvePlacement(
-            displays: [mainScreen, tinyCrisp],
-            windowSize: winSize,
-            preferReuseExternal: true,
-            virtualDisplayAvailable: true
-        ).action
-        #expect(
-            resizePlan == .createSingleStage(
-                mainDisplay: mainScreen,
-                stageSize: StageSize(width: 1376, height: 880),
-                stageOrigin: StagePoint(x: -1376, y: 118)
-            )
-        )
-
-        // 3b. Live Crisp virtual display (vendor 0xEEEE, 1440x900) is reused even when display name is nil off-main-thread.
-        let liveCrispMain = DisplayInfo(
-            id: 20,
-            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
-            isMain: true,
-            isBuiltin: false,
-            vendorNumber: StageDisplayConstants.crispVendorID,
-            name: nil
-        )
-        let liveCrispStage = DisplayInfo(
-            id: 22,
-            frame: StageRect(x: 1920, y: 1080, width: 1440, height: 900),
-            isMain: false,
-            isBuiltin: false,
-            vendorNumber: StageDisplayConstants.crispVendorID,
-            name: nil
-        )
-        let crispReusePlan = StageTopologyPlanner.resolvePlacement(
-            displays: [liveCrispMain, liveCrispStage],
-            windowSize: StageSize(width: 1286, height: 752),
-            preferReuseExternal: true,
-            virtualDisplayAvailable: true
-        ).action
-        #expect(
-            crispReusePlan == .reuseExistingStage(
-                display: liveCrispStage,
-                parkOrigin: StagePoint(x: 1997, y: 1154)
-            )
-        )
-
-        // 4. Headless Mac builds primary (1920x1080 @ 0,0) + corner-walled right-edge stage (positive AppKit Y)
+        // 3. Headless Mac builds primary (1920x1080 @ 0,0) + corner-walled right-edge stage (positive AppKit Y)
         //    when CGVirtualDisplay is available, avoiding negative-Y diagonal menu poisoning on macOS.
         let headlessResolved = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: true
         )
         #expect(headlessResolved.attachedEdge == .right)
@@ -286,7 +224,6 @@ struct StageContractTests {
         let headlessCorner = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(edgePreference: .corner)
         )
@@ -299,11 +236,10 @@ struct StageContractTests {
             )
         )
 
-        // 5. Private API removed by future macOS -> clean fallback to keepBehind.
+        // 4. Private API removed by future macOS -> clean fallback to keepBehind.
         let degradedSingle = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: false
         ).action
         #expect(degradedSingle == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
@@ -311,7 +247,6 @@ struct StageContractTests {
         let degradedHeadless = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
-            preferReuseExternal: true,
             virtualDisplayAvailable: false
         ).action
         #expect(degradedHeadless == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
@@ -637,7 +572,6 @@ struct StageContractTests {
             let resolved = StageTopologyPlanner.resolvePlacement(
                 displays: [host],
                 windowSize: winSize,
-                preferReuseExternal: false,
                 virtualDisplayAvailable: true,
                 context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
             )
@@ -662,7 +596,6 @@ struct StageContractTests {
         let tier1BottomDisabled = StageTopologyPlanner.resolvePlacement(
             displays: [scaled1024],
             windowSize: StageSize(width: 1120, height: 680),
-            preferReuseExternal: false,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(
                 dockOrientation: .bottom,
@@ -678,7 +611,6 @@ struct StageContractTests {
         let tier1TopDisabled = StageTopologyPlanner.resolvePlacement(
             displays: [scaled1024],
             windowSize: StageSize(width: 1120, height: 680),
-            preferReuseExternal: false,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(
                 dockOrientation: .bottom,
@@ -694,7 +626,6 @@ struct StageContractTests {
         let tier2TopCentered = StageTopologyPlanner.resolvePlacement(
             displays: [scaled1024],
             windowSize: StageSize(width: 1120, height: 680),
-            preferReuseExternal: false,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
         )
@@ -715,7 +646,6 @@ struct StageContractTests {
         let tier3Diagonal = StageTopologyPlanner.resolvePlacement(
             displays: [narrow800],
             windowSize: StageSize(width: 960, height: 640),
-            preferReuseExternal: false,
             virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
         )
@@ -737,7 +667,7 @@ struct StageContractTests {
 
         // 1. Dock bottom -> picks `.right`.
         let bottomDock = StageTopologyPlanner.resolvePlacement(
-            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            displays: [host], windowSize: winSize, virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .bottom, edgePreference: .auto)
         )
         #expect(bottomDock.attachedEdge == .right)
@@ -745,23 +675,23 @@ struct StageContractTests {
 
         // 2. Dock right -> hard-avoids `.right`, picks `.left` (`x = -1360`).
         let rightDock = StageTopologyPlanner.resolvePlacement(
-            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            displays: [host], windowSize: winSize, virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .right, edgePreference: .auto)
         )
         #expect(rightDock.attachedEdge == .left)
         #expect(rightDock.stageFrame == StageRect(x: -1360, y: 108, width: 1360, height: 864))
 
-        // 3. Dock left + right edge blocked by undersized non-reusable virtual obstacle -> avoids `.left` Dock and picks `.top`!
+        // 3. Dock left + right edge blocked by compact adjacent display -> avoids `.left` Dock and picks `.top`!
         let rightObstacle = DisplayInfo(
             id: 55,
-            frame: StageRect(x: 1920, y: 0, width: 1024, height: 768),
+            frame: StageRect(x: 1920, y: 0, width: 760, height: 760),
             isMain: false,
             isBuiltin: false,
-            vendorNumber: StageDisplayConstants.crispVendorID,
-            name: "Crisp Small"
+            vendorNumber: 0x10AC,
+            name: "Compact Right"
         )
         let leftDockRightBlocked = StageTopologyPlanner.resolvePlacement(
-            displays: [host, rightObstacle], windowSize: winSize, preferReuseExternal: true, virtualDisplayAvailable: true,
+            displays: [host, rightObstacle], windowSize: winSize, virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .left, edgePreference: .auto)
         )
         #expect(leftDockRightBlocked.attachedEdge == .top)
@@ -769,21 +699,21 @@ struct StageContractTests {
 
         // 4. Explicit user `edgePreference` overrides Dock orientation when geometrically valid.
         let forcedRightOverDock = StageTopologyPlanner.resolvePlacement(
-            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            displays: [host], windowSize: winSize, virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .right, edgePreference: .right)
         )
         #expect(forcedRightOverDock.attachedEdge == .right)
         #expect(forcedRightOverDock.stageFrame?.origin == StagePoint(x: 1920, y: 108))
 
         let forcedTop = StageTopologyPlanner.resolvePlacement(
-            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            displays: [host], windowSize: winSize, virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .bottom, edgePreference: .top)
         )
         #expect(forcedTop.attachedEdge == .top)
         #expect(forcedTop.stageFrame == StageRect(x: 280, y: -720, width: 1360, height: 720))
 
         let forcedCorner = StageTopologyPlanner.resolvePlacement(
-            displays: [host], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true,
+            displays: [host], windowSize: winSize, virtualDisplayAvailable: true,
             context: StagePlacementContext(dockOrientation: .bottom, edgePreference: .corner)
         )
         #expect(forcedCorner.attachedEdge == .diagonalCorner)
@@ -805,7 +735,7 @@ struct StageContractTests {
             isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "DELL 4K"
         )
         let horizResolved = StageTopologyPlanner.resolvePlacement(
-            displays: [macbook, external4KRight], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true
+            displays: [macbook, external4KRight], windowSize: winSize, virtualDisplayAvailable: true
         )
         #expect(horizResolved.attachedEdge == .right)
         #expect(horizResolved.hostDisplay?.id == 2)
@@ -818,7 +748,7 @@ struct StageContractTests {
             isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "DELL 4K Top"
         )
         let vertResolved = StageTopologyPlanner.resolvePlacement(
-            displays: [macbook, external4KAbove], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true
+            displays: [macbook, external4KAbove], windowSize: winSize, virtualDisplayAvailable: true
         )
         #expect(vertResolved.attachedEdge == .right)
         #expect(vertResolved.hostDisplay?.id == 3)
@@ -837,23 +767,23 @@ struct StageContractTests {
             edgePreference: .auto
         )
         let staggered10ptGap = DisplayInfo(
-            id: 56, frame: StageRect(x: 1200, y: -930, width: 1280, height: 800),
-            isMain: false, isBuiltin: false, vendorNumber: StageDisplayConstants.crispVendorID, name: "Crisp 10pt Gap"
+            id: 56, frame: StageRect(x: 1200, y: -240, width: 700, height: 110),
+            isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "Compact 10pt Gap"
         )
         let avoidedBridge = StageTopologyPlanner.resolvePlacement(
-            displays: [scaledHost, staggered10ptGap], windowSize: winSize, preferReuseExternal: true,
+            displays: [scaledHost, staggered10ptGap], windowSize: winSize,
             virtualDisplayAvailable: true, context: topCornersDisabled
         )
         #expect(avoidedBridge.attachedEdge == .left)
         #expect(avoidedBridge.stageFrame == StageRect(x: -1360, y: -120, width: 1360, height: 720))
 
-        //    Shift obstacle up to `y: -940..<-140` (`20pt` vertical gap >= `16pt`) -> right candidate safely accepted!
+        //    Shift obstacle up to `y: -250..<-140` (`20pt` vertical gap >= `16pt`) -> right candidate safely accepted!
         let staggered20ptGap = DisplayInfo(
-            id: 57, frame: StageRect(x: 1200, y: -940, width: 1280, height: 800),
-            isMain: false, isBuiltin: false, vendorNumber: StageDisplayConstants.crispVendorID, name: "Crisp 20pt Gap"
+            id: 57, frame: StageRect(x: 1200, y: -250, width: 700, height: 110),
+            isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "Compact 20pt Gap"
         )
         let acceptedGap = StageTopologyPlanner.resolvePlacement(
-            displays: [scaledHost, staggered20ptGap], windowSize: winSize, preferReuseExternal: true,
+            displays: [scaledHost, staggered20ptGap], windowSize: winSize,
             virtualDisplayAvailable: true, context: topCornersDisabled
         )
         #expect(acceptedGap.attachedEdge == .right)
@@ -870,7 +800,7 @@ struct StageContractTests {
             isMain: false, isBuiltin: false, vendorNumber: 0x10AC, name: "Projector Mirror"
         )
         let mirrorResolved = StageTopologyPlanner.resolvePlacement(
-            displays: [host1080, mirroredProjector], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true
+            displays: [host1080, mirroredProjector], windowSize: winSize, virtualDisplayAvailable: true
         )
         #expect(StageTopologyPlanner.extractPhysicalDisplays(from: [host1080, mirroredProjector]).count == 1)
         #expect(mirrorResolved.attachedEdge == .right)
@@ -917,7 +847,6 @@ struct StageContractTests {
         try GDDPaths.atomicWritePrivate(Data(#"{"profile":"power","stage":{"backend":"none"},"keep_unread_dot":true}"#.utf8), to: userStore.fileURL)
         let hotCfg = GDDConfigStore.load(stateDir: tempDir)
         #expect(hotCfg.profile == .power)
-        #expect(hotCfg.keepUnreadDot == true)
         #expect(hotCfg.stage.backend == StageBackendPreference.none)
         #expect(hotCfg.stage.edge == .auto)
         #expect(hotCfg.stage.cursorWall == true)
@@ -1063,12 +992,10 @@ struct StageContractTests {
             }
         }
 
-        // Removed legacy `gdd daemon [stage-status|stage-on|stage-off|park|recall]` aliases are rejected with hint:
+        // Unknown `gdd daemon` subcommands are rejected cleanly:
         for legacy in ["stage-status", "stage-on", "stage-off", "park", "recall"] {
-            if case .error(let msg, _) = DaemonCLIParser.parse(args: [legacy, "--json"]) {
-                #expect(msg.contains("gdd stage"))
-            } else {
-                Issue.record("Expected removed legacy daemon subcommand '\(legacy)' to fail parsing")
+            if case .error = DaemonCLIParser.parse(args: [legacy, "--json"]) {} else {
+                Issue.record("Expected unknown daemon subcommand '\(legacy)' to fail parsing")
             }
         }
     }
@@ -1088,7 +1015,7 @@ struct StageContractTests {
             edgePreference: .auto
         )
         let resolvedTier1 = StageTopologyPlanner.resolvePlacement(
-            displays: [host768], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true, context: brOnly
+            displays: [host768], windowSize: winSize, virtualDisplayAvailable: true, context: brOnly
         )
         #expect(resolvedTier1.attachedEdge == .right)
         #expect(resolvedTier1.stageFrame?.height == 720)
@@ -1097,7 +1024,7 @@ struct StageContractTests {
         // When all 4 corners are enabled on 1366x768, cleanly falls through to Tier 2 top-centered attachment:
         let allOn = StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
         let resolvedTier2 = StageTopologyPlanner.resolvePlacement(
-            displays: [host768], windowSize: winSize, preferReuseExternal: false, virtualDisplayAvailable: true, context: allOn
+            displays: [host768], windowSize: winSize, virtualDisplayAvailable: true, context: allOn
         )
         #expect(resolvedTier2.attachedEdge == .top)
         #expect(resolvedTier2.stageFrame?.height == 720)
@@ -1128,13 +1055,13 @@ struct StageContractTests {
         }
         #expect(try String(contentsOf: cfgURL, encoding: .utf8) == badRaw)
 
-        // 3. R-06: toJSON() echoes preview_url and sidebar_gc.max_per_tick.
+        // 3. R-06: toJSON() echoes preview_url and sidebar_gc.ask_keep_count.
         var fullCfg = GDDConfig()
         fullCfg.previewURL = "http://127.0.0.1:18890"
-        fullCfg.sidebarGC.backgroundMaxDeletesPerTick = 3
+        fullCfg.sidebarGC.askKeepCount = 7
         let jsonObj = GDDConfigSnapshot(config: fullCfg, fileURL: cfgURL, source: .configFile).toJSON()
         #expect(jsonObj["preview_url"]?.stringValue == "http://127.0.0.1:18890")
-        #expect(jsonObj["sidebar_gc"]?["max_per_tick"]?.intValue == 3)
+        #expect(jsonObj["sidebar_gc"]?["ask_keep_count"]?.intValue == 7)
 
         // 4. R-12: CLIParser enforces `--` terminator and refuses swallowing known flags as option values.
         #expect(throws: CommandParseError.self) {
@@ -1152,12 +1079,26 @@ struct StageContractTests {
         #expect(afterTerm.has("--json"))
         #expect(afterTerm.positional == ["--not-a-flag"])
 
-        // 5. R-08: RouteCompiler keeps review fan-out + attachDiff when explicit slot_mode == "git" or mode == .task.
+        // 5. R-08: RouteCompiler keeps single-track default without parallel, and review fan-out on parallel == true.
+        let revSingle = try RouteCompiler.compile(
+            prompt: "请对本次改动做全面代码审查并找出潜在 bug",
+            requestedIntent: .auto,
+            profile: .power,
+            explicitMode: .task,
+            repoDir: dir.path,
+            slotMode: "git",
+            isGitRepoDir: true
+        )
+        #expect(revSingle.resolvedIntent == .review)
+        #expect(revSingle.tracks.count == 1)
+        #expect(revSingle.tracks[0].attachDiff == true)
+
         let revPlan = try RouteCompiler.compile(
             prompt: "请对本次改动做全面代码审查并找出潜在 bug",
             requestedIntent: .auto,
             profile: .power,
             explicitMode: .task,
+            parallel: true,
             repoDir: dir.path,
             slotMode: "git",
             isGitRepoDir: true

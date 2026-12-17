@@ -20,11 +20,12 @@ func printUsage() {
         gdd — Pure macOS Swift 6 Single-Engine Gemini Desktop Dispatch (v\(Tools.version))
           gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop] [--json]
           gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--json]
-          gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
-          gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--json]
-          gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
-          gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release]
-          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
+          gdd setup [--non-interactive] [--profile balanced|power|fast] [--slots-root PATH] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
+          gdd dispatch --stdin-json [--detach] | gdd continue --stdin-json [--detach]
+          gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--json]
+          gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--intent I] [--folder P] [--repo P] [--diff D] [--output-file P] [--wait-seconds <15..1800>] [--detach] [--review-gate]
+          gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <15..1800>] [--output-file <path>] | gdd slot [status|init|release] [<slot|lease_id>]
+          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--state-dir <path>] [--socket <path>] [--json]
           gdd update [--check | --set-source <dir> [--if-unset]] [--state-dir <path>] [--json]
           gdd version [--state-dir <path>] [--json]
         """)
@@ -103,12 +104,22 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
 }
 
 func runStdinTool(_ toolName: String, subcommand: String, args: [String], client: DaemonClient) async -> Int32 {
-    guard args.contains("--stdin-json") else {
-        return emitCLIError("Usage: gdd \(subcommand) --stdin-json [--no-wait]", json: true)
+    if args.contains("--no-wait") {
+        return emitCLIError("Option '--no-wait' was removed in v5.7.0; use '--detach' instead.", json: true)
     }
     do {
+        let parsed = try CLIParser.parse(
+            args, valued: [], allowedFlags: ["--stdin-json", "--detach"], helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd \(subcommand)`")
+        if parsed.helpRequested {
+            print("Usage: gdd \(subcommand) --stdin-json [--detach]")
+            return 0
+        }
+        if !parsed.flags.contains("--stdin-json") || !parsed.positional.isEmpty {
+            return emitCLIError("Usage: gdd \(subcommand) --stdin-json [--detach]", json: true)
+        }
         var payload = try readStdinJSONObject()
-        if args.contains("--no-wait") && payload["detach"] == nil && payload["no_wait"] == nil {
+        if parsed.flags.contains("--detach") && payload["detach"] == nil {
             payload["detach"] = .bool(true)
         }
         return emitToolOutcome(await client.executeTool(name: toolName, arguments: .object(payload)))
@@ -161,13 +172,14 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
             }.filter { !$0.isEmpty }
         guard !ids.isEmpty else {
             return emitCLIError(
-                "Usage: gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>]",
+                "Usage: gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] "
+                    + "[--timeout <15..1800>] [--output-file <path>]",
                 json: true)
         }
         var waitSec = 1200
         if let rawT = p.last("--timeout") ?? p.last("--wait-seconds") {
-            guard let parsed = Int(rawT.trimmingCharacters(in: .whitespacesAndNewlines)), (1...1800).contains(parsed)
-            else { return emitCLIError("Invalid timeout '\(rawT)'. Expected integer in 1..1800.", json: true) }
+            guard let parsed = Int(rawT.trimmingCharacters(in: .whitespacesAndNewlines)), (15...1800).contains(parsed)
+            else { return emitCLIError("Invalid timeout '\(rawT)'. Expected integer in 15..1800.", json: true) }
             waitSec = parsed
         }
         var toolArgs: [String: JSONValue] = [
@@ -311,7 +323,7 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         let cfgStageBackend = effectiveConfigJSON["stage"]?["backend"]?.stringValue ?? localSnap.config.stage.backend.rawValue
         let cfgStageEdge = effectiveConfigJSON["stage"]?["edge"]?.stringValue ?? localSnap.config.stage.edge.rawValue
         let cfgWall = (effectiveConfigJSON["stage"]?["cursor_wall"]?.boolValue ?? localSnap.config.stage.cursorWall) ? "on" : "off"
-        let cfgSidebarGC = (effectiveConfigJSON["sidebar_gc"]?["enabled"]?.boolValue ?? localSnap.config.sidebarGC.enabled) ? "on" : "off"
+        let cfgSidebarGC = "manual"
         let cfgSnapshotGC = (effectiveConfigJSON["snapshot_gc"]?["enabled"]?.boolValue ?? localSnap.config.snapshotGC.enabled) ? "on" : "off"
         print(
             "Gemini Desktop Dispatch Doctor (v\(r.version))\n  ok: \(r.ok)  app_installed: \(r.appInstalled)  app_running: \(r.appRunning)  ax_trusted: \(r.axTrusted)  focus_preserved: \(r.focusPreserved)\n  config(\(cfgSrc)): \(cfgFile) | profile=\(cfgProf), stage=\(cfgStageBackend)/\(cfgStageEdge), wall=\(cfgWall), sidebar_gc=\(cfgSidebarGC), snapshot_gc=\(cfgSnapshotGC)"
@@ -423,7 +435,10 @@ enum SetupWizard {
                 _ = try GDDConfigStore.update { $0.profile = reqProfile }
                 activeProfile = GDDConfigStore.load().profile
                 profileUpdated = true
-            } catch { return emitCLIError("Failed to save routing profile: \(error.localizedDescription)", json: json) }
+            } catch {
+                if interactive { await driver.releaseRecallHold(reason: "setup") }
+                return emitCLIError("Failed to save routing profile: \(error.localizedDescription)", json: json)
+            }
         }
         let ready = report.axTrusted && report.appInstalled && report.appRunning && slotsInitOk
         if json {
@@ -460,6 +475,7 @@ enum SetupWizard {
             )
             for s in slotChecks { print("     \(s.authed ? "✓" : "○") \(s.id): \(s.path)") }
         }
+        if interactive { await driver.releaseRecallHold(reason: "setup") }
         return ready ? 0 : 1
     }
 }
@@ -475,7 +491,8 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
                               [--state-dir <path>] [--socket <path>] [--json]
                   Recycles expired gdd-managed Gemini.app sidebar conversations and heavy disk snapshots.
                   User personal chats and lightweight run deliverables (outputs/, changes.patch) are never touched.
-                  Sidebar defaults: task/ask >= 30m, ask_image >= 24h AND outside latest 15 (auto: 5m idle, 1/60s).
+                  Sidebar defaults: done slot 0s, failed/cancelled slot >= 30m,
+                                    ask keep 10 + 5m, ask_image keep 15 + 10m (on-demand manual sweep).
                   Disk defaults: completed snapshots >= 24h, failed partial >= 72h, total cap 4 GB (auto: every 10m).
                   Durations: e.g. 0s, 30m, 2h, 24h, 7d.
                 """)
@@ -503,14 +520,13 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
             let prot = out.payload["skipped_protected"]?.objectValue ?? [:]
             let pImg = prot["protected_images"]?.intValue ?? 0
             let pAct = prot["active"]?.intValue ?? 0
-            let pPend = prot["pending_delivery"]?.intValue ?? 0
             let pTTL = prot["within_ttl"]?.intValue ?? 0
             let pClean = prot["already_cleaned"]?.intValue ?? 0
             if dry {
                 print(
                     "GDD Sidebar GC Preview (v\(Tools.version), dry-run): "
                         + "candidates=\(candCount)/\(totalElig) "
-                        + "| protected(images=\(pImg), active=\(pAct), pending=\(pPend), "
+                        + "| protected(images=\(pImg), active=\(pAct), "
                         + "within_ttl=\(pTTL), cleaned=\(pClean)) | personal_chats_untouched=true")
                 if let items = out.payload["candidates"]?.arrayValue {
                     for item in items.prefix(20) {
@@ -528,7 +544,7 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
                     "GDD Sidebar GC (v\(Tools.version)): deleted=\(delCount), already_missing=\(missCount), "
                         + "not_visible_in_sidebar=\(notVisCount), failed_or_yielded=\(failCount) "
                         + "| candidates=\(candCount)/\(totalElig) | protected(images=\(pImg), "
-                        + "active=\(pAct), pending=\(pPend)) | personal_chats_untouched=true")
+                        + "active=\(pAct)) | personal_chats_untouched=true")
             }
             if let disk = out.payload["disk_snapshots"]?.objectValue {
                 let dCand = disk["candidate_count"]?.intValue ?? 0
@@ -598,7 +614,7 @@ case "ask":
                 "--model", "--level", "--mode", "--folder", "--repo", "--diff", "--output-file", "--intent",
                 "--wait-seconds",
             ],
-            allowedFlags: ["--detach", "--no-wait", "--review-gate"],
+            allowedFlags: ["--detach", "--review-gate"],
             commandLabel: "`gdd ask`"
         )
         let prompt = p.positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -608,25 +624,32 @@ case "ask":
             if let v = p.last(k) { map[String(k.dropFirst(2)).replacingOccurrences(of: "-", with: "_")] = .string(v) }
         }
         if let ws = p.last("--wait-seconds") {
-            guard let n = Int(ws.trimmingCharacters(in: .whitespacesAndNewlines)), (1...1800).contains(n) else {
-                exit(emitCLIError("Invalid --wait-seconds '\(ws)'. Expected integer in 1..1800.", json: false))
+            guard let n = Int(ws.trimmingCharacters(in: .whitespacesAndNewlines)), (15...1800).contains(n) else {
+                exit(emitCLIError("Invalid --wait-seconds '\(ws)'. Expected integer in 15..1800.", json: false))
             }
             map["wait_seconds"] = .int(n)
         }
-        if p.flags.contains("--detach") || p.flags.contains("--no-wait") { map["detach"] = .bool(true) }
+        if p.flags.contains("--detach") { map["detach"] = .bool(true) }
         if p.flags.contains("--review-gate") { map["review_gate"] = .bool(true) }
         exit(emitToolOutcome(await client.executeTool(name: "dispatch", arguments: .object(map))))
     } catch { exit(emitCLIError(error.localizedDescription, json: false)) }
 case "slot":
-    var map =
-        (subArgs.contains("--stdin-json") ? (try? readStdinJSONObject()) : nil) ?? [
-            "slot_action": .string(subArgs.first ?? "status")
-        ]
-    map["scope"] = .string("slots")
-    if !subArgs.contains("--stdin-json"), subArgs.count > 1, !subArgs[1].hasPrefix("-") {
-        map["slot"] = .string(subArgs[1])
-    }
-    exit(emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(map))))
+    do {
+        let p = try CLIParser.parse(
+            subArgs, valued: [], allowedFlags: ["--stdin-json"], helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd slot`")
+        if p.helpRequested {
+            print("Usage: gdd slot [status|init|release] [<slot|lease_id>] | gdd slot --stdin-json")
+            exit(0)
+        }
+        var map = p.flags.contains("--stdin-json") ? try readStdinJSONObject() : [:]
+        map["scope"] = .string("slots")
+        if !p.flags.contains("--stdin-json") {
+            map["slot_action"] = .string(p.positional.first ?? "status")
+            if p.positional.count > 1 { map["slot"] = .string(p.positional[1]) }
+        }
+        exit(emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(map))))
+    } catch { exit(emitCLIError(error.localizedDescription, json: true)) }
 case "update":
     let res = await UpdateChecker.runCLI(args: subArgs)
     if !res.stdout.isEmpty { print(res.stdout) }

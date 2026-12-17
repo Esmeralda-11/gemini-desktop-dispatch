@@ -10,7 +10,7 @@ import os
 /// anti-usurpation main-display protection, 30ms verified window parking, and `CGEventTap` cursor air-wall.
 public actor VirtualStageManager: StageControlling {
     internal struct CursorFenceSyncState: Sendable {
-        var activeMode: StageMode = .keepBehind, reusedExternalDisplay = false, stageDisplayID: UInt32?,
+        var activeMode: StageMode = .keepBehind, stageDisplayID: UInt32?,
             ownedPrimaryDisplayID: UInt32?, expectedMainDisplayID: UInt32?, generation: UInt64 = 0,
             geometry: CursorFenceGeometry?, subscribers: Set<UUID> = []
         var attachedEdge: StageAttachedEdge?, hostDisplayID: UInt32?, cornerMargins: StageCornerMargins?
@@ -29,7 +29,7 @@ public actor VirtualStageManager: StageControlling {
         initialState: CursorFenceSyncState())
     internal var ownedPrimaryAllocation, ownedStageAllocation: VirtualDisplayAllocation?, activeStageDisplayID,
         expectedMainDisplayID: UInt32?
-    internal var reusedExternalDisplay = false, isWindowTransactionInFlight = false, activeMode: StageMode = .keepBehind,
+    internal var isWindowTransactionInFlight = false, activeMode: StageMode = .keepBehind,
         windowState: StageWindowState = .backgroundMain
     internal var lastMainScreenFrame, transientClampedMainFrame: StageRect?,
         lastWindowTransactionEndedAtUptimeNs: UInt64?, recallHoldReason, degradedReason: String?
@@ -242,7 +242,7 @@ public actor VirtualStageManager: StageControlling {
             daemonRunning: daemonRunning, daemonPID: daemonRunning ? (daemonPID ?? Darwin.getpid()) : nil,
             virtualDisplayAvailable: displayController.isVirtualDisplayAvailable, activeMode: effectiveMode,
             isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
-            reusedExternalDisplay: reusedExternalDisplay && stageDisp != nil, mainDisplay: mainDisp,
+            reusedExternalDisplay: false, mainDisplay: mainDisp,
             stageDisplay: stageDisp, geminiWindowFrame: winFrame,
             isGeminiParked: Self.isParked(winFrame, on: stageDisp), recallHoldReason: recallHoldReason,
             degradedReason: degradedReason, onlineDisplayCount: displays.count, windowState: effectiveWindowState,
@@ -327,17 +327,10 @@ public actor VirtualStageManager: StageControlling {
                     winBefore: win
                 ).outcome
             }
-            if reusedExternalDisplay {
-                let minSize = StageTopologyPlanner.minimumReusableStageSize(windowSize: targetSize)
-                if existing.frame.width >= minSize.width, existing.frame.height >= minSize.height {
-                    return setStage(
-                        id: existing.id, mainID: expectedMainDisplayID, reused: true,
-                        msg: "Virtual stage already active.")
-                }
-            } else if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
+            if let ownedStage = ownedStageAllocation, ownedStage.displayID == existing.id {
                 let placementHosts = resolvePlacementHosts(in: displays, excludingStageID: existing.id)
                 let desiredPlacement = StageTopologyPlanner.resolvePlacement(
-                    displays: placementHosts, windowSize: targetSize, preferReuseExternal: false,
+                    displays: placementHosts, windowSize: targetSize,
                     virtualDisplayAvailable: true,
                     context: currentPlacementContext(for: placementHosts))
                 let (desiredSize, desiredOriginOpt): (StageSize, StagePoint?) =
@@ -356,7 +349,7 @@ public actor VirtualStageManager: StageControlling {
                     && existing.frame.height >= desiredSize.height && !heightNeedsShrinkForCornerMargin
                 {
                     return setStage(
-                        id: existing.id, mainID: expectedMainDisplayID, reused: false,
+                        id: existing.id, mainID: expectedMainDisplayID,
                         msg: "Virtual stage already active.")
                 }
                 let winBeforeEnsure = windowPositioner.readGeminiWindowFrame()
@@ -434,7 +427,7 @@ public actor VirtualStageManager: StageControlling {
         }
         let refreshed = displayController.onlineDisplays()
         let placement = StageTopologyPlanner.resolvePlacement(
-            displays: refreshed, windowSize: targetSize, preferReuseExternal: true,
+            displays: refreshed, windowSize: targetSize,
             virtualDisplayAvailable: displayController.isVirtualDisplayAvailable,
             context: currentPlacementContext(for: refreshed))
         let existingMain: DisplayInfo?
@@ -442,11 +435,6 @@ public actor VirtualStageManager: StageControlling {
         let stageSize: StageSize
         let stageOrigin: StagePoint
         switch placement.action {
-        case .reuseExistingStage(let reusable, _):
-            recordPlacementMetadata(placement)
-            return setStage(
-                id: reusable.id, mainID: refreshed.first(where: \.isMain)?.id, reused: true,
-                msg: "Reused existing external virtual display '\(reusable.name ?? String(reusable.id))'.")
         case .fallbackKeepBehind(let reason):
             return setStage(
                 mainID: expectedMainDisplayID, degraded: reason,

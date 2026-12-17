@@ -232,7 +232,8 @@ public struct AXClient: Sendable {
             let subrole = nonEmptyString(attrs[kAXSubroleAttribute])
             let title = nonEmptyString(attrs[kAXTitleAttribute]) ?? ""
             let kids = copyChildren(win)
-            let hasChrome = !kids.isEmpty
+            let hasChrome =
+                !kids.isEmpty
                 && (title.localizedCaseInsensitiveContains("gemini")
                     || findSplitGroupElement(in: win) != nil)
             return WindowCandidate(
@@ -448,6 +449,62 @@ public struct AXClient: Sendable {
         boolValue(copyAttributeWithError(element, kAXMinimizedAttribute).0) == true
     }
 
+    public func visibleRowSnapshot(of outline: AXUIElement, fallbackRowLimit: Int = 50) -> (
+        rows: [AXUIElement], isNativeVisible: Bool
+    ) {
+        let visible = copyElementArrayAttribute(outline, attribute: kAXVisibleRowsAttribute)
+        if !visible.isEmpty { return (visible, true) }
+        let limit = max(1, fallbackRowLimit)
+        let allRows = copyElementArrayAttribute(outline, attribute: kAXRowsAttribute)
+        let fallback =
+            !allRows.isEmpty
+            ? Array(allRows.prefix(limit))
+            : findAllElements(in: outline, maxDepth: 2, outlineRowLimit: limit) { $0.role == "AXRow" }
+        return (fallback, false)
+    }
+
+    public func visibleRowElements(of outline: AXUIElement, fallbackRowLimit: Int = 50) -> [AXUIElement] {
+        visibleRowSnapshot(of: outline, fallbackRowLimit: fallbackRowLimit).rows
+    }
+
+    public func totalOutlineRowCount(of outline: AXUIElement) -> Int {
+        let rows = copyElementArrayAttribute(outline, attribute: kAXRowsAttribute)
+        return rows.isEmpty ? visibleRowElements(of: outline).count : rows.count
+    }
+
+    public func findVerticalScrollBar(for outline: AXUIElement) -> AXUIElement? {
+        func verticalBar(in el: AXUIElement) -> AXUIElement? {
+            if let raw = copyAttributeWithError(el, kAXVerticalScrollBarAttribute).0,
+                CFGetTypeID(raw) == AXUIElementGetTypeID()
+            {
+                return (raw as! AXUIElement)
+            }
+            return copyChildren(el).first {
+                readRole($0) == "AXScrollBar"
+                    && ((copyAttr($0, kAXOrientationAttribute) as String?) ?? (kAXVerticalOrientationValue as String))
+                        == (kAXVerticalOrientationValue as String)
+            }
+        }
+        var cur: AXUIElement? = outline
+        for _ in 0..<4 {
+            guard let el = cur else { break }
+            if readRole(el) == "AXScrollArea", let bar = verticalBar(in: el) { return bar }
+            cur = copyParentElement(el)
+        }
+        return verticalBar(in: outline)
+    }
+
+    public func readScrollBarValue(_ scrollBar: AXUIElement) -> Double? {
+        let raw = copyAttributeWithError(scrollBar, kAXValueAttribute).0
+        let val = (raw as? NSNumber)?.doubleValue ?? (raw as? String).flatMap(Double.init)
+        return val.flatMap { $0.isFinite ? $0 : nil }
+    }
+
+    @discardableResult
+    public func setScrollBarValue(_ value: Double, on scrollBar: AXUIElement) -> Bool {
+        setAttribute(scrollBar, kAXValueAttribute, NSNumber(value: min(1.0, max(0.0, value)))) == .success
+    }
+
     public struct TrailingMessageRowsSnapshot: Sendable {
         public let totalRowCount: Int
         public let trailingRows: [AXNode]
@@ -646,7 +703,9 @@ public struct AXClient: Sendable {
         if let top = copyChildren(window).first(where: {
             let n = readShallowNode($0)
             return n.role == "AXPopover" && n.identifier == GeminiSelectors.mentionPopoverIdentifier
-        }) { return top }
+        }) {
+            return top
+        }
         let skip = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar"])
         var exact: AXUIElement?
         var fallback: AXUIElement?

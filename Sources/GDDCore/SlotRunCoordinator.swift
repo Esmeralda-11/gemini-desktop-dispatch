@@ -278,18 +278,13 @@ extension ExecutionPipeline {
         }
         guard current.folder != nil, current.slotId != nil else {
             return try await uiActor.runNonCancellableAtomicWrite {
-                var didCommit = false
-                let doneRec =
-                    try ledger.mutateRun(current.runId) {
-                        guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
-                        didCommit = true
-                        $0.status = .done
-                        $0.deliveryState = .pendingDelivery
-                        $0.markdown = beaconMarkdown
-                        $0.elapsedSeconds = wallElapsed
-                    } ?? current
-                if didCommit { await schedulePostCompletionSidebarCleanup(for: doneRec) }
-                return doneRec
+                try ledger.mutateRun(current.runId) {
+                    guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
+                    $0.status = .done
+                    $0.deliveryState = .pendingDelivery
+                    $0.markdown = beaconMarkdown
+                    $0.elapsedSeconds = wallElapsed
+                } ?? current
             }
         }
         return try await withClaimedHarvest(current) {
@@ -430,8 +425,13 @@ extension ExecutionPipeline {
                     current,
                     reason:
                         "verify_rework_submit_failed: \(error.localizedDescription) (verify: \(verifyOut.summary))",
-                    snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
-                ) { ($0.markdown, $0.harvestJSON, $0.verifyJSON) = (primaryMd, harvestStr, verifyStr) }
+                    snapshotTag: "rework-failed", fallbackSnapshot: snapshotDir, note: nil,
+                    wallElapsed: wallElapsed, autoDrain: autoDrain
+                ) {
+                    $0.markdown = primaryMd
+                    $0.harvestJSON = harvestStr
+                    $0.verifyJSON = verifyStr
+                }
             }
         }
         if effVerify != .none && !verifyOut.passed {
@@ -498,7 +498,6 @@ extension ExecutionPipeline {
             _ = try? workspace.releaseSlot(slot.leaseId ?? slotId, force: true)
         }
         await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
-        await schedulePostCompletionSidebarCleanup(for: committed)
         await autoDrainIfAllowed(autoDrain)
         if current.reviewGate && previousStage == "build" && verifyOut.passed {
             let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
@@ -525,6 +524,7 @@ extension ExecutionPipeline {
                         title: "Independent Blind Review (\(current.runId))", mode: .ask,
                         strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
                         status: .running, deliveryState: .running, stage: "blind_review",
+                        detach: true,
                         ownerClientKind: current.ownerClientKind,
                         ownerClientPID: current.ownerClientPID))
                 reviewSummaryJSON = JSONValue.object([
@@ -580,6 +580,7 @@ extension ExecutionPipeline {
                 Security.scrubSecrets($0.trimmingCharacters(in: .whitespacesAndNewlines))
             }
             let authFolders = await currentAuthorizedFolders()
+            refreshGraceProtectedLeases(now: nowProvider())
             let newNonce = UUID().uuidString.lowercased()
             if let acq = try await tryAcquireIfIdle(
                 sessionId: existing.sessionId, authorizedFolders: authFolders,
@@ -639,6 +640,8 @@ extension ExecutionPipeline {
                         rec.elapsedSeconds = 0
                         rec.note = "manual_resume_queued (waiting for idle slot)"
                         rec.savedTo = nil
+                        rec.sidebarCleanedAt = nil
+                        rec.sidebarCleanupState = nil
                         if let validatedOut { rec.outputFile = validatedOut }
                     } ?? existing
                 notifyQueueEnqueued()
@@ -648,6 +651,12 @@ extension ExecutionPipeline {
     }
 
     public func cancelRun(_ runId: String) throws -> RunRecord {
+        try cancelRunCore(runId, quarantineOnUnstoppedSlot: false, now: nowProvider())
+    }
+
+    private func cancelRunCore(
+        _ runId: String, quarantineOnUnstoppedSlot: Bool, now: Double
+    ) throws -> RunRecord {
         let valid = try Security.validateJobId(runId)
         guard let initial = ledger.getRun(valid) else { throw SecurityError.invalidPath("Run '\(valid)' not found.") }
         if initial.status.isTerminal { return initial }
@@ -657,6 +666,7 @@ extension ExecutionPipeline {
         if existing.status.isTerminal { return existing }
         var snap = existing.partialSnapshotPath
         var releaseKeys: [String] = []
+        var quarantineTargets: [(slotId: String, leaseId: String?, convId: String?)] = []
         if existing.strategy.usesSlot {
             let ownedSlots = ledger.loadAllSlots().filter {
                 $0.status != "idle" && Self.slotOwnsRun($0, existing)
@@ -675,9 +685,22 @@ extension ExecutionPipeline {
                     }
                 }
                 releaseKeys.append(slot.leaseId ?? existing.leaseId ?? slot.slotId)
+                let resolvedConv = !existing.conversationId.isEmpty ? existing.conversationId : slot.convId
+                quarantineTargets.append((slot.slotId, slot.leaseId, resolvedConv))
             }
-            if releaseKeys.isEmpty, let lid = existing.leaseId { releaseKeys.append(lid) }
+            if releaseKeys.isEmpty, let lid = existing.leaseId {
+                releaseKeys.append(lid)
+                if let sid = existing.slotId, sid != "claiming" {
+                    let resolvedConv = existing.conversationId.isEmpty ? nil : existing.conversationId
+                    quarantineTargets.append((sid, lid, resolvedConv))
+                }
+            }
         }
+        let shouldQuarantine =
+            quarantineOnUnstoppedSlot
+            && existing.strategy.usesSlot
+            && (existing.status == .running || existing.status == .needsApproval)
+            && existing.slotId != "claiming"
         let cancelled =
             try ledger.mutateRun(valid) {
                 guard !$0.status.isTerminal else { return }
@@ -691,7 +714,20 @@ extension ExecutionPipeline {
                 $0.approvalButtons = []
             } ?? existing
         if cancelled.status == .cancelled {
-            for key in releaseKeys { _ = try? workspace.releaseSlot(key, force: true) }
+            if shouldQuarantine && !quarantineTargets.isEmpty {
+                for target in quarantineTargets {
+                    _ = workspace.quarantineSlot(
+                        target.slotId,
+                        expectedLeaseId: target.leaseId,
+                        runId: existing.runId,
+                        convId: target.convId,
+                        now: now,
+                        ttlSec: WorkspaceEngine.quarantineRetrySeconds
+                    )
+                }
+            } else {
+                for key in releaseKeys { _ = try? workspace.releaseSlot(key, force: true) }
+            }
         }
         return cancelled
     }
@@ -699,8 +735,44 @@ extension ExecutionPipeline {
     public func cancelRunAndDrain(_ runId: String) async throws -> RunRecord {
         let valid = try Security.validateJobId(runId)
         for _ in 0..<40 where await uiActor.isHarvestInFlight(valid) { await sleepNs(10_000_000) }
+        guard let pre = ledger.getRun(valid) else {
+            throw SecurityError.invalidPath("Run '\(valid)' not found.")
+        }
+        if pre.status.isTerminal { return pre }
+        var stopped = true
+        if pre.strategy.usesSlot && (pre.status == .running || pre.status == .needsApproval)
+            && pre.slotId != "claiming"
+        {
+            stopped =
+                (try? await uiActor.withSerialUI {
+                    guard let live = self.ledger.getRun(valid), !live.status.isTerminal,
+                        live.strategy.usesSlot,
+                        live.status == .running || live.status == .needsApproval
+                    else { return true }
+                    let slotConv = self.ledger.loadAllSlots()
+                        .first(where: { $0.status != "idle" && Self.slotOwnsRun($0, live) })?.convId
+                    var convId = !live.conversationId.isEmpty ? live.conversationId : (slotConv ?? "")
+                    if convId.hasPrefix("pending-") {
+                        let knownIds = self.ledger.allKnownManagedConversationIds(excludingRunId: live.runId)
+                            .union(
+                                self.workspace.slotStatus().filter { $0.runId != live.runId }.compactMap(\.convId)
+                                    .filter { !$0.isEmpty && !$0.hasPrefix("pending-") }
+                            )
+                        if let resolved = try? await self.driver.resolvePendingConversation(
+                            live.conversationRef, knownExistingConversationIds: knownIds
+                        ), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
+                            convId = resolved.id
+                            if let sid = live.slotId {
+                                self.workspace.bindConversation(slotId: sid, convId: resolved.id)
+                            }
+                            _ = try? self.ledger.mutateRun(live.runId) { $0.conversationId = resolved.id }
+                        }
+                    }
+                    return await self.driver.stopTurn(convId)
+                }) ?? false
+        }
         let wasNeedsApproval = (ledger.getRun(valid)?.status == .needsApproval)
-        let cancelled = try cancelRun(valid)
+        let cancelled = try cancelRunCore(valid, quarantineOnUnstoppedSlot: !stopped, now: nowProvider())
         if cancelled.status == .cancelled {
             await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
             await autoDrainIfAllowed()

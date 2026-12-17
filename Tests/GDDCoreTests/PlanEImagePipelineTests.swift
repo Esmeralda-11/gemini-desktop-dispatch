@@ -1,9 +1,10 @@
 import CoreGraphics
 import Foundation
 import ImageIO
-import os
 import Testing
 import UniformTypeIdentifiers
+import os
+
 @testable import GDDCore
 
 private actor PlanEMockDriver: GeminiDriving {
@@ -345,6 +346,9 @@ struct PlanEImagePipelineTests {
             beforeImageCardCount: 0
         )
         try ledger.upsertRun(imgRun)
+        // v5.7 guardrail 4: generated ask_image with `savedTo == nil` is protected from GC until saved to disk.
+        #expect(ledger.isManagedConversationSafeForGC("c_img_keep") == false)
+        _ = try ledger.mutateRun("job-img-keep") { $0.savedTo = "/tmp/img-batch/track-2.png" }
         #expect(ledger.isManagedConversationSafeForGC("c_img_keep") == true)
 
         let loaded = try #require(ledger.getRun("job-img-keep"))
@@ -360,19 +364,19 @@ struct PlanEImagePipelineTests {
 
         // Backward-compatible JSON decode of an older RunRecord without Plan E keys.
         let legacyJSON = """
-        {
-          "runId": "job-legacy-1",
-          "conversationId": "c_legacy",
-          "title": "Old",
-          "mode": "ask",
-          "strategy": "ask",
-          "model": "neon",
-          "status": "done",
-          "stage": "primary",
-          "createdAt": 1700000000,
-          "updatedAt": 1700000001
-        }
-        """
+            {
+              "runId": "job-legacy-1",
+              "conversationId": "c_legacy",
+              "title": "Old",
+              "mode": "ask",
+              "strategy": "ask",
+              "model": "neon",
+              "status": "done",
+              "stage": "primary",
+              "createdAt": 1700000000,
+              "updatedAt": 1700000001
+            }
+            """
         let decoded = try JSONDecoder().decode(RunRecord.self, from: Data(legacyJSON.utf8))
         #expect(decoded.runId == "job-legacy-1")
         #expect(decoded.imageGenerated == nil)
@@ -587,7 +591,7 @@ struct PlanEImagePipelineTests {
                 "files": .array([
                     .object(["path": .string(refPng.path), "as_name": .string("extra-ref.png")])
                 ]),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ])
         )
         #expect(followBin.isError == false)
@@ -600,14 +604,14 @@ struct PlanEImagePipelineTests {
         try writeFakePNG(at: slotOutPng, marker: 0x99)
         let expectedOutBytes = try Data(contentsOf: slotOutPng)
         let doneBeacon = """
-        {
-          "schema":"gdd-slot-pack/v1",
-          "run_nonce":"\(updatedRec.runNonce)",
-          "status":"done",
-          "summary":"Rendered PNG",
-          "outputs":["outputs/result.png"]
-        }
-        """
+            {
+              "schema":"gdd-slot-pack/v1",
+              "run_nonce":"\(updatedRec.runNonce)",
+              "status":"done",
+              "summary":"Rendered PNG",
+              "outputs":["outputs/result.png"]
+            }
+            """
         try doneBeacon.write(
             to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
             atomically: true,
@@ -752,7 +756,7 @@ struct PlanEImagePipelineTests {
                 "job_id": .string(slotJobId),
                 "prompt": .string("Add image"),
                 "input_files": .array([.string(ref1.path)]),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ])
         )
         #expect(badImgArg.isError == true)
@@ -768,7 +772,7 @@ struct PlanEImagePipelineTests {
                 "files": .array([
                     .object(["path": .string(ref1.path), "as_name": .string("../escape.png")])
                 ]),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ])
         )
         #expect(badAlias.isError == true)
@@ -783,7 +787,7 @@ struct PlanEImagePipelineTests {
                 "files": .array([
                     .object(["path": .string(ref1.path), "as_name": .string("hero.png")])
                 ]),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ])
         )
         #expect(up1.isError == false)
@@ -796,7 +800,7 @@ struct PlanEImagePipelineTests {
                 "files": .array([
                     .object(["path": .string(ref2.path), "as_name": .string("hero.png")])
                 ]),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ])
         )
         #expect(up2.isError == false)
@@ -898,14 +902,14 @@ struct PlanEImagePipelineTests {
         let slotRec = try #require(exec.pipeline.ledger.getRun(slotId))
         let slotFolder = try #require(slotRec.folder)
         let doneBeacon = """
-        {
-          "schema":"gdd-slot-pack/v1",
-          "run_nonce":"\(slotRec.runNonce)",
-          "status":"done",
-          "summary":"Only text",
-          "outputs":[]
-        }
-        """
+            {
+              "schema":"gdd-slot-pack/v1",
+              "run_nonce":"\(slotRec.runNonce)",
+              "status":"done",
+              "summary":"Only text",
+              "outputs":[]
+            }
+            """
         try doneBeacon.write(
             to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
             atomically: true, encoding: .utf8
@@ -1161,7 +1165,7 @@ struct PlanEImagePipelineTests {
                 "conversation_id": .string(slotConvId),
                 "prompt": .string("Regenerate pdf"),
                 "output_file": .string(pdfOut.path),
-                "no_wait": .bool(true),
+                "detach": .bool(true),
             ])
         )
         #expect(slotReplyByConv.isError == false)
@@ -1249,7 +1253,7 @@ struct PlanEImagePipelineTests {
                         "prompt": .string("Review footer"),
                         "input_files": .array([.string(ref2.path)]),
                     ]),
-                ]),
+                ])
             ])
         )
         #expect(multiAsk.isError == false)
@@ -1274,8 +1278,8 @@ struct PlanEImagePipelineTests {
                         "prompt": .string("Review"),
                         "aspect_ratio": .string("16:9"),
                         "input_files": .array([.string(ref1.path)]),
-                    ]),
-                ]),
+                    ])
+                ])
             ])
         )
         #expect(badPerTaskRatio.isError == true)
@@ -1330,7 +1334,9 @@ struct PlanEImagePipelineTests {
         #expect(unsupportedCmd.isError == true)
     }
 
-    @Test("v5.3.0 P0/P1: Plain-text image followup keeps Generate Image chip & derives sibling _edit1 path; image quota cooldown does not poison carbon tier")
+    @Test(
+        "v5.3.0 P0/P1: Plain-text image followup keeps Generate Image chip & derives sibling _edit1 path; image quota cooldown does not poison carbon tier"
+    )
     func imagePlainTextFollowupPreservesChipAndQuotaCooldownIsolation() async throws {
         let root = try makeTempDir("gdd-v530-img-p0")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1383,7 +1389,9 @@ struct PlanEImagePipelineTests {
         let r2Saved = try #require(r2.payload["saved_to"]?.stringValue)
         #expect(r2Saved != r1Saved)
         #expect(r2Saved.contains("_edit1.png"))
-        #expect(URL(fileURLWithPath: r2Saved).deletingLastPathComponent().path == URL(fileURLWithPath: r1Saved).deletingLastPathComponent().path)
+        #expect(
+            URL(fileURLWithPath: r2Saved).deletingLastPathComponent().path
+                == URL(fileURLWithPath: r1Saved).deletingLastPathComponent().path)
         #expect(try Data(contentsOf: URL(fileURLWithPath: r1Saved)) == r1Bytes)
         #expect(exec.pipeline.ledger.getRun(jobId)?.batchOutputDir != nil)
 
@@ -1425,7 +1433,9 @@ struct PlanEImagePipelineTests {
         #expect(afterSnapCalls > beforeSnapCalls)
     }
 
-    @Test("v5.3.0 blind-review regressions: ask_image cooldown blocks image only, 0755 dir preserved, extensionless followup, .md clears image chip, keeper 30s stale poll, GDD_SNAPSHOT_GC=0 DB prune, and BFS slot activity")
+    @Test(
+        "v5.3.0 blind-review regressions: ask_image cooldown blocks image only, 0755 dir preserved, extensionless followup, .md clears image chip, keeper 30s stale poll, GDD_SNAPSHOT_GC=0 DB prune, and BFS slot activity"
+    )
     func blindReviewImageCooldownPermissionsStrategyAndBFSRegressions() async throws {
         let root = try makeTempDir("gdd-v530-br")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1540,18 +1550,19 @@ struct PlanEImagePipelineTests {
 
         // 5. GDD_SNAPSHOT_GC=0 still runs DB expired record pruning inside runDiskSnapshotGC.
         let ancient = staleNow - (10 * 86_400)
-        try exec.pipeline.ledger.upsertRun(RunRecord(
-            runId: "job-ancient-db",
-            conversationId: "c_abcdef0123456789",
-            mode: .ask,
-            strategy: .ask,
-            model: "carbon",
-            status: .done,
-            deliveryState: .delivered,
-            createdAt: ancient,
-            updatedAt: ancient,
-            sidebarCleanedAt: ancient + 10
-        ))
+        try exec.pipeline.ledger.upsertRun(
+            RunRecord(
+                runId: "job-ancient-db",
+                conversationId: "c_abcdef0123456789",
+                mode: .ask,
+                strategy: .ask,
+                model: "carbon",
+                status: .done,
+                deliveryState: .delivered,
+                createdAt: ancient,
+                updatedAt: ancient,
+                sidebarCleanedAt: ancient + 10
+            ))
         _ = await exec.pipeline.runDiskSnapshotGC(now: staleNow, dryRun: false)
         #expect(exec.pipeline.ledger.getRun("job-ancient-db") == nil)
 
@@ -1575,7 +1586,9 @@ struct PlanEImagePipelineTests {
                 slotPath: fakeSlot.path, withinSeconds: 600, now: staleNow, maxScannedEntries: 256) == true)
     }
 
-    @Test("v5.4 Wave C: unified 1..12 desktop image FIFO queue, sub-second detach pre-enqueue, out-of-lock clipboard idle, and transient clipboard protection")
+    @Test(
+        "v5.4 Wave C: unified 1..12 desktop image FIFO queue, sub-second detach pre-enqueue, out-of-lock clipboard idle, and transient clipboard protection"
+    )
     func waveCUnified12TrackFIFOImageQueueAndOutOfLockClipboardPrepare() async throws {
         let root = try makeTempDir("gdd-wavec-fifo12")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1682,7 +1695,9 @@ struct PlanEImagePipelineTests {
         #expect(uiWasFreeDuringPrepare.withLock { $0 } == true)
     }
 
-    @Test("v5.4 blind-review regressions: detached ask batch polling, atomic claim cap, transient paste retry, and poll #0 STATUS.json harvest")
+    @Test(
+        "v5.4 blind-review regressions: detached ask batch polling, atomic claim cap, transient paste retry, and poll #0 STATUS.json harvest"
+    )
     func v54BlindReviewDetachedAskAtomicClaimTransientPasteAndImmediateBeacon() async throws {
         let root = try makeTempDir("gdd-v54-br-core")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1750,23 +1765,26 @@ struct PlanEImagePipelineTests {
         let claimLedger = try LedgerStore.persistent(
             stateDir: root.appendingPathComponent("claim-state", isDirectory: true))
         for i in 1...6 {
-            try claimLedger.upsertRun(RunRecord(
-                runId: "job-img-cap-\(i)",
-                mode: .ask,
-                strategy: .askImage,
-                model: "neon",
-                status: i <= 5 ? .running : .queued,
-                slotId: i == 6 ? "claiming" : nil
-            ))
+            try claimLedger.upsertRun(
+                RunRecord(
+                    runId: "job-img-cap-\(i)",
+                    mode: .ask,
+                    strategy: .askImage,
+                    model: "neon",
+                    status: i <= 5 ? .running : .queued,
+                    slotId: i == 6 ? "claiming" : nil
+                ))
         }
         let capSpecJSON = String(
             decoding: try JSONEncoder().encode(QueuedTaskSpec(prompt: "Cap test 7")), as: UTF8.self)
-        try claimLedger.upsertRun(RunRecord(
-            runId: "job-img-cap-7", mode: .ask, strategy: .askImage, model: "neon",
-            status: .queued, queuedSpecJSON: capSpecJSON))
+        try claimLedger.upsertRun(
+            RunRecord(
+                runId: "job-img-cap-7", mode: .ask, strategy: .askImage, model: "neon",
+                status: .queued, queuedSpecJSON: capSpecJSON))
         #expect(claimLedger.activeAndClaimingCount(strategy: .askImage) == 6)
-        #expect(claimLedger.tryClaimQueuedNonSlotRun(
-            runId: "job-img-cap-7", strategy: .askImage, maxConcurrent: 6) == nil)
+        #expect(
+            claimLedger.tryClaimQueuedNonSlotRun(
+                runId: "job-img-cap-7", strategy: .askImage, maxConcurrent: 6) == nil)
         // Freeing one slot allows the 7th to be claimed atomically with slotId == "claiming".
         _ = try claimLedger.mutateRun("job-img-cap-1") { $0.status = .done }
         let claimed7 = claimLedger.tryClaimQueuedNonSlotRun(
@@ -1787,8 +1805,8 @@ struct PlanEImagePipelineTests {
         let slotRec = try #require(exec.pipeline.ledger.getRun(slotId))
         let slotFolder = try #require(slotRec.folder)
         let doneBeacon = """
-        {"schema":"gdd-slot-pack/v1","run_nonce":"\(slotRec.runNonce)","status":"done","summary":"Instant done","outputs":[]}
-        """
+            {"schema":"gdd-slot-pack/v1","run_nonce":"\(slotRec.runNonce)","status":"done","summary":"Instant done","outputs":[]}
+            """
         try doneBeacon.write(
             to: URL(fileURLWithPath: slotFolder).appendingPathComponent("STATUS.json"),
             atomically: true, encoding: .utf8)

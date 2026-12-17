@@ -349,8 +349,7 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
         let driver = GeminiDriver(
             displayController: harness,
             windowPositioner: harness,
-            stageController: manager,
-            stageMoveVerifyDelayNanoseconds: 0
+            stageController: manager
         )
         await driver.parkWindowOnStageIfEnabled()
         let stageSnap = await manager.statusSnapshot(daemonRunning: true)

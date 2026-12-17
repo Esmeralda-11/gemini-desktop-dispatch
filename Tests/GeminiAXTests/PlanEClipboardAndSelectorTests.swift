@@ -79,17 +79,6 @@ struct PlanEClipboardAndSelectorTests {
         }
 
         @discardableResult
-        func writePNGData(_ data: Data) -> Int {
-            state.withLock { s in
-                s.count += 1
-                s.writeCalls += 1
-                s.items = [PasteboardItemSnapshot(typesAndData: [("public.png", data)])]
-                s.imageData = data
-                return s.count
-            }
-        }
-
-        @discardableResult
         func writeFileURL(_ url: URL) -> Int {
             state.withLock { s in
                 s.count += 1
@@ -195,8 +184,9 @@ struct PlanEClipboardAndSelectorTests {
 
         // 1. Mixed clipboard with oversized blob (> maxSnapshotBytes) + plain-text fallback MUST abort without
         //    clearing/overwriting the user's clipboard (P0-1 blind-review protection!).
+        let refURL = URL(fileURLWithPath: "/tmp/ref.png")
         do {
-            _ = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {}
+            _ = try await guardActor.withUploadFileURL(refURL) {}
             Issue.record("Expected clipboardProtectedByLargeOrPromisedItem for mixed oversized clipboard")
         } catch let err as ClipboardGuardError {
             #expect(err == .clipboardProtectedByLargeOrPromisedItem)
@@ -213,8 +203,8 @@ struct PlanEClipboardAndSelectorTests {
             ])
         ]
         mock.state.withLock { $0.items = normalItems }
-        let restored1 = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {
-            #expect(mock.readImageData() == Data([0x89, 0x50, 0x4E, 0x47]))
+        let restored1 = try await guardActor.withUploadFileURL(refURL) {
+            #expect(mock.state.withLock { $0.writtenFileURLs.last } == refURL)
         }
         #expect(restored1 == true)
         let stateAfter1 = mock.state.withLock { $0 }
@@ -223,7 +213,7 @@ struct PlanEClipboardAndSelectorTests {
         #expect(stateAfter1.lastRestored?.items.first?.typesAndData.map(\.type) == ["public.utf8-plain-text"])
 
         // 2. User copies new content while paste runs -> changeCount mismatch MUST abort restore!
-        let restored2 = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {
+        let restored2 = try await guardActor.withUploadFileURL(refURL) {
             mock.simulateExternalCopy(text: "fresh-user-clipboard")
         }
         #expect(restored2 == false)
@@ -567,7 +557,7 @@ struct PlanEClipboardAndSelectorTests {
         try await withThrowingTaskGroup(of: Bool.self) { group in
             for _ in 0..<4 {
                 group.addTask {
-                    try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47])) {
+                    try await guardActor.withUploadFileURL(URL(fileURLWithPath: "/tmp/ref.png")) {
                         concurrencyState.withLock { s in
                             s.active += 1
                             s.maxActive = max(s.maxActive, s.active)
@@ -915,7 +905,7 @@ struct PlanEClipboardAndSelectorTests {
 
     @Test("v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window & 1 resident thread")
     func waveCClipboardProtectionTrailingWindowAndResidentTurnObserver() async throws {
-        // 1. Oversized / promised clipboard item aborts before clearContents() or writePNGData().
+        // 1. Oversized / promised clipboard item aborts before clearContents() or writeFileURL().
         let promisedMock = MockPasteboardAccess(initialItems: [])
         promisedMock.state.withLock { $0.forceHadSkippedLargeOrPromised = true }
         let idleWaitCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -936,7 +926,7 @@ struct PlanEClipboardAndSelectorTests {
         try await guardActor.waitForUserIdleBeforeUI()
         #expect(idleWaitCalls.withLock { $0 } >= 2)
         do {
-            _ = try await guardActor.withUploadPNGData(Data([0x89, 0x50, 0x4E, 0x47]), skipIdleWait: true) {}
+            _ = try await guardActor.withUploadFileURL(URL(fileURLWithPath: "/tmp/ref.png"), skipIdleWait: true) {}
             Issue.record("Expected clipboardProtectedByLargeOrPromisedItem")
         } catch let err as ClipboardGuardError {
             #expect(err == .clipboardProtectedByLargeOrPromisedItem)
@@ -1256,7 +1246,9 @@ struct PlanEClipboardAndSelectorTests {
     func sendGateTimeoutDiagnosticsUploadingGraceAndSingleNudge() async throws {
         #expect(GeminiDriver.defaultAttachmentSendTimeoutSeconds >= 25.0)
         #expect(GeminiDriver.defaultAttachmentSendTimeoutSeconds <= 30.0)
-        #expect(GeminiDriver.defaultTextOnlySendTimeoutSeconds == 1.8)
+        #expect(GeminiDriver.defaultTextOnlySendTimeoutSeconds == 4.0)
+        #expect(GeminiDriver.textOnlySendButtonActivationNudgeDelaySeconds == 0.5)
+        #expect(GeminiDriver.sendButtonActivationNudgeDelaySeconds == 1.5)
 
         // 1. Stuck disabled after attachment mounts -> fires exactly 1x nudge after delay and recovers cleanly!
         let clock1 = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.0)

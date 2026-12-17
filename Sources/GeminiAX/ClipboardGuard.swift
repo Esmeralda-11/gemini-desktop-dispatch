@@ -35,7 +35,6 @@ public protocol PasteboardAccessing: Sendable {
     var changeCount: Int { get }
     func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot
     @discardableResult func clearContents() -> Int
-    @discardableResult func writePNGData(_ data: Data) -> Int
     @discardableResult func writeFileURL(_ url: URL) -> Int
     func readImageData() -> Data?
     @discardableResult func restore(_ snapshot: PasteboardSnapshot) -> Bool
@@ -120,13 +119,6 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return NSPasteboard.general.changeCount
     }
 
-    @discardableResult
-    public func writePNGData(_ data: Data) -> Int {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setData(data, forType: .png)
-        return pb.changeCount
-    }
 
     @discardableResult
     public func writeFileURL(_ url: URL) -> Int {
@@ -482,14 +474,6 @@ public actor ClipboardGuard {
     ) async throws -> Bool {
         try await withTemporaryPasteboardWrite(
             skipIdleWait: skipIdleWait, write: { pasteboard.writeFileURL(fileURL) }, performPaste: performPaste)
-    }
-
-    @discardableResult
-    public func withUploadPNGData(
-        _ pngData: Data, skipIdleWait: Bool = false, performPaste: @Sendable () async throws -> Void
-    ) async throws -> Bool {
-        try await withTemporaryPasteboardWrite(
-            skipIdleWait: skipIdleWait, write: { pasteboard.writePNGData(pngData) }, performPaste: performPaste)
     }
 
     @discardableResult

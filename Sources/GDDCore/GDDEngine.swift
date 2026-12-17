@@ -132,9 +132,6 @@ public enum DaemonCLIParser {
     private static let allowedSubcommands: Set<String> = [
         "serve", "status", "ping", "health", "stop", "off", "shutdown",
     ]
-    private static let removedStageAliases: Set<String> = [
-        "stage-status", "stage-on", "stage-off", "park", "recall",
-    ]
 
     public static func isForegroundServeInvocation(args: [String]) -> Bool {
         guard case .options(let opts) = parse(args: args) else { return false }
@@ -148,7 +145,7 @@ public enum DaemonCLIParser {
             parsed = try CLIParser.parse(
                 args,
                 valued: ["--socket", "--lock", "--state-dir"],
-                allowedFlags: ["--json", "--no-queue-keeper", "--no-keeper", "--auto-ensure"],
+                allowedFlags: ["--json", "--no-keeper", "--auto-ensure"],
                 helpTokens: ["-h", "--help", "help"],
                 commandLabel: "`gdd daemon`"
             )
@@ -158,7 +155,7 @@ public enum DaemonCLIParser {
         if parsed.helpRequested { return .helpRequested }
         var opts = DaemonCLIOptions()
         opts.outputJSON = parsed.has("--json")
-        opts.noBackgroundKeeper = parsed.has("--no-queue-keeper") || parsed.has("--no-keeper")
+        opts.noBackgroundKeeper = parsed.has("--no-keeper")
         opts.autoEnsure = parsed.has("--auto-ensure")
         opts.socketPath = parsed.expandedPath("--socket")
         opts.lockPath = parsed.expandedPath("--lock")
@@ -166,8 +163,7 @@ public enum DaemonCLIParser {
         if let first = parsed.positional.first {
             let cmd = first.lowercased()
             guard allowedSubcommands.contains(cmd) else {
-                let hint = removedStageAliases.contains(cmd) ? " Use `gdd stage ...` instead." : ""
-                return .error(message: "Unknown daemon subcommand '\(first)'.\(hint)", outputJSON: opts.outputJSON)
+                return .error(message: "Unknown daemon subcommand '\(first)'.", outputJSON: opts.outputJSON)
             }
             if parsed.positional.count > 1 {
                 return .error(
@@ -252,7 +248,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
         let obj = arguments?.objectValue ?? [:]
         let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return act == "wait"
-            || (act == nil && ["job_id", "job_ids", "conversation_id", "conv_id"].contains(where: { obj[$0] != nil }))
+            || (act == nil && ["job_id", "job_ids", "conversation_id"].contains(where: { obj[$0] != nil }))
     }
 }
 
@@ -401,7 +397,6 @@ public final class GDDEngine: Sendable {
     private struct EngineState {
         var lifecycle: DaemonEngineLifecycleState = .running, atomicWriteInFlight = 0, recoveredInFlightCount = 0
         var detectedUpgradeFingerprint: BinaryFingerprint?
-        var coldUpdateTask: Task<Void, Never>?
         var sessions: [String: SessionNamespaceRecord] = [:], waiterTasks: [UUID: Task<ToolCallOutcome, Never>] = [:]
     }
 
@@ -420,9 +415,6 @@ public final class GDDEngine: Sendable {
         executor.pipeline.uiActor.installAtomicWriteHooks(
             begin: { [weak self] in self?.adjustInFlight(1) }, end: { [weak self] in self?.adjustInFlight(-1) })
         executor.pipeline.setShouldAutoDrainProvider { [weak self] in self?.lifecycleState == .running }
-        let stateDir = executor.profileStateDir ?? executor.pipeline.configStateDir
-        let bootTask = Task.detached(priority: .utility) { _ = await UpdateChecker.refreshIfDue(stateDir: stateDir) }
-        state.withLock { $0.coldUpdateTask = bootTask }
     }
     public convenience init(
         driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
@@ -430,7 +422,7 @@ public final class GDDEngine: Sendable {
         automationState: StageAutomationState = .shared,
         upgradeWatcher: DaemonUpgradeWatcher? = nil,
         pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
-        unreadVerifyDelayNanoseconds: UInt64 = 150_000_000, profileStateDir: URL? = nil, slotsRoot: URL? = nil,
+        profileStateDir: URL? = nil, slotsRoot: URL? = nil,
         daemonPID: Int32 = Darwin.getpid(),
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment }
     ) throws {
@@ -438,7 +430,7 @@ public final class GDDEngine: Sendable {
             driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace,
             automationState: automationState,
             pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds,
-            unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, profileStateDir: profileStateDir,
+            profileStateDir: profileStateDir,
             slotsRoot: slotsRoot, environmentProvider: environmentProvider)
         self.init(
             executor: exec, stageController: stageController, upgradeWatcher: upgradeWatcher, daemonPID: daemonPID)
@@ -478,9 +470,7 @@ public final class GDDEngine: Sendable {
         guard beginOperation(allowDuringDrain: false) else { return BackgroundKeeperTickReport(shortCircuited: true) }
         defer { adjustInFlight(-1) }
         let keeperNow = now ?? executor.pipeline.nowProvider()
-        let report = await executor.pipeline.tickBackgroundKeeper(now: keeperNow)
-        await executor.pipeline.flushPendingUnreadDotsIfIdle(now: now ?? executor.pipeline.nowProvider())
-        return report
+        return await executor.pipeline.tickBackgroundKeeper(now: keeperNow)
     }
     @discardableResult
     public func evaluateBinaryUpgrade() -> BinaryFingerprint? {
@@ -494,15 +484,7 @@ public final class GDDEngine: Sendable {
             target: forUpgrade ? .drainingForUpgrade : .draining, fingerprint: detectedFingerprint, forceStop: false)
     }
 
-    public func beginDrainingForUpgrade(detectedFingerprint: BinaryFingerprint? = nil) {
-        beginDraining(forUpgrade: true, detectedFingerprint: detectedFingerprint)
-    }
-
     public func markStopped() {
-        state.withLock { s -> Task<Void, Never>? in
-            defer { s.coldUpdateTask = nil }
-            return s.coldUpdateTask
-        }?.cancel()
         transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true)
     }
 
@@ -598,12 +580,12 @@ public final class GDDEngine: Sendable {
         case .gc:
             let gcReq = SidebarGCRequest.fromJSON(request.arguments)
             if gcReq.dryRun {
-                let res = await executor.pipeline.runSidebarGC(gcReq, isBackgroundAuto: false)
+                let res = await executor.pipeline.runSidebarGC(gcReq)
                 return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
             }
             guard beginOperation(allowDuringDrain: false) else { return drainingRejectionResponse(for: request) }
             defer { adjustInFlight(-1) }
-            let res = await executor.pipeline.runSidebarGC(gcReq, isBackgroundAuto: false)
+            let res = await executor.pipeline.runSidebarGC(gcReq)
             return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
         case .dispatch, .continueTool, .inspect:
             if request.method == .continueTool && request.isBlockingReadOnlyWait {

@@ -3,172 +3,31 @@ import Foundation
 import os
 
 extension ExecutionPipeline {
-    internal func isSystemIdleForBackground(requiredSeconds: TimeInterval) async -> Bool {
-        guard requiredSeconds > 0 else { return true }
-        let idle: Double? =
-            if let provider = hidIdleSecondsProvider {
-                await provider()
-            } else {
-                await driver.systemHIDIdleSeconds()
-            }
-        guard let idle, idle.isFinite, idle >= 0 else { return false }
-        return idle >= requiredSeconds
-    }
-
-    internal func withPreemptibleBackgroundTask<T: Sendable>(
-        expectedGeneration: UInt64,
-        _ operation: @escaping @Sendable () async -> T
-    ) async -> T? {
-        guard automationState.currentBackgroundPreemptGeneration() == expectedGeneration else { return nil }
-        let worker = Task(priority: .utility) { await operation() }
-        guard
-            let regId = automationState.registerBackgroundCleanupCancelHandler(
-                expectedGeneration: expectedGeneration, { worker.cancel() })
-        else {
-            worker.cancel()
-            _ = await worker.value
-            return nil
-        }
-        defer { automationState.unregisterBackgroundCleanupCancelHandler(regId) }
-        return await withTaskCancellationHandler {
-            let value = await worker.value
-            return Task.isCancelled ? nil : value
-        } onCancel: {
-            worker.cancel()
+    private func makeSafeSidebarDeleteCheck() -> @Sendable (String) async -> Bool {
+        { [self] cid in
+            self.ledger.isManagedConversationSafeForGC(cid, inFlightHarvestRunIds: self.uiActor.inFlightHarvestRunIds())
         }
     }
 
-    internal func shouldYieldSidebarCleanup(
-        isBackgroundAuto: Bool = false,
-        requiredIdleSeconds: TimeInterval = 0,
-        deferIfUnparkedOnMain: Bool = false
-    ) async -> Bool {
-        if Task.isCancelled { return true }
-        if hasPendingApprovalRuns() { return true }
-        if await driver.isGeminiWindowFrontmost() { return true }
-        if await driver.hasRecallHold() { return true }
-        if isBackgroundAuto, !(await isSystemIdleForBackground(requiredSeconds: requiredIdleSeconds)) {
-            return true
-        }
-        if deferIfUnparkedOnMain, await driver.isWindowUnparkedOnMainWithStageEnabled() {
-            return true
-        }
-        return await driver.shouldDeferBackgroundSidebarCleanup()
-    }
-
-
-    public func schedulePostCompletionSidebarCleanup(for run: RunRecord, synchronousForTesting: Bool = false) async {
-        let convId = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard run.status.isTerminal, !convId.isEmpty, !convId.hasPrefix("pending-"), !isKeepUnreadDotEnabled else {
-            return
-        }
-        await uiActor.enqueuePostCompletionSidebarCleanup(convId: convId)
-        if synchronousForTesting {
-            await flushPendingUnreadDotsIfIdle()
-        } else {
-            let pipe = self
-            Task.detached(priority: .utility) { await pipe.flushPendingUnreadDotsIfIdle() }
-        }
-    }
-
-    public func clearUnreadDot(_ convId: String) async {
-        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !isKeepUnreadDotEnabled, ledger.managedUnreadClearableUpdatedAt(clean) != nil else { return }
-        await uiActor.enqueuePostCompletionSidebarCleanup(convId: clean)
-        await flushPendingUnreadDotsIfIdle()
-    }
-
-    public func flushPendingUnreadDotsIfIdle(now: Double? = nil) async {
-        let cfg = loadConfig()
-        guard !cfg.keepUnreadDot else { return }
-        let tickNow = now ?? nowProvider()
-        let requiredIdle = cfg.sidebarGC.unreadClearIdleSeconds
-        let begin = await uiActor.tryBeginUnreadFlush(
-            now: tickNow, reconcileIntervalSeconds: unreadReconcileIntervalSeconds, includeReconcile: true)
-        guard begin.started else { return }
-        let preemptGen = automationState.currentBackgroundPreemptGeneration()
-        let shouldYieldNow: @Sendable () async -> Bool = { [self] in
-            if self.automationState.currentBackgroundPreemptGeneration() != preemptGen { return true }
-            return await self.shouldYieldSidebarCleanup(
-                isBackgroundAuto: true, requiredIdleSeconds: requiredIdle, deferIfUnparkedOnMain: true)
-        }
-        if !(await shouldYieldNow()) {
-            _ = await withPreemptibleBackgroundTask(expectedGeneration: preemptGen) { [self] in
-                try? await self.uiActor.withSerialUI {
-                    var didReconcile = false
-                    func yieldRequeue(_ items: [String]) async -> Bool {
-                        guard await shouldYieldNow() else { return false }
-                        await self.uiActor.requeueDeferredSidebarCleanup(items)
-                        return true
-                    }
-                    batchLoop: while true {
-                        var batch = await self.uiActor.drainPendingSidebarCleanupBatch()
-                        if begin.shouldReconcile && !didReconcile {
-                            if await yieldRequeue(batch) { break batchLoop }
-                            didReconcile = true
-                            let unreadIds = await self.driver.listUnreadSidebarConversationIds()
-                            await self.uiActor.recordUnreadReconcileCompleted(at: now ?? self.nowProvider())
-                            var seen = Set(batch)
-                            for id in unreadIds where !seen.contains(id) {
-                                guard let updatedAt = self.ledger.managedUnreadClearableUpdatedAt(id),
-                                    !(await self.uiActor.hasAlreadyClearedUnread(convId: id, updatedAt: updatedAt)),
-                                    await self.uiActor.canAttemptUnreadClear(convId: id, updatedAt: updatedAt)
-                                else { continue }
-                                seen.insert(id)
-                                batch.append(id)
-                            }
-                        }
-                        guard !batch.isEmpty, !(await yieldRequeue(batch)) else { break batchLoop }
-                        for idx in batch.indices {
-                            let tail = Array(batch[idx...])
-                            let convId = batch[idx]
-                            if await yieldRequeue(tail) { break batchLoop }
-                            guard let updatedAt = self.ledger.managedUnreadClearableUpdatedAt(convId),
-                                await self.uiActor.canAttemptUnreadClear(convId: convId, updatedAt: updatedAt),
-                                let desc = await self.driver.readSidebarConversationDescription(convId),
-                                UnreadSidebarInspector.hasUnreadReadySuffix(desc)
-                            else { continue }
-                            let marked = await self.driver.markSidebarConversationAsRead(
-                                convId, shouldAbort: shouldYieldNow)
-                            if !marked, await yieldRequeue(tail) { break batchLoop }
-                            if marked { await self.sleepNs(self.unreadVerifyDelayNanoseconds) }
-                            guard let afterDesc = await self.driver.readSidebarConversationDescription(convId)
-                            else {
-                                if await yieldRequeue(tail) { break batchLoop }
-                                continue
-                            }
-                            if UnreadSidebarInspector.hasUnreadReadySuffix(afterDesc) {
-                                let attempts = await self.uiActor.recordUnreadClearFailure(
-                                    convId: convId, updatedAt: updatedAt)
-                                if attempts >= 2 {
-                                    StderrLog.write(
-                                        "[gdd] markSidebarConversationAsRead exhausted after \(attempts) attempts "
-                                            + "for \(convId); skipping until next turn."
-                                    )
-                                }
-                            } else {
-                                await self.uiActor.recordUnreadCleared(convId: convId, updatedAt: updatedAt)
-                            }
-                        }
-                    }
-                }
+    private func markSweepCleaned(_ sweep: SidebarSweepOutcome, at doneAt: Double) {
+        for (ids, state) in [(sweep.deletedIds, "deleted"), (sweep.alreadyMissingIds, "missing")] {
+            for cid in ids {
+                ledger.markConversationSidebarCleaned(cid, state: state, at: doneAt)
             }
         }
-        await uiActor.endUnreadFlush()
     }
 
     public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async -> RunSnapshotGCResult? {
         let tickNow = now ?? nowProvider()
         let config = loadConfig().snapshotGC
         guard config.enabled else {
-            if !dryRun && !Task.isCancelled {
-                _ = ledger.pruneExpiredDatabaseRecords(now: tickNow)
-            }
+            if !dryRun && !Task.isCancelled { _ = ledger.pruneExpiredDatabaseRecords(now: tickNow) }
             return nil
         }
         var runsById: [String: RunRecord] = [:]
-        for r in ledger.listRuns(limit: 10_000) { runsById[r.runId] = r }
-        for r in ledger.listRuns(limit: 10_000, activeOnly: true) { runsById[r.runId] = r }
+        for r in ledger.listRuns(limit: 10_000) + ledger.listRuns(limit: 10_000, activeOnly: true) {
+            runsById[r.runId] = r
+        }
         let activeLeased = Set(ledger.loadAllSlots().compactMap { $0.status != "idle" ? $0.runId : nil })
         let inFlightHarvest = uiActor.inFlightHarvestRunIds()
         let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: Task.isCancelled)
@@ -192,14 +51,16 @@ extension ExecutionPipeline {
                             if ledgerRef.getRun(rid)?.status.isTerminal == false { return true }
                             return ledgerRef.loadAllSlots().contains { $0.status != "idle" && $0.runId == rid }
                         },
-                        isCancelled: { cancelledFlag.withLock { $0 } })
+                        isCancelled: { cancelledFlag.withLock { $0 } }
+                    )
                     if !dryRun && !cancelledFlag.withLock({ $0 }) {
                         let protected = activeLeased.union(inFlightHarvest).union(uiRef.inFlightHarvestRunIds())
                         _ = ledgerRef.pruneExpiredRunDirectories(
                             runsRoot: runsRoot,
                             now: tickNow,
                             protectedRunIds: protected,
-                            isCancelled: { cancelledFlag.withLock { $0 } })
+                            isCancelled: { cancelledFlag.withLock { $0 } }
+                        )
                     }
                     cont.resume(returning: res)
                 }
@@ -209,127 +70,81 @@ extension ExecutionPipeline {
         }
     }
 
-    public func runSidebarGC(
-        _ request: SidebarGCRequest, now: Double? = nil, isBackgroundAuto: Bool = false
-    ) async -> SidebarGCResult {
+    public func runSidebarGC(_ request: SidebarGCRequest, now: Double? = nil) async -> SidebarGCResult {
         let tickNow = now ?? nowProvider()
         let config = loadConfig().sidebarGC
-        if isBackgroundAuto && !config.enabled {
-            return SidebarGCResult(dryRun: request.dryRun)
-        }
-        if isBackgroundAuto,
-            !(await uiActor.canRunBackgroundSidebarGC(now: tickNow, cooldownSeconds: config.backgroundCooldownSeconds))
-        {
-            return SidebarGCResult(dryRun: request.dryRun)
-        }
-        let diskResult: RunSnapshotGCResult? =
-            isBackgroundAuto ? nil : await runDiskSnapshotGC(now: tickNow, dryRun: request.dryRun)
-        let excluded: Set<String> = isBackgroundAuto ? await uiActor.activeGCBackoffIds(now: tickNow) : []
-        let managedRuns = ledger.listAllManagedSidebarRuns()
+        let diskResult = await runDiskSnapshotGC(now: tickNow, dryRun: request.dryRun)
+        let activeSlots = ledger.loadAllSlots().filter { $0.status != "idle" }
+        let runs = ledger.listAllManagedSidebarRuns()
         let plan = SidebarGCPlanner.selectCandidates(
-            runs: managedRuns, now: tickNow, config: config, request: request, isBackgroundAuto: isBackgroundAuto,
-            excludedConversationIds: excluded)
-        var result = SidebarGCResult(
-            dryRun: request.dryRun,
-            candidates: plan.candidates,
-            totalEligibleBeforeLimit: plan.totalEligibleBeforeLimit,
-            skippedActiveCount: plan.skippedActiveCount,
-            skippedPendingDeliveryCount: plan.skippedPendingDeliveryCount,
-            skippedProtectedImageCount: plan.skippedProtectedImageCount,
-            skippedWithinTTLCount: plan.skippedWithinTTLCount,
-            alreadyCleanedCount: plan.alreadyCleanedCount,
-            personalChatsUntouched: true,
-            diskSnapshots: diskResult
+            runs: runs,
+            now: tickNow,
+            config: config,
+            request: request,
+            inFlightHarvestRunIds: uiActor.inFlightHarvestRunIds(),
+            activeSlotRunIds: Set(activeSlots.compactMap(\.runId)),
+            activeSlotConversationIds: Set(activeSlots.compactMap(\.convId))
         )
-        guard !request.dryRun, !plan.candidates.isEmpty else { return result }
-        let bgIdleSec = config.backgroundIdleSeconds
-        let preemptGen = automationState.currentBackgroundPreemptGeneration()
-        let shouldYieldBG: @Sendable () async -> Bool = { [self] in
-            if self.automationState.currentBackgroundPreemptGeneration() != preemptGen { return true }
-            return await self.shouldYieldSidebarCleanup(
-                isBackgroundAuto: true, requiredIdleSeconds: bgIdleSec, deferIfUnparkedOnMain: true)
+        guard !request.dryRun, !plan.candidates.isEmpty else {
+            return SidebarGCResult(dryRun: request.dryRun, plan: plan, diskSnapshots: diskResult)
         }
-        if isBackgroundAuto, await shouldYieldBG() {
-            result.failedOrYieldedIds = plan.candidates.map(\.conversationId)
-            return result
-        }
-        let candidates = plan.candidates
-        let runBody: @Sendable () async -> ([String], [String], [String], [String])? = { [self] in
-            try? await self.uiActor.withSerialUI {
-                var deleted: [String] = []
-                var missing: [String] = []
-                var notVisible: [String] = []
-                var yielded: [String] = []
-                for idx in candidates.indices {
-                    let cid = candidates[idx].conversationId
-                    if Task.isCancelled {
-                        yielded.append(contentsOf: candidates[idx...].map(\.conversationId))
-                        break
-                    }
-                    if isBackgroundAuto, await shouldYieldBG() {
-                        yielded.append(contentsOf: candidates[idx...].map(\.conversationId))
-                        break
-                    }
-                    guard self.ledger.isManagedConversationSafeForGC(cid) else {
-                        if isBackgroundAuto {
-                            await self.uiActor.recordGCBackoff(convId: cid, until: tickNow + 120)
+        await driver.parkWindowOnStageIfEnabled()
+        let allIds = plan.candidates.map(\.conversationId)
+        let canDeleteNow = makeSafeSidebarDeleteCheck()
+        var finalOutcome = SidebarSweepOutcome()
+        var remaining = allIds
+        for _ in 0..<64
+        where !remaining.isEmpty && !Task.isCancelled
+            && (request.limit.map { finalOutcome.deletedIds.count < $0 } ?? true)
+        {
+            let yieldedForWaiter = OSAllocatedUnfairLock(initialState: false)
+            let sliceIds = remaining
+            let sliceLimit = request.limit.map { max(1, $0 - finalOutcome.deletedIds.count) }
+            guard
+                let sweep = try? await uiActor.withSerialUI({
+                    await self.driver.sweepManagedConversationsInSidebar(
+                        targetIds: sliceIds,
+                        allowScroll: true,
+                        maxDeletes: sliceLimit,
+                        canDelete: canDeleteNow,
+                        shouldAbort: { [self] in
+                            if Task.isCancelled { return true }
+                            guard await self.uiActor.hasPendingSerialWaiters() else { return false }
+                            yieldedForWaiter.withLock { $0 = true }
+                            return true
                         }
-                        yielded.append(cid)
-                        continue
-                    }
-                    let step = await self.driver.deleteManagedConversationDetailed(
-                        cid, rowLimit: isBackgroundAuto ? 80 : 300, shouldAbort: isBackgroundAuto ? shouldYieldBG : nil)
-                    let doneAt = now ?? self.nowProvider()
-                    if isBackgroundAuto && step != .yieldedOrFailed {
-                        await self.uiActor.recordBackgroundSidebarGCAttempt(at: doneAt)
-                    }
-                    switch step {
-                    case .deleted:
-                        self.ledger.markConversationSidebarCleaned(cid, state: "deleted", at: doneAt)
-                        await self.uiActor.clearUnreadClearAttempts(convId: cid)
-                        await self.uiActor.clearGCBackoff(convId: cid)
-                        deleted.append(cid)
-                    case .absentFromFullSidebar:
-                        self.ledger.markConversationSidebarCleaned(cid, state: "missing", at: doneAt)
-                        await self.uiActor.clearUnreadClearAttempts(convId: cid)
-                        await self.uiActor.clearGCBackoff(convId: cid)
-                        missing.append(cid)
-                    case .notVisibleInSidebar:
-                        if isBackgroundAuto {
-                            await self.uiActor.recordGCBackoff(convId: cid, until: doneAt + 900)
-                        }
-                        notVisible.append(cid)
-                    case .yieldedOrFailed:
-                        if isBackgroundAuto, !Task.isCancelled, !(await shouldYieldBG()) {
-                            await self.uiActor.recordGCBackoff(convId: cid, until: doneAt + 120)
-                            await self.uiActor.recordBackgroundSidebarGCAttempt(at: doneAt)
-                        }
-                        yielded.append(cid)
-                    }
-                }
-                return (deleted, missing, notVisible, yielded)
+                    )
+                })
+            else { break }
+            let didYield = yieldedForWaiter.withLock { $0 }
+            let doneAt = now ?? nowProvider()
+            markSweepCleaned(sweep, at: doneAt)
+            finalOutcome.deletedIds += sweep.deletedIds
+            finalOutcome.alreadyMissingIds += sweep.alreadyMissingIds
+            finalOutcome.notVisibleInSidebarIds += sweep.notVisibleInSidebarIds
+            if !didYield {
+                finalOutcome.failedOrYieldedIds += sweep.failedOrYieldedIds
             }
+            guard didYield, !Task.isCancelled else { break }
+            let settled = Set(sweep.deletedIds + sweep.alreadyMissingIds + sweep.notVisibleInSidebarIds)
+            remaining = sliceIds.filter { !settled.contains($0) }
+            await Task.yield()
         }
-        let outcome: ([String], [String], [String], [String])? =
-            if isBackgroundAuto {
-                await withPreemptibleBackgroundTask(expectedGeneration: preemptGen) { await runBody() } ?? nil
-            } else {
-                await runBody()
-            }
-        if let outcome {
-            result.deletedIds = outcome.0
-            result.alreadyMissingIds = outcome.1
-            result.notVisibleInSidebarIds = outcome.2
-            result.failedOrYieldedIds = outcome.3
-        } else {
-            result.failedOrYieldedIds = candidates.map(\.conversationId)
+        let accounted = Set(finalOutcome.deletedIds)
+            .union(finalOutcome.alreadyMissingIds)
+            .union(finalOutcome.notVisibleInSidebarIds)
+            .union(finalOutcome.failedOrYieldedIds)
+        for cid in allIds where !accounted.contains(cid) {
+            finalOutcome.failedOrYieldedIds.append(cid)
         }
-        return result
+        return SidebarGCResult(dryRun: false, plan: plan, outcome: finalOutcome, diskSnapshots: diskResult)
     }
+
     @discardableResult
-    public func reapStaleRuns(staleAskSeconds: TimeInterval = 3600, now: Double = Date().timeIntervalSince1970)
-        -> [RunRecord]
-    {
+    public func reapStaleRuns(
+        staleAskSeconds: TimeInterval = 3600,
+        now: Double = Date().timeIntervalSince1970
+    ) -> [RunRecord] {
         let cutoff = now - max(1, staleAskSeconds)
         return ledger.listStaleRunningAskRuns(olderThanCutoff: cutoff, limit: 100).compactMap { c in
             guard c.status == .running, !c.strategy.usesSlot, c.mode == .ask,
@@ -341,15 +156,18 @@ extension ExecutionPipeline {
                             $0.status = .cancelled
                             $0.errorReason = "Reaped stale unmonitored Ask run."
                         }
-                    }), u.status == .cancelled
+                    }),
+                u.status == .cancelled
             else { return nil }
             return u
         }
     }
 
     public static func hasRecentSlotDiskActivity(
-        slotPath: String, withinSeconds: TimeInterval = 600, now: Double = Date().timeIntervalSince1970,
-        maxScannedEntries: Int = 256
+        slotPath: String,
+        withinSeconds: TimeInterval = 600,
+        now: Double = Date().timeIntervalSince1970,
+        maxScannedEntries: Int = 2048
     ) -> Bool {
         let cutoff = now - max(1, withinSeconds)
         let root = URL(fileURLWithPath: slotPath, isDirectory: true)
@@ -357,17 +175,17 @@ extension ExecutionPipeline {
         func statNonSymlink(_ path: String) -> (fmt: mode_t, mtime: Double)? {
             var st = Darwin.stat()
             guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return nil }
-            return (
-                st.st_mode & S_IFMT, Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-            )
+            let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            return (st.st_mode & S_IFMT, mtime)
         }
-        if ["workspace/.git/index", "workspace/.git/logs/HEAD"].contains(where: {
-            statNonSymlink(root.appendingPathComponent($0).path).map { $0.fmt == S_IFREG && $0.mtime >= cutoff } == true
-        }) {
+        if let beaconStat = statNonSymlink(root.appendingPathComponent("STATUS.json").path),
+            beaconStat.fmt == S_IFREG && beaconStat.mtime >= cutoff
+        {
             return true
         }
 
         func scanBFS(_ startDir: URL, budget: Int) -> Bool {
+            guard budget > 0 else { return false }
             var queue: [(url: URL, depth: Int)] = [(startDir, 1)]
             var head = 0
             var scannedEntries = 0
@@ -383,16 +201,34 @@ extension ExecutionPipeline {
                     scannedEntries += 1
                     guard let info = statNonSymlink(item.path) else { continue }
                     if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
-                    if info.fmt == S_IFDIR && depth < 10 {
-                        queue.append((item, depth + 1))
-                    }
+                    if info.fmt == S_IFDIR && depth < 10 { queue.append((item, depth + 1)) }
                 }
             }
             return false
         }
-        let outputsBudget = max(32, min(64, maxScannedEntries))
-        return scanBFS(root.appendingPathComponent("outputs", isDirectory: true), budget: outputsBudget)
-            || scanBFS(root.appendingPathComponent("workspace", isDirectory: true), budget: maxScannedEntries)
+
+        let outputsBudget = max(32, min(256, max(1, maxScannedEntries)))
+        if scanBFS(root.appendingPathComponent("outputs", isDirectory: true), budget: outputsBudget) {
+            return true
+        }
+        let gitMarkers = ["workspace/.git/index", "workspace/.git/logs/HEAD", ".git/index", ".git/logs/HEAD"]
+        if gitMarkers.contains(where: {
+            statNonSymlink(root.appendingPathComponent($0).path).map { $0.fmt == S_IFREG && $0.mtime >= cutoff } == true
+        }) {
+            return true
+        }
+        let packRootSkip = skip.union(["BRIEF.md", "STATUS.json", "inputs", "outputs", "workspace"])
+        if let rootItems = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            var rootScanned = 0
+            for item in rootItems {
+                if rootScanned >= 128 { break }
+                if packRootSkip.contains(item.lastPathComponent) { continue }
+                rootScanned += 1
+                guard let info = statNonSymlink(item.path) else { continue }
+                if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
+            }
+        }
+        return scanBFS(root.appendingPathComponent("workspace", isDirectory: true), budget: maxScannedEntries)
     }
 
     internal func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
@@ -401,26 +237,64 @@ extension ExecutionPipeline {
                 run.status == .running || run.status == .needsApproval, run.slotId == slot.slotId,
                 Self.slotOwnsRun(slot, run)
             else { continue }
-            if run.status == .needsApproval || now <= exp + 600
-                || Self.hasRecentSlotDiskActivity(slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now)
-            {
+            let hasDisk = Self.hasRecentSlotDiskActivity(
+                slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now)
+            let idleAge = max(0, now - (run.lastProgressAt ?? run.createdAt))
+            let withinInitialGrace = now <= exp + 600 && idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
+            if run.status == .needsApproval || hasDisk || withinInitialGrace {
                 workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now)
             }
         }
     }
 
+    private func reconcileExpiredQuarantinedSlots(now: Double) async -> Bool {
+        let dueSlots = ledger.loadAllSlots().filter { $0.status == "quarantined" && $0.isExpired(at: now) }
+        guard !dueSlots.isEmpty else { return false }
+        let frontmost = await driver.isGeminiWindowFrontmost()
+        var didMutateAny = false
+        for qSlot in dueSlots {
+            if Task.isCancelled { break }
+            let qStart = qSlot.quarantinedAt ?? qSlot.acquiredAt ?? now
+            let hitHardCap = (now - qStart) >= WorkspaceEngine.maxQuarantineDurationSeconds
+            let convId = qSlot.convId ?? qSlot.runId.flatMap { ledger.getRun($0)?.conversationId } ?? ""
+            let stopped: Bool
+            if frontmost {
+                if !hitHardCap { continue }
+                stopped = false
+            } else {
+                stopped = (try? await uiActor.withSerialUI {
+                    await driver.stopTurn(convId, allowUnminimize: false)
+                }) ?? false
+            }
+            guard let live = ledger.loadAllSlots().first(where: { $0.slotId == qSlot.slotId }),
+                live.status == "quarantined", live.leaseId == qSlot.leaseId
+            else { continue }
+            didMutateAny = true
+            if stopped || hitHardCap {
+                _ = try? workspace.releaseSlot(live.leaseId ?? live.slotId, force: true)
+            } else {
+                _ = workspace.quarantineSlot(
+                    live.slotId,
+                    expectedLeaseId: live.leaseId,
+                    runId: live.runId,
+                    convId: convId,
+                    now: now,
+                    ttlSec: WorkspaceEngine.quarantineRetrySeconds
+                )
+            }
+        }
+        return didMutateAny
+    }
+
     public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
         let counts = Task.isCancelled ? (running: 0, queued: 0) : ledger.activeRunningAndQueuedCounts()
-        if Task.isCancelled {
-            return BackgroundKeeperTickReport(shortCircuited: true)
-        }
+        if Task.isCancelled { return BackgroundKeeperTickReport(shortCircuited: true) }
         let cfg = loadConfig()
-        _ = await UpdateChecker.refreshIfDue(stateDir: configStateDir, now: now)
-        let snapshotConfig = cfg.snapshotGC
+        let reconciledQuarantine = await reconcileExpiredQuarantinedSlots(now: now)
         var diskDeletedCount = 0
         var diskReclaimedBytes: UInt64 = 0
-        if snapshotConfig.enabled,
-            await uiActor.canRunDiskSnapshotGC(now: now, intervalSeconds: snapshotConfig.backgroundIntervalSeconds)
+        if cfg.snapshotGC.enabled,
+            await uiActor.canRunDiskSnapshotGC(now: now, intervalSeconds: cfg.snapshotGC.backgroundIntervalSeconds)
         {
             await uiActor.recordDiskSnapshotGCCompleted(at: now)
             if let snapRes = await runDiskSnapshotGC(now: now, dryRun: false) {
@@ -428,50 +302,21 @@ extension ExecutionPipeline {
                 diskReclaimedBytes = snapRes.reclaimedBytes
             }
         }
-        let gcConfig = cfg.sidebarGC
-        if counts.running == 0 && counts.queued == 0 {
-            var didWork = diskDeletedCount > 0
-            let hadPending = await uiActor.hasPendingUnreadClears()
-            let reconcileDue =
-                cfg.keepUnreadDot
-                ? false
-                : await uiActor.isUnreadReconcileDue(now: now, intervalSeconds: unreadReconcileIntervalSeconds)
-            if hadPending || reconcileDue,
-                !(await shouldYieldSidebarCleanup(
-                    isBackgroundAuto: true, requiredIdleSeconds: gcConfig.unreadClearIdleSeconds,
-                    deferIfUnparkedOnMain: true))
-            {
-                await flushPendingUnreadDotsIfIdle(now: now)
-                if hadPending { didWork = true }
-            }
-            if gcConfig.enabled,
-                await uiActor.canRunBackgroundSidebarGC(
-                    now: now, cooldownSeconds: gcConfig.backgroundCooldownSeconds),
-                !(await shouldYieldSidebarCleanup(
-                    isBackgroundAuto: true, requiredIdleSeconds: gcConfig.backgroundIdleSeconds,
-                    deferIfUnparkedOnMain: true))
-            {
-                let excluded = await uiActor.activeGCBackoffIds(now: now)
-                let preview = SidebarGCPlanner.selectCandidates(
-                    runs: ledger.listAllManagedSidebarRuns(),
-                    now: now, config: gcConfig, request: SidebarGCRequest(), isBackgroundAuto: true,
-                    excludedConversationIds: excluded)
-                if !preview.candidates.isEmpty {
-                    let gcRes = await runSidebarGC(SidebarGCRequest(), now: now, isBackgroundAuto: true)
-                    return BackgroundKeeperTickReport(
-                        shortCircuited: false, gcDeletedIds: gcRes.deletedIds,
-                        diskSnapshotDeletedCount: diskDeletedCount,
-                        diskSnapshotReclaimedBytes: diskReclaimedBytes)
-                }
-            }
+        let hasPendingApprovals = hasPendingApprovalRuns()
+        if counts.running == 0 && counts.queued == 0 && !hasPendingApprovals
+            && (!reconciledQuarantine || ledger.queuedRunCount() == 0)
+        {
+            let didWork = reconciledQuarantine || diskDeletedCount > 0
             return BackgroundKeeperTickReport(
                 shortCircuited: !didWork,
                 diskSnapshotDeletedCount: diskDeletedCount,
-                diskSnapshotReclaimedBytes: diskReclaimedBytes)
+                diskSnapshotReclaimedBytes: diskReclaimedBytes
+            )
         }
         var report = BackgroundKeeperTickReport(
             diskSnapshotDeletedCount: diskDeletedCount,
-            diskSnapshotReclaimedBytes: diskReclaimedBytes)
+            diskSnapshotReclaimedBytes: diskReclaimedBytes
+        )
         func recordPollOutcome(_ updated: RunRecord) {
             if updated.status == .done && updated.deliveryState == .pendingDelivery {
                 report.harvestedIds.append(updated.runId)
@@ -493,17 +338,49 @@ extension ExecutionPipeline {
                             if let partialSnapshot { $0.partialSnapshotPath = partialSnapshot }
                             $0.errorReason = reason
                         }
-                    }), c.status == .cancelled
+                    }),
+                c.status == .cancelled
             else { return false }
             report.reapedOrphanIds.append(run.runId)
             return true
+        }
+        if hasPendingApprovals {
+            let frontmostForApproval = await driver.isGeminiWindowFrontmost()
+            for approvalRun in ledger.listPendingApprovalRuns(limit: 16) {
+                if Task.isCancelled { break }
+                guard approvalRun.status == .needsApproval, !(await uiActor.isHarvestInFlight(approvalRun.runId))
+                else { continue }
+                if approvalRun.strategy.usesSlot, let slotPath = approvalRun.folder,
+                    let st = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: approvalRun.runNonce)?
+                        .status?.lowercased(),
+                    ["done", "failed"].contains(st)
+                {
+                    if let u = try? await pollSingleRunOnce(
+                        approvalRun, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+                    {
+                        recordPollOutcome(u)
+                    }
+                    continue
+                }
+                guard !frontmostForApproval, (now - (approvalRun.lastProgressAt ?? approvalRun.updatedAt)) >= 30.0
+                else { continue }
+                if let u = try? await pollSingleRunOnce(
+                    approvalRun, verifyProfile: .none, checkAXNow: true, autoDrain: false)
+                {
+                    if u.status == .needsApproval {
+                        _ = try? ledger.mutateRun(approvalRun.runId) { $0.lastProgressAt = now }
+                    }
+                    recordPollOutcome(u)
+                }
+            }
         }
         for run in ledger.listActiveSlotRuns(limit: 24) {
             if Task.isCancelled { break }
             guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
             if let slotPath = run.folder,
                 let st = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: run.runNonce)?.status?
-                    .lowercased(), ["done", "failed", "needs_approval", "blocked"].contains(st)
+                    .lowercased(),
+                ["done", "failed", "needs_approval", "blocked"].contains(st)
             {
                 if let u = try? await pollSingleRunOnce(run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
                 {
@@ -514,7 +391,6 @@ extension ExecutionPipeline {
             guard let sid = run.slotId, let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }) else {
                 continue
             }
-
             func verifyOwned(_ candidate: SlotLeaseRecord?) -> Bool {
                 if let candidate, Self.slotOwnsRun(candidate, run) { return true }
                 _ = cancelOrphanedSlotRun(run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).")
@@ -522,64 +398,145 @@ extension ExecutionPipeline {
             }
             guard verifyOwned(slot), let expiresAt = slot.expiresAt else { continue }
             let slotPath = run.folder ?? slot.path
-            if now <= expiresAt + 600
-                || Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now)
-            {
+            let hasDiskActivity = Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now)
+            if hasDiskActivity {
                 if expiresAt - now < 300 {
                     workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, now: now)
+                    _ = try? ledger.mutateRun(run.runId) {
+                        if !$0.status.isTerminal { $0.lastProgressAt = now }
+                    }
                 }
+                continue
+            }
+            if now <= expiresAt + 600 {
+                continue
+            }
+            let wallElapsed = max(0, now - run.createdAt)
+            let activeConvId = !run.conversationId.isEmpty ? run.conversationId : (slot.convId ?? "")
+            if wallElapsed < 10_800, !activeConvId.isEmpty, !activeConvId.hasPrefix("pending-") {
+                let probe =
+                    (try? await uiActor.withSerialUI { await driver.probeConversationGeneration(activeConvId) })
+                    ?? .notGenerating
+                switch probe {
+                case .generating:
+                    workspace.renewSlotLease(
+                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: WorkspaceEngine.defaultTTLSeconds,
+                        now: now)
+                    _ = try? ledger.mutateRun(run.runId) {
+                        if !$0.status.isTerminal { $0.lastProgressAt = now }
+                    }
+                    continue
+                case .deferredForeground:
+                    workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+                    continue
+                case .notGenerating:
+                    break
+                }
+            }
+            let frontmostForReap = await driver.isGeminiWindowFrontmost()
+            if frontmostForReap && wallElapsed < 10_800 {
                 continue
             }
             guard await uiActor.tryClaimHarvest(run.runId) else { continue }
             defer { uiActor.releaseHarvestSync(run.runId) }
             guard verifyOwned(ledger.loadAllSlots().first(where: { $0.slotId == sid })) else { continue }
-            let wsExists = FileManager.default.fileExists(
-                atPath: URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent(
-                    "workspace", isDirectory: true
-                ).path)
+            if let lateStatus = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: run.runNonce)?.status?
+                .lowercased(),
+                ["done", "failed", "needs_approval", "blocked"].contains(lateStatus)
+            {
+                continue
+            }
+            let liveSlotBeforeReap = ledger.loadAllSlots().first(where: { $0.slotId == sid })
+            let initialReapConvId =
+                !run.conversationId.isEmpty ? run.conversationId : (liveSlotBeforeReap?.convId ?? "")
+            let stopOutcome: (stopped: Bool, convId: String)
+            if frontmostForReap {
+                stopOutcome = (false, initialReapConvId)
+            } else {
+                stopOutcome =
+                    (try? await uiActor.withSerialUI {
+                        var resolvedId = initialReapConvId
+                        if resolvedId.hasPrefix("pending-") {
+                            let knownIds = self.ledger.allKnownManagedConversationIds(excludingRunId: run.runId)
+                                .union(
+                                    self.workspace.slotStatus().filter { $0.runId != run.runId }.compactMap(\.convId)
+                                        .filter { !$0.isEmpty && !$0.hasPrefix("pending-") }
+                                )
+                            if let resolved = try? await self.driver.resolvePendingConversation(
+                                run.conversationRef, knownExistingConversationIds: knownIds
+                            ), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
+                                resolvedId = resolved.id
+                                self.workspace.bindConversation(slotId: sid, convId: resolved.id)
+                                _ = try? self.ledger.mutateRun(run.runId) { $0.conversationId = resolved.id }
+                            }
+                        }
+                        let ok = await self.driver.stopTurn(resolvedId, allowUnminimize: false)
+                        return (ok, resolvedId)
+                    }) ?? (false, initialReapConvId)
+            }
+            let stopped = stopOutcome.stopped
+            let reapConvId = stopOutcome.convId
+            let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
+                .appendingPathComponent("workspace", isDirectory: true).path
+            let wsExists = FileManager.default.fileExists(atPath: wsPath)
             let snap =
                 ((run.strategy == .slotGit && wsExists) || Self.slotOutputsContainAnyFile(slotPath: slotPath))
                 ? ((try? await workspace.snapshotPartial(slotPath: slotPath, runId: run.runId, tag: "orphan"))
-                    ?? run.partialSnapshotPath) : run.partialSnapshotPath
+                    ?? run.partialSnapshotPath)
+                : run.partialSnapshotPath
             if cancelOrphanedSlotRun(
-                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).", partialSnapshot: snap)
+                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).", partialSnapshot: snap),
+                let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+                Self.slotOwnsRun(rechecked, run)
             {
-                if let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
-                    Self.slotOwnsRun(rechecked, run), let releaseKey = rechecked.leaseId ?? run.leaseId
-                {
-                    _ = try? workspace.releaseSlot(releaseKey, force: true)
+                if stopped {
+                    if let releaseKey = rechecked.leaseId ?? run.leaseId {
+                        _ = try? workspace.releaseSlot(releaseKey, force: true)
+                    }
+                } else {
+                    _ = workspace.quarantineSlot(
+                        sid,
+                        expectedLeaseId: rechecked.leaseId,
+                        runId: run.runId,
+                        convId: reapConvId,
+                        now: now,
+                        ttlSec: WorkspaceEngine.quarantineRetrySeconds
+                    )
                 }
             }
         }
         if !Task.isCancelled {
             report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
         }
-        if !Task.isCancelled && ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
-            report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
+        func drainQueuedIfReady() async {
+            if !Task.isCancelled && ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns()
+                && shouldAutoDrainProvider()
+            {
+                report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
+            }
         }
-        var hasActiveSidebarRun = false
+        await drainQueuedIfReady()
         if !Task.isCancelled {
             let sidebarRuns =
-                ledger.listActiveRuns(strategy: .askImage)
-                + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
-            hasActiveSidebarRun = !sidebarRuns.isEmpty
+                ledger.listActiveRuns(strategy: .askImage) + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
             if !sidebarRuns.isEmpty {
-                let snap = (try? await uiActor.withSerialUI {
-                    await driver.readSidebarReadySnapshot()
-                }) ?? SidebarReadySnapshot()
+                let snap =
+                    (try? await uiActor.withSerialUI { await driver.readSidebarReadySnapshot() })
+                    ?? SidebarReadySnapshot()
                 for run in sidebarRuns {
                     if Task.isCancelled { break }
                     guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
                     let convId = run.conversationId
                     let isPending = convId.isEmpty || convId.hasPrefix("pending-")
-                    let staleSeconds = now - (run.lastProgressAt ?? run.updatedAt)
-                    let isStaleFallback = staleSeconds >= 30.0 && (now - run.createdAt) < 3600.0
-                    guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStaleFallback
-                    else { continue }
+                    let isStale =
+                        (now - (run.lastProgressAt ?? run.updatedAt)) >= 30.0 && (now - run.createdAt) < 3600.0
+                    guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStale else {
+                        continue
+                    }
                     if let u = try? await pollSingleRunOnce(
                         run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
                     {
-                        if isStaleFallback && u.status == .running {
+                        if isStale && u.status == .running {
                             _ = try? ledger.mutateRun(run.runId) { $0.lastProgressAt = now }
                         }
                         if u.status.isTerminal {
@@ -594,19 +551,7 @@ extension ExecutionPipeline {
                 }
             }
         }
-        if !Task.isCancelled {
-            if ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns() && shouldAutoDrainProvider() {
-                report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
-            }
-            if !hasActiveSidebarRun,
-                await uiActor.hasPendingUnreadClears(),
-                !(await shouldYieldSidebarCleanup(
-                    isBackgroundAuto: true, requiredIdleSeconds: gcConfig.unreadClearIdleSeconds,
-                    deferIfUnparkedOnMain: true))
-            {
-                await flushPendingUnreadDotsIfIdle(now: now)
-            }
-        }
+        await drainQueuedIfReady()
         return report
     }
 }

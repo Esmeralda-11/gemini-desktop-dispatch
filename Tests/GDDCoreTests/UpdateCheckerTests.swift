@@ -63,19 +63,19 @@ struct UpdateCheckerTests {
         #expect(UpdateChecker.isNewerVersion("5.5.9", than: "5.6.0") == false)
     }
 
-    @Test("Legacy config.json fields under update_check decode cleanly and valid source_repo_path auto-migrates")
-    func legacyUpdateCheckConfigAndSourceRepoAutoMigration() async throws {
+    @Test("Legacy config.json fields and empty object under update_check decode cleanly while source_repo_path uses update_state.json")
+    func legacyUpdateCheckConfigAndExplicitStateSourceRepo() async throws {
         let stateDir = try makeTempDir("gdd-legacy-cfg")
         defer { try? FileManager.default.removeItem(at: stateDir) }
-        let legacyRepo = stateDir.appendingPathComponent("legacy-checkout", isDirectory: true)
-        try makeCheckout(at: legacyRepo)
+        let localRepo = stateDir.appendingPathComponent("local-checkout", isDirectory: true)
+        try makeCheckout(at: localRepo)
         let legacyJSON = """
             {
               "profile": "power",
               "update_check": {
                 "enabled": true,
                 "repo": "Esmeralda-11/gemini-desktop-dispatch",
-                "source_repo_path": "\(legacyRepo.path)",
+                "source_repo_path": "\(localRepo.path)",
                 "skipped_version": "5.5.0",
                 "check_interval_hours": 12,
                 "remind_interval_hours": 24
@@ -89,9 +89,15 @@ struct UpdateCheckerTests {
         #expect(snap.config.effectiveUpdateCheck == UpdateCheckConfig(enabled: true))
         #expect(snap.toJSON()["update_check"] == .object(["enabled": .bool(true)]))
 
-        // update_state.json has no sourceRepoPath initially -> applyUpdate falls back to config.json,
-        // pulls from legacyRepo, and automatically migrates sourceRepoPath into update_state.json!
-        #expect(UpdateChecker.loadState(stateDir: stateDir) == nil)
+        // R-01: Empty `{}` under `update_check` decodes to `enabled: true`, and `config.json` `source_repo_path` is ignored.
+        #expect(UpdateChecker.resolveEffectiveSourceRepoPath(stateDir: stateDir) == nil)
+        let emptyObjJSON = #"{"profile":"balanced","update_check":{}}"#
+        try GDDPaths.atomicWritePrivate(Data(emptyObjJSON.utf8), to: GDDConfigStore.configFileURL(stateDir: stateDir))
+        let emptySnap = GDDConfigStore.loadSnapshot(stateDir: stateDir)
+        #expect(emptySnap.config.effectiveUpdateCheck == UpdateCheckConfig(enabled: true))
+
+        // Recording `source_repo_path` in `update_state.json` enables local fast-forward `git pull` upgrade.
+        try UpdateChecker.recordSourceRepoPath(localRepo.path, stateDir: stateDir)
         let recorder = SubprocessCallRecorder()
         let msg = try await UpdateChecker.applyUpdate(stateDir: stateDir) { bin, args, cwd in
             await recorder.record(bin, args, cwd.path)
@@ -102,26 +108,11 @@ struct UpdateCheckerTests {
             let out = args.contains("symbolic-ref") ? "main\n" : ""
             return SubprocessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
         }
-        #expect(msg.contains(legacyRepo.standardizedFileURL.path))
-        #expect(UpdateChecker.loadState(stateDir: stateDir)?.sourceRepoPath == legacyRepo.standardizedFileURL.path)
+        #expect(msg.contains(localRepo.standardizedFileURL.path))
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.sourceRepoPath == localRepo.standardizedFileURL.path)
         let calls = await recorder.all()
         #expect(calls.count == 5)
         #expect(calls[3].arguments == ["pull", "--ff-only", "origin", "main"])
-
-        // Invalid legacy source_repo_path in config.json is NOT migrated and falls back to shallow clone.
-        let badStateDir = try makeTempDir("gdd-legacy-bad-cfg")
-        defer { try? FileManager.default.removeItem(at: badStateDir) }
-        let badCfg = """
-            {
-              "update_check": {
-                "enabled": true,
-                "source_repo_path": "\(badStateDir.appendingPathComponent("missing-dir").path)"
-              }
-            }
-            """
-        try GDDPaths.atomicWritePrivate(Data(badCfg.utf8), to: GDDConfigStore.configFileURL(stateDir: badStateDir))
-        #expect(UpdateChecker.resolveEffectiveSourceRepoPath(stateDir: badStateDir) == nil)
-        #expect(UpdateChecker.loadState(stateDir: badStateDir)?.sourceRepoPath == nil)
     }
 
     @Test("update_state.json flock persistence, 24h cooldown, Keeper tick, real Task.cancel(), and >64KB payload guard")
@@ -230,7 +221,13 @@ struct UpdateCheckerTests {
         let exec = try ToolExecutor(
             driver: SharedMockGeminiDriver(), profileStateDir: stateDir,
             slotsRoot: stateDir.appendingPathComponent("slots", isDirectory: true))
+        // BackgroundKeeper tick and GDDEngine startup perform ZERO automatic network update refreshes.
         _ = await exec.pipeline.tickBackgroundKeeper(now: baseNow + 86_401)
+        #expect(fetchCount.withLock { $0 } == 1)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.latestVersion == "5.7.0")
+
+        // Explicit manual refresh after 24h updates state cleanly.
+        _ = await UpdateChecker.refreshIfDue(stateDir: stateDir, now: baseNow + 86_401, currentVersion: "5.6.0")
         #expect(fetchCount.withLock { $0 } == 2)
         #expect(UpdateChecker.loadState(stateDir: stateDir)?.latestVersion == "5.8.0")
     }
@@ -312,30 +309,34 @@ struct UpdateCheckerTests {
         try FileManager.default.removeItem(at: stateFile)
         try GDDPaths.atomicWritePrivate(backupData, to: stateFile)
 
-        // 6. First succeeding `dispatch` emits gentle 1-line Chinese prompt; second for same version is silent!
+        // 6. Succeeding `dispatch` business responses NEVER inject `update_notice` promotional fields.
         let disp1 = await exec.execute(
             name: "dispatch", arguments: .object(["prompt": .string("hi"), "mode": .string("ask")]))
-        let notice1 = try #require(disp1.payload["update_notice"]?.stringValue)
-        #expect(notice1.contains("v99.1.0") && notice1.contains("帮我升级 gdd"))
+        #expect(disp1.isError == false)
+        #expect(disp1.payload["update_notice"] == nil)
+        #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == nil)
+
+        // 7. Direct UpdateChecker.consumeDispatchUpdateNoticeIfDue still enforces once-per-version & config gate.
+        let directNotice = try #require(
+            UpdateChecker.consumeDispatchUpdateNoticeIfDue(stateDir: stateDir, currentVersion: Tools.version))
+        #expect(directNotice.contains("v99.1.0"))
         #expect(UpdateChecker.loadState(stateDir: stateDir)?.notifiedVersion == "99.1.0")
+        let repeatNotice = UpdateChecker.consumeDispatchUpdateNoticeIfDue(
+            stateDir: stateDir, currentVersion: Tools.version)
+        #expect(repeatNotice == nil)
 
-        let disp2 = await exec.execute(
-            name: "dispatch", arguments: .object(["prompt": .string("hi again"), "mode": .string("ask")]))
-        #expect(disp2.payload["update_notice"] == nil)
-
-        // 7. Newer version v99.2.0 triggers once again when enabled; disabled config suppresses notice.
         _ = await UpdateChecker.refreshIfDue(
             stateDir: stateDir, now: 1_800_300_000, force: true, currentVersion: Tools.version
         ) { _ in Data(#"{"name":"gemini-desktop-dispatch","version":"99.2.0"}"#.utf8) }
         try GDDConfigStore.update(stateDir: stateDir) { $0.updateCheck = UpdateCheckConfig(enabled: false) }
-        let dispDisabled = await exec.execute(
-            name: "dispatch", arguments: .object(["prompt": .string("muted"), "mode": .string("ask")]))
-        #expect(dispDisabled.payload["update_notice"] == nil)
+        let disabledNotice = UpdateChecker.consumeDispatchUpdateNoticeIfDue(
+            stateDir: stateDir, currentVersion: Tools.version)
+        #expect(disabledNotice == nil)
 
         try GDDConfigStore.update(stateDir: stateDir) { $0.updateCheck = UpdateCheckConfig(enabled: true) }
         let disp3 = await exec.execute(
             name: "dispatch", arguments: .object(["prompt": .string("enabled"), "mode": .string("ask")]))
-        #expect(disp3.payload["update_notice"]?.stringValue?.contains("v99.2.0") == true)
+        #expect(disp3.payload["update_notice"] == nil)
     }
 
     @Test("Checkout security boundary: intermediate parent symlink, install.sh perms, plugin.json, origin & env scrub")
