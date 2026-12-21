@@ -987,34 +987,75 @@ struct HeadlessAndUURemoteLifecycleTests {
             )
         )
 
-        let clickTypes: [(CGEventType, CGMouseButton)] = [
-            (.leftMouseDown, .left),
-            (.leftMouseUp, .left),
-            (.rightMouseDown, .right),
-            (.rightMouseUp, .right),
-            (.otherMouseDown, .center),
-            (.otherMouseUp, .center),
+        // 1a. Direct click+drag+release inside stageFrame: all 3 events are paired & swallowed (zero orphan drags).
+        let pairedClickSets: [(CGEventType, CGEventType, CGEventType, CGMouseButton)] = [
+            (.leftMouseDown, .leftMouseDragged, .leftMouseUp, .left),
+            (.rightMouseDown, .rightMouseDragged, .rightMouseUp, .right),
+            (.otherMouseDown, .otherMouseDragged, .otherMouseUp, .center),
         ]
-        for (evType, btn) in clickTypes {
-            let stageClick = try #require(
+        for (downType, dragType, upType, btn) in pairedClickSets {
+            let stageDown = try #require(
                 CGEvent(
                     mouseEventSource: nil,
-                    mouseType: evType,
+                    mouseType: downType,
                     mouseCursorPosition: CGPoint(x: 2100, y: 1300),
                     mouseButton: btn
                 )
             )
-            #expect(ctrl.processTapCallback(type: evType, event: stageClick) == nil)
+            #expect(ctrl.processTapCallback(type: downType, event: stageDown) == nil)
 
-            let viewerClick = try #require(
+            let stageDrag = try #require(
                 CGEvent(
                     mouseEventSource: nil,
-                    mouseType: evType,
+                    mouseType: dragType,
+                    mouseCursorPosition: CGPoint(x: 2150, y: 1320),
+                    mouseButton: btn
+                )
+            )
+            #expect(ctrl.processTapCallback(type: dragType, event: stageDrag) == nil)
+
+            let stageUp = try #require(
+                CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: upType,
+                    mouseCursorPosition: CGPoint(x: 2160, y: 1330),
+                    mouseButton: btn
+                )
+            )
+            #expect(ctrl.processTapCallback(type: upType, event: stageUp) == nil)
+
+            // 1b. Main-screen down -> drag into stage -> release in stage MUST clamp & deliver mouseUp (zero sticky drag!).
+            let viewerDown = try #require(
+                CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: downType,
                     mouseCursorPosition: CGPoint(x: 800, y: 500),
                     mouseButton: btn
                 )
             )
-            #expect(ctrl.processTapCallback(type: evType, event: viewerClick) != nil)
+            #expect(ctrl.processTapCallback(type: downType, event: viewerDown) != nil)
+
+            let crossDrag = try #require(
+                CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: dragType,
+                    mouseCursorPosition: CGPoint(x: 2120, y: 1310),
+                    mouseButton: btn
+                )
+            )
+            #expect(ctrl.processTapCallback(type: dragType, event: crossDrag) != nil)
+            #expect(crossDrag.location.x < mainRect.maxX)
+
+            let crossUp = try #require(
+                CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: upType,
+                    mouseCursorPosition: CGPoint(x: 2120, y: 1310),
+                    mouseButton: btn
+                )
+            )
+            #expect(ctrl.processTapCallback(type: upType, event: crossUp) != nil)
+            #expect(crossUp.location.x < mainRect.maxX)
         }
 
         let stageScroll = try #require(
@@ -1273,5 +1314,87 @@ struct HeadlessAndUURemoteLifecycleTests {
         #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0xAE2F) == true)
         #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0xA050) == false)
         #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0) == false)
+    }
+
+    @Test(
+        "v5.8.1 human-to-human mirror set (laptop + projector) stays intact while virtual stage isolates cleanly"
+    )
+    func v581HumanMirrorSetPreservedWhileStageRemainsIsolated() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gdd-v581-human-mirror-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let macbook = DisplayInfo(
+            id: 10,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            modelNumber: 0xA050,
+            name: "Built-in Display",
+            isInMirrorSet: true,
+            mirrorsDisplayID: 0,
+            hasPhysicalFramebuffer: true
+        )
+        let projector = DisplayInfo(
+            id: 20,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            modelNumber: 0x4123,
+            name: "Conference Projector",
+            isInMirrorSet: true,
+            mirrorsDisplayID: 10,
+            hasPhysicalFramebuffer: true
+        )
+
+        let harness = LifecycleStageHarness(
+            displays: [macbook, projector],
+            mainID: 10,
+            windowFrame: StageRect(x: 100, y: 100, width: 1200, height: 760),
+            mirrorBehavior: .unmirrorOnRequest
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            prefsStore: StageWindowPrefsStore(stateDir: dir),
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            headlessIdleGraceNanoseconds: 10_000_000
+        )
+
+        let ensured = await manager.ensureStage()
+        #expect(ensured.ok == true)
+        #expect(ensured.status?.activeMode == .virtualStage)
+        let stageID = try #require(ensured.status?.stageDisplay?.id)
+
+        // 1. unmirrorRequests MUST target ONLY stageID (never human displays 10 or 20),
+        //    and originRequests MUST skip human mirror slave 20.
+        let (unmirrorReqs, originReqs, liveDisplays) = harness.state.withLock {
+            ($0.unmirrorRequests, $0.originRequests, $0.displays)
+        }
+        #expect(unmirrorReqs.allSatisfy { $0 == [stageID] })
+        #expect(originReqs.allSatisfy { req in !req.contains(where: { $0.displayID == 20 }) })
+
+        let liveProjector = try #require(liveDisplays.first(where: { $0.id == 20 }))
+        #expect(liveProjector.isInMirrorSet == true)
+        #expect(liveProjector.mirrorsDisplayID == 10)
+
+        // 2. Subsequent system event reconcile MUST NOT false-trigger wasMirrored or tear down human mirror!
+        harness.state.withLock {
+            $0.unmirrorRequests.removeAll()
+            $0.originRequests.removeAll()
+        }
+        let reconciled = await manager.reconcileTopologyAfterSystemEvent(
+            reason: "projector_steady_state")
+        #expect(reconciled.ok == true)
+        #expect(harness.state.withLock { $0.unmirrorRequests.isEmpty } == true)
+        #expect(harness.state.withLock { $0.originRequests.isEmpty } == true)
+        let postProjector = try #require(
+            harness.state.withLock { $0.displays.first(where: { $0.id == 20 }) })
+        #expect(postProjector.isInMirrorSet == true)
+        #expect(postProjector.mirrorsDisplayID == 10)
     }
 }

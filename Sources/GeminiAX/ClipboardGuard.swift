@@ -650,7 +650,7 @@ public actor ClipboardGuard {
     ) -> Bool {
         guard !snapshot.truncated,
             !snapshot.hadSkippedLargeOrPromised,
-            !snapshot.items.isEmpty
+            snapshot.items.count == 1
         else {
             return false
         }

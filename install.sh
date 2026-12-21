@@ -192,7 +192,7 @@ if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1
   fi
   if [[ -n "${STAGE_PREF_BACKEND}" && "${STAGE_PREF_BACKEND}" != "none" ]]; then
     STAGE_WAS_ENABLED="true"
-  elif [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${STAGE_MODE_ACTIVE}" == "headless_dormant" ]]; then
+  elif [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" ]]; then
     STAGE_WAS_ENABLED="true"
   fi
 fi
@@ -499,7 +499,6 @@ if [[ "${STAGE_WAS_ENABLED}" == "true" && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "tr
   POST_STAGE_OK="false"
   POST_STAGE_MODE=""
   POST_STAGE_HEADLESS=""
-  POST_STAGE_DEGRADED=""
   if [[ -n "${POST_STAGE_JSON}" && -x "/usr/bin/plutil" ]]; then
     POST_STAGE_OK="$(printf '%s' "${POST_STAGE_JSON}" \
       | /usr/bin/plutil -extract ok raw - 2>/dev/null || echo "false")"
@@ -507,14 +506,10 @@ if [[ "${STAGE_WAS_ENABLED}" == "true" && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "tr
       | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
     POST_STAGE_HEADLESS="$(printf '%s' "${POST_STAGE_JSON}" \
       | /usr/bin/plutil -extract status.isHeadless raw - 2>/dev/null || echo "")"
-    POST_STAGE_DEGRADED="$(printf '%s' "${POST_STAGE_JSON}" \
-      | /usr/bin/plutil -extract status.degradedReason raw - 2>/dev/null || echo "")"
   fi
   if [[ "${POST_STAGE_MODE}" == "virtual_stage" ]]; then
     echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
-  elif [[ "${POST_STAGE_MODE}" == "headless_dormant" ]] \
-    || [[ "${POST_STAGE_DEGRADED}" == "headless_dormant" ]] \
-    || [[ ( "${POST_STAGE_OK}" == "true" || "${POST_STAGE_OK}" == "1" ) \
+  elif [[ ( "${POST_STAGE_OK}" == "true" || "${POST_STAGE_OK}" == "1" ) \
       && ( "${POST_STAGE_HEADLESS}" == "true" || "${POST_STAGE_HEADLESS}" == "1" ) ]]; then
     echo "✓ 已由新版单引擎 gdd daemon 恢复虚拟舞台偏好（当前处于无头静默 0 屏待机，将按需挂载画布）。"
   elif [[ "${POST_STAGE_OK}" == "true" || "${POST_STAGE_OK}" == "1" ]]; then

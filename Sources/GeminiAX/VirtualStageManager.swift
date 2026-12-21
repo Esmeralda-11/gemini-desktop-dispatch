@@ -759,6 +759,12 @@ public actor VirtualStageManager: StageControlling {
         var seenIDs: Set<UInt32> = [targetMain.id, stageID]
         for viewer in placement.viewerDisplays where !seenIDs.contains(viewer.id) {
             seenIDs.insert(viewer.id)
+            // Preserve user-configured human-to-human mirror sets (e.g. MacBook + projector).
+            if viewer.isInMirrorSet && viewer.mirrorsDisplayID != 0
+                && viewer.mirrorsDisplayID != stageID
+            {
+                continue
+            }
             origins.append(
                 (
                     viewer.id,
@@ -824,7 +830,6 @@ public actor VirtualStageManager: StageControlling {
                 || displays.contains(where: {
                     $0.id != existing.id && $0.mirrorsDisplayID == existing.id
                 })
-                || allHuman.contains(where: \.isInMirrorSet)
             let isOverlapping = allHuman.contains(where: { $0.frame.intersects(existing.frame) })
             let originChanged =
                 abs(existing.frame.x - desiredOrigin.x) > 1.0
@@ -878,52 +883,51 @@ public actor VirtualStageManager: StageControlling {
 
             var activeStageID = existing.id
             var didRecreateStage = false
-            if needsResize {
-                let resizedOK = await reconfigureOwnedVirtualDisplay(
-                    token: owned.token,
-                    width: Int(desiredSize.width),
-                    height: Int(desiredSize.height))
-                if !resizedOK {
-                    await teardownOwned(
-                        mainID: targetMain.id,
-                        rescue: (onExisting, winBefore, viewers),
-                        settle: true
-                    )
-                    do {
-                        let alloc = try await withInternalTopologyMutationAsync(refreshFence: false) {
-                            try displayController.createVirtualDisplay(
-                                Self.makeStageDisplaySpec(size: desiredSize))
+            let configFail: (StageFallbackReason, String)? =
+                await withInternalTopologyMutationAsync(refreshFence: true) {
+                    if needsResize {
+                        let resizedOK = await reconfigureOwnedVirtualDisplay(
+                            token: owned.token,
+                            width: Int(desiredSize.width),
+                            height: Int(desiredSize.height))
+                        if !resizedOK {
+                            await teardownOwned(
+                                mainID: targetMain.id,
+                                rescue: (onExisting, winBefore, viewers),
+                                settle: true
+                            )
+                            do {
+                                let alloc = try displayController.createVirtualDisplay(
+                                    Self.makeStageDisplaySpec(size: desiredSize))
+                                ownedStageAllocation = alloc
+                                activeStageID = alloc.displayID
+                                didRecreateStage = true
+                            } catch {
+                                return (
+                                    .displayConfigurationFailed,
+                                    "Virtual display recreation failed: "
+                                        + error.localizedDescription
+                                )
+                            }
                         }
-                        ownedStageAllocation = alloc
-                        activeStageID = alloc.displayID
-                        didRecreateStage = true
-                    } catch {
-                        let out = await teardownOwned(
-                            mainID: targetMain.id,
-                            degraded: .displayConfigurationFailed,
-                            rescue: (onExisting, winBefore, viewers),
-                            settle: true,
-                            msg: "Virtual display recreation failed: \(error.localizedDescription)"
-                        )
-                        return (out, "destroyed_unrelocatable_stage")
                     }
-                }
-            }
 
-            let topo = buildIsolatedTopologyOrigins(
-                placement: desiredPlacement,
-                targetMain: targetMain,
-                stageID: activeStageID,
-                stageOrigin: desiredOrigin,
-                normalizeMainToZero: wasHeadlessCanvas || wasMainCollision
-            )
-            if let fail = await configureAndProtectMain(
-                topo.origins,
-                mainID: targetMain.id,
-                mainOrigin: topo.mainOrigin,
-                stageID: activeStageID,
-                stageOrigin: topo.stageOrigin
-            ) {
+                    let topo = buildIsolatedTopologyOrigins(
+                        placement: desiredPlacement,
+                        targetMain: targetMain,
+                        stageID: activeStageID,
+                        stageOrigin: desiredOrigin,
+                        normalizeMainToZero: wasHeadlessCanvas || wasMainCollision
+                    )
+                    return await configureAndProtectMain(
+                        topo.origins,
+                        mainID: targetMain.id,
+                        mainOrigin: topo.mainOrigin,
+                        stageID: activeStageID,
+                        stageOrigin: topo.stageOrigin
+                    )
+                }
+            if let fail = configFail {
                 let failTag =
                     (fail.0 == .usurpedMainDisplayRollback)
                     ? "destroyed_usurping_stage"
@@ -1012,24 +1016,27 @@ public actor VirtualStageManager: StageControlling {
         let preAttemptDisplays = refreshed.filter { $0.id != ownedStageAllocation?.displayID }
         var fail: (StageFallbackReason, String)?
         do {
-            let alloc = try await withInternalTopologyMutationAsync(refreshFence: false) {
-                try displayController.createVirtualDisplay(Self.makeStageDisplaySpec(size: stageSize))
+            let (alloc, cfgFail) = try await withInternalTopologyMutationAsync(refreshFence: true) {
+                let created = try displayController.createVirtualDisplay(
+                    Self.makeStageDisplaySpec(size: stageSize))
+                ownedStageAllocation = created
+                let topo = buildIsolatedTopologyOrigins(
+                    placement: freshPlacement,
+                    targetMain: targetMain,
+                    stageID: created.displayID,
+                    stageOrigin: stageOrigin,
+                    normalizeMainToZero: false
+                )
+                let resFail = await configureAndProtectMain(
+                    topo.origins,
+                    mainID: targetMain.id,
+                    mainOrigin: topo.mainOrigin,
+                    stageID: created.displayID,
+                    stageOrigin: topo.stageOrigin
+                )
+                return (created, resFail)
             }
-            ownedStageAllocation = alloc
-            let topo = buildIsolatedTopologyOrigins(
-                placement: freshPlacement,
-                targetMain: targetMain,
-                stageID: alloc.displayID,
-                stageOrigin: stageOrigin,
-                normalizeMainToZero: false
-            )
-            fail = await configureAndProtectMain(
-                topo.origins,
-                mainID: targetMain.id,
-                mainOrigin: topo.mainOrigin,
-                stageID: alloc.displayID,
-                stageOrigin: topo.stageOrigin
-            )
+            fail = cfgFail
             if fail == nil {
                 recordPlacementMetadata(freshPlacement, fallbackHostID: targetMain.id)
                 let edgeDesc = freshPlacement.attachedEdge?.rawValue ?? "diagonal_corner"

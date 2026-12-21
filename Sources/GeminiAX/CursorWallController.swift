@@ -321,6 +321,7 @@ public final class CursorWallController: Sendable {
     private let tapWarpThrottleLock = OSAllocatedUnfairLock<TapWarpThrottleState>(
         initialState: TapWarpThrottleState()
     )
+    private let swallowedStageDownMaskLock = OSAllocatedUnfairLock<UInt8>(initialState: 0)
 
     private let allowSessionEventTap: Bool
     private let tapCreator: TapCreator
@@ -456,6 +457,9 @@ public final class CursorWallController: Sendable {
         }
         let resolved = effective
         fastSnapshotLock.withLock { $0 = resolved }
+        if !resolved.isEnabled {
+            swallowedStageDownMaskLock.withLock { $0 = 0 }
+        }
         publishDiagnostics()
     }
 
@@ -637,6 +641,7 @@ public final class CursorWallController: Sendable {
         }
         guard hadStarted else { return }
         tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
+        swallowedStageDownMaskLock.withLock { $0 = 0 }
         old.callbackBox?.controller = nil
         if let port = old.tapPort {
             tapEnabler(port, false)
@@ -666,16 +671,32 @@ public final class CursorWallController: Sendable {
     }
 
     @inline(__always)
-    private static func isClickOrScrollEvent(_ type: CGEventType) -> Bool {
+    private static func buttonBit(for type: CGEventType) -> UInt8 {
         switch type {
-        case .leftMouseDown, .leftMouseUp,
-            .rightMouseDown, .rightMouseUp,
-            .otherMouseDown, .otherMouseUp,
-            .scrollWheel:
-            return true
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged:
+            return 1 << 0
+        case .rightMouseDown, .rightMouseUp, .rightMouseDragged:
+            return 1 << 1
+        case .otherMouseDown, .otherMouseUp, .otherMouseDragged:
+            return 1 << 2
         default:
-            return false
+            return 0
         }
+    }
+
+    @inline(__always)
+    private static func isMouseDown(_ type: CGEventType) -> Bool {
+        type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+    }
+
+    @inline(__always)
+    private static func isMouseUp(_ type: CGEventType) -> Bool {
+        type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp
+    }
+
+    @inline(__always)
+    private static func isMouseDragged(_ type: CGEventType) -> Bool {
+        type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
     }
 
     @inline(__always)
@@ -705,6 +726,7 @@ public final class CursorWallController: Sendable {
                 let trippedNow = timeoutRingLock.withLock { $0.recordAndCheckTrip(nowNs: nowNs) }
                 if trippedNow {
                     fastSnapshotLock.withLock { $0.isEnabled = false }
+                    swallowedStageDownMaskLock.withLock { $0 = 0 }
                     runtimeLock.withLockUnchecked { $0.backend = .disabled }
                     tapEnabler(port, false)
                     publishDiagnosticsAsync()
@@ -720,28 +742,68 @@ public final class CursorWallController: Sendable {
         let snap = fastSnapshotLock.withLock { $0 }
         guard snap.isEnabled else { return .passthrough }
 
-        if Self.isClickOrScrollEvent(type) {
-            if snap.allowHardwareWarp {
-                return .passthrough
-            }
-            let loc = event.location
+        let loc = event.location
+        let flagsRaw = event.flags.rawValue
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+
+        if type == .scrollWheel {
+            guard !snap.allowHardwareWarp else { return .passthrough }
             let blocked =
                 snap.evaluatePoint(
-                    x: Double(loc.x),
-                    y: Double(loc.y),
-                    flagsRaw: event.flags.rawValue,
-                    userData: event.getIntegerValueField(.eventSourceUserData)
-                ) != nil
+                    x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData) != nil
             return blocked ? .swallow : .passthrough
         }
 
-        let loc = event.location
+        if Self.isMouseDown(type) {
+            let bit = Self.buttonBit(for: type)
+            guard !snap.allowHardwareWarp else {
+                swallowedStageDownMaskLock.withLock { $0 &= ~bit }
+                return .passthrough
+            }
+            let blocked =
+                snap.evaluatePoint(
+                    x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData) != nil
+            if blocked {
+                swallowedStageDownMaskLock.withLock { $0 |= bit }
+                return .swallow
+            }
+            swallowedStageDownMaskLock.withLock { $0 &= ~bit }
+            return .passthrough
+        }
+
+        if Self.isMouseUp(type) {
+            let bit = Self.buttonBit(for: type)
+            let wasSwallowed = swallowedStageDownMaskLock.withLock { mask -> Bool in
+                let hit = (mask & bit) != 0
+                mask &= ~bit
+                return hit
+            }
+            if wasSwallowed {
+                return .swallow
+            }
+            guard !snap.allowHardwareWarp,
+                let clamped = snap.evaluatePoint(
+                    x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData)
+            else {
+                return .passthrough
+            }
+            event.location = clamped.cgPoint
+            return .clampedMove(clamped)
+        }
+
+        if Self.isMouseDragged(type) && !snap.allowHardwareWarp {
+            let bit = Self.buttonBit(for: type)
+            if (swallowedStageDownMaskLock.withLock { $0 } & bit) != 0 {
+                return .swallow
+            }
+        }
+
         guard
             let clamped = snap.evaluatePoint(
                 x: Double(loc.x),
                 y: Double(loc.y),
-                flagsRaw: event.flags.rawValue,
-                userData: event.getIntegerValueField(.eventSourceUserData))
+                flagsRaw: flagsRaw,
+                userData: userData)
         else {
             return .passthrough
         }

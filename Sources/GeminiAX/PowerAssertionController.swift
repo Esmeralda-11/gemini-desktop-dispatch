@@ -349,6 +349,8 @@ public final class PowerAssertionController: Sendable {
         }
     }
 
+    // Lock order contract: PowerAssertionController.state -> StageAutomationState.lock (never invert;
+    // StageAutomationState invokes observers strictly outside its own lock).
     private func acquireDisplayAssertionIfNeeded() {
         let startGen: UInt64? = state.withLockUnchecked { s in
             guard !s.isShutdown, s.displayAssertionID == nil else { return nil }

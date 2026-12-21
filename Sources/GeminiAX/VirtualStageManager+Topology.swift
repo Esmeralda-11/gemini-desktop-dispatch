@@ -539,7 +539,9 @@ extension VirtualStageManager {
         stageOrigin: StagePoint
     ) async -> (StageFallbackReason, String)? {
         _ = stageOrigin
-        let unmirrorIDs = Array(Set([stageID, mainID] + origins.map(\.displayID)))
+        // Only unmirror our owned virtual stage (LiveSystemDisplayController also unmirrors any peer
+        // mirroring stageID), preserving user-configured human-to-human mirror sets (e.g. projector).
+        let unmirrorIDs = [stageID]
         do {
             try await withInternalTopologyMutationAsync(refreshFence: true) {
                 try displayController.configureDisplayTopology(
