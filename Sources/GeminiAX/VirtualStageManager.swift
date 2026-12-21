@@ -416,10 +416,12 @@ public actor VirtualStageManager: StageControlling {
             (stageDisp == nil && windowState == .cloakedOnStage) ? .degradedKeepBehind : windowState
         let env = readEnvironment(for: displays)
         let inferred =
-            (!isHeadless && stageDisp != nil)
-            ? StageTopologyPlanner.inferAttachedEdge(
-                stageFrame: stageDisp!.frame,
-                hostFrames: viewers.map(\.frame))
+            (!isHeadless)
+            ? stageDisp.flatMap {
+                StageTopologyPlanner.inferAttachedEdge(
+                    stageFrame: $0.frame,
+                    hostFrames: viewers.map(\.frame))
+            }
             : nil
         let resolvedEdge: StageAttachedEdge? =
             (!isHeadless && stageDisp != nil) ? (inferred?.edge ?? lastAttachedEdge) : nil
@@ -1056,12 +1058,14 @@ public actor VirtualStageManager: StageControlling {
                 "Virtual display creation failed: \(error.localizedDescription)"
             )
         }
+        let resolvedFail =
+            fail ?? (.displayConfigurationFailed, "Virtual display configuration failed.")
         let out = await teardownOwned(
             mainID: targetMain.id,
-            degraded: fail!.0,
+            degraded: resolvedFail.0,
             restoreOrigins: preAttemptDisplays,
             settle: true,
-            msg: fail!.1
+            msg: resolvedFail.1
         )
         return (out, "destroyed_unrelocatable_stage")
     }
@@ -1090,13 +1094,16 @@ public actor VirtualStageManager: StageControlling {
             } ?? false
         let surviving = viewers.map(\.frame)
         var recalled = true
+        let isOffscreenOnViewers: Bool =
+            if let winFrame, !surviving.isEmpty {
+                StageTopologyPlanner.isWindowOffscreen(
+                    windowFrame: winFrame,
+                    onlineDisplayFrames: surviving)
+            } else {
+                false
+            }
         if !viewers.isEmpty,
-            isOnStage
-                || (winFrame != nil
-                    && !surviving.isEmpty
-                    && StageTopologyPlanner.isWindowOffscreen(
-                        windowFrame: winFrame!,
-                        onlineDisplayFrames: surviving)),
+            isOnStage || isOffscreenOnViewers,
             let ok = await rescueToMainIfPossible(winFrame, from: viewers, excludingOwned: true)
         {
             recalled = ok

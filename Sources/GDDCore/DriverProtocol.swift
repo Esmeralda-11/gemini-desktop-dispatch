@@ -467,9 +467,10 @@ public enum FailureReasonSanitizer {
         let ex = extraContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let fields = [
             st.isEmpty ? nil : "stage=\(st)",
-            (slotId?.isEmpty == false && slotId != "claiming") ? "slot=\(slotId!)" : nil,
-            (runId?.isEmpty == false) ? "job=\(runId!)" : nil,
-            (conversationId?.isEmpty == false) ? "conv=\(conversationId!)" : nil, ex.isEmpty ? nil : ex,
+            slotId.flatMap { (!$0.isEmpty && $0 != "claiming") ? "slot=\($0)" : nil },
+            runId.flatMap { !$0.isEmpty ? "job=\($0)" : nil },
+            conversationId.flatMap { !$0.isEmpty ? "conv=\($0)" : nil },
+            ex.isEmpty ? nil : ex,
         ].compactMap { $0 }
         return
             "Gemini.app reported a failure with no readable error text (桌面端错误视图无可读文案\(fields.isEmpty ? "" : "; " + fields.joined(separator: ", ")))."

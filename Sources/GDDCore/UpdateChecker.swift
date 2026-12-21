@@ -60,8 +60,17 @@ public typealias UpdateSubprocessRunner =
     @Sendable (_ executable: String, _ arguments: [String], _ currentDirectory: URL) async throws -> SubprocessResult
 
 public enum UpdateChecker {
-    public static let manifestURL = URL(
-        string: "https://raw.githubusercontent.com/Esmeralda-11/gemini-desktop-dispatch/main/plugin.json")!
+    public static let manifestURL: URL = {
+        guard
+            let u = URL(
+                string:
+                    "https://raw.githubusercontent.com/Esmeralda-11/gemini-desktop-dispatch/main/plugin.json"
+            )
+        else {
+            preconditionFailure("Invalid static UpdateChecker.manifestURL")
+        }
+        return u
+    }()
     public static let repoCloneURL = "https://github.com/Esmeralda-11/gemini-desktop-dispatch.git"
     public static let checkIntervalSeconds: Double = 86_400
     public static let maxManifestBytes = 65_536

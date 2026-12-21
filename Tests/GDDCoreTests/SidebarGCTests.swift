@@ -197,7 +197,8 @@ struct SidebarGCTests {
         #expect(cfg.failedSlotGraceSeconds == 1800)
 
         let plan = SidebarGCPlanner.selectCandidates(
-            runs: runs, now: now, config: cfg, request: SidebarGCRequest())
+            runs: runs, now: now, config: cfg, request: SidebarGCRequest(),
+            isSavedFilePresentAndNonEmpty: { _ in true })
         #expect(
             plan.candidates.map(\.conversationId) == [
                 "c_slot_done_fresh", "c_pending_deliv", "c_ask_11", "c_ask_12",
@@ -213,7 +214,8 @@ struct SidebarGCTests {
         let disabledCfg = SidebarGCConfig(enabled: false)
         #expect(disabledCfg.enabled == false)
         let manualWhileDisabled = SidebarGCPlanner.selectCandidates(
-            runs: runs, now: now, config: disabledCfg, request: SidebarGCRequest())
+            runs: runs, now: now, config: disabledCfg, request: SidebarGCRequest(),
+            isSavedFilePresentAndNonEmpty: { _ in true })
         #expect(manualWhileDisabled.candidates.count == 7)
 
         // Legacy `config.json` with retired drip & unread keys decodes silently without throwing!
@@ -254,7 +256,8 @@ struct SidebarGCTests {
         // Manual --older-than 0s WITHOUT --include-images overrides ask/failed-slot windows while protecting images!
         let manualZeroNoImg = SidebarGCPlanner.selectCandidates(
             runs: runs, now: now, config: cfg,
-            request: SidebarGCRequest(olderThanSeconds: 0, includeImages: false))
+            request: SidebarGCRequest(olderThanSeconds: 0, includeImages: false),
+            isSavedFilePresentAndNonEmpty: { _ in true })
         #expect(manualZeroNoImg.candidates.contains(where: { $0.conversationId == "c_slot_fail_fresh" }))
         #expect(manualZeroNoImg.candidates.contains(where: { $0.conversationId == "c_ask_01" }))
         #expect(!manualZeroNoImg.candidates.contains(where: { $0.conversationId == "c_img_01" }))

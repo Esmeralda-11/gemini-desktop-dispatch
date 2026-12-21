@@ -38,7 +38,7 @@ public struct VerifyOutcome: Codable, Sendable, Equatable {
     public func toJSON() -> JSONValue {
         let opt: [String: JSONValue?] = [
             "command": command.map(JSONValue.string), "exit_code": exitCode.map(JSONValue.int),
-            "output_tail": (outputTail?.isEmpty == false) ? .string(outputTail!) : nil,
+            "output_tail": outputTail.flatMap { $0.isEmpty ? nil : .string($0) },
             "issues": issues.isEmpty ? nil : .array(issues.map(JSONValue.string)),
         ]
         return .object(
@@ -64,11 +64,13 @@ public enum VerifyGate {
         "build.rs", "rust-toolchain", "rust-toolchain.toml", "pnpm-workspace.yaml", ".npmrc",
         "conftest.py", "pytest.ini", "tox.ini",
     ]
-    private static let fileURLAttrRegex = try! NSRegularExpression(
+    private static let fileURLAttrRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?:href|src|action|data)\s*=\s*['"]?\s*file://|url\(\s*['"]?\s*file://"#,
         options: [.caseInsensitive]
     )
-    private static let htmlCommentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?-->"#)
+    private static let htmlCommentRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<!--[\s\S]*?-->"#
+    )
     internal static func isProtectedManifestPath(_ rawPath: String) -> Bool {
         let lower = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
         let base = URL(fileURLWithPath: lower).lastPathComponent
@@ -221,8 +223,12 @@ public enum VerifyGate {
         guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return ["\(label): empty HTML."]
         }
-        var stripped = htmlCommentRegex.stringByReplacingMatches(
-            in: html, range: NSRange(html.startIndex..<html.endIndex, in: html), withTemplate: "")
+        var stripped =
+            htmlCommentRegex?.stringByReplacingMatches(
+                in: html,
+                range: NSRange(html.startIndex..<html.endIndex, in: html),
+                withTemplate: ""
+            ) ?? html
         if let unclosed = stripped.range(of: "<!--") {
             stripped = String(stripped[..<unclosed.lowerBound])
         }
@@ -239,7 +245,7 @@ public enum VerifyGate {
             )
             if o != c { issues.append("\(label): unbalanced <\(tag)> (open=\(o), close=\(c)).") }
         }
-        if fileURLAttrRegex.firstMatch(
+        if fileURLAttrRegex?.firstMatch(
             in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)) != nil
         {
             issues.append(
@@ -614,9 +620,8 @@ public struct WorkspaceEngine: Sendable {
     public func activeLeaseElapsedSeconds(
         for slot: SlotLeaseRecord, wallNow: Double, fallbackCreatedAt: Double
     ) -> Double {
-        let persisted =
-            (slot.accumulatedActiveSeconds?.isFinite == true)
-            ? max(0, slot.accumulatedActiveSeconds!) : nil
+        let persisted: Double? =
+            if let acc = slot.accumulatedActiveSeconds, acc.isFinite { max(0, acc) } else { nil }
         if let leaseId = slot.leaseId {
             let key = monotonicLeaseKey(for: slot.slotId)
             if let entry = Self.monotonicLeaseTable.withLock({ $0[key] }), entry.leaseId == leaseId {
@@ -684,9 +689,12 @@ public struct WorkspaceEngine: Sendable {
                 0,
                 min(refNow, slot.expiresAt ?? refNow) - (slot.acquiredAt ?? refNow)
             )
-            let priorElapsed =
-                (slot.accumulatedActiveSeconds?.isFinite == true)
-                ? max(0, slot.accumulatedActiveSeconds!) : fallbackWall
+            let priorElapsed: Double =
+                if let acc = slot.accumulatedActiveSeconds, acc.isFinite {
+                    max(0, acc)
+                } else {
+                    fallbackWall
+                }
             let acqWall = slot.acquiredAt ?? refNow
             let targetWallExp: Double
             let targetMonoRemaining: Double
@@ -771,9 +779,10 @@ public struct WorkspaceEngine: Sendable {
         else {
             return nil
         }
-        return
-            (authorizedFolders == nil || Self.isFolderAuthorized(matched.path, in: authorizedFolders!))
-            ? matched.slotId : nil
+        if let authorizedFolders, !Self.isFolderAuthorized(matched.path, in: authorizedFolders) {
+            return nil
+        }
+        return matched.slotId
     }
 
     public static func isAllSlotsBusyError(_ error: Error) -> Bool {
@@ -864,7 +873,8 @@ public struct WorkspaceEngine: Sendable {
                     ? nil
                     : Set(map.values.filter { Self.isFolderAuthorized($0.path, in: auth) }.map(\.slotId))
             }
-            let eligible = (matchedAuth?.isEmpty == false) ? matchedAuth! : Set(map.keys)
+            let eligible: Set<String> =
+                if let matchedAuth, !matchedAuth.isEmpty { matchedAuth } else { Set(map.keys) }
             func isClaimableInTx(_ sid: String) -> Bool {
                 guard eligible.contains(sid), let rec = map[sid] else { return false }
                 if rec.status == "idle" { return true }
@@ -899,7 +909,10 @@ public struct WorkspaceEngine: Sendable {
                     leaseId: rLease,
                     acquiredAt: now, expiresAt: now + 120)
             }
-            let dir = URL(fileURLWithPath: map[targetId]!.path, isDirectory: true)
+            let targetPath =
+                map[targetId]?.path
+                ?? slotsRoot.appendingPathComponent(targetId, isDirectory: true).path
+            let dir = URL(fileURLWithPath: targetPath, isDirectory: true)
             let slug = String(runId.filter { $0.isLetter || $0.isNumber || $0 == "-" }.prefix(24))
             let br =
                 overrideBranch
@@ -1316,9 +1329,8 @@ public struct WorkspaceEngine: Sendable {
             else { return }
             if restoreLeased { $0.status = "leased" }
             let leaseId = $0.leaseId
-            let persistedPrior =
-                ($0.accumulatedActiveSeconds?.isFinite == true)
-                ? max(0, $0.accumulatedActiveSeconds!) : nil
+            let persistedPrior: Double? =
+                if let acc = $0.accumulatedActiveSeconds, acc.isFinite { max(0, acc) } else { nil }
             let acqWall: Double
             let acqUp: Double
             if let leaseId, let prev = prevEntry, prev.leaseId == leaseId {

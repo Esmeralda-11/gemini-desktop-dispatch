@@ -358,8 +358,8 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
         else {
             return false
         }
-        if CFGetTypeID(prop) == CFBooleanGetTypeID() {
-            return CFBooleanGetValue((prop as! CFBoolean))
+        if let cfBool = cfSafeCast(prop, expectedTypeID: CFBooleanGetTypeID(), as: CFBoolean.self) {
+            return CFBooleanGetValue(cfBool)
         }
         return (prop as? NSNumber)?.boolValue ?? false
     }
@@ -384,8 +384,8 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
 
     private static func cfPropertyBool(_ value: CFTypeRef?) -> Bool? {
         guard let value else { return nil }
-        if CFGetTypeID(value) == CFBooleanGetTypeID() {
-            return CFBooleanGetValue((value as! CFBoolean))
+        if let cfBool = cfSafeCast(value, expectedTypeID: CFBooleanGetTypeID(), as: CFBoolean.self) {
+            return CFBooleanGetValue(cfBool)
         }
         return (value as? NSNumber)?.boolValue
     }
@@ -906,10 +906,14 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         return setAX(win, attr, axVal)
     }
 
-    private func rawAX(_ el: AXUIElement, _ attr: String, _ tid: CFTypeID) -> CFTypeRef? {
+    private func copyAXAttr<T>(
+        _ el: AXUIElement, _ attr: String, _ tid: CFTypeID, as targetType: T.Type
+    ) -> T? {
         var raw: CFTypeRef?
-        let ok = AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success
-        return (ok && raw != nil && CFGetTypeID(raw!) == tid) ? raw : nil
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success else {
+            return nil
+        }
+        return cfSafeCast(raw, expectedTypeID: tid, as: targetType)
     }
 
     private func copyAXValue<T>(
@@ -918,18 +922,20 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         _ type: AXValueType,
         _ initial: T
     ) -> T? {
-        guard let raw = rawAX(el, attr, AXValueGetTypeID()),
-            AXValueGetType((raw as! AXValue)) == type
+        guard let axVal = copyAXAttr(el, attr, AXValueGetTypeID(), as: AXValue.self),
+            AXValueGetType(axVal) == type
         else {
             return nil
         }
         var out = initial
         return withUnsafeMutablePointer(to: &out) {
-            AXValueGetValue((raw as! AXValue), type, $0)
+            AXValueGetValue(axVal, type, $0)
         } ? out : nil
     }
 
     private func copyAXBool(_ el: AXUIElement, _ attr: String) -> Bool? {
-        rawAX(el, attr, CFBooleanGetTypeID()).map { CFBooleanGetValue(($0 as! CFBoolean)) }
+        copyAXAttr(el, attr, CFBooleanGetTypeID(), as: CFBoolean.self).map {
+            CFBooleanGetValue($0)
+        }
     }
 }

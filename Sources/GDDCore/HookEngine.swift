@@ -344,7 +344,11 @@ public enum HookEngine {
             ($0.status == .running || $0.status == .queued) && !virtualDone.contains($0.runId)
         }
         var (pendingIds, completedCount) = ([String](), 0)
-        for (_, group) in Dictionary(grouping: recent.filter { $0.batchId != nil }, by: { $0.batchId! }) {
+        let batchedRecent: [(String, RunRecord)] = recent.compactMap { run in
+            run.batchId.map { ($0, run) }
+        }
+        for (_, groupPairs) in Dictionary(grouping: batchedRecent, by: \.0) {
+            let group = groupPairs.map(\.1)
             let (active, finished) = (
                 group.filter(isActive),
                 group.filter { $0.status == .done || $0.status == .failed || virtualDone.contains($0.runId) }
@@ -424,10 +428,11 @@ public enum HookEngine {
     }
 
     private static func decisionJSON(_ decision: String, reason: String? = nil) -> Data {
-        encodeJSON(
-            .object(
-                reason == nil
-                    ? ["decision": .string(decision)] : ["decision": .string(decision), "reason": .string(reason!)]))
+        var obj: [String: JSONValue] = ["decision": .string(decision)]
+        if let reason {
+            obj["reason"] = .string(reason)
+        }
+        return encodeJSON(.object(obj))
     }
 
     private static func injectSystemMessage(_ text: String) -> Data {

@@ -86,19 +86,7 @@ public final class StageEventMonitor {
         case idleFallback
     }
 
-    private final class WeakCallbackBox: Sendable {
-        private struct WeakRef: @unchecked Sendable { weak var value: StageEventMonitor? }
-        private let lock: OSAllocatedUnfairLock<WeakRef>
-
-        init(_ monitor: StageEventMonitor) {
-            lock = OSAllocatedUnfairLock(initialState: WeakRef(value: monitor))
-        }
-
-        var monitor: StageEventMonitor? {
-            get { lock.withLock { $0.value } }
-            set { lock.withLock { $0.value = newValue } }
-        }
-    }
+    private nonisolated static let callbackRegistry = CallbackTokenRegistry<StageEventMonitor>()
 
     private struct CleanupState: @unchecked Sendable {
         var isStarted = false
@@ -108,13 +96,13 @@ public final class StageEventMonitor {
         var cursorWallController: CursorWallController?
         var leftClickMonitorToken: Any?
         var idleReleaseObserverID: UUID?
-        var cgDisplayCallbackBoxPtr: UnsafeMutableRawPointer?
+        var cgDisplayCallbackTokenPtr: UnsafeMutableRawPointer?
         var cgDisplayCallbackRegistered = false
         var axRegisteredNames: [String] = []
         var axObserver: AXObserver?
         var axObservedPID: pid_t?
         var axObservedAppHandle: AXElementHandle?
-        var axCallbackBoxPtr: UnsafeMutableRawPointer?
+        var axCallbackTokenPtr: UnsafeMutableRawPointer?
         var tasks: [TaskKey: Task<Void, Never>] = [:]
     }
 
@@ -200,8 +188,7 @@ public final class StageEventMonitor {
         flags: CGDisplayChangeSummaryFlags,
         userInfo: UnsafeMutableRawPointer
     ) {
-        let mon = Unmanaged<WeakCallbackBox>.fromOpaque(userInfo).takeUnretainedValue().monitor
-        guard let mon else { return }
+        guard let mon = callbackRegistry.lookup(userInfo) else { return }
         mon.handleDisplayReconfiguration(flags: flags)
     }
 
@@ -238,12 +225,10 @@ public final class StageEventMonitor {
     }
 
     private nonisolated static func performMainThreadCleanup(_ s: CleanupState) {
-        if s.cgDisplayCallbackRegistered, let ptr = s.cgDisplayCallbackBoxPtr {
+        if s.cgDisplayCallbackRegistered, let ptr = s.cgDisplayCallbackTokenPtr {
             _ = CGDisplayRemoveReconfigurationCallback(cgDisplayReconfigCallback, ptr)
         }
-        if let ptr = s.cgDisplayCallbackBoxPtr {
-            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue().monitor = nil
-        }
+        callbackRegistry.unregister(s.cgDisplayCallbackTokenPtr)
         s.workspaceTokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         s.appCenterTokens.forEach { NotificationCenter.default.removeObserver($0) }
         if let tok = s.leftClickMonitorToken { NSEvent.removeMonitor(tok) }
@@ -256,9 +241,7 @@ public final class StageEventMonitor {
             CFRunLoopRemoveSource(
                 CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
-        if let ptr = s.axCallbackBoxPtr {
-            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue().monitor = nil
-        }
+        callbackRegistry.unregister(s.axCallbackTokenPtr)
     }
 
     private nonisolated func detachAndTeardown(requireStarted: Bool) {
@@ -277,17 +260,13 @@ public final class StageEventMonitor {
             automationState.unregisterIdleReleaseHandler(idleID)
         }
         ex.tasks.values.forEach { $0.cancel() }
-        if let ptr = ex.cgDisplayCallbackBoxPtr {
-            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil
-        }
-        if let ptr = ex.axCallbackBoxPtr {
-            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil
-        }
+        Self.callbackRegistry.unregister(ex.cgDisplayCallbackTokenPtr)
+        Self.callbackRegistry.unregister(ex.axCallbackTokenPtr)
         guard
             !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty
                 || ex.leftClickMonitorToken != nil
-                || ex.cgDisplayCallbackBoxPtr != nil || ex.axObserver != nil
-                || ex.axCallbackBoxPtr != nil
+                || ex.cgDisplayCallbackTokenPtr != nil || ex.axObserver != nil
+                || ex.axCallbackTokenPtr != nil
         else {
             return
         }
@@ -348,15 +327,15 @@ public final class StageEventMonitor {
                 CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: false))
         }
 
-        var cgBoxPtr: UnsafeMutableRawPointer?
+        var cgTokenPtr: UnsafeMutableRawPointer?
         var cgRegistered = false
         if displayController is LiveSystemDisplayController {
-            let rawPtr = Unmanaged.passRetained(WeakCallbackBox(self)).toOpaque()
+            let rawPtr = Self.callbackRegistry.register(self)
             if CGDisplayRegisterReconfigurationCallback(cgDisplayReconfigCallback, rawPtr) == .success {
-                cgBoxPtr = rawPtr
+                cgTokenPtr = rawPtr
                 cgRegistered = true
             } else {
-                Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).release()
+                Self.callbackRegistry.unregister(rawPtr)
             }
         }
 
@@ -433,7 +412,7 @@ public final class StageEventMonitor {
             $0.cursorWallController = wallCtrl
             $0.leftClickMonitorToken = leftClickToken
             $0.idleReleaseObserverID = idleObserverID
-            $0.cgDisplayCallbackBoxPtr = cgBoxPtr
+            $0.cgDisplayCallbackTokenPtr = cgTokenPtr
             $0.cgDisplayCallbackRegistered = cgRegistered
         }
         if let running = axClient.runningApp() {
@@ -792,13 +771,18 @@ public final class StageEventMonitor {
                 let snap =
                     (automationState.probeState() == .idle && windowPositioner.isGeminiFrontmost())
                     ? await manager.statusSnapshot() : nil
-                let onStage =
-                    (snap != nil && snap!.isHeadless == false
-                        && automationState.probeState() == .idle
-                        && windowPositioner.isGeminiFrontmost())
-                    && Self.isWindowCurrentlyOnStage(
-                        snapshot: snap!,
+                let onStage: Bool
+                if let snap,
+                    !snap.isHeadless,
+                    automationState.probeState() == .idle,
+                    windowPositioner.isGeminiFrontmost()
+                {
+                    onStage = Self.isWindowCurrentlyOnStage(
+                        snapshot: snap,
                         fallbackFrame: windowPositioner.readGeminiWindowFrame())
+                } else {
+                    onStage = false
+                }
                 await MainActor.run {
                     if onStage {
                         self?.setTask(.frame)
@@ -853,11 +837,8 @@ public final class StageEventMonitor {
             AXObserverCreate(
                 pid,
                 { _, _, notification, refcon in
-                    guard let refcon else { return }
+                    guard let mon = StageEventMonitor.callbackRegistry.lookup(refcon) else { return }
                     let name = notification as String
-                    let mon =
-                        Unmanaged<WeakCallbackBox>.fromOpaque(refcon).takeUnretainedValue().monitor
-                    guard let mon else { return }
                     if Thread.isMainThread {
                         MainActor.assumeIsolated { mon.handleAXNotification(name) }
                     } else {
@@ -869,14 +850,14 @@ public final class StageEventMonitor {
         else {
             return
         }
-        let rawPtr = Unmanaged.passRetained(WeakCallbackBox(self)).toOpaque()
+        let rawPtr = Self.callbackRegistry.register(self)
         let appEl = AXUIElementCreateApplication(pid)
         let registered = Self.watchedAXNotifications.filter {
             [AXError.success, .notificationAlreadyRegistered].contains(
                 AXObserverAddNotification(observer, appEl, $0 as CFString, rawPtr))
         }
         guard !registered.isEmpty else {
-            Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).release()
+            Self.callbackRegistry.unregister(rawPtr)
             return
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -885,7 +866,7 @@ public final class StageEventMonitor {
             $0.axObservedPID = pid
             $0.axObservedAppHandle = AXElementHandle(appEl)
             $0.axRegisteredNames = registered
-            $0.axCallbackBoxPtr = rawPtr
+            $0.axCallbackTokenPtr = rawPtr
         }
     }
 
@@ -895,13 +876,14 @@ public final class StageEventMonitor {
             ex.axObserver = $0.axObserver
             ex.axObservedAppHandle = $0.axObservedAppHandle
             ex.axRegisteredNames = $0.axRegisteredNames
-            ex.axCallbackBoxPtr = $0.axCallbackBoxPtr
+            ex.axCallbackTokenPtr = $0.axCallbackTokenPtr
             $0.axObserver = nil
             $0.axObservedPID = nil
             $0.axObservedAppHandle = nil
-            $0.axCallbackBoxPtr = nil
+            $0.axCallbackTokenPtr = nil
             $0.axRegisteredNames = []
         }
+        Self.callbackRegistry.unregister(ex.axCallbackTokenPtr)
         Self.performMainThreadCleanup(ex)
     }
 }

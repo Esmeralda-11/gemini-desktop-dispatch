@@ -569,10 +569,13 @@ public struct DaemonClient: Sendable {
                 try await Task.sleep(
                     nanoseconds: max(1_000_000, min(sleepNs, dl > now ? dl - now : bootstrapIntervalNanoseconds)))
             }
-            let raw =
-                transportOverride != nil
-                ? await transportOverride!(request, effMs)
-                : await Self.sendOverFilesystemSocketAsync(request, socketPath: socketPath, timeoutMilliseconds: effMs)
+            let raw: Result<DaemonRPCResponse, DaemonTransportError>
+            if let transportOverride {
+                raw = await transportOverride(request, effMs)
+            } else {
+                raw = await Self.sendOverFilesystemSocketAsync(
+                    request, socketPath: socketPath, timeoutMilliseconds: effMs)
+            }
             let res = raw.flatMap { r in
                 (r.lifecycleState == .drainingForUpgrade && r.errorCode == GDDEngine.drainingErrorCode)
                     ? .failure(.drainingForUpgrade(r.errorMessage ?? "Daemon draining.")) : .success(r)

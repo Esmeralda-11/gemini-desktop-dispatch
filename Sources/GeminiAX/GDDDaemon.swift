@@ -701,9 +701,12 @@ public final class GDDDaemon: Sendable {
                 }
                 let snap = state.withLock { (stop: $0.stopRequested, fd: $0.listenFD) }
                 if snap.stop || (acceptOverride == nil && snap.fd < 0) || Task.isCancelled { break }
-                let clientFD =
-                    acceptOverride != nil
-                    ? await acceptOverride!() : await acceptNextClient(listenFD: snap.fd)
+                let clientFD: Int32
+                if let acceptOverride {
+                    clientFD = await acceptOverride()
+                } else {
+                    clientFD = await acceptNextClient(listenFD: snap.fd)
+                }
                 if clientFD >= 0 {
                     unreapedTasks += 1
                     state.withLock { [unreapedTasks] in

@@ -241,9 +241,16 @@ public struct ToolExecutor: Sendable {
                 return true
             }
         }
-        return allowTakeover && callerIdentity?.clientKind != .cli
-            && run.ownerClientKind == callerIdentity?.clientKind.rawValue && (run.ownerClientPID ?? 0) > 0
-            && !isProcessAlive(run.ownerClientPID!) && (!run.status.isTerminal || run.deliveryState == .pendingDelivery)
+        guard allowTakeover,
+            callerIdentity?.clientKind != .cli,
+            run.ownerClientKind == callerIdentity?.clientKind.rawValue,
+            let ownerPID = run.ownerClientPID,
+            ownerPID > 0
+        else {
+            return false
+        }
+        return !isProcessAlive(ownerPID)
+            && (!run.status.isTerminal || run.deliveryState == .pendingDelivery)
     }
 
     private func handleDispatch(args: [String: JSONValue], boundIdentity: DaemonClientIdentity?) async
@@ -546,8 +553,14 @@ public struct ToolExecutor: Sendable {
                             "Session namespace isolation: job '\(existing.runId)' belongs to another client session.",
                             errorCode: GDDEngine.sessionMismatchErrorCode)
                     }
-                    let curSid = existing.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let deadTakeover = (existing.ownerClientPID ?? 0) > 0 && !isProcessAlive(existing.ownerClientPID!)
+                    let curSid =
+                        existing.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let deadTakeover: Bool =
+                        if let ownerPID = existing.ownerClientPID, ownerPID > 0 {
+                            !isProcessAlive(ownerPID)
+                        } else {
+                            false
+                        }
                     if curSid.isEmpty || (curSid != scopedSid && deadTakeover) {
                         _ = try? pipeline.ledger.mutateRun(existing.runId) {
                             $0.sessionId = scopedSid

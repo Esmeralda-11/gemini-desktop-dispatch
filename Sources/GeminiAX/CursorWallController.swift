@@ -277,19 +277,7 @@ public final class CursorWallController: Sendable {
         }
     }
 
-    private final class WeakControllerBox: Sendable {
-        private struct WeakRef: @unchecked Sendable { weak var value: CursorWallController? }
-        private let lock: OSAllocatedUnfairLock<WeakRef>
-
-        init(_ c: CursorWallController) {
-            lock = OSAllocatedUnfairLock(initialState: WeakRef(value: c))
-        }
-
-        var controller: CursorWallController? {
-            get { lock.withLock { $0.value } }
-            set { lock.withLock { $0.value = newValue } }
-        }
-    }
+    private static let tapCallbackRegistry = CallbackTokenRegistry<CursorWallController>()
 
     private struct RuntimeState: @unchecked Sendable {
         var started = false
@@ -301,7 +289,7 @@ public final class CursorWallController: Sendable {
         var tapPort: CFMachPort?
         var tapSource: CFRunLoopSource?
         var tapRunLoop: CFRunLoop?
-        var callbackBox: WeakControllerBox?
+        var tapCallbackTokenPtr: UnsafeMutableRawPointer?
         var globalMouseMonitorToken: Any?
         var lastFallbackWarpNs: UInt64 = 0
         var latestRequestedSnapshot = CursorWallFastSnapshot()
@@ -465,25 +453,27 @@ public final class CursorWallController: Sendable {
 
     private func installSessionEventTapThread(generation gen: UInt64) -> Bool {
         CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0.0
-        let box = WeakControllerBox(self)
+        let registeredPtr = Self.tapCallbackRegistry.register(self)
+        let tokenBits = UInt(bitPattern: registeredPtr)
         let attemptGen: UInt64 = runtimeLock.withLockUnchecked { s in
-            s.callbackBox = box
+            if let oldPtr = s.tapCallbackTokenPtr {
+                Self.tapCallbackRegistry.unregister(oldPtr)
+            }
+            s.tapCallbackTokenPtr = registeredPtr
             s.tapInstallGeneration &+= 1
             return s.tapInstallGeneration
         }
-        let retainedPtr = Unmanaged.passRetained(box).toOpaque()
-        let pointerValue = UInt(bitPattern: retainedPtr)
         let readyGate = DispatchSemaphore(value: 0)
 
         let thread = Thread { [tapCreator, tapEnabler, runtimeLock] in
-            let rawPtr = UnsafeMutableRawPointer(bitPattern: pointerValue)!
-            defer { Unmanaged<WeakControllerBox>.fromOpaque(rawPtr).release() }
+            guard let rawPtr = UnsafeMutableRawPointer(bitPattern: tokenBits) else {
+                readyGate.signal()
+                return
+            }
+            defer { Self.tapCallbackRegistry.unregister(rawPtr) }
             let port = tapCreator(
                 { _, type, event, userInfo in
-                    guard let userInfo,
-                        let ctrl = Unmanaged<WeakControllerBox>.fromOpaque(userInfo)
-                            .takeUnretainedValue().controller
-                    else {
+                    guard let ctrl = CursorWallController.tapCallbackRegistry.lookup(userInfo) else {
                         return Unmanaged.passUnretained(event)
                     }
                     return ctrl.processTapCallback(type: type, event: event)
@@ -642,7 +632,7 @@ public final class CursorWallController: Sendable {
         guard hadStarted else { return }
         tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
         swallowedStageDownMaskLock.withLock { $0 = 0 }
-        old.callbackBox?.controller = nil
+        Self.tapCallbackRegistry.unregister(old.tapCallbackTokenPtr)
         if let port = old.tapPort {
             tapEnabler(port, false)
             CFMachPortInvalidate(port)

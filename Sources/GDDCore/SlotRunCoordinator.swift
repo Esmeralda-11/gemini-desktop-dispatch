@@ -503,9 +503,11 @@ extension ExecutionPipeline {
             let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
             let patchText =
                 harvest.patchPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map {
-                    Security.scrubSecrets(String(decoding: $0.prefix(40_000), as: UTF8.self))
+                    Self.formatUTF8SafeReviewPatch(
+                        $0, changedFiles: harvest.changedFiles, maxBytes: 40_000)
                 } ?? ""
-            let diffBody = patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText
+            let diffBody =
+                patchText.isEmpty ? Security.scrubSecrets(String(primaryMd.prefix(24_000))) : patchText
             let reviewPrompt =
                 "【独立无偏见盲审】请仅依据以下真实代码差异与宿主机测试日志，排查阻断级缺陷（崩溃、并发竞态、安全越界、核心需求遗漏）。\n"
                 + "请严格在结尾输出 JSON 块：`{\"verdict\":\"pass|blocker\",\"blocking_issues\":[...]}`"
@@ -778,6 +780,63 @@ extension ExecutionPipeline {
             await autoDrainIfAllowed()
         }
         return cancelled
+    }
+
+    public static func utf8BoundarySafePrefix(of data: Data, maxBytes: Int) -> Data {
+        guard maxBytes > 0, !data.isEmpty else { return Data() }
+        guard data.count > maxBytes else { return data }
+        return data.withUnsafeBytes { rawBuf -> Data in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return Data() }
+            var cut = maxBytes
+            var probe = cut - 1
+            let floorIdx = max(0, cut - 4)
+            while probe >= floorIdx && (base[probe] & 0xC0) == 0x80 {
+                if probe == 0 { break }
+                probe -= 1
+            }
+            if (base[probe] & 0xC0) == 0x80 {
+                cut = probe
+            } else {
+                let lead = base[probe]
+                let seqLen: Int =
+                    if lead < 0x80 {
+                        1
+                    } else if (lead & 0xE0) == 0xC0 {
+                        2
+                    } else if (lead & 0xF0) == 0xE0 {
+                        3
+                    } else if (lead & 0xF8) == 0xF0 {
+                        4
+                    } else {
+                        1
+                    }
+                if probe + seqLen > cut {
+                    cut = probe
+                }
+            }
+            guard cut > 0 else { return Data() }
+            return Data(bytes: base, count: cut)
+        }
+    }
+
+    public static func formatUTF8SafeReviewPatch(
+        _ patchData: Data,
+        changedFiles: [String],
+        maxBytes: Int = 40_000
+    ) -> String {
+        guard !patchData.isEmpty, maxBytes > 0 else { return "" }
+        let originalBytes = patchData.count
+        guard originalBytes > maxBytes else {
+            return Security.scrubSecrets(String(decoding: patchData, as: UTF8.self))
+        }
+        let safeSlice = utf8BoundarySafePrefix(of: patchData, maxBytes: maxBytes)
+        let shownBytes = safeSlice.count
+        let filesList = changedFiles.isEmpty ? "(none)" : changedFiles.joined(separator: ", ")
+        let banner =
+            "[TRUNCATED: original \(originalBytes) bytes, showing first \(shownBytes) UTF-8-safe bytes]\n"
+            + "Changed files (\(changedFiles.count)): \(filesList)\n"
+        let decodedBody = String(decoding: safeSlice, as: UTF8.self)
+        return Security.scrubSecrets(banner + decodedBody)
     }
 
     internal static func buildSlotIgnitionPrompt(nonce: String) -> String {

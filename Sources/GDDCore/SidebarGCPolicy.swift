@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct SidebarGCConfig: Codable, Sendable, Equatable {
@@ -248,6 +249,15 @@ public enum SidebarGCPlanner {
         return sec.isFinite && sec >= 0 ? min(sec, 365 * 86_400) : nil
     }
 
+    public static let savedImageFileGraceSeconds: TimeInterval = 7 * 86_400
+
+    public static func defaultIsSavedImageFilePresentAndNonEmpty(_ rawPath: String) -> Bool {
+        let expanded = NSString(string: rawPath).expandingTildeInPath
+        var st = Darwin.stat()
+        guard stat(expanded, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0
+    }
+
     public static func selectCandidates(
         runs: [RunRecord],
         now: Double,
@@ -255,7 +265,8 @@ public enum SidebarGCPlanner {
         request: SidebarGCRequest,
         inFlightHarvestRunIds: Set<String> = [],
         activeSlotRunIds: Set<String> = [],
-        activeSlotConversationIds: Set<String> = []
+        activeSlotConversationIds: Set<String> = [],
+        isSavedFilePresentAndNonEmpty: (String) -> Bool = defaultIsSavedImageFilePresentAndNonEmpty
     ) -> SidebarGCPlan {
         var grouped: [String: [RunRecord]] = [:]
         for run in runs {
@@ -292,13 +303,27 @@ public enum SidebarGCPlanner {
                 continue
             }
             let lastAct = group.map { max($0.updatedAt, $0.createdAt) }.max() ?? 0
+            let convAgeSeconds = max(0, now - lastAct)
             let isImg = group.contains { $0.strategy == .askImage }
             let isTask = !isImg && group.contains { $0.strategy.usesSlot }
             let latestStatus = group.max(by: { $0.updatedAt < $1.updatedAt })?.status
             let hasFail = (latestStatus == .failed || latestStatus == .cancelled)
-            let unsavedImg = group.contains {
-                $0.strategy == .askImage && $0.status == .done && $0.imageGenerated == true
-                    && ($0.savedTo?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let checkSavedFileOnDisk =
+                convAgeSeconds < savedImageFileGraceSeconds && !request.includeImages
+            let unsavedImg = group.contains { run in
+                guard run.strategy == .askImage, run.status == .done, run.imageGenerated == true
+                else {
+                    return false
+                }
+                let cleanSavedTo =
+                    run.savedTo?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if cleanSavedTo.isEmpty {
+                    return true
+                }
+                if checkSavedFileOnDisk {
+                    return !isSavedFilePresentAndNonEmpty(cleanSavedTo)
+                }
+                return false
             }
             let latestTitle = group.sorted { $0.updatedAt > $1.updatedAt }.compactMap(\.title).first {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -312,7 +337,7 @@ public enum SidebarGCPlanner {
                     hasFailedOrCancelled: hasFail,
                     hasUnsavedImage: unsavedImg,
                     lastActivityAt: lastAct,
-                    ageSeconds: max(0, now - lastAct),
+                    ageSeconds: convAgeSeconds,
                     title: latestTitle
                 ))
         }

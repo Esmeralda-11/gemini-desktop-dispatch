@@ -90,10 +90,6 @@ public enum FocusGuard {
         activeBatchLease?.isActive ?? false
     }
 
-    private static func asAXElement(_ ref: CFTypeRef) -> AXUIElement {
-        ref as! AXUIElement
-    }
-
     internal static func extractWindowFrame(from rawBounds: Any?) -> CGRect? {
         guard let rawBounds else { return nil }
         if let dict = rawBounds as? [String: Any],
@@ -107,9 +103,13 @@ public enum FocusGuard {
                 height: h)
         }
         let cfRef = rawBounds as AnyObject
-        return CFGetTypeID(cfRef) == CFDictionaryGetTypeID()
-            ? CGRect(dictionaryRepresentation: cfRef as! CFDictionary)
-            : nil
+        guard
+            let cfDict = cfSafeCast(
+                cfRef, expectedTypeID: CFDictionaryGetTypeID(), as: CFDictionary.self)
+        else {
+            return nil
+        }
+        return CGRect(dictionaryRepresentation: cfDict)
     }
 
     public static func isAppHidden(_ app: NSRunningApplication?) -> Bool {
@@ -121,10 +121,9 @@ public enum FocusGuard {
         AXUIElementSetMessagingTimeout(appEl, 0.3)
         var raw: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXHiddenAttribute as CFString, &raw) == .success,
-            let raw,
-            CFGetTypeID(raw) == CFBooleanGetTypeID()
+            let cfBool = cfSafeCast(raw, expectedTypeID: CFBooleanGetTypeID(), as: CFBoolean.self)
         {
-            return CFBooleanGetValue((raw as! CFBoolean))
+            return CFBooleanGetValue(cfBool)
         }
         return app.isHidden
     }
@@ -135,11 +134,11 @@ public enum FocusGuard {
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute as CFString, &focusedRef)
             == .success,
-            let focusedRef,
-            CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+            let focusedEl = cfSafeCast(
+                focusedRef, expectedTypeID: AXUIElementGetTypeID(), as: AXUIElement.self)
         {
             var axPID: pid_t = 0
-            if AXUIElementGetPid(asAXElement(focusedRef), &axPID) == .success,
+            if AXUIElementGetPid(focusedEl, &axPID) == .success,
                 axPID > 0,
                 let app = NSRunningApplication(processIdentifier: axPID),
                 !app.isTerminated
@@ -166,10 +165,10 @@ public enum FocusGuard {
         for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
             var win: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, attr as CFString, &win) == .success,
-                let win,
-                CFGetTypeID(win) == AXUIElementGetTypeID()
+                let winEl = cfSafeCast(
+                    win, expectedTypeID: AXUIElementGetTypeID(), as: AXUIElement.self)
             {
-                return AXElementHandle(asAXElement(win))
+                return AXElementHandle(winEl)
             }
         }
         return nil

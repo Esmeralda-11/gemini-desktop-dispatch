@@ -400,7 +400,7 @@ extension VirtualStageManager {
         syncUnparked: Bool = false,
         persistIfUnset: Bool = false
     ) async -> Bool {
-        let bounds = targetMain?.frame ?? stageFrame!
+        guard let bounds = targetMain?.frame ?? stageFrame else { return false }
         let inset = (targetMain == nil) ? StageTopologyPlanner.safeWindowInset : 0.0
         let desired: StageRect? = targetMain.map { main in
             let vis =
@@ -422,10 +422,13 @@ extension VirtualStageManager {
                 toVisibleMain: vis)
         }
         if let desired {
-            transientClampedMainFrame =
-                (lastMainScreenFrame != nil
-                    && !Self.approximatelyEqual(desired, lastMainScreenFrame!, tolerance: 2.0))
-                ? desired : nil
+            if let savedMain = lastMainScreenFrame,
+                !Self.approximatelyEqual(desired, savedMain, tolerance: 2.0)
+            {
+                transientClampedMainFrame = desired
+            } else {
+                transientClampedMainFrame = nil
+            }
         }
         let resizeMain =
             desired.map {

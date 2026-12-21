@@ -346,13 +346,16 @@ extension GeminiDriver {
         let sliced = await resolveTrailingAssistantRowElements(in: msgRoot, rowSnapshotDepth: 6)
         if sliced.hasRows && sliced.activeRows.isEmpty { return (nil, false) }
         let roots = sliced.hasRows ? sliced.activeRows : [msgRoot]
-        let button = roots.lazy.compactMap({ root in
-            ax.findFirstElement(in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false) {
-                ($0.role == "AXButton" || $0.role == "AXLink") && $0.enabled != false
-                    && GeminiSelectors.matchesExactApprovalButton(
-                        candidateLabel: GeminiSelectors.buttonCandidateLabel($0), requestedLabel: buttonName)
-            }
-        }).first
+        let button = Self.firstResolvedCandidate(in: roots) { root in
+            ax.findFirstElement(
+                in: root, maxDepth: 20, outlineRowLimit: 1, skipMessageListRows: false,
+                matching: {
+                    ($0.role == "AXButton" || $0.role == "AXLink") && $0.enabled != false
+                        && GeminiSelectors.matchesExactApprovalButton(
+                            candidateLabel: GeminiSelectors.buttonCandidateLabel($0),
+                            requestedLabel: buttonName)
+                })
+        }
         return (button, true)
     }
 
@@ -360,19 +363,15 @@ extension GeminiDriver {
         named buttonName: String, appEl: AXUIElement, window: AXUIElement
     ) -> AXUIElement? {
         let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
-        for modal in modals {
-            if let btn = ax.findFirstElement(
+        return Self.firstResolvedCandidate(in: modals) { modal in
+            ax.findFirstElement(
                 in: modal, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
                 matching: {
                     ($0.role == "AXButton" || $0.role == "AXLink") && $0.enabled != false
                         && GeminiSelectors.matchesExactApprovalButton(
                             candidateLabel: GeminiSelectors.buttonCandidateLabel($0), requestedLabel: buttonName)
                 })
-            {
-                return btn
-            }
         }
-        return nil
     }
 
     internal func submitApproval(

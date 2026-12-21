@@ -106,8 +106,11 @@ extension ExecutionPipeline {
             }
             polls += 1
             let remaining = max(0.01, deadline.timeIntervalSinceNow)
-            let toSlotTarget: (RunRecord) -> (slotPath: String, expectedNonce: String)? = {
-                ($0.status == .running && $0.strategy.usesSlot && $0.folder != nil) ? ($0.folder!, $0.runNonce) : nil
+            let toSlotTarget: (RunRecord) -> (slotPath: String, expectedNonce: String)? = { run in
+                guard run.status == .running, run.strategy.usesSlot, let folder = run.folder else {
+                    return nil
+                }
+                return (folder, run.runNonce)
             }
             var slotTargets = runIds.compactMap { states[$0] }.compactMap(toSlotTarget)
             if slotTargets.isEmpty && runIds.contains(where: { states[$0]?.status == .queued }) {
@@ -470,9 +473,13 @@ extension ExecutionPipeline {
                         wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
             }
             let hasOutputs = active.folder.map { Self.slotOutputsContainAnyFile(slotPath: $0) } ?? false
-            let hasGit =
-                (active.strategy == .slotGit && active.folder != nil)
-                ? await Self.slotGitHasAnyChanges(slotPath: active.folder!, baseCommit: active.baseCommit) : false
+            let hasGit: Bool
+            if active.strategy == .slotGit, let slotFolder = active.folder {
+                hasGit = await Self.slotGitHasAnyChanges(
+                    slotPath: slotFolder, baseCommit: active.baseCommit)
+            } else {
+                hasGit = false
+            }
             if probe.hasMismatchedNonce
                 || (!hasGit && Self.containsMismatchedRunNonce(in: markdown, expectedNonce: active.runNonce))
             {

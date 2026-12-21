@@ -86,13 +86,71 @@ private func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIEle
     if !list.contains(where: { CFEqual($0, element) }) { list.append(element) }
 }
 
+/// Non-blocking bounded worker pool without `DispatchSemaphore.wait` so Swift cooperative threads never block.
+internal final class AXBoundedWorkPool: Sendable {
+    internal static let defaultMaxConcurrency = 4
+
+    private struct State: @unchecked Sendable {
+        var activeCount: Int = 0
+        var pending: [@Sendable () -> Void] = []
+        var headIndex: Int = 0
+    }
+
+    internal let maxConcurrency: Int
+    private let queue: DispatchQueue
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    internal init(label: String, maxConcurrency: Int = AXBoundedWorkPool.defaultMaxConcurrency) {
+        self.maxConcurrency = max(1, maxConcurrency)
+        self.queue = DispatchQueue(label: label, qos: .userInitiated, attributes: .concurrent)
+    }
+
+    internal func enqueue(_ work: @escaping @Sendable () -> Void) {
+        let startWorker = lock.withLockUnchecked { state -> Bool in
+            if state.activeCount < maxConcurrency {
+                state.activeCount += 1
+                return true
+            }
+            state.pending.append(work)
+            return false
+        }
+        guard startWorker else { return }
+        queue.async { [self] in
+            self.drainWorker(initial: work)
+        }
+    }
+
+    private func drainWorker(initial: @escaping @Sendable () -> Void) {
+        var current: (@Sendable () -> Void)? = initial
+        while let job = current {
+            job()
+            current = lock.withLockUnchecked { state -> (@Sendable () -> Void)? in
+                guard state.headIndex < state.pending.count else {
+                    state.pending.removeAll(keepingCapacity: true)
+                    state.headIndex = 0
+                    state.activeCount = max(0, state.activeCount - 1)
+                    return nil
+                }
+                let next = state.pending[state.headIndex]
+                state.headIndex += 1
+                if state.headIndex >= 32 && state.headIndex * 2 >= state.pending.count {
+                    state.pending.removeFirst(state.headIndex)
+                    state.headIndex = 0
+                }
+                return next
+            }
+        }
+    }
+}
+
 /// Low-level macOS Accessibility (`AXUIElement`) client for `Gemini.app`.
 public struct AXClient: Sendable {
     public static let geminiBundleIdentifier = "com.google.GeminiMacOS"
+    public static let maxConcurrentAsyncPresses = 4
     private static let notInstalledMessage =
         "Gemini.app is not installed in /Applications or ~/Applications."
-    private static let asyncPressQueue = DispatchQueue(
-        label: "com.gdd.ax-async-press", qos: .userInitiated, attributes: .concurrent)
+    internal static let asyncPressPool = AXBoundedWorkPool(
+        label: "com.gdd.ax-async-press", maxConcurrency: maxConcurrentAsyncPresses)
     private static let nodeAttributes: [String] = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute,
         kAXDescriptionAttribute,
@@ -528,10 +586,12 @@ public struct AXClient: Sendable {
 
     public func findVerticalScrollBar(for outline: AXUIElement) -> AXUIElement? {
         func verticalBar(in el: AXUIElement) -> AXUIElement? {
-            if let raw = copyAttributeWithError(el, kAXVerticalScrollBarAttribute).0,
-                CFGetTypeID(raw) == AXUIElementGetTypeID()
+            if let bar = cfSafeCast(
+                copyAttributeWithError(el, kAXVerticalScrollBarAttribute).0,
+                expectedTypeID: AXUIElementGetTypeID(),
+                as: AXUIElement.self)
             {
-                return (raw as! AXUIElement)
+                return bar
             }
             return copyChildren(el).first {
                 readRole($0) == "AXScrollBar"
@@ -655,9 +715,14 @@ public struct AXClient: Sendable {
         guard !rawChildren.isEmpty else { return nil }
         if rawChildren.prefix(8).contains(where: { readRole($0) == "AXRow" }) { return rawChildren }
         guard depth < maxSearchDepth else { return nil }
-        return rawChildren.lazy.compactMap {
-            findMessageRowContainerChildren(in: $0, depth: depth + 1, maxSearchDepth: maxSearchDepth)
-        }.first
+        for child in rawChildren {
+            if let hit = findMessageRowContainerChildren(
+                in: child, depth: depth + 1, maxSearchDepth: maxSearchDepth)
+            {
+                return hit
+            }
+        }
+        return nil
     }
 
     @discardableResult public func press(_ element: AXUIElement) -> AXError {
@@ -675,7 +740,7 @@ public struct AXClient: Sendable {
     {
         let token = AXAsyncPressToken()
         let handle = AXElementHandle(element)
-        Self.asyncPressQueue.async {
+        Self.asyncPressPool.enqueue {
             AXUIElementSetMessagingTimeout(handle.element, timeout)
             token.complete(with: AXUIElementPerformAction(handle.element, action as CFString))
         }
@@ -845,10 +910,12 @@ public struct AXClient: Sendable {
     /// without pressing `AXMenuBarItem`, producing zero visual popup and zero focus change.
     @discardableResult
     public func pressMenuBarPasteItem(appEl: AXUIElement) -> Bool {
-        guard let rawBar = copyAttributeWithError(appEl, kAXMenuBarAttribute).0,
-            CFGetTypeID(rawBar) == AXUIElementGetTypeID()
+        guard
+            let menuBar = cfSafeCast(
+                copyAttributeWithError(appEl, kAXMenuBarAttribute).0,
+                expectedTypeID: AXUIElementGetTypeID(),
+                as: AXUIElement.self)
         else { return false }
-        let menuBar = rawBar as! AXUIElement
         let barItems = copyChildren(menuBar).filter { readRole($0) == "AXMenuBarItem" }
         guard !barItems.isEmpty else { return false }
         let prioritized = barItems.sorted { lhs, rhs in
@@ -1095,7 +1162,11 @@ public struct AXClient: Sendable {
             let value = arr[idx]
             let typeID = CFGetTypeID(value)
             if typeID == CFNullGetTypeID() { continue }
-            if typeID == AXValueGetTypeID() && AXValueGetType(value as! AXValue) == .axError { continue }
+            if let axVal = cfSafeCast(value, expectedTypeID: AXValueGetTypeID(), as: AXValue.self),
+                AXValueGetType(axVal) == .axError
+            {
+                continue
+            }
             out[attr] = value
         }
         return (out, err)
@@ -1116,13 +1187,15 @@ public struct AXClient: Sendable {
     private func copyAXValue<T>(
         _ element: AXUIElement, _ attribute: String, type: AXValueType, initial: T
     ) -> T? {
-        guard let raw = copyAttributeWithError(element, attribute).0,
-            CFGetTypeID(raw) == AXValueGetTypeID()
+        guard
+            let axVal = cfSafeCast(
+                copyAttributeWithError(element, attribute).0,
+                expectedTypeID: AXValueGetTypeID(),
+                as: AXValue.self),
+            AXValueGetType(axVal) == type
         else {
             return nil
         }
-        let axVal = raw as! AXValue
-        guard AXValueGetType(axVal) == type else { return nil }
         var out = initial
         return withUnsafeMutablePointer(to: &out) { AXValueGetValue(axVal, type, $0) } ? out : nil
     }
@@ -1148,10 +1221,10 @@ public struct AXClient: Sendable {
     }
 
     private func copyParentElement(_ element: AXUIElement) -> AXUIElement? {
-        guard let raw = copyAttributeWithError(element, kAXParentAttribute).0,
-            CFGetTypeID(raw) == AXUIElementGetTypeID()
-        else { return nil }
-        return (raw as! AXUIElement)
+        cfSafeCast(
+            copyAttributeWithError(element, kAXParentAttribute).0,
+            expectedTypeID: AXUIElementGetTypeID(),
+            as: AXUIElement.self)
     }
 
     private func readRole(_ element: AXUIElement) -> String {
@@ -1213,7 +1286,10 @@ public enum TurnObserver {
             thread.qualityOfService = .userInitiated
             thread.start()
             ready.wait()
-            self.runLoop = box.loop!
+            guard let initializedLoop = box.loop else {
+                preconditionFailure("SharedObserverThread failed to acquire CFRunLoop")
+            }
+            self.runLoop = initializedLoop
         }
 
         func perform(_ block: @escaping @Sendable () -> Void) {
@@ -1252,6 +1328,10 @@ public enum TurnObserver {
     }
 
     private final class ObserverSession: @unchecked Sendable {
+        private static let callbackRegistry = CallbackTokenRegistry<ObserverSession>()
+        private static let activeSessions = OSAllocatedUnfairLock<[UInt: ObserverSession]>(
+            initialState: [:])
+
         let gate: WaitGate
         private let cancelLock = OSAllocatedUnfairLock<Bool>(initialState: false)
         // Accessed exclusively on `SharedObserverThread`'s single CFRunLoop thread.
@@ -1260,7 +1340,7 @@ public enum TurnObserver {
         private var source: CFRunLoopSource?
         private var timer: CFRunLoopTimer?
         private var registered: [(handle: AXElementHandle, name: String)] = []
-        private var retainedPtr: UnsafeMutableRawPointer?
+        private var callbackTokenPtr: UnsafeMutableRawPointer?
 
         init(gate: WaitGate) { self.gate = gate }
 
@@ -1279,15 +1359,18 @@ public enum TurnObserver {
                 gate.finish(changed: false)
                 return
             }
-            let ptr = Unmanaged.passRetained(self).toOpaque()
-            self.retainedPtr = ptr
+            let ptr = Self.callbackRegistry.register(self)
+            let tokenKey = UInt(bitPattern: ptr)
+            Self.activeSessions.withLock { $0[tokenKey] = self }
+            self.callbackTokenPtr = ptr
             var createdObserver: AXObserver?
             let err = AXObserverCreate(
                 pid,
                 { _, _, _, refcon in
-                    guard let refcon else { return }
-                    Unmanaged<ObserverSession>.fromOpaque(refcon).takeUnretainedValue()
-                        .teardownOnRunLoop(changed: true)
+                    guard let session = ObserverSession.callbackRegistry.lookup(refcon) else {
+                        return
+                    }
+                    session.teardownOnRunLoop(changed: true)
                 }, &createdObserver)
             guard err == .success, let obs = createdObserver else {
                 teardownOnRunLoop(changed: false)
@@ -1325,6 +1408,14 @@ public enum TurnObserver {
             guard !tornDown else { return }
             tornDown = true
             cancelLock.withLock { $0 = true }
+            let tokenKey: UInt?
+            if let ptr = callbackTokenPtr {
+                callbackTokenPtr = nil
+                Self.callbackRegistry.unregister(ptr)
+                tokenKey = UInt(bitPattern: ptr)
+            } else {
+                tokenKey = nil
+            }
             let loop = CFRunLoopGetCurrent()
             if let tmr = timer {
                 CFRunLoopTimerInvalidate(tmr)
@@ -1343,9 +1434,8 @@ public enum TurnObserver {
                 observer = nil
             }
             gate.finish(changed: changed)
-            if let ptr = retainedPtr {
-                retainedPtr = nil
-                Unmanaged<ObserverSession>.fromOpaque(ptr).release()
+            if let tokenKey {
+                _ = Self.activeSessions.withLock { $0.removeValue(forKey: tokenKey) }
             }
         }
     }

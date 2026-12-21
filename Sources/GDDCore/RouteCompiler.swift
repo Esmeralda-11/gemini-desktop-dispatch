@@ -60,9 +60,12 @@ public enum Presets {
     public static func formatFooter(
         model: String, level: String?, elapsedSeconds: Double, mode: GeminiMode = .ask
     ) -> String {
-        let l =
-            (level?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? displayName(for: level!) : (mode == .task ? "Task" : "Auto")
+        let l: String
+        if let level, !level.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            l = displayName(for: level)
+        } else {
+            l = (mode == .task ? "Task" : "Auto")
+        }
         let sec = String(format: "%.1f", max(0, elapsedSeconds))
         return "— Gemini · \(displayName(for: model)) · \(l) · \(sec)s · \(mode.rawValue)"
     }
@@ -340,10 +343,11 @@ public struct CompiledPlan: Sendable, Equatable {
 
 public enum RouteCompiler {
     public static let autoSlotEscalationBytes = 16_384
-    private static let standaloneAtGRegex = try! NSRegularExpression(
+    private static let standaloneAtGRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[\s,，。：:\x3b；(（【])@g2?(?:\[|[\s,，。：:\x3b；)）】]|$)"#)
     public static func containsStandaloneAtG(_ text: String) -> Bool {
-        standaloneAtGRegex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
+        standaloneAtGRegex?.firstMatch(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
     }
     public static let directHeavyCues = [
         "原型", "单页", "微场景", "插件", "重构", "全仓", "盲审", "头脑风暴", "多方案", "比稿", "长文", "页面改造", "并行做", "槽位", "可视化页", "交互稿",
@@ -623,17 +627,22 @@ public enum RouteCompiler {
         let attachDiff = hasDiff || resolvedIntent == .review
 
         let tracks = try seeds.enumerated().map { (idx, seed) -> CompiledTrack in
-            let trackSpec =
-                (cleanedTrackInputs != nil && idx < cleanedTrackInputs!.count)
-                ? cleanedTrackInputs![idx] : nil
+            let trackSpec: ExplicitTrackInput? =
+                if let inputs = cleanedTrackInputs, idx < inputs.count { inputs[idx] } else { nil }
             var notes: [String] = []
             var downgradeBlocked = false
-            var chosenModel =
-                (reqModel?.isEmpty == false)
-                ? (Presets.normalizeModel(reqModel!) ?? reqModel!.lowercased()) : seed.model
-            var chosenLevel =
-                (reqLevel?.isEmpty == false)
-                ? (Presets.normalizeLevel(reqLevel!) ?? reqLevel!.lowercased()) : seed.level
+            var chosenModel: String =
+                if let rm = reqModel, !rm.isEmpty {
+                    Presets.normalizeModel(rm) ?? rm.lowercased()
+                } else {
+                    seed.model
+                }
+            var chosenLevel: String? =
+                if let rl = reqLevel, !rl.isEmpty {
+                    Presets.normalizeLevel(rl) ?? rl.lowercased()
+                } else {
+                    seed.level
+                }
             if profile != .fast {
                 if !allowModelDowngrade && ["carbon", "neon"].contains(seed.model)
                     && ["hydrogen", "auto"].contains(chosenModel)
@@ -804,10 +813,11 @@ public enum RouteCompiler {
 
     private static func wholeWord(_ haystack: String, _ needle: String) -> Bool {
         func isW(_ ch: Character) -> Bool {
-            ch.unicodeScalars.count == 1
-                && ((48...57).contains(ch.unicodeScalars.first!.value)
-                    || (65...90).contains(ch.unicodeScalars.first!.value)
-                    || (97...122).contains(ch.unicodeScalars.first!.value) || ch.unicodeScalars.first!.value == 95)
+            guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+                return false
+            }
+            let v = scalar.value
+            return (48...57).contains(v) || (65...90).contains(v) || (97...122).contains(v) || v == 95
         }
         var cur = haystack.startIndex
         while let r = haystack.range(of: needle, range: cur..<haystack.endIndex) {

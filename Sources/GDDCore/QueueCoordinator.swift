@@ -81,12 +81,14 @@ extension ExecutionPipeline {
     private func validateLaunchPlanInputs(
         tracks: [CompiledTrack], files: [ContextFileSpec], repoDir: String?, diff: String?
     ) throws {
-        for i in 0..<tracks.count where tracks[i].folder != nil {
-            for j in (i + 1)..<tracks.count
-            where tracks[j].folder != nil && Security.pathsOverlap(tracks[i].folder!, tracks[j].folder!) {
-                throw SecurityError.forbiddenMountPath(
-                    "Concurrent tasks mount overlapping folders ('\(tracks[i].folder!)' vs '\(tracks[j].folder!)')."
-                )
+        for i in 0..<tracks.count {
+            guard let folderI = tracks[i].folder else { continue }
+            for j in (i + 1)..<tracks.count {
+                if let folderJ = tracks[j].folder, Security.pathsOverlap(folderI, folderJ) {
+                    throw SecurityError.forbiddenMountPath(
+                        "Concurrent tasks mount overlapping folders ('\(folderI)' vs '\(folderJ)')."
+                    )
+                }
             }
         }
         try files.forEach { _ = try Security.validateInputFile($0.path) }

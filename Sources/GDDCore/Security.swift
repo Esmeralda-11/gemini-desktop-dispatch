@@ -41,17 +41,18 @@ public enum Security {
     ]
     public static let forbiddenMountExact: Set<String> = ["/", "/Users", "/Volumes", "/Applications"]
     public static let forbiddenHomeSubdirs = [".local", ".npm", ".nvm", ".cache", ".cargo", ".bun", ".deno"]
-    private static func rx(_ p: String, ci: Bool = false) -> NSRegularExpression {
-        try! NSRegularExpression(pattern: p, options: ci ? [.caseInsensitive] : [])
+    private static func rx(_ p: String, ci: Bool = false) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: p, options: ci ? [.caseInsensitive] : [])
     }
 
-    private static func hit(_ r: NSRegularExpression, _ s: String) -> Bool {
-        r.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil
+    private static func hit(_ r: NSRegularExpression?, _ s: String, defaultIfNil: Bool = false) -> Bool {
+        guard let r else { return defaultIfNil }
+        return r.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil
     }
 
-    private static func hitTrimmed(_ r: NSRegularExpression, _ s: String) -> Bool {
+    private static func hitTrimmed(_ r: NSRegularExpression?, _ s: String) -> Bool {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !t.isEmpty && hit(r, t)
+        return !t.isEmpty && hit(r, t, defaultIfNil: true)
     }
     private static let gitRefRegex = rx(#"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$"#),
         jobIdRegex = rx(#"^[A-Za-z0-9_-]{1,64}$"#)
@@ -412,21 +413,34 @@ public enum Security {
 
     public static func scrubSecrets(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        let s1 = pemPrivateKeyRegex.stringByReplacingMatches(
-            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "[REDACTED]")
-        return tokenSecretRegex.stringByReplacingMatches(
-            in: s1, range: NSRange(s1.startIndex..<s1.endIndex, in: s1), withTemplate: "[REDACTED]")
+        let s1 =
+            pemPrivateKeyRegex?.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..<text.endIndex, in: text),
+                withTemplate: "[REDACTED]"
+            ) ?? text
+        return tokenSecretRegex?.stringByReplacingMatches(
+            in: s1,
+            range: NSRange(s1.startIndex..<s1.endIndex, in: s1),
+            withTemplate: "[REDACTED]"
+        ) ?? s1
     }
 }
 
 public enum GDDPaths {
     private static func envDir(_ keys: [String], fallback: String) -> URL {
-        if let v = keys.lazy.compactMap({
-            ProcessInfo.processInfo.environment[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        }).first(where: { !$0.isEmpty }) {
-            return URL(fileURLWithPath: NSString(string: v).expandingTildeInPath, isDirectory: true)
+        for key in keys {
+            if let raw = ProcessInfo.processInfo.environment[key]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            {
+                return URL(
+                    fileURLWithPath: NSString(string: raw).expandingTildeInPath,
+                    isDirectory: true)
+            }
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(fallback, isDirectory: true)
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            fallback, isDirectory: true)
     }
 
     private static func item(_ name: String, _ stateDir: URL?) -> URL {

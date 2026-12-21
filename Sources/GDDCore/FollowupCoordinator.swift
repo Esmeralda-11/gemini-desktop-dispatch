@@ -66,7 +66,14 @@ extension ExecutionPipeline {
             throw SecurityError.invalidPath(
                 "Slot for job '\(ex.runId)' (status=\(ex.status.rawValue)) has already been released. \(hint)")
         }
-        let convRef = existing?.conversationRef ?? ConversationRef(id: conversationId!)
+        let convRef: ConversationRef
+        if let existing {
+            convRef = existing.conversationRef
+        } else if let conversationId, !conversationId.isEmpty {
+            convRef = ConversationRef(id: conversationId)
+        } else {
+            throw SecurityError.invalidPath("Requires 'job_id' or 'conversation_id'.")
+        }
         try RouteCompiler.validateConnectedAppCompatibility(
             hasConnectedApp: validatedConnectedApp != nil, mode: existing?.mode,
             usesTaskOrSlot: existing?.strategy.usesSlot == true)
@@ -154,11 +161,14 @@ extension ExecutionPipeline {
             }
             slotTextFiles = remainingText
         }
-        var finalPrompt =
-            (prompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? (try await WorkspaceEngine.packSmallContext(
-                basePrompt: prompt!, files: slotTextFiles, repoDir: repoDir, diff: diff
-            ).prompt) : ""
+        var finalPrompt: String
+        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            finalPrompt = try await WorkspaceEngine.packSmallContext(
+                basePrompt: prompt, files: slotTextFiles, repoDir: repoDir, diff: diff
+            ).prompt
+        } else {
+            finalPrompt = ""
+        }
         if !injectedBinaryNames.isEmpty {
             let listing = injectedBinaryNames.map { "- `\($0)`" }.joined(separator: "\n")
             finalPrompt += "\n\n新增附件已写入槽位输入目录：\n\(listing)"

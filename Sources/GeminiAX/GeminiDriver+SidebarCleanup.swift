@@ -5,6 +5,18 @@ import Foundation
 import GDDCore
 
 extension GeminiDriver {
+    internal static func firstResolvedCandidate<Source, Output>(
+        in candidates: [Source],
+        resolve: (Source) -> Output?
+    ) -> Output? {
+        for candidate in candidates {
+            if let hit = resolve(candidate) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     internal struct SidebarPageSnapshot: Sendable, Equatable {
         let visibleIds: [String]
         let totalRowCount: Int
@@ -351,9 +363,9 @@ extension GeminiDriver {
             outlineFound: Bool, modals: [AXUIElement], confirmBtn: AXUIElement?, rowVisible: Bool
         ) {
             let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
-            let confirm = modals.lazy.compactMap {
-                findModalButton(Self.deleteConfirmButtonLabels, in: $0)
-            }.first
+            let confirm = Self.firstResolvedCandidate(in: modals) { modal in
+                findModalButton(Self.deleteConfirmButtonLabels, in: modal)
+            }
             guard let outline = findSidebarOutlineElement(in: window) else {
                 return (false, modals, confirm, true)
             }
@@ -940,15 +952,13 @@ extension GeminiDriver {
     }
 
     internal func findNewChatLiveButton(in window: AXUIElement) -> AXUIElement? {
-        for pred in [GeminiSelectors.isPrimaryNewChatNode, GeminiSelectors.isFallbackNewChatHelpNode] {
-            if let hit = ax.findFirstElement(
+        Self.firstResolvedCandidate(
+            in: [GeminiSelectors.isPrimaryNewChatNode, GeminiSelectors.isFallbackNewChatHelpNode]
+        ) { pred in
+            ax.findFirstElement(
                 in: window, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
                 skipRoles: Self.nonControlRoles, matching: pred)
-            {
-                return hit
-            }
         }
-        return nil
     }
 
     internal func findActiveExitTempChatButton(in window: AXUIElement) -> AXUIElement? {
@@ -959,11 +969,12 @@ extension GeminiDriver {
     }
 
     internal func findModeLiveButton(_ mode: GeminiMode, in window: AXUIElement) -> AXUIElement? {
-        [ax.findRightPaneElement(in: window), window].compactMap { $0 }.lazy.compactMap {
+        Self.firstResolvedCandidate(in: [ax.findRightPaneElement(in: window), window].compactMap { $0 }) { root in
             ax.findFirstElement(
-                in: $0, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true,
-                skipRoles: Self.nonControlRoles, matching: { GeminiSelectors.isModeButton($0, mode: mode) })
-        }.first
+                in: root, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true,
+                skipRoles: Self.nonControlRoles,
+                matching: { GeminiSelectors.isModeButton($0, mode: mode) })
+        }
     }
 
     internal func findModelSelectorLiveButton(in splitGroup: AXUIElement) -> AXUIElement? {

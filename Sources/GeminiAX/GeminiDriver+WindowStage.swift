@@ -409,9 +409,17 @@ extension GeminiDriver {
         }
         let visibleMain = windowPositioner.visibleMainDisplayFrame()
         func effectiveBoundsAndInset(for disp: DisplayInfo) -> (bounds: StageRect, inset: Double) {
-            let bounds =
-                (disp.isMain && visibleMain != nil && visibleMain!.width > 0 && visibleMain!.height > 0
-                    && disp.frame.intersects(visibleMain!)) ? visibleMain! : disp.frame
+            let bounds: StageRect
+            if disp.isMain,
+                let vm = visibleMain,
+                vm.width > 0,
+                vm.height > 0,
+                disp.frame.intersects(vm)
+            {
+                bounds = vm
+            } else {
+                bounds = disp.frame
+            }
             let fits =
                 bounds.width >= StageWindowPrefsStore.minimumValidWidth + StageTopologyPlanner
                 .safeWindowInset * 2.0

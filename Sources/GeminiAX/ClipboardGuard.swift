@@ -41,12 +41,23 @@ public protocol PasteboardAccessing: Sendable {
         -> Int
     func readImageData() -> Data?
     @discardableResult func restore(_ snapshot: PasteboardSnapshot) -> Bool
+    @discardableResult func restoreIfChangeCountMatches(
+        _ expectedChangeCount: Int, snapshot: PasteboardSnapshot
+    ) -> Bool
 }
 
 extension PasteboardAccessing {
     @discardableResult
     public func writeTransientReferenceImage(data: Data, imageUTI: String, fileURL: URL) -> Int {
         writeFileURL(fileURL)
+    }
+
+    @discardableResult
+    public func restoreIfChangeCountMatches(
+        _ expectedChangeCount: Int, snapshot: PasteboardSnapshot
+    ) -> Bool {
+        guard changeCount == expectedChangeCount else { return false }
+        return restore(snapshot)
     }
 }
 
@@ -103,12 +114,25 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return canon.isEmpty ? nil : canon
     }()
 
-    private let pasteboard: NSPasteboard
+    private let pasteboardOverride: NSPasteboard?
+    private let changeCountFn: (NSPasteboard) -> Int
+    private let clearContentsFn: (NSPasteboard) -> Int
+    private let pasteboardItemsFn: (NSPasteboard) -> [NSPasteboardItem]?
     private let prepareContentsFn: (NSPasteboard, NSPasteboard.ContentsOptions) -> Int
     private let writeObjectsFn: (NSPasteboard, [any NSPasteboardWriting]) -> Bool
 
+    private var pasteboardOnMain: NSPasteboard {
+        pasteboardOverride ?? .general
+    }
+
     internal init(
-        pasteboard: NSPasteboard,
+        pasteboard: NSPasteboard? = nil,
+        changeCountFn: @escaping (NSPasteboard) -> Int = { $0.changeCount },
+        clearContentsFn: @escaping (NSPasteboard) -> Int = {
+            $0.clearContents()
+            return $0.changeCount
+        },
+        pasteboardItemsFn: @escaping (NSPasteboard) -> [NSPasteboardItem]? = { $0.pasteboardItems },
         prepareContentsFn: @escaping (NSPasteboard, NSPasteboard.ContentsOptions) -> Int = {
             $0.prepareForNewContents(with: $1)
         },
@@ -116,13 +140,21 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
             $0.writeObjects($1)
         }
     ) {
-        self.pasteboard = pasteboard
+        self.pasteboardOverride = pasteboard
+        self.changeCountFn = changeCountFn
+        self.clearContentsFn = clearContentsFn
+        self.pasteboardItemsFn = pasteboardItemsFn
         self.prepareContentsFn = prepareContentsFn
         self.writeObjectsFn = writeObjectsFn
     }
 
     public convenience init() {
-        self.init(pasteboard: .general)
+        self.init(pasteboard: nil)
+    }
+
+    @inline(__always)
+    internal static func onMainThreadSync<T>(_ body: () -> T) -> T {
+        Thread.isMainThread ? body() : DispatchQueue.main.sync(execute: body)
     }
 
     public static func isBenignDynamicType(_ rawType: String) -> Bool {
@@ -134,76 +166,89 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return lower.contains("promised") || (lower.contains("promise") && lower.contains("file"))
     }
 
-    public var changeCount: Int { pasteboard.changeCount }
+    public var changeCount: Int {
+        Self.onMainThreadSync { changeCountFn(pasteboardOnMain) }
+    }
 
     public func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot {
-        autoreleasepool {
-            let pb = pasteboard
-            guard let pbItems = pb.pasteboardItems, !pbItems.isEmpty else { return PasteboardSnapshot() }
-            var snapshots: [PasteboardItemSnapshot] = []
-            var totalBytes = 0
-            var truncated = false
-            var hadSkipped = false
-            for item in pbItems {
-                let hasPNG = item.types.contains(.png)
-                var pairs: [(String, Data)] = []
-                for pbType in item.types {
-                    let raw = pbType.rawValue
-                    if Self.isBenignDynamicType(raw) || (hasPNG && pbType == .tiff) { continue }
-                    if Self.isPromisedType(raw) {
-                        hadSkipped = true
-                        continue
-                    }
-                    guard let data = item.data(forType: pbType) else { continue }
-                    if totalBytes + data.count > maxTotalBytes {
-                        truncated = true
-                        hadSkipped = true
-                        continue
-                    }
-                    totalBytes += data.count
-                    pairs.append((raw, data))
+        Self.onMainThreadSync {
+            autoreleasepool {
+                let pb = pasteboardOnMain
+                guard let pbItems = pasteboardItemsFn(pb), !pbItems.isEmpty else {
+                    return PasteboardSnapshot()
                 }
-                if !pairs.isEmpty { snapshots.append(PasteboardItemSnapshot(typesAndData: pairs)) }
+                var snapshots: [PasteboardItemSnapshot] = []
+                var totalBytes = 0
+                var truncated = false
+                var hadSkipped = false
+                for item in pbItems {
+                    let hasPNG = item.types.contains(.png)
+                    var pairs: [(String, Data)] = []
+                    for pbType in item.types {
+                        let raw = pbType.rawValue
+                        if Self.isBenignDynamicType(raw) || (hasPNG && pbType == .tiff) { continue }
+                        if Self.isPromisedType(raw) {
+                            hadSkipped = true
+                            continue
+                        }
+                        guard let data = item.data(forType: pbType) else { continue }
+                        if totalBytes + data.count > maxTotalBytes {
+                            truncated = true
+                            hadSkipped = true
+                            continue
+                        }
+                        totalBytes += data.count
+                        pairs.append((raw, data))
+                    }
+                    if !pairs.isEmpty {
+                        snapshots.append(PasteboardItemSnapshot(typesAndData: pairs))
+                    }
+                }
+                return PasteboardSnapshot(
+                    items: snapshots, totalBytes: totalBytes,
+                    truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
             }
-            return PasteboardSnapshot(
-                items: snapshots, totalBytes: totalBytes,
-                truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
         }
     }
 
     @discardableResult
     public func clearContents() -> Int {
-        pasteboard.clearContents()
-        return pasteboard.changeCount
+        Self.onMainThreadSync {
+            clearContentsFn(pasteboardOnMain)
+        }
     }
 
     @discardableResult
     public func writeFileURL(_ url: URL) -> Int {
-        let pb = pasteboard
-        let preparedCount = prepareContentsFn(pb, Self.stagedContentsOptions)
-        _ = writeObjectsFn(pb, [url as NSURL])
-        let liveCount = pb.changeCount
-        return liveCount != 0 ? liveCount : preparedCount
+        Self.onMainThreadSync {
+            let pb = pasteboardOnMain
+            let preparedCount = prepareContentsFn(pb, Self.stagedContentsOptions)
+            _ = writeObjectsFn(pb, [url as NSURL])
+            let liveCount = changeCountFn(pb)
+            return liveCount != 0 ? liveCount : preparedCount
+        }
     }
 
     @discardableResult
     public func writeTransientReferenceImage(data: Data, imageUTI: String, fileURL: URL) -> Int {
-        let pb = pasteboard
-        let preparedCount = prepareContentsFn(pb, Self.stagedContentsOptions)
-        let item = NSPasteboardItem()
-        for marker in Self.transientPasteboardTypes {
-            _ = item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
-        }
-        if !data.isEmpty && !imageUTI.isEmpty {
-            _ = item.setData(data, forType: NSPasteboard.PasteboardType(imageUTI))
-        }
         let urlData = fileURL.standardizedFileURL.dataRepresentation
-        if !urlData.isEmpty {
-            _ = item.setData(urlData, forType: .fileURL)
+        return Self.onMainThreadSync {
+            let pb = pasteboardOnMain
+            let preparedCount = prepareContentsFn(pb, Self.stagedContentsOptions)
+            let item = NSPasteboardItem()
+            for marker in Self.transientPasteboardTypes {
+                _ = item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
+            }
+            if !data.isEmpty && !imageUTI.isEmpty {
+                _ = item.setData(data, forType: NSPasteboard.PasteboardType(imageUTI))
+            }
+            if !urlData.isEmpty {
+                _ = item.setData(urlData, forType: .fileURL)
+            }
+            _ = writeObjectsFn(pb, [item])
+            let liveCount = changeCountFn(pb)
+            return liveCount != 0 ? liveCount : preparedCount
         }
-        _ = writeObjectsFn(pb, [item])
-        let liveCount = pb.changeCount
-        return liveCount != 0 ? liveCount : preparedCount
     }
 
     private static func hasUnsafeSymlinkComponent(in path: String) -> Bool {
@@ -367,43 +412,71 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return nil
     }
 
-    public func readImageData() -> Data? {
-        let pb = pasteboard
-        let legacyFilenames = NSPasteboard.PasteboardType("NSFilenamesPboardType")
-        return Self.extractImageData(
-            readType: { pbType in
-                if let direct = pb.data(forType: pbType), !direct.isEmpty { return direct }
-                return pb.pasteboardItems?.lazy.compactMap { $0.data(forType: pbType) }.first {
-                    !$0.isEmpty
-                }
-            },
-            hasFileURL: {
-                pb.types?.contains(.fileURL) == true || pb.types?.contains(legacyFilenames) == true
-                    || (pb.pasteboardItems?.contains {
-                        $0.types.contains(.fileURL) || $0.types.contains(legacyFilenames)
-                    } == true)
-            },
-            fallbackImageData: {
-                autoreleasepool {
-                    guard let tiff = NSImage(pasteboard: pb)?.tiffRepresentation, !tiff.isEmpty else {
-                        return nil
-                    }
-                    return tiff
-                }
-            }
-        )
+    private enum MainThreadPasteboardImageProbe {
+        case directData(Data)
+        case candidateFileURL(Data)
+        case none
     }
 
-    @discardableResult
-    public func restore(_ snapshot: PasteboardSnapshot) -> Bool {
+    public func readImageData() -> Data? {
+        let legacyFilenames = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        let probe: MainThreadPasteboardImageProbe = Self.onMainThreadSync {
+            let pb = pasteboardOnMain
+            let items = pasteboardItemsFn(pb) ?? []
+            func readTypeOnMain(_ pbType: NSPasteboard.PasteboardType) -> Data? {
+                if let direct = pb.data(forType: pbType), !direct.isEmpty {
+                    return direct
+                }
+                for item in items {
+                    if let itemData = item.data(forType: pbType), !itemData.isEmpty {
+                        return itemData
+                    }
+                }
+                return nil
+            }
+            for pbType in Self.supportedDirectImageTypes {
+                if let direct = readTypeOnMain(pbType) {
+                    return .directData(direct)
+                }
+            }
+            if let fileURLData = readTypeOnMain(.fileURL) {
+                return .candidateFileURL(fileURLData)
+            }
+            let hasFileURL =
+                pb.types?.contains(.fileURL) == true
+                || pb.types?.contains(legacyFilenames) == true
+                || items.contains {
+                    $0.types.contains(.fileURL) || $0.types.contains(legacyFilenames)
+                }
+            if hasFileURL {
+                return .none
+            }
+            return autoreleasepool {
+                guard let tiff = NSImage(pasteboard: pb)?.tiffRepresentation, !tiff.isEmpty else {
+                    return .none
+                }
+                return .directData(tiff)
+            }
+        }
+        switch probe {
+        case .directData(let data):
+            return data
+        case .candidateFileURL(let rawFileURLData):
+            return Self.readSafeLocalImageFileURL(rawFileURLData)
+        case .none:
+            return nil
+        }
+    }
+
+    private func restoreOnMainThread(_ snapshot: PasteboardSnapshot) -> Bool {
         if snapshot.truncated || snapshot.hadSkippedLargeOrPromised {
             Self.logger.warning(
                 "Clipboard snapshot skipped oversized or promised items; skipping destructive clear during restore."
             )
             return false
         }
-        let pb = pasteboard
-        pb.clearContents()
+        let pb = pasteboardOnMain
+        _ = clearContentsFn(pb)
         guard !snapshot.items.isEmpty else { return true }
         var rebuilt: [NSPasteboardItem] = []
         for snapItem in snapshot.items {
@@ -415,7 +488,22 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
             }
             if wroteAny { rebuilt.append(pbItem) }
         }
-        return rebuilt.isEmpty ? true : pb.writeObjects(rebuilt)
+        return rebuilt.isEmpty ? true : writeObjectsFn(pb, rebuilt)
+    }
+
+    @discardableResult
+    public func restore(_ snapshot: PasteboardSnapshot) -> Bool {
+        Self.onMainThreadSync { restoreOnMainThread(snapshot) }
+    }
+
+    @discardableResult
+    public func restoreIfChangeCountMatches(
+        _ expectedChangeCount: Int, snapshot: PasteboardSnapshot
+    ) -> Bool {
+        Self.onMainThreadSync {
+            guard changeCountFn(pasteboardOnMain) == expectedChangeCount else { return false }
+            return restoreOnMainThread(snapshot)
+        }
     }
 }
 
@@ -437,12 +525,12 @@ public actor ClipboardGuard {
 
     private final class PasteboardActivityTracker: Sendable {
         struct State {
-            var observedChangeCount: Int
+            var observedChangeCount: Int?
             var lastExternalChangeUptime: TimeInterval?
         }
         private let lock: OSAllocatedUnfairLock<State>
 
-        init(initialChangeCount: Int) {
+        init(initialChangeCount: Int?) {
             self.lock = OSAllocatedUnfairLock(
                 initialState: State(observedChangeCount: initialChangeCount, lastExternalChangeUptime: nil))
         }
@@ -453,7 +541,11 @@ public actor ClipboardGuard {
 
         func externalIdleSeconds(currentCount: Int, nowUptime: TimeInterval) -> TimeInterval {
             lock.withLock { state in
-                if currentCount != state.observedChangeCount {
+                guard let observed = state.observedChangeCount else {
+                    state.observedChangeCount = currentCount
+                    return .greatestFiniteMagnitude
+                }
+                if currentCount != observed {
                     state.observedChangeCount = currentCount
                     state.lastExternalChangeUptime = nowUptime
                     return 0.0
@@ -503,7 +595,8 @@ public actor ClipboardGuard {
         )
         (self.stagedReferenceTTLSeconds, self.idleTimeProvider, self.sleepFn) =
             (stagedReferenceTTLSeconds, idleTimeProvider, sleepFn)
-        self.pasteboardTracker = PasteboardActivityTracker(initialChangeCount: pasteboard.changeCount)
+        let initialCount: Int? = (pasteboard is SystemPasteboardAccess) ? nil : pasteboard.changeCount
+        self.pasteboardTracker = PasteboardActivityTracker(initialChangeCount: initialCount)
     }
 
     internal static func formatSnapshotLimitLabel(bytes: Int = defaultMaxSnapshotBytes) -> String {
@@ -528,14 +621,16 @@ public actor ClipboardGuard {
     }
 
     private func restoreIfUnchanged(_ snapshot: PasteboardSnapshot, expectedCount: Int) -> Bool {
-        guard pasteboard.changeCount == expectedCount else {
-            _ = pasteboardTracker.externalIdleSeconds(
-                currentCount: pasteboard.changeCount, nowUptime: ProcessInfo.processInfo.systemUptime)
-            return false
+        if pasteboard.restoreIfChangeCountMatches(expectedCount, snapshot: snapshot) {
+            pasteboardTracker.recordSelfMutation(pasteboard.changeCount)
+            return true
         }
-        let ok = pasteboard.restore(snapshot)
-        pasteboardTracker.recordSelfMutation(pasteboard.changeCount)
-        return ok
+        let liveCount = pasteboard.changeCount
+        if liveCount != expectedCount {
+            _ = pasteboardTracker.externalIdleSeconds(
+                currentCount: liveCount, nowUptime: ProcessInfo.processInfo.systemUptime)
+        }
+        return false
     }
 
     private func acquireLock() async throws {
@@ -782,18 +877,27 @@ public actor ClipboardGuard {
             }
 
             func restoreInitialIfOwned(expectedCount: Int) -> Bool {
-                let currentCount = pasteboard.changeCount
-                if currentCount != expectedCount {
-                    _ = pasteboardTracker.externalIdleSeconds(
-                        currentCount: currentCount,
-                        nowUptime: ProcessInfo.processInfo.systemUptime
-                    )
-                    guard isCurrentClipboardStagedEcho() else {
-                        return false
-                    }
+                if pasteboard.restoreIfChangeCountMatches(expectedCount, snapshot: initialSnapshot) {
+                    pasteboardTracker.recordSelfMutation(pasteboard.changeCount)
+                    return true
                 }
-                let ok = pasteboard.restore(initialSnapshot)
-                pasteboardTracker.recordSelfMutation(pasteboard.changeCount)
+                let currentCount = pasteboard.changeCount
+                guard currentCount != expectedCount else {
+                    return false
+                }
+                _ = pasteboardTracker.externalIdleSeconds(
+                    currentCount: currentCount,
+                    nowUptime: ProcessInfo.processInfo.systemUptime
+                )
+                guard isCurrentClipboardStagedEcho() else {
+                    return false
+                }
+                let echoCount = pasteboard.changeCount
+                let ok = pasteboard.restoreIfChangeCountMatches(
+                    echoCount, snapshot: initialSnapshot)
+                if ok {
+                    pasteboardTracker.recordSelfMutation(pasteboard.changeCount)
+                }
                 return ok
             }
 
@@ -974,7 +1078,12 @@ public actor ClipboardGuard {
                     }
                 }
             }
-            let restored = isCurrentClipboardStagedEcho() ? pasteboard.restore(initialSnapshot) : false
+            var restored = false
+            if isCurrentClipboardStagedEcho() {
+                let echoCount = pasteboard.changeCount
+                restored = pasteboard.restoreIfChangeCountMatches(
+                    echoCount, snapshot: initialSnapshot)
+            }
             if restored { pasteboardTracker.recordSelfMutation(pasteboard.changeCount) }
             return ReferenceImagePasteOutcome(
                 mountedOrUploading: false,

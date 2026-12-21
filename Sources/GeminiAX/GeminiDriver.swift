@@ -112,7 +112,11 @@ public struct GeminiDriver: GeminiDriving {
 
         func setLastAttachedFolder(_ folderPath: String?, for pid: pid_t, now: Date = Date()) {
             if pid > 0 {
-                attachedFolderEntry = (folderPath?.isEmpty == false) ? (pid, folderPath!, now) : nil
+                if let folderPath, !folderPath.isEmpty {
+                    attachedFolderEntry = (pid, folderPath, now)
+                } else {
+                    attachedFolderEntry = nil
+                }
             }
         }
 

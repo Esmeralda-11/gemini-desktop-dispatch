@@ -1070,15 +1070,21 @@ public final class LedgerStore: @unchecked Sendable {
             [sessionId, sinceEpoch]) > 0
     }
 
-    public func listRuns(limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil) -> [RunRecord] {
-        let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasSid = (sid?.isEmpty == false)
+    public func listRuns(
+        limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil
+    ) -> [RunRecord] {
+        let trimmedSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptySid = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
         let clauses = [
-            hasSid ? "session_id = ?" : "", activeOnly ? "status IN ('queued','running','needs_approval')" : "",
+            nonEmptySid != nil ? "session_id = ?" : "",
+            activeOnly ? "status IN ('queued','running','needs_approval')" : "",
         ].filter { !$0.isEmpty }
+        let whereClause = clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")
+        let params: [any SQLBindable] =
+            if let sid = nonEmptySid { [sid, max(1, limit)] } else { [max(1, limit)] }
         return queryRuns(
-            "SELECT payload_json FROM runs\(clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")) ORDER BY updated_at DESC LIMIT ?",
-            hasSid ? [sid!, max(1, limit)] : [max(1, limit)])
+            "SELECT payload_json FROM runs\(whereClause) ORDER BY updated_at DESC LIMIT ?",
+            params)
     }
 
     private func queryScopedStatusRuns(
@@ -1151,14 +1157,15 @@ public final class LedgerStore: @unchecked Sendable {
         -> QuickAttentionSummary
     {
         (try? withDB { handle in
-            let hasScope = (sessionId?.isEmpty == false && sessionId != "default")
+            let scopedSid: String? =
+                if let sid = sessionId, !sid.isEmpty, sid != "default" { sid } else { nil }
             let nullCutoff = now - 86_400
             let clause =
-                hasScope
+                scopedSid != nil
                 ? " AND (session_id = ? OR (session_id IS NULL AND updated_at >= ?))"
                 : " AND (session_id IS NOT NULL OR updated_at >= ?)"
             let params: [any SQLBindable] =
-                (hasScope && sessionId != nil) ? [sessionId!, nullCutoff] : [nullCutoff]
+                if let sid = scopedSid { [sid, nullCutoff] } else { [nullCutoff] }
             return QuickAttentionSummary(
                 approvalRuns: queryJSONUnlocked(
                     handle,
@@ -1380,7 +1387,10 @@ public final class LedgerStore: @unchecked Sendable {
             Dictionary(
                 uniqueKeysWithValues: queryUnlocked(
                     $0, "SELECT tier, reason FROM tier_cooldowns WHERE until_epoch > ?", [now]
-                ) { r in (r.text(0) != nil && r.text(1) != nil) ? (r.text(0)!, r.text(1)!) : nil })
+                ) { r in
+                    guard let tier = r.text(0), let reason = r.text(1) else { return nil }
+                    return (tier, reason)
+                })
         }) ?? [:]
     }
 

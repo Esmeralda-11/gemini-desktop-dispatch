@@ -245,10 +245,11 @@ public enum GeminiSelectors {
     public static func parseModelSelectorDescription(_ raw: String) -> (model: String?, level: String?) {
         var prefix = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prefix.isEmpty else { return (nil, nil) }
-        if let sepRange = [", Choose model", ", Select model", "，选择模型", "、选择模型", ", select model"].lazy
-            .compactMap({ prefix.range(of: $0, options: .caseInsensitive) }).first
-        {
-            prefix = String(prefix[..<sepRange.lowerBound])
+        for sep in [", Choose model", ", Select model", "，选择模型", "、选择模型", ", select model"] {
+            if let sepRange = prefix.range(of: sep, options: .caseInsensitive) {
+                prefix = String(prefix[..<sepRange.lowerBound])
+                break
+            }
         }
         for lead in ["当前模式为", "current mode is"] where prefix.lowercased().hasPrefix(lead) {
             prefix = String(prefix.dropFirst(lead.count))
