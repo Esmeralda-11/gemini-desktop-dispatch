@@ -33,8 +33,7 @@ public enum VerifyProfile: String, Codable, Sendable, CaseIterable, Equatable {
 
 public struct VerifyOutcome: Codable, Sendable, Equatable {
     public var profile: String, passed: Bool, summary: String, command: String?, exitCode: Int?,
-        outputTail: String?,
-        issues: [String], nonReworkable: Bool, durationSec: Double
+        outputTail: String?, issues: [String], nonReworkable: Bool, durationSec: Double
     public func toJSON() -> JSONValue {
         let opt: [String: JSONValue?] = [
             "command": command.map(JSONValue.string), "exit_code": exitCode.map(JSONValue.int),
@@ -47,6 +46,26 @@ public struct VerifyOutcome: Codable, Sendable, Equatable {
                 "non_reworkable": .bool(nonReworkable),
                 "duration_sec": .double((durationSec * 1000).rounded() / 1000),
             ].merging(opt.compactMapValues { $0 }) { _, new in new })
+    }
+
+    internal static func fromJSONString(_ raw: String?) -> VerifyOutcome? {
+        guard let data = raw?.data(using: .utf8),
+            let obj = (try? JSONDecoder().decode(JSONValue.self, from: data))?.objectValue,
+            let profile = obj["profile"]?.stringValue,
+            let passed = obj["passed"]?.boolValue,
+            let summary = obj["summary"]?.stringValue
+        else { return nil }
+        let issues = obj["issues"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let duration: Double =
+            if case .double(let d) = obj["duration_sec"] { d }
+            else if case .int(let i) = obj["duration_sec"] { Double(i) }
+            else { 0 }
+        return VerifyOutcome(
+            profile: profile, passed: passed, summary: summary,
+            command: obj["command"]?.stringValue, exitCode: obj["exit_code"]?.intValue,
+            outputTail: obj["output_tail"]?.stringValue, issues: issues,
+            nonReworkable: obj["non_reworkable"]?.boolValue ?? false,
+            durationSec: duration)
     }
 }
 
@@ -482,10 +501,8 @@ public struct WorkspaceEngine: Sendable {
     private struct MonotonicLeaseEntry: Sendable {
         var leaseId: String
         var runId: String?
-        var recordedWallAcquiredAt: Double
-        var recordedWallExpiresAt: Double
-        var acquiredUptime: Double
-        var expiresAtUptime: Double
+        var recordedWallAcquiredAt, recordedWallExpiresAt: Double
+        var acquiredUptime, lastSampledUptime, accumulatedActiveSeconds, expiresAtUptime: Double
     }
 
     private static let monotonicLeaseTable =
@@ -516,21 +533,9 @@ public struct WorkspaceEngine: Sendable {
 
     public init(
         ledger: LedgerStore, slotsRoot: URL = GDDPaths.defaultSlotsRootURL,
-        runsRoot: URL = GDDPaths.defaultRunsDirectoryURL
-    ) {
-        self.ledger = ledger
-        self.slotsRoot = slotsRoot
-        self.runsRoot = runsRoot
-        self.wallNowProvider = { Date().timeIntervalSince1970 }
-        self.uptimeProvider = { ProcessInfo.processInfo.systemUptime }
-    }
-
-    public init(
-        ledger: LedgerStore,
-        slotsRoot: URL = GDDPaths.defaultSlotsRootURL,
         runsRoot: URL = GDDPaths.defaultRunsDirectoryURL,
-        wallNowProvider: @escaping @Sendable () -> Double,
-        uptimeProvider: @escaping @Sendable () -> Double
+        wallNowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
+        uptimeProvider: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.ledger = ledger
         self.slotsRoot = slotsRoot
@@ -543,24 +548,21 @@ public struct WorkspaceEngine: Sendable {
         "\(Self.normalizePathForAuthMatch(slotsRoot.path))::\(slotId)"
     }
 
-    internal func effectiveUptime(at _: Double = 0) -> Double {
-        uptimeProvider()
-    }
+    internal func effectiveUptime(at _: Double = 0) -> Double { uptimeProvider() }
 
     private func recordMonotonicLease(
         slotId: String, leaseId: String, runId: String?, wallAcquiredAt: Double, wallExpiresAt: Double,
-        acquiredUptime: Double, expiresAtUptime: Double
+        acquiredUptime: Double, lastSampledUptime: Double? = nil,
+        accumulatedActiveSeconds: Double = 0, expiresAtUptime: Double
     ) {
         let key = monotonicLeaseKey(for: slotId)
         Self.monotonicLeaseTable.withLock { table in
             table[key] = MonotonicLeaseEntry(
-                leaseId: leaseId,
-                runId: runId,
-                recordedWallAcquiredAt: wallAcquiredAt,
-                recordedWallExpiresAt: wallExpiresAt,
-                acquiredUptime: acquiredUptime,
-                expiresAtUptime: expiresAtUptime
-            )
+                leaseId: leaseId, runId: runId, recordedWallAcquiredAt: wallAcquiredAt,
+                recordedWallExpiresAt: wallExpiresAt, acquiredUptime: acquiredUptime,
+                lastSampledUptime: lastSampledUptime ?? acquiredUptime,
+                accumulatedActiveSeconds: max(0, accumulatedActiveSeconds),
+                expiresAtUptime: expiresAtUptime)
         }
     }
 
@@ -575,14 +577,10 @@ public struct WorkspaceEngine: Sendable {
     }
 
     private func validMonotonicEntry(for slot: SlotLeaseRecord) -> MonotonicLeaseEntry? {
-        guard slot.status == "leased" || slot.status == "acquiring", let leaseId = slot.leaseId else {
-            return nil
-        }
-        let key = monotonicLeaseKey(for: slot.slotId)
-        guard let entry = Self.monotonicLeaseTable.withLock({ $0[key] }), entry.leaseId == leaseId
-        else {
-            return nil
-        }
+        guard slot.status == "leased" || slot.status == "acquiring", let leaseId = slot.leaseId,
+            let entry = Self.monotonicLeaseTable.withLock({ $0[monotonicLeaseKey(for: slot.slotId)] }),
+            entry.leaseId == leaseId
+        else { return nil }
         if let wallExp = slot.expiresAt, abs(wallExp - entry.recordedWallExpiresAt) > 1.0 {
             return nil
         }
@@ -593,24 +591,18 @@ public struct WorkspaceEngine: Sendable {
         -> Double?
     {
         guard let entry = validMonotonicEntry(for: slot) else { return nil }
-        let refWall = wallNow ?? wallNowProvider()
-        return entry.expiresAtUptime - effectiveUptime(at: refWall)
+        return entry.expiresAtUptime - effectiveUptime(at: wallNow ?? wallNowProvider())
     }
 
     public func isMonotonicLeaseActive(for slot: SlotLeaseRecord, at wallNow: Double? = nil) -> Bool {
-        guard let remaining = remainingMonotonicLeaseSeconds(for: slot, at: wallNow) else {
-            return false
-        }
-        return remaining > 0
+        (remainingMonotonicLeaseSeconds(for: slot, at: wallNow) ?? 0) > 0
     }
 
     internal static func matchesPendingApprovalOwner(
-        slot: SlotLeaseRecord,
-        run: RunRecord?
+        slot: SlotLeaseRecord, run: RunRecord?
     ) -> Bool {
         guard slot.status == "leased", let run else { return false }
-        return run.status == .needsApproval
-            && run.slotId == slot.slotId
+        return run.status == .needsApproval && run.slotId == slot.slotId
             && ExecutionPipeline.slotOwnsRun(slot, run)
     }
 
@@ -623,25 +615,21 @@ public struct WorkspaceEngine: Sendable {
         if slot.status == "idle" { return true }
         if isSlotOwnedByPendingApproval(slot) { return false }
         let refWall = wallNow ?? wallNowProvider()
-        if isMonotonicLeaseActive(for: slot, at: refWall) { return false }
-        return slot.isClaimable(at: refWall)
+        return !isMonotonicLeaseActive(for: slot, at: refWall) && slot.isClaimable(at: refWall)
     }
 
     public func activeLeaseElapsedSeconds(
         for slot: SlotLeaseRecord, wallNow: Double, fallbackCreatedAt: Double
     ) -> Double {
-        let persisted: Double? =
-            if let acc = slot.accumulatedActiveSeconds, acc.isFinite { max(0, acc) } else { nil }
-        if let leaseId = slot.leaseId {
-            let key = monotonicLeaseKey(for: slot.slotId)
-            if let entry = Self.monotonicLeaseTable.withLock({ $0[key] }), entry.leaseId == leaseId {
-                return max(persisted ?? 0, max(0, effectiveUptime(at: wallNow) - entry.acquiredUptime))
-            }
+        let persisted = slot.accumulatedActiveSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if let leaseId = slot.leaseId,
+            let entry = Self.monotonicLeaseTable.withLock({ $0[monotonicLeaseKey(for: slot.slotId)] }),
+            entry.leaseId == leaseId
+        {
+            let liveTail = max(0, effectiveUptime(at: wallNow) - entry.lastSampledUptime)
+            return max(persisted ?? 0, entry.accumulatedActiveSeconds + liveTail)
         }
-        if let persisted {
-            return persisted
-        }
-        return max(0, wallNow - fallbackCreatedAt)
+        return persisted ?? max(0, wallNow - fallbackCreatedAt)
     }
 
     @discardableResult
@@ -657,11 +645,14 @@ public struct WorkspaceEngine: Sendable {
         let key = monotonicLeaseKey(for: slot.slotId)
         let healedAccumulated = Self.monotonicLeaseTable.withLock { table -> Double? in
             guard var entry = table[key], entry.leaseId == slot.leaseId else { return nil }
+            let delta = max(0, curUptime - entry.lastSampledUptime)
+            let base = max(slot.accumulatedActiveSeconds ?? 0, entry.accumulatedActiveSeconds)
+            entry.accumulatedActiveSeconds = base + delta
+            entry.lastSampledUptime = curUptime
             entry.recordedWallExpiresAt = healedWallExp
             entry.expiresAtUptime = max(entry.expiresAtUptime, curUptime + extensionSec)
             table[key] = entry
-            let monoElapsed = max(0, curUptime - entry.acquiredUptime)
-            return max(slot.accumulatedActiveSeconds ?? 0, monoElapsed)
+            return entry.accumulatedActiveSeconds
         }
         var updated = slot
         mutateSlot(slot.slotId, expectedLeaseId: slot.leaseId) { rec in
@@ -676,46 +667,29 @@ public struct WorkspaceEngine: Sendable {
     }
 
     /// Seeds an in-memory monotonic safety window (`graceSeconds`, default `300s`) on daemon startup
-    /// for in-flight `"leased"` slots owned by `.running` or `.needsApproval` runs so post-sleep
-    /// daemon restarts never allow blind slot wipes before `tickBackgroundKeeper` tri-state probing.
+    /// for in-flight `"leased"` slots owned by `.running` or `.needsApproval` runs.
     @discardableResult
     public func seedStartupLeaseProtection(
-        now: Double? = nil,
-        graceSeconds: Double = 300.0
+        now: Double? = nil, graceSeconds: Double = 300.0
     ) -> Int {
         let refNow = now ?? wallNowProvider()
         let nowUptime = effectiveUptime(at: refNow)
         let boundedGrace = max(60.0, graceSeconds)
         var seededCount = 0
         for slot in ledger.loadAllSlots() where slot.status == "leased" {
-            guard let leaseId = slot.leaseId,
-                let rid = slot.runId,
-                let run = ledger.getRun(rid),
+            guard let leaseId = slot.leaseId, let rid = slot.runId, let run = ledger.getRun(rid),
                 run.status == .running || run.status == .needsApproval,
-                ExecutionPipeline.slotOwnsRun(slot, run)
+                ExecutionPipeline.slotOwnsRun(slot, run), validMonotonicEntry(for: slot) == nil
             else { continue }
-            if validMonotonicEntry(for: slot) != nil { continue }
-            let fallbackWall = max(
-                0,
-                min(refNow, slot.expiresAt ?? refNow) - (slot.acquiredAt ?? refNow)
-            )
-            let priorElapsed: Double =
-                if let acc = slot.accumulatedActiveSeconds, acc.isFinite {
-                    max(0, acc)
-                } else {
-                    fallbackWall
-                }
+            let fallbackWall = max(0, min(refNow, slot.expiresAt ?? refNow) - (slot.acquiredAt ?? refNow))
+            let priorElapsed = slot.accumulatedActiveSeconds.flatMap {
+                $0.isFinite ? max(0, $0) : nil
+            } ?? fallbackWall
             let acqWall = slot.acquiredAt ?? refNow
-            let targetWallExp: Double
-            let targetMonoRemaining: Double
-            if let existingExp = slot.expiresAt, existingExp > refNow {
-                let cappedRemaining = min(max(0, existingExp - refNow), Self.defaultTTLSeconds)
-                targetWallExp = refNow + cappedRemaining
-                targetMonoRemaining = cappedRemaining
-            } else {
-                targetWallExp = refNow + boundedGrace
-                targetMonoRemaining = boundedGrace
-            }
+            let rem = (slot.expiresAt.flatMap {
+                $0 > refNow ? min(max(0, $0 - refNow), Self.defaultTTLSeconds) : nil
+            }) ?? boundedGrace
+            let targetWallExp = refNow + rem
             var applied = false
             mutateSlot(slot.slotId, expectedLeaseId: leaseId) { rec in
                 guard rec.status == "leased" else { return }
@@ -725,14 +699,10 @@ public struct WorkspaceEngine: Sendable {
             }
             guard applied else { continue }
             recordMonotonicLease(
-                slotId: slot.slotId,
-                leaseId: leaseId,
-                runId: rid,
-                wallAcquiredAt: acqWall,
-                wallExpiresAt: targetWallExp,
-                acquiredUptime: nowUptime - priorElapsed,
-                expiresAtUptime: nowUptime + targetMonoRemaining
-            )
+                slotId: slot.slotId, leaseId: leaseId, runId: rid, wallAcquiredAt: acqWall,
+                wallExpiresAt: targetWallExp, acquiredUptime: nowUptime - priorElapsed,
+                lastSampledUptime: nowUptime, accumulatedActiveSeconds: priorElapsed,
+                expiresAtUptime: nowUptime + rem)
             seededCount += 1
         }
         return seededCount
@@ -1321,74 +1291,69 @@ public struct WorkspaceEngine: Sendable {
     }
 
     public func renewSlotLease(
-        slotId: String, restoreLeased: Bool = false, expectedLeaseId: String? = nil,
-        ttlSec: Double = defaultTTLSeconds,
-        now: Double = Date().timeIntervalSince1970
+        slotId: String, restoreLeased: Bool = false, accrueActiveTime: Bool = true,
+        expectedLeaseId: String? = nil, ttlSec: Double = defaultTTLSeconds, now: Double? = nil
     ) {
+        let refNow = now ?? wallNowProvider()
         let effectiveTTL = max(300, ttlSec)
-        let newWallExp = now + effectiveTTL
-        let nowUptime = effectiveUptime(at: now)
+        let newWallExp = refNow + effectiveTTL
+        let nowUptime = effectiveUptime(at: refNow)
         let key = monotonicLeaseKey(for: slotId)
         let prevEntry = Self.monotonicLeaseTable.withLock { $0[key] }
         var renewedRecord: SlotLeaseRecord?
-        var resolvedAcqWall = now
+        var resolvedAcqWall = refNow
         var resolvedAcqUptime = nowUptime
+        var resolvedAccumulated = 0.0
         mutateSlot(slotId) {
             guard $0.status != "idle", $0.status != "releasing", $0.status != "quarantined",
                 expectedLeaseId == nil || $0.leaseId == expectedLeaseId
             else { return }
             if restoreLeased { $0.status = "leased" }
-            let leaseId = $0.leaseId
-            let persistedPrior: Double? =
-                if let acc = $0.accumulatedActiveSeconds, acc.isFinite { max(0, acc) } else { nil }
+            let persistedPrior = $0.accumulatedActiveSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
             let acqWall: Double
             let acqUp: Double
-            if let leaseId, let prev = prevEntry, prev.leaseId == leaseId {
+            let nextAccumulated: Double
+            if let leaseId = $0.leaseId, let prev = prevEntry, prev.leaseId == leaseId {
                 acqWall = prev.recordedWallAcquiredAt
                 acqUp = prev.acquiredUptime
+                let baseAcc = max(persistedPrior ?? 0, prev.accumulatedActiveSeconds)
+                let delta = accrueActiveTime ? max(0, nowUptime - prev.lastSampledUptime) : 0
+                nextAccumulated = baseAcc + delta
             } else {
-                acqWall = $0.acquiredAt ?? now
-                let priorElapsed = persistedPrior ?? max(0, now - acqWall)
+                acqWall = $0.acquiredAt ?? refNow
+                let priorElapsed = persistedPrior ?? (accrueActiveTime ? max(0, refNow - acqWall) : 0)
                 acqUp = nowUptime - priorElapsed
+                nextAccumulated = priorElapsed
             }
-            let totalActive = max(persistedPrior ?? 0, max(0, nowUptime - acqUp))
             $0.expiresAt = newWallExp
-            $0.accumulatedActiveSeconds = totalActive
+            $0.accumulatedActiveSeconds = nextAccumulated
             resolvedAcqWall = acqWall
             resolvedAcqUptime = acqUp
+            resolvedAccumulated = nextAccumulated
             renewedRecord = $0
         }
         if let rec = renewedRecord, let leaseId = rec.leaseId {
-            let finalAcqWall = resolvedAcqWall
-            let finalAcqUptime = resolvedAcqUptime
-            Self.monotonicLeaseTable.withLock { table in
-                table[key] = MonotonicLeaseEntry(
-                    leaseId: leaseId,
-                    runId: rec.runId,
-                    recordedWallAcquiredAt: finalAcqWall,
-                    recordedWallExpiresAt: newWallExp,
-                    acquiredUptime: finalAcqUptime,
-                    expiresAtUptime: nowUptime + effectiveTTL
-                )
-            }
+            recordMonotonicLease(
+                slotId: slotId, leaseId: leaseId, runId: rec.runId,
+                wallAcquiredAt: resolvedAcqWall, wallExpiresAt: newWallExp,
+                acquiredUptime: resolvedAcqUptime, lastSampledUptime: nowUptime,
+                accumulatedActiveSeconds: resolvedAccumulated,
+                expiresAtUptime: nowUptime + effectiveTTL)
         }
     }
 
     @discardableResult
     public func quarantineSlot(
-        _ slotId: String,
-        expectedLeaseId: String? = nil,
-        runId: String? = nil,
-        convId: String? = nil,
-        now: Double = Date().timeIntervalSince1970,
-        ttlSec: Double = quarantineRetrySeconds
+        _ slotId: String, expectedLeaseId: String? = nil, runId: String? = nil,
+        convId: String? = nil, now: Double? = nil, ttlSec: Double = quarantineRetrySeconds
     ) -> SlotLeaseRecord? {
+        let refNow = now ?? wallNowProvider()
         let quarantined =
             (try? ledger.withSlotTransaction { map -> SlotLeaseRecord? in
                 guard var rec = map[slotId], rec.status != "idle",
                     expectedLeaseId == nil || rec.leaseId == expectedLeaseId
                 else { return nil }
-                let qStart = (rec.status == "quarantined" ? rec.quarantinedAt : nil) ?? now
+                let qStart = (rec.status == "quarantined" ? rec.quarantinedAt : nil) ?? refNow
                 rec.status = "quarantined"
                 rec.quarantinedAt = qStart
                 if rec.leaseId == nil {
@@ -1397,7 +1362,7 @@ public struct WorkspaceEngine: Sendable {
                 if let runId, !runId.isEmpty { rec.runId = runId }
                 if let convId, !convId.isEmpty { rec.convId = convId }
                 let hardCap = qStart + Self.maxQuarantineDurationSeconds
-                rec.expiresAt = min(hardCap, now + max(1, ttlSec))
+                rec.expiresAt = min(hardCap, refNow + max(1, ttlSec))
                 map[slotId] = rec
                 return rec
             }) ?? nil
@@ -1783,10 +1748,13 @@ public struct WorkspaceEngine: Sendable {
             let (safeSpec, scrubbedDiff) = try await fetchValidatedDiff(
                 repoPath: try Security.validateMountFolderPath(repoDir), rawDiff: diff)
         {
-            let sec =
-                "### Git Diff (\(safeSpec))\n````diff\n\(String(scrubbedDiff.prefix(min(40_000, max(500, budgetChars - used)))))\n````"
-            sections = sections + [sec]
-            used = used + sec.count
+            let diffCap = min(40_000, max(500, budgetChars - used))
+            let safeSlice = ExecutionPipeline.utf8BoundarySafePrefix(
+                of: Data(scrubbedDiff.utf8), maxBytes: diffCap)
+            let safeDiff = String(decoding: safeSlice, as: UTF8.self)
+            let sec = "### Git Diff (\(safeSpec))\n````diff\n\(safeDiff)\n````"
+            sections.append(sec)
+            used += sec.count
         }
         let warn =
             omitted.isEmpty

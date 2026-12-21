@@ -250,23 +250,8 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         let out = await effectiveClient.executeTool(
             name: "inspect",
             arguments: .object(["scope": .string("doctor"), "live_smoke": .bool(true)]))
-        let rpcCode = out.payload["error_code"]?.stringValue ?? ""
-        let payload: JSONValue
-        if rpcCode != "daemon_unavailable", rpcCode != "daemon_timeout",
-            out.payload["live_smoke"]?.boolValue == true
-        {
-            payload = out.payload
-        } else {
-            let localDriver = GeminiDriver(
-                stagePrefsStore: StageUserPrefsStore(stateDir: customStateDir))
-            let localReport: LiveSmokeReport
-            if let exec = try? ToolExecutor(driver: localDriver, profileStateDir: customStateDir) {
-                localReport = await exec.pipeline.runDoctorLiveSmoke()
-            } else {
-                localReport = await localDriver.runLiveSmoke()
-            }
-            payload = localReport.toJSON(version: Tools.version, executionMode: "local_fallback")
-        }
+        let payload = await GeminiDriver.resolveCLILiveSmokePayload(
+            rpcOutcome: out, customStateDir: customStateDir)
         let skipped = payload["skipped"]?.boolValue ?? false
         let ok = payload["ok"]?.boolValue ?? false
         let exitCode = Int32(

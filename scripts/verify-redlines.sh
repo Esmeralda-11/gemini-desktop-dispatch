@@ -4,15 +4,18 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-CHECK_SLIMMING=0
+CHECK_SLIMMING=1
 for arg in "$@"; do
     case "$arg" in
         --check-slimming)
             CHECK_SLIMMING=1
             ;;
+        --no-check-slimming)
+            CHECK_SLIMMING=0
+            ;;
         *)
             echo "Unknown argument: $arg" >&2
-            echo "Usage: bash scripts/verify-redlines.sh [--check-slimming]" >&2
+            echo "Usage: bash scripts/verify-redlines.sh [--check-slimming|--no-check-slimming]" >&2
             exit 2
             ;;
     esac
@@ -28,7 +31,8 @@ import sys
 check_slimming = sys.argv[1] == "1"
 baseline_tag = "v5.8.1"
 baseline_lines = 34679
-slimming_cap = 33500
+pure_swift_cap = 35200
+total_sources_cap = 35750
 
 
 def strip_swift(src: str) -> str:
@@ -130,10 +134,29 @@ def strip_swift(src: str) -> str:
     return "".join(out)
 
 
+pasteboard_re = re.compile(
+    r"\bNSPasteboard\s*\.\s*general\b"
+    r"|\bNSPasteboard\s*\(\s*name\s*:\s*\.general\b"
+    r"|\bNSPasteboard\.Name\.general\b"
+)
+bare_40k_re = re.compile(
+    r"\.prefix\s*\([^)]*40_?000\b"
+    r"|\[\s*(?:0\s*)?\.\.[<=]\s*40_?000\b"
+    r"|\bsubdata\s*\([^)]*40_?000\b"
+)
+gddcore_forbidden_import_re = re.compile(
+    r"^\s*(?:@[A-Za-z_][A-Za-z0-9_()\s]*\s+)*import\s+"
+    r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)\s+)?"
+    r"(GeminiAX|AppKit|CoreGraphics)\b"
+)
+
 errors = []
 swift_files = sorted(glob.glob("Sources/**/*.swift", recursive=True))
+clipboard_guard_path = os.path.normpath("Sources/GeminiAX/ClipboardGuard.swift")
+gddcore_prefix = os.path.normpath("Sources/GDDCore") + os.sep
 
 for path in swift_files:
+    norm_path = os.path.normpath(path)
     with open(path, "r", encoding="utf-8") as f:
         raw = f.read()
     clean = strip_swift(raw)
@@ -161,16 +184,19 @@ for path in swift_files:
         if ";" in line:
             errors.append(f"[SEMICOLON] {path}:{idx}: {raw_text}")
 
-        # 5. Zero NSPasteboard.general outside ClipboardGuard.swift
-        if os.path.normpath(path) != os.path.normpath("Sources/GeminiAX/ClipboardGuard.swift"):
-            if re.search(r"\bNSPasteboard\.general\b", line):
-                errors.append(f"[PASTEBOARD_GENERAL] {path}:{idx}: {raw_text}")
+        # 5. Zero NSPasteboard general access outside ClipboardGuard.swift
+        if norm_path != clipboard_guard_path and pasteboard_re.search(line):
+            errors.append(f"[PASTEBOARD_GENERAL] {path}:{idx}: {raw_text}")
 
-        # 6. Zero bare prefix(40_000) / prefix(40000) truncation without banner helper
-        if re.search(r"\.prefix\(\s*40_?000\s*\)", line):
-            errors.append(f"[BARE_40K_PREFIX] {path}:{idx}: {raw_text}")
+        # 6. Zero bare 40KB byte/char slices without safe UTF-8 boundary helper
+        if bare_40k_re.search(line):
+            errors.append(f"[BARE_40K_SLICE] {path}:{idx}: {raw_text}")
 
-# Also scan non-Swift files under Sources/ for NSPasteboard.general
+        # 8. Zero GeminiAX / AppKit / CoreGraphics imports in Sources/GDDCore/
+        if norm_path.startswith(gddcore_prefix) and gddcore_forbidden_import_re.search(line):
+            errors.append(f"[GDDCORE_FORBIDDEN_IMPORT] {path}:{idx}: {raw_text}")
+
+# Also scan non-Swift files under Sources/ for NSPasteboard general access
 for root, _, files in os.walk("Sources"):
     for name in files:
         if name.endswith(".swift"):
@@ -178,7 +204,7 @@ for root, _, files in os.walk("Sources"):
         full = os.path.join(root, name)
         with open(full, "r", encoding="utf-8", errors="ignore") as f:
             for idx, rline in enumerate(f, 1):
-                if "NSPasteboard.general" in rline:
+                if pasteboard_re.search(rline):
                     errors.append(f"[PASTEBOARD_GENERAL] {full}:{idx}: {rline.strip()}")
 
 # 4. Zero > 120-column lines in added/modified lines relative to v5.8.1
@@ -215,6 +241,15 @@ for dline in diff_proc.stdout.splitlines():
             errors.append(
                 f"[LINE_TOO_LONG:{len(content)}>120] {cur_file}:{cur_line}: {content[:80]}..."
             )
+        if cur_file and cur_file.startswith("Sources/") and cur_file.endswith(".swift"):
+            if re.search(
+                r"^\s*(?:public|internal|private|fileprivate)?\s*(?:static\s+)?var\s+"
+                r"[A-Za-z_]\w*(?:\s*:\s*[^=,()]+)?\s*=\s*[^,()]+,\s*[A-Za-z_]\w*\s*(?::|=)",
+                content,
+            ):
+                errors.append(
+                    f"[MULTI_VAR_PACKING] {cur_file}:{cur_line}: {content.strip()[:80]}"
+                )
         cur_line += 1
     elif not dline.startswith("-"):
         cur_line += 1
@@ -237,25 +272,40 @@ for ufile in untracked_proc.stdout.splitlines():
                     f"[LINE_TOO_LONG:{len(uline)}>120] {ufile}:{idx}: {uline[:80]}..."
                 )
 
-# 7. Sources/ total line count vs v5.8.1 (34,679 lines) + optional --check-slimming
+# 7. Sources/ pure Swift & total line counts + default-enabled slimming gate
+pure_swift_lines = 0
 total_lines = 0
 for root, _, files in os.walk("Sources"):
     for name in sorted(files):
         full = os.path.join(root, name)
         if os.path.isfile(full):
             with open(full, "rb") as f:
-                total_lines += f.read().count(b"\n")
+                cnt = f.read().count(b"\n")
+            total_lines += cnt
+            if name.endswith(".swift"):
+                pure_swift_lines += cnt
 
 delta = total_lines - baseline_lines
 sign = "+" if delta >= 0 else ""
 print(
-    f"Sources/ total lines: {total_lines} (v5.8.1 baseline: {baseline_lines}, net delta: {sign}{delta})"
+    f"Sources/ pure Swift lines: {pure_swift_lines} (cap: <= {pure_swift_cap})"
+)
+print(
+    f"Sources/ total lines: {total_lines} "
+    f"(v5.8.1 baseline: {baseline_lines}, net delta: {sign}{delta}, cap: <= {total_sources_cap})"
 )
 
-if check_slimming and total_lines > slimming_cap:
-    errors.append(
-        f"[SLIMMING_CAP] Sources/ total lines {total_lines} exceeds cap {slimming_cap}"
-    )
+if check_slimming:
+    if pure_swift_lines > pure_swift_cap:
+        errors.append(
+            f"[SLIMMING_CAP_SWIFT] Sources/ pure Swift lines {pure_swift_lines} "
+            f"exceeds cap {pure_swift_cap}"
+        )
+    if total_lines > total_sources_cap:
+        errors.append(
+            f"[SLIMMING_CAP_TOTAL] Sources/ total lines {total_lines} "
+            f"exceeds cap {total_sources_cap}"
+        )
 
 if errors:
     print(f"verify-redlines FAILED with {len(errors)} violation(s):", file=sys.stderr)

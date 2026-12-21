@@ -204,8 +204,9 @@ extension GeminiDriver {
         await state.recordSubmission(
             conversationId: convRef.id,
             promptPrefix: effectivePrefixSource.isEmpty ? nil : String(effectivePrefixSource.prefix(48)),
-            runNonce: extractedNonce,
-            folder: appliedFolder, pid: pid, beforeSidebarIDs: beforeSidebarIDs)
+            promptTail: GeminiSelectors.extractPromptTail(effectivePrefixSource),
+            runNonce: extractedNonce, folder: appliedFolder, pid: pid,
+            beforeSidebarIDs: beforeSidebarIDs)
         let tracksCards =
             req.imageGen != nil || req.connectedApp != nil || !req.effectiveReferenceImages.isEmpty
         return SubmitResult(
@@ -335,8 +336,8 @@ extension GeminiDriver {
         await state.recordSubmission(
             conversationId: resolvedConv.id,
             promptPrefix: effectivePrefixSource.isEmpty ? nil : String(effectivePrefixSource.prefix(48)),
-            runNonce: extractedNonce,
-            folder: appliedFolder, pid: pid, followupMountGate: mountGate)
+            promptTail: GeminiSelectors.extractPromptTail(effectivePrefixSource),
+            runNonce: extractedNonce, folder: appliedFolder, pid: pid, followupMountGate: mountGate)
         return SubmitResult(
             conversation: resolvedConv, appliedModel: appliedModel, appliedLevel: appliedLevel,
             appliedMode: detectedMode, appliedFolder: appliedFolder, note: modelNote,
@@ -428,10 +429,9 @@ extension GeminiDriver {
         let appliedFolder: String? =
             (detectedMode == .task) ? (existingMeta?.lastFolder ?? req.folder) : nil
         await state.recordSubmission(
-            conversationId: resolvedConv.id,
-            promptPrefix: existingMeta?.promptPrefix, runNonce: existingMeta?.runNonce,
-            folder: appliedFolder, pid: pid,
-            beforeSidebarIDs: existingMeta?.beforeSidebarIDs ?? [])
+            conversationId: resolvedConv.id, promptPrefix: existingMeta?.promptPrefix,
+            promptTail: existingMeta?.promptTail, runNonce: existingMeta?.runNonce,
+            folder: appliedFolder, pid: pid, beforeSidebarIDs: existingMeta?.beforeSidebarIDs ?? [])
         return SubmitResult(
             conversation: resolvedConv, appliedModel: req.model,
             appliedLevel: detectedMode == .task ? nil : req.level,

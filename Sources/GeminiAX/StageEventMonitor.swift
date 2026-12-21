@@ -17,30 +17,17 @@ public enum StageActivationClassifier {
     public static let defaultDeferredRecheckScheduleMilliseconds: [Int] = [150, 350, 650, 1100, 1800]
 
     public static func classify(
-        gateState: AutomationGateState,
-        secondsSinceLastLeftClick: Double?,
-        cursorLocation: StagePoint?,
-        mainFrame: StageRect?,
-        mainVisibleFrame: StageRect?,
-        isCursorOverSystemSummonSurface: Bool = true,
+        gateState: AutomationGateState, secondsSinceLastLeftClick: Double?, cursorLocation: StagePoint?,
+        mainFrame: StageRect?, mainVisibleFrame: StageRect?, isCursorOverSystemSummonSurface: Bool = true,
         clickRecencyThresholdSeconds: Double = defaultClickRecencyThresholdSeconds,
         deferredRecheckMilliseconds: Int = defaultDeferredRecheckMilliseconds
     ) -> StageActivationDecision {
         if gateState == .idle {
             return .summonImmediately(source: "human_activate", recordHumanSummon: false)
         }
-        if isCursorOverSystemSummonSurface,
-            let age = secondsSinceLastLeftClick,
-            age.isFinite,
-            age >= 0.0,
-            age < clickRecencyThresholdSeconds,
-            let pt = cursorLocation,
-            let mainFrame,
-            let mainVisibleFrame,
-            StageTopologyPlanner.isPointInSummonHotzone(
-                pt,
-                mainFrame: mainFrame,
-                mainVisibleFrame: mainVisibleFrame)
+        if isCursorOverSystemSummonSurface, let age = secondsSinceLastLeftClick, age.isFinite, age >= 0.0,
+            age < clickRecencyThresholdSeconds, let pt = cursorLocation, let mainFrame, let mainVisibleFrame,
+            StageTopologyPlanner.isPointInSummonHotzone(pt, mainFrame: mainFrame, mainVisibleFrame: mainVisibleFrame)
         {
             return .summonImmediately(source: "human_passthrough_dock", recordHumanSummon: true)
         }
@@ -48,9 +35,7 @@ public enum StageActivationClassifier {
     }
 
     public static func shouldSummonOnDeferredRecheck(
-        gateState: AutomationGateState,
-        isGeminiFrontmost: Bool,
-        isGeminiParkedOnStage: Bool
+        gateState: AutomationGateState, isGeminiFrontmost: Bool, isGeminiParkedOnStage: Bool
     ) -> Bool {
         gateState == .idle && isGeminiFrontmost && isGeminiParkedOnStage
     }
@@ -63,18 +48,15 @@ private let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { _, f
 
 @MainActor
 public final class StageEventMonitor {
-    public nonisolated static let screenIsLockedNotification = Notification.Name(
-        "com.apple.screenIsLocked")
-    public nonisolated static let screenIsUnlockedNotification = Notification.Name(
-        "com.apple.screenIsUnlocked")
+    public nonisolated static let screenIsLockedNotification = Notification.Name("com.apple.screenIsLocked")
+    public nonisolated static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
     public nonisolated static let defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000
     public nonisolated static let defaultTopologyDebounceNanoseconds: UInt64 = 80_000_000
     public nonisolated static let defaultDockReclickSettleNanoseconds: UInt64 = 80_000_000
     public nonisolated static let defaultIdleFallbackDelayNanoseconds: UInt64 =
         UInt64(StageAutomationState.defaultTailDebounceMs + 40) * 1_000_000
     public nonisolated static let systemSummonSurfaceBundleIdentifiers: Set<String> = [
-        "com.apple.dock",
-        "com.apple.notificationcenterui",
+        "com.apple.dock", "com.apple.notificationcenterui",
     ]
 
     public nonisolated static func defaultWarpCursor(_ point: StagePoint) {
@@ -82,12 +64,8 @@ public final class StageEventMonitor {
         _ = CGAssociateMouseAndMouseCursorPosition(1)
     }
 
-    private enum TaskKey: Sendable {
-        case recheck
-        case frame
-        case topology
-        case dockReclick
-        case idleFallback
+    private enum TaskKey: Sendable, CaseIterable {
+        case recheck, frame, topology, dockReclick, idleFallback
     }
 
     private nonisolated static let callbackRegistry = CallbackTokenRegistry<StageEventMonitor>()
@@ -108,15 +86,13 @@ public final class StageEventMonitor {
         var axObservedPID: pid_t?
         var axObservedAppHandle: AXElementHandle?
         var axCallbackTokenPtr: UnsafeMutableRawPointer?
+        var pendingExplicitTopologyReason: String?
         var tasks: [TaskKey: Task<Void, Never>] = [:]
     }
 
     private static let watchedAXNotifications = [
-        kAXWindowCreatedNotification,
-        kAXMainWindowChangedNotification,
-        kAXWindowDeminiaturizedNotification,
-        kAXMovedNotification,
-        kAXResizedNotification,
+        kAXWindowCreatedNotification, kAXMainWindowChangedNotification,
+        kAXWindowDeminiaturizedNotification, kAXMovedNotification, kAXResizedNotification,
     ]
 
     private nonisolated let manager: VirtualStageManager
@@ -137,12 +113,10 @@ public final class StageEventMonitor {
     private nonisolated let dockReclickTargetResolver: @Sendable (StagePoint) -> Bool
     private nonisolated let onSessionWakeOrUnlock: (@Sendable (String) -> Void)?
     private nonisolated let allowLiveSessionEventTap: Bool
-    private nonisolated let cleanupState = OSAllocatedUnfairLock<CleanupState>(
-        initialState: CleanupState())
+    private nonisolated let cleanupState = OSAllocatedUnfairLock<CleanupState>(initialState: CleanupState())
 
     public init(
-        manager: VirtualStageManager,
-        automationState: StageAutomationState = .shared,
+        manager: VirtualStageManager, automationState: StageAutomationState = .shared,
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
         windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
         axClient: AXClient = AXClient(),
@@ -152,13 +126,9 @@ public final class StageEventMonitor {
         cursorLocationProvider: @escaping @Sendable () -> StagePoint? = {
             CGEvent(source: nil).map { StagePoint($0.location) }
         },
-        cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor
-            .defaultWarpCursor,
-        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = {
-            DispatchTime.now().uptimeNanoseconds
-        },
-        cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor
-            .defaultCursorFenceDebounceNanoseconds,
+        cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
+        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor.defaultCursorFenceDebounceNanoseconds,
         topologyDebounceNanoseconds: UInt64 = StageEventMonitor.defaultTopologyDebounceNanoseconds,
         dockReclickSettleNanoseconds: UInt64 = StageEventMonitor.defaultDockReclickSettleNanoseconds,
         idleFallbackDelayNanoseconds: UInt64 = StageEventMonitor.defaultIdleFallbackDelayNanoseconds,
@@ -184,20 +154,35 @@ public final class StageEventMonitor {
         self.systemSummonSurfaceResolver =
             systemSummonSurfaceResolver ?? { Self.isCursorOverDockOrNotificationWindow(at: $0) }
         self.dockReclickTargetResolver =
-            dockReclickTargetResolver
-            ?? systemSummonSurfaceResolver
-            ?? { Self.isCursorOverGeminiDockItem(at: $0) }
+            dockReclickTargetResolver ?? systemSummonSurfaceResolver ?? { Self.isCursorOverGeminiDockItem(at: $0) }
         self.onSessionWakeOrUnlock = onSessionWakeOrUnlock
         self.allowLiveSessionEventTap =
             allowLiveSessionEventTap ?? (displayController is LiveSystemDisplayController)
     }
 
+    private nonisolated static func dispatchToMainActor(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(work)
+        } else {
+            Task { @MainActor in work() }
+        }
+    }
+
+    private func refreshMainThreadScreenCaches() {
+        LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+        LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
+    }
+
+    private func primaryViewerMainFrame(in displays: [DisplayInfo]) -> StageRect? {
+        let viewers = StageTopologyPlanner.extractViewerDisplays(
+            from: displays, excludingIDs: manager.currentOwnedStageDisplayIDs)
+        return (viewers.first(where: \.isMain) ?? viewers.first)?.frame
+    }
+
     fileprivate nonisolated static func handleCGDisplayReconfigurationCallback(
-        flags: CGDisplayChangeSummaryFlags,
-        userInfo: UnsafeMutableRawPointer
+        flags: CGDisplayChangeSummaryFlags, userInfo: UnsafeMutableRawPointer
     ) {
-        guard let mon = callbackRegistry.lookup(userInfo) else { return }
-        mon.handleDisplayReconfiguration(flags: flags)
+        callbackRegistry.lookup(userInfo)?.handleDisplayReconfiguration(flags: flags)
     }
 
     internal nonisolated func handleDisplayReconfiguration(flags: CGDisplayChangeSummaryFlags) {
@@ -208,14 +193,8 @@ public final class StageEventMonitor {
             }
             return
         }
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                syncCachesAndFence(reconcileReason: "cg_display_reconfigured")
-            }
-        } else {
-            Task { @MainActor [weak self] in
-                self?.syncCachesAndFence(reconcileReason: "cg_display_reconfigured")
-            }
+        Self.dispatchToMainActor { [weak self] in
+            self?.syncCachesAndFence(reconcileReason: "cg_display_reconfigured")
         }
     }
 
@@ -240,8 +219,7 @@ public final class StageEventMonitor {
                     _ = AXObserverRemoveNotification(observer, appHandle.element, $0 as CFString)
                 }
             }
-            CFRunLoopRemoveSource(
-                CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         callbackRegistry.unregister(s.axCallbackTokenPtr)
     }
@@ -249,30 +227,22 @@ public final class StageEventMonitor {
     private nonisolated func detachAndTeardown(requireStarted: Bool) {
         var ex: CleanupState?
         cleanupState.withLockUnchecked {
-            if !requireStarted || $0.isStarted {
-                (ex, $0) = ($0, CleanupState())
-            }
+            if !requireStarted || $0.isStarted { (ex, $0) = ($0, CleanupState()) }
         }
         guard let ex else { return }
         ex.cursorWallController?.stop()
         if let fenceID = ex.fenceSubscriberID {
             manager.unregisterFenceSubscriber(fenceID, clearingSink: ex.cursorWallController != nil)
         }
-        if let idleID = ex.idleReleaseObserverID {
-            automationState.unregisterIdleReleaseHandler(idleID)
-        }
+        if let idleID = ex.idleReleaseObserverID { automationState.unregisterIdleReleaseHandler(idleID) }
         ex.tasks.values.forEach { $0.cancel() }
         Self.callbackRegistry.unregister(ex.cgDisplayCallbackTokenPtr)
         Self.callbackRegistry.unregister(ex.axCallbackTokenPtr)
         guard
-            !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty
-                || !ex.distributedTokens.isEmpty
-                || ex.leftClickMonitorToken != nil
-                || ex.cgDisplayCallbackTokenPtr != nil || ex.axObserver != nil
-                || ex.axCallbackTokenPtr != nil
-        else {
-            return
-        }
+            !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty || !ex.distributedTokens.isEmpty
+                || ex.leftClickMonitorToken != nil || ex.cgDisplayCallbackTokenPtr != nil
+                || ex.axObserver != nil || ex.axCallbackTokenPtr != nil
+        else { return }
         if Thread.isMainThread {
             Self.performMainThreadCleanup(ex)
         } else {
@@ -280,9 +250,7 @@ public final class StageEventMonitor {
         }
     }
 
-    deinit {
-        detachAndTeardown(requireStarted: false)
-    }
+    deinit { detachAndTeardown(requireStarted: false) }
 
     internal var registeredDistributedObserverCountForTesting: Int {
         cleanupState.withLock { $0.distributedTokens.count }
@@ -293,41 +261,41 @@ public final class StageEventMonitor {
     }
 
     internal func handleSessionSleepOrLockEvent(reason: String) {
-        setTask(.frame)
-        setTask(.recheck)
-        setTask(.dockReclick)
-        setTask(.idleFallback)
+        cleanupState.withLockUnchecked { $0.pendingExplicitTopologyReason = nil }
+        TaskKey.allCases.forEach { setTask($0) }
         switch reason {
-        case "screens_sleep":
-            manager.setDisplaySleepLatched(true)
-        case "screen_locked", "session_resigned":
-            manager.setScreenLockLatched(true)
-        default:
-            manager.setSleepPaused(true)
+        case "screens_sleep": manager.setDisplaySleepLatched(true)
+        case "screen_locked", "session_resigned": manager.setScreenLockLatched(true)
+        default: manager.setSleepPaused(true)
         }
     }
 
     internal func handleSessionWakeOrUnlockEvent(reason: String) {
-        LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
-        LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
-        manager.armPendingWakeHealWindow()
+        refreshMainThreadScreenCaches()
+        manager.armPendingWakeHealWindow(reason: reason)
+        cleanupState.withLockUnchecked { s in
+            if let cur = s.pendingExplicitTopologyReason,
+                VirtualStageManager.explicitUnlockReasons.contains(cur),
+                !VirtualStageManager.explicitUnlockReasons.contains(reason)
+            {
+                return
+            }
+            s.pendingExplicitTopologyReason = reason
+        }
         onSessionWakeOrUnlock?(reason)
-        scheduleWakeOrUnlockHeal(reason: reason)
+        scheduleTopologyConvergence(reason: reason)
     }
 
     fileprivate func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
-        LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
-        LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
-        if fenceID != nil || reconcileReason != nil {
-            manager.refreshCursorFenceGeometry(adding: fenceID)
-        }
+        refreshMainThreadScreenCaches()
+        if fenceID != nil || reconcileReason != nil { manager.refreshCursorFenceGeometry(adding: fenceID) }
         if let reconcileReason {
-            if manager.hasPendingWakeHealWindow {
-                onSessionWakeOrUnlock?(reconcileReason)
-                scheduleWakeOrUnlockHeal(reason: reconcileReason)
-            } else {
-                scheduleTopologyReconcile(reason: reconcileReason)
+            let pendingExplicit = cleanupState.withLockUnchecked { $0.pendingExplicitTopologyReason }
+            let effectiveReason = pendingExplicit ?? reconcileReason
+            if pendingExplicit != nil || manager.hasPendingWakeHealWindow {
+                onSessionWakeOrUnlock?(effectiveReason)
             }
+            scheduleTopologyConvergence(reason: effectiveReason)
         }
     }
 
@@ -336,27 +304,20 @@ public final class StageEventMonitor {
         cleanupState.withLockUnchecked { (prev, $0.isStarted) = ($0.isStarted, true) }
         guard !prev else { return }
         let fenceID: UUID? = cursorFenceEnabled ? UUID() : nil
-        LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
-        LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
+        refreshMainThreadScreenCaches()
 
         var wallCtrl: CursorWallController?
         if let fenceID {
             let mgr = manager
             let ctrl = CursorWallController(
-                allowSessionEventTap: allowLiveSessionEventTap,
-                cursorLocationProvider: cursorLocationProvider,
-                warpHandler: cursorWarpHandler,
-                uptimeNanosecondsProvider: uptimeNanosecondsProvider,
+                allowSessionEventTap: allowLiveSessionEventTap, cursorLocationProvider: cursorLocationProvider,
+                warpHandler: cursorWarpHandler, uptimeNanosecondsProvider: uptimeNanosecondsProvider,
                 fallbackDebounceNanoseconds: cursorFenceDebounceNanoseconds,
-                diagnosticsSink: { diag in mgr.updateWallDiagnostics(diag) }
-            )
+                diagnosticsSink: { diag in mgr.updateWallDiagnostics(diag) })
             mgr.registerWallBindings(
                 subscriberID: fenceID,
-                sink: { fastSnap, resetTrip in
-                    ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip)
-                },
-                upgradeIfNeeded: { _ = ctrl.tryUpgradeToEventTapIfNeeded() }
-            )
+                sink: { fastSnap, resetTrip in ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip) },
+                upgradeIfNeeded: { _ = ctrl.tryUpgradeToEventTapIfNeeded() })
             ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
             wallCtrl = ctrl
         } else {
@@ -378,26 +339,19 @@ public final class StageEventMonitor {
 
         let ws = NSWorkspace.shared.notificationCenter
         var wsTokens = [
-            NSWorkspace.didActivateApplicationNotification,
-            NSWorkspace.didDeactivateApplicationNotification,
-            NSWorkspace.didUnhideApplicationNotification,
-            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
         ].map { name in
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] notif in
                 let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard app?.bundleIdentifier == AXClient.geminiBundleIdentifier,
-                    let pid = app?.processIdentifier
-                else {
-                    return
-                }
+                guard app?.bundleIdentifier == AXClient.geminiBundleIdentifier, let pid = app?.processIdentifier
+                else { return }
                 MainActor.assumeIsolated { self?.handleWorkspaceAppEvent(name, pid: pid) }
             }
         }
         wsTokens.append(
-            ws.addObserver(
-                forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main
-            ) {
+            ws.addObserver(forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main) {
                 [weak self] notif in
                 let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 guard app?.bundleIdentifier != AXClient.geminiBundleIdentifier else { return }
@@ -423,29 +377,17 @@ public final class StageEventMonitor {
         }
         let dist = DistributedNotificationCenter.default()
         let distTokens: [NSObjectProtocol] = [
-            dist.addObserver(
-                forName: Self.screenIsLockedNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.handleSessionSleepOrLockEvent(reason: "screen_locked")
-                }
+            dist.addObserver(forName: Self.screenIsLockedNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleSessionSleepOrLockEvent(reason: "screen_locked") }
             },
-            dist.addObserver(
-                forName: Self.screenIsUnlockedNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.handleSessionWakeOrUnlockEvent(reason: "screen_unlocked")
-                }
+            dist.addObserver(forName: Self.screenIsUnlockedNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleSessionWakeOrUnlockEvent(reason: "screen_unlocked") }
             },
         ]
         let appToken = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: .main
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.syncCachesAndFence(reconcileReason: "screen_parameters_changed")
-            }
+            MainActor.assumeIsolated { self?.syncCachesAndFence(reconcileReason: "screen_parameters_changed") }
         }
         let leftClickToken: Any? =
             allowLiveSessionEventTap
@@ -471,30 +413,20 @@ public final class StageEventMonitor {
             $0.cgDisplayCallbackTokenPtr = cgTokenPtr
             $0.cgDisplayCallbackRegistered = cgRegistered
         }
-        if let running = axClient.runningApp() {
-            attachAXObserverIfNeeded(pid: running.processIdentifier)
-        }
+        if let running = axClient.runningApp() { attachAXObserverIfNeeded(pid: running.processIdentifier) }
     }
 
-    public func stop() {
-        detachAndTeardown(requireStarted: true)
-    }
+    public func stop() { detachAndTeardown(requireStarted: true) }
 
     @discardableResult
     nonisolated internal func evaluateCursorFence() -> StagePoint? {
-        guard cleanupState.withLock({ $0.fenceSubscriberID != nil }),
-            let cursor = cursorLocationProvider()
-        else {
-            return nil
-        }
+        guard cleanupState.withLock({ $0.fenceSubscriberID != nil }), let cursor = cursorLocationProvider()
+        else { return nil }
         let fast = manager.currentFastSnapshot
-        guard let clamped = fast.evaluatePoint(x: cursor.x, y: cursor.y, flagsRaw: 0, userData: 0)
-        else {
+        guard let clamped = fast.evaluatePoint(x: cursor.x, y: cursor.y, flagsRaw: 0, userData: 0) else {
             return nil
         }
-        if fast.allowHardwareWarp {
-            cursorWarpHandler(clamped)
-        }
+        if fast.allowHardwareWarp { cursorWarpHandler(clamped) }
         return clamped
     }
 
@@ -515,8 +447,7 @@ public final class StageEventMonitor {
         }
         if pid > 0 { attachAXObserverIfNeeded(pid: pid) }
         if name == NSWorkspace.didActivateApplicationNotification
-            || (name == NSWorkspace.didUnhideApplicationNotification
-                && windowPositioner.isGeminiFrontmost())
+            || (name == NSWorkspace.didUnhideApplicationNotification && windowPositioner.isGeminiFrontmost())
         {
             evaluateGeminiActivation()
         }
@@ -528,9 +459,7 @@ public final class StageEventMonitor {
         old?.cancel()
     }
 
-    private func scheduleDelayed(
-        _ key: TaskKey, ns: UInt64, _ work: @escaping @Sendable () async -> Void
-    ) {
+    private func scheduleDelayed(_ key: TaskKey, ns: UInt64, _ work: @escaping @Sendable () async -> Void) {
         setTask(
             key,
             Task.detached(priority: .utility) {
@@ -540,15 +469,11 @@ public final class StageEventMonitor {
     }
 
     internal func evaluateGeminiActivation(
-        secondsSinceLastLeftClickOverride: Double? = nil,
-        cursorLocationOverride: StagePoint? = nil
+        secondsSinceLastLeftClickOverride: Double? = nil, cursorLocationOverride: StagePoint? = nil
     ) {
         let displays = displayController.onlineDisplays()
-        guard
-            !StageTopologyPlanner.isHeadlessEnvironment(
-                displays: displays,
-                ownedStageIDs: manager.currentOwnedStageDisplayIDs
-            )
+        guard !StageTopologyPlanner.isHeadlessEnvironment(
+            displays: displays, ownedStageIDs: manager.currentOwnedStageDisplayIDs)
         else {
             setTask(.recheck)
             return
@@ -556,22 +481,14 @@ public final class StageEventMonitor {
         let clickAge =
             secondsSinceLastLeftClickOverride
             ?? min(
-                CGEventSource.secondsSinceLastEventType(
-                    .combinedSessionState, eventType: .leftMouseDown),
-                CGEventSource.secondsSinceLastEventType(
-                    .combinedSessionState, eventType: .leftMouseUp))
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp))
         let cursor = cursorLocationOverride ?? CGEvent(source: nil).map { StagePoint($0.location) }
-        let viewers = StageTopologyPlanner.extractViewerDisplays(
-            from: displays,
-            excludingIDs: manager.currentOwnedStageDisplayIDs)
-        let mainFrame = (viewers.first(where: \.isMain) ?? viewers.first)?.frame
+        let mainFrame = primaryViewerMainFrame(in: displays)
         setTask(.recheck)
         switch StageActivationClassifier.classify(
-            gateState: automationState.probeState(),
-            secondsSinceLastLeftClick: clickAge,
-            cursorLocation: cursor,
-            mainFrame: mainFrame,
-            mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,
+            gateState: automationState.probeState(), secondsSinceLastLeftClick: clickAge, cursorLocation: cursor,
+            mainFrame: mainFrame, mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,
             isCursorOverSystemSummonSurface: (cursorLocationOverride != nil)
                 ? true : (cursor.map(systemSummonSurfaceResolver) ?? false)
         ) {
@@ -589,8 +506,7 @@ public final class StageEventMonitor {
                     ? [max(1, delayMs)] : deferredRecheckScheduleMilliseconds)
             setTask(
                 .recheck,
-                Task.detached(priority: .userInitiated) {
-                    [manager, automationState, windowPositioner] in
+                Task.detached(priority: .userInitiated) { [manager, automationState, windowPositioner] in
                     for stepMs in ladder {
                         try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
                         guard !Task.isCancelled, windowPositioner.isGeminiFrontmost() else { return }
@@ -600,12 +516,10 @@ public final class StageEventMonitor {
                         let liveGate = automationState.probeState()
                         guard !Task.isCancelled else { return }
                         if StageActivationClassifier.shouldSummonOnDeferredRecheck(
-                            gateState: liveGate,
-                            isGeminiFrontmost: windowPositioner.isGeminiFrontmost(),
+                            gateState: liveGate, isGeminiFrontmost: windowPositioner.isGeminiFrontmost(),
                             isGeminiParkedOnStage: Self.isWindowCurrentlyOnStage(
-                                snapshot: snap,
-                                fallbackFrame: windowPositioner.readGeminiWindowFrame())
-                        ) {
+                                snapshot: snap, fallbackFrame: windowPositioner.readGeminiWindowFrame()))
+                        {
                             _ = await manager.summonToMainDisplay(source: "deferred_cmd_tab")
                         }
                         if liveGate == .idle { return }
@@ -615,85 +529,56 @@ public final class StageEventMonitor {
     }
 
     internal nonisolated static func isWindowCurrentlyOnStage(
-        snapshot: StageStatusSnapshot,
-        fallbackFrame: StageRect?
+        snapshot: StageStatusSnapshot, fallbackFrame: StageRect?
     ) -> Bool {
-        guard !snapshot.isHeadless,
-            snapshot.activeMode == .virtualStage,
-            let stage = snapshot.stageDisplay
-        else {
-            return false
-        }
+        guard !snapshot.isHeadless, snapshot.activeMode == .virtualStage, let stage = snapshot.stageDisplay
+        else { return false }
         if snapshot.isGeminiParked { return true }
-        if let frame = snapshot.geminiWindowFrame ?? fallbackFrame {
-            return stage.frame.contains(frame.center)
-        }
-        return false
+        return (snapshot.geminiWindowFrame ?? fallbackFrame).map { stage.frame.contains($0.center) } ?? false
     }
 
     internal func handleGlobalLeftMouseUp(
-        cursorLocationOverride: StagePoint? = nil,
-        settleDelayOverrideNanoseconds: UInt64? = nil
+        cursorLocationOverride: StagePoint? = nil, settleDelayOverrideNanoseconds: UInt64? = nil
     ) {
-        guard windowPositioner.isGeminiFrontmost() else { return }
-        guard let cursor = cursorLocationOverride ?? cursorLocationProvider() else { return }
-        let displays = displayController.onlineDisplays()
-        let viewers = StageTopologyPlanner.extractViewerDisplays(
-            from: displays,
-            excludingIDs: manager.currentOwnedStageDisplayIDs)
-        guard let mainFrame = (viewers.first(where: \.isMain) ?? viewers.first)?.frame else { return }
+        guard windowPositioner.isGeminiFrontmost(),
+            let cursor = cursorLocationOverride ?? cursorLocationProvider(),
+            let mainFrame = primaryViewerMainFrame(in: displayController.onlineDisplays())
+        else { return }
         let visibleMain = windowPositioner.visibleMainDisplayFrame() ?? mainFrame
-        guard
-            StageTopologyPlanner.isPointInSummonHotzone(
-                cursor,
-                mainFrame: mainFrame,
-                mainVisibleFrame: visibleMain),
+        guard StageTopologyPlanner.isPointInSummonHotzone(
+            cursor, mainFrame: mainFrame, mainVisibleFrame: visibleMain),
             dockReclickTargetResolver(cursor)
-        else {
-            return
-        }
+        else { return }
         let settleNs = settleDelayOverrideNanoseconds ?? dockReclickSettleNanoseconds
         setTask(
             .dockReclick,
-            Task.detached(priority: .userInitiated) {
-                [manager, automationState, windowPositioner] in
+            Task.detached(priority: .userInitiated) { [manager, automationState, windowPositioner] in
                 if settleNs > 0 { try? await Task.sleep(nanoseconds: settleNs) }
                 guard !Task.isCancelled, windowPositioner.isGeminiFrontmost() else { return }
                 let snap = await manager.statusSnapshot()
-                guard !Task.isCancelled,
-                    !snap.isHeadless,
-                    windowPositioner.isGeminiFrontmost(),
+                guard !Task.isCancelled, !snap.isHeadless, windowPositioner.isGeminiFrontmost(),
                     Self.isWindowCurrentlyOnStage(
-                        snapshot: snap,
-                        fallbackFrame: windowPositioner.readGeminiWindowFrame())
-                else {
-                    return
-                }
+                        snapshot: snap, fallbackFrame: windowPositioner.readGeminiWindowFrame())
+                else { return }
                 automationState.recordHumanSummon()
-                _ = await manager.summonToMainDisplayPreservingRecallHold(
-                    source: "human_dock_reclick_fallback")
+                _ = await manager.summonToMainDisplayPreservingRecallHold(source: "human_dock_reclick_fallback")
             })
     }
 
     internal nonisolated static func isGeminiDockItemAttributes(
-        role: String?,
-        subrole: String?,
-        title: String?,
-        urlPath: String?
+        role: String?, subrole: String?, title: String?, urlPath: String?
     ) -> Bool {
         guard role == "AXDockItem", subrole == "AXApplicationDockItem" else { return false }
-        if let urlPath {
-            let lowerURL = urlPath.lowercased()
-            if lowerURL.hasSuffix("/gemini.app")
-                || lowerURL.hasSuffix("/gemini.app/")
+        if let lowerURL = urlPath?.lowercased(),
+            lowerURL.hasSuffix("/gemini.app") || lowerURL.hasSuffix("/gemini.app/")
                 || lowerURL.contains("/gemini.app/")
-            {
-                return true
-            }
+        {
+            return true
         }
-        if let title {
-            let clean = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if clean == "gemini" || clean.hasPrefix("gemini ") { return true }
+        if let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            clean == "gemini" || clean.hasPrefix("gemini ")
+        {
+            return true
         }
         return false
     }
@@ -703,42 +588,26 @@ public final class StageEventMonitor {
     }
 
     internal nonisolated static func isCursorOverGeminiDockItem(
-        at point: StagePoint,
-        windowList: [[String: Any]]? = nil,
+        at point: StagePoint, windowList: [[String: Any]]? = nil,
         bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
-        guard
-            isCursorOverSystemSurface(
-                at: point,
-                allowedBundleIdentifiers: ["com.apple.dock"],
-                windowList: windowList,
-                bundleIdentifierForPID: bundleIdentifierForPID)
-        else {
-            return false
-        }
+        guard isCursorOverSystemSurface(
+            at: point, allowedBundleIdentifiers: ["com.apple.dock"], windowList: windowList,
+            bundleIdentifierForPID: bundleIdentifierForPID)
+        else { return false }
         let systemWide = AXUIElementCreateSystemWide()
         var element: AXUIElement?
-        guard
-            AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element)
-                == .success,
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success,
             let hit = element
-        else {
-            return false
-        }
+        else { return false }
         func readString(_ attr: String) -> String? {
             var raw: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(hit, attr as CFString, &raw) == .success else {
-                return nil
-            }
-            if let s = raw as? String { return s }
-            if let u = raw as? URL { return u.path }
-            return nil
+            guard AXUIElementCopyAttributeValue(hit, attr as CFString, &raw) == .success else { return nil }
+            return (raw as? String) ?? (raw as? URL)?.path
         }
         return isGeminiDockItemAttributes(
-            role: readString(kAXRoleAttribute),
-            subrole: readString(kAXSubroleAttribute),
-            title: readString(kAXTitleAttribute),
-            urlPath: readString(kAXURLAttribute))
+            role: readString(kAXRoleAttribute), subrole: readString(kAXSubroleAttribute),
+            title: readString(kAXTitleAttribute), urlPath: readString(kAXURLAttribute))
     }
 
     internal func scheduleIdleForegroundFallback(delayOverrideNanoseconds: UInt64? = nil) {
@@ -748,63 +617,47 @@ public final class StageEventMonitor {
             Task.detached(priority: .userInitiated) { [manager] in
                 if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
                 guard !Task.isCancelled else { return }
-                _ = await manager.summonIfFrontmostAndParkedWhileIdle(
-                    source: "foreground_parked_fallback")
+                _ = await manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_fallback")
             })
     }
 
     internal nonisolated static func isCursorOverDockOrNotificationWindow(
-        at point: StagePoint,
-        windowList: [[String: Any]]? = nil,
+        at point: StagePoint, windowList: [[String: Any]]? = nil,
         bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
         isCursorOverSystemSurface(
-            at: point,
-            allowedBundleIdentifiers: systemSummonSurfaceBundleIdentifiers,
-            windowList: windowList,
-            bundleIdentifierForPID: bundleIdentifierForPID)
+            at: point, allowedBundleIdentifiers: systemSummonSurfaceBundleIdentifiers,
+            windowList: windowList, bundleIdentifierForPID: bundleIdentifierForPID)
     }
 
     private nonisolated static func isCursorOverSystemSurface(
-        at point: StagePoint,
-        allowedBundleIdentifiers: Set<String>,
-        windowList: [[String: Any]]? = nil,
+        at point: StagePoint, allowedBundleIdentifiers: Set<String>, windowList: [[String: Any]]? = nil,
         bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
         let entries =
             windowList
             ?? ((CGWindowListCopyWindowInfo(
-                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]]) ?? [])
+                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [])
         var pidBundleCache: [pid_t: String?] = [:]
         for entry in entries {
             guard ((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0) > 0.01,
                 let frame = FocusGuard.extractWindowFrame(from: entry[kCGWindowBounds as String]),
-                frame.width > 10,
-                frame.height > 10,
-                StageRect(frame).contains(point)
-            else {
-                continue
-            }
-            if let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber {
-                let pid = pidNum.int32Value
+                frame.width > 10, frame.height > 10, StageRect(frame).contains(point)
+            else { continue }
+            if let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value {
                 let bundleID: String?
                 if let cached = pidBundleCache[pid] {
                     bundleID = cached
                 } else {
-                    let resolved = bundleIdentifierForPID(pid)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .lowercased()
+                    let resolved = bundleIdentifierForPID(pid)?.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    ).lowercased()
                     pidBundleCache[pid] = resolved
                     bundleID = resolved
                 }
-                if let bundleID, allowedBundleIdentifiers.contains(bundleID) {
-                    return true
-                }
+                if let bundleID, allowedBundleIdentifiers.contains(bundleID) { return true }
             }
-            if ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0) == 0 {
-                return false
-            }
+            if ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0) == 0 { return false }
         }
         return false
     }
@@ -817,41 +670,27 @@ public final class StageEventMonitor {
                 guard !snap.isHeadless else { return }
                 _ = await manager.summonToMainDisplay(source: "window_deminiaturized")
             }
-        } else if notification == kAXWindowCreatedNotification
-            || notification == kAXMainWindowChangedNotification
-        {
-            Task.detached(priority: .userInitiated) {
-                [weak self, manager, automationState, windowPositioner] in
+        } else if notification == kAXWindowCreatedNotification || notification == kAXMainWindowChangedNotification {
+            Task.detached(priority: .userInitiated) { [weak self, manager, automationState, windowPositioner] in
                 let snap =
                     (automationState.probeState() == .idle && windowPositioner.isGeminiFrontmost())
                     ? await manager.statusSnapshot() : nil
-                let onStage: Bool
-                if let snap,
-                    !snap.isHeadless,
-                    automationState.probeState() == .idle,
-                    windowPositioner.isGeminiFrontmost()
-                {
-                    onStage = Self.isWindowCurrentlyOnStage(
-                        snapshot: snap,
-                        fallbackFrame: windowPositioner.readGeminiWindowFrame())
-                } else {
-                    onStage = false
-                }
-                await MainActor.run {
-                    if onStage {
-                        self?.setTask(.frame)
+                let onStage =
+                    if let snap, !snap.isHeadless, automationState.probeState() == .idle,
+                        windowPositioner.isGeminiFrontmost()
+                    {
+                        Self.isWindowCurrentlyOnStage(
+                            snapshot: snap, fallbackFrame: windowPositioner.readGeminiWindowFrame())
                     } else {
-                        self?.scheduleDebouncedFrameRecord()
+                        false
                     }
+                await MainActor.run {
+                    if onStage { self?.setTask(.frame) } else { self?.scheduleDebouncedFrameRecord() }
                 }
-                if onStage {
-                    _ = await manager.summonToMainDisplay(source: "window_created_on_stage")
-                }
+                if onStage { _ = await manager.summonToMainDisplay(source: "window_created_on_stage") }
             }
         } else if Self.watchedAXNotifications.contains(notification) {
-            guard !manager.isTopologyReconfigurationFrozen,
-                !manager.isPerformingInternalTopologyMutation
-            else {
+            guard !manager.isTopologyReconfigurationFrozen, !manager.isPerformingInternalTopologyMutation else {
                 setTask(.frame)
                 return
             }
@@ -861,36 +700,34 @@ public final class StageEventMonitor {
 
     private func scheduleDebouncedFrameRecord() {
         scheduleDelayed(.frame, ns: 300_000_000) { [manager, automationState, windowPositioner] in
-            guard !manager.isTopologyReconfigurationFrozen,
-                !manager.isPerformingInternalTopologyMutation,
-                automationState.probeState() == .idle,
-                let f = windowPositioner.readGeminiWindowFrame()
-            else {
-                return
-            }
+            guard !manager.isTopologyReconfigurationFrozen, !manager.isPerformingInternalTopologyMutation,
+                automationState.probeState() == .idle, let f = windowPositioner.readGeminiWindowFrame()
+            else { return }
             _ = await manager.recordMainScreenWindowFrameIfValid(f)
         }
     }
 
-    private func scheduleTopologyReconcile(reason: String) {
-        scheduleDelayed(.topology, ns: topologyDebounceNanoseconds) { [manager] in
-            _ = await manager.reconcileTopologyAfterSystemEvent(reason: reason)
+    private nonisolated func consumePendingExplicitTopologyReason(_ expected: String) {
+        cleanupState.withLockUnchecked {
+            if $0.pendingExplicitTopologyReason == expected { $0.pendingExplicitTopologyReason = nil }
         }
     }
 
-    private func scheduleWakeOrUnlockHeal(reason: String) {
-        scheduleDelayed(.topology, ns: topologyDebounceNanoseconds) { [manager] in
-            _ = await manager.healStageAfterWakeOrUnlock(reason: reason)
+    private func scheduleTopologyConvergence(reason: String) {
+        scheduleDelayed(.topology, ns: topologyDebounceNanoseconds) { [weak self, manager] in
+            self?.consumePendingExplicitTopologyReason(reason)
+            if VirtualStageManager.isExplicitWakeOrUnlockReason(reason) || manager.hasPendingWakeHealWindow {
+                _ = await manager.healStageAfterWakeOrUnlock(reason: reason)
+            } else {
+                _ = await manager.reconcileTopologyAfterSystemEvent(reason: reason)
+            }
         }
     }
 
     private func attachAXObserverIfNeeded(pid: pid_t) {
-        guard pid > 0,
-            axClient.isAXTrusted(),
+        guard pid > 0, axClient.isAXTrusted(),
             !cleanupState.withLock({ $0.axObservedPID == pid && $0.axObserver != nil })
-        else {
-            return
-        }
+        else { return }
         teardownAXObserver()
         var created: AXObserver?
         guard
@@ -899,17 +736,11 @@ public final class StageEventMonitor {
                 { _, _, notification, refcon in
                     guard let mon = StageEventMonitor.callbackRegistry.lookup(refcon) else { return }
                     let name = notification as String
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated { mon.handleAXNotification(name) }
-                    } else {
-                        Task { @MainActor in mon.handleAXNotification(name) }
-                    }
+                    StageEventMonitor.dispatchToMainActor { mon.handleAXNotification(name) }
                 },
                 &created) == .success,
             let observer = created
-        else {
-            return
-        }
+        else { return }
         let rawPtr = Self.callbackRegistry.register(self)
         let appEl = AXUIElementCreateApplication(pid)
         let registered = Self.watchedAXNotifications.filter {

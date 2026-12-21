@@ -42,6 +42,22 @@ extension ExecutionPipeline {
         clearIdleSlotConvIfNeeded(slotId: acq.slotId)
     }
 
+    private func demoteClaimingRunToQueued(
+        runId: String, baseNote: String?, tag: String
+    ) throws -> (record: RunRecord, didQueue: Bool)? {
+        var didQueue = false
+        guard let rec = try ledger.mutateRun(runId, {
+            guard $0.status == .queued else { return }
+            didQueue = true
+            $0.slotId = nil
+            $0.leaseId = nil
+            $0.folder = nil
+            $0.workDir = nil
+            $0.note = Self.joinNotes(baseNote, tag)
+        }) else { return nil }
+        return (rec, didQueue)
+    }
+
     internal func releaseSlotsOwnedByRun(
         runId: String, knownLeaseId: String?, allSlots: [SlotLeaseRecord]? = nil
     ) {
@@ -420,16 +436,11 @@ extension ExecutionPipeline {
                                     let deferTag =
                                         postSessionActive
                                         ? "queued_waiting_for_window_unblock" : "queued_waiting_for_session_active"
-                                    var didQueue = false
-                                    let queuedRec = try self.ledger.mutateRun(runId) { rec in
-                                        guard rec.status == .queued else { return }
-                                        didQueue = true
-                                        (rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (nil, nil, nil, nil)
-                                        rec.note = Self.joinNotes(track.note, deferTag)
-                                    }
-                                    if let queuedRec {
-                                        launched.append(queuedRec)
-                                        if didQueue { queuedCountInBatch += 1 }
+                                    if let q = try self.demoteClaimingRunToQueued(
+                                        runId: runId, baseNote: track.note, tag: deferTag)
+                                    {
+                                        launched.append(q.record)
+                                        if q.didQueue { queuedCountInBatch += 1 }
                                     }
                                     continue
                                 }
@@ -449,31 +460,19 @@ extension ExecutionPipeline {
                                                 title: slotTitle, mode: .task, level: nil, status: .cancelled
                                             ) { $0.errorReason = "Cancelled during slot launch." })
                                 }
-                            } else {
-                                var didQueue = false
-                                let queuedRec = try self.ledger.mutateRun(runId) { rec in
-                                    guard rec.status == .queued else { return }
-                                    didQueue = true
-                                    (rec.slotId, rec.leaseId) = (nil, nil)
-                                    rec.note = Self.joinNotes(track.note, "queued_waiting_for_slot")
-                                }
-                                if let queuedRec {
-                                    launched.append(queuedRec)
-                                    if didQueue { queuedCountInBatch += 1 }
-                                }
+                            } else if let q = try self.demoteClaimingRunToQueued(
+                                runId: runId, baseNote: track.note, tag: "queued_waiting_for_slot")
+                            {
+                                launched.append(q.record)
+                                if q.didQueue { queuedCountInBatch += 1 }
                             }
                         } catch DriverError.windowBlockedByModal {
                             self.releaseSlotsOwnedByRun(runId: runId, knownLeaseId: acquiredLeaseId)
-                            var didQueue = false
-                            let queuedRec = try self.ledger.mutateRun(runId) { rec in
-                                guard rec.status == .queued else { return }
-                                didQueue = true
-                                (rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (nil, nil, nil, nil)
-                                rec.note = Self.joinNotes(track.note, "queued_waiting_for_window_unblock")
-                            }
-                            if let queuedRec {
-                                launched.append(queuedRec)
-                                if didQueue { queuedCountInBatch += 1 }
+                            if let q = try self.demoteClaimingRunToQueued(
+                                runId: runId, baseNote: track.note, tag: "queued_waiting_for_window_unblock")
+                            {
+                                launched.append(q.record)
+                                if q.didQueue { queuedCountInBatch += 1 }
                             }
                         } catch {
                             self.releaseSlotsOwnedByRun(runId: runId, knownLeaseId: acquiredLeaseId)
@@ -783,7 +782,10 @@ extension ExecutionPipeline {
             @Sendable func releaseClaim() -> QueueDrainOutcome {
                 _ = try? self.ledger.mutateRun(candidate.runId) {
                     if $0.status == .queued && $0.slotId == "claiming" {
-                        ($0.slotId, $0.leaseId, $0.folder, $0.workDir) = (nil, nil, nil, nil)
+                        $0.slotId = nil
+            $0.leaseId = nil
+            $0.folder = nil
+            $0.workDir = nil
                     }
                 }
                 return .retryLater

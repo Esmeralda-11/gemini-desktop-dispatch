@@ -81,6 +81,7 @@ private func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIEle
 /// Non-blocking bounded worker pool without `DispatchSemaphore.wait` so Swift cooperative threads never block.
 internal final class AXBoundedWorkPool: Sendable {
     internal static let defaultMaxConcurrency = 4
+    internal static let defaultMaxPending = 32
 
     private struct State: @unchecked Sendable {
         var activeCount: Int = 0
@@ -89,26 +90,46 @@ internal final class AXBoundedWorkPool: Sendable {
     }
 
     internal let maxConcurrency: Int
+    internal let maxPending: Int
     private let queue: DispatchQueue
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
-    internal init(label: String, maxConcurrency: Int = AXBoundedWorkPool.defaultMaxConcurrency) {
+    internal init(
+        label: String,
+        maxConcurrency: Int = AXBoundedWorkPool.defaultMaxConcurrency,
+        maxPending: Int = AXBoundedWorkPool.defaultMaxPending
+    ) {
         self.maxConcurrency = max(1, maxConcurrency)
+        self.maxPending = max(0, maxPending)
         self.queue = DispatchQueue(label: label, qos: .userInitiated, attributes: .concurrent)
     }
 
-    internal func enqueue(_ work: @escaping @Sendable () -> Void) {
-        let startWorker = lock.withLockUnchecked { state -> Bool in
+    @discardableResult
+    internal func enqueue(
+        _ work: @escaping @Sendable () -> Void,
+        onOverflow: (@Sendable () -> Void)? = nil
+    ) -> Bool {
+        enum EnqueueOutcome { case startWorker, queued, rejected }
+        let outcome = lock.withLockUnchecked { state -> EnqueueOutcome in
             if state.activeCount < maxConcurrency {
                 state.activeCount += 1
-                return true
+                return .startWorker
+            }
+            if (state.pending.count - state.headIndex) >= maxPending {
+                return .rejected
             }
             state.pending.append(work)
-            return false
+            return .queued
         }
-        guard startWorker else { return }
-        queue.async { [self] in
-            self.drainWorker(initial: work)
+        switch outcome {
+        case .startWorker:
+            queue.async { [self] in self.drainWorker(initial: work) }
+            return true
+        case .queued:
+            return true
+        case .rejected:
+            onOverflow?()
+            return false
         }
     }
 
@@ -722,10 +743,15 @@ public struct AXClient: Sendable {
     ) -> AXAsyncPressToken {
         let token = AXAsyncPressToken()
         let handle = AXElementHandle(element)
-        Self.asyncPressPool.enqueue {
-            AXUIElementSetMessagingTimeout(handle.element, timeout)
-            token.complete(with: AXUIElementPerformAction(handle.element, action as CFString))
-        }
+        Self.asyncPressPool.enqueue(
+            {
+                AXUIElementSetMessagingTimeout(handle.element, timeout)
+                token.complete(with: AXUIElementPerformAction(handle.element, action as CFString))
+            },
+            onOverflow: {
+                token.complete(with: .cannotComplete)
+            }
+        )
         return token
     }
     @discardableResult public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
@@ -942,45 +968,56 @@ public struct AXClient: Sendable {
         remainingOpenMenuCount: () -> Int, allowEscapeFallback: Bool
     ) -> Bool {
         guard initialOpenMenuCount > 0 else { return false }
-        _ = cancelOpenMenus()
-        return allowEscapeFallback && remainingOpenMenuCount() > 0
+        let cancelled = cancelOpenMenus()
+        return !cancelled && allowEscapeFallback && remainingOpenMenuCount() > 0
     }
 
-    internal func shouldSendEscapeAfterCancel(
-        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement?,
-        alwaysSendEscapeFallback: Bool = false, allowEscapeFallback: Bool = true
-    ) -> Bool {
-        _ = alwaysSendEscapeFallback
-        let initialCount = findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count
-        return Self.evaluateShouldSendEscapeAfterCancel(
-            initialOpenMenuCount: initialCount,
-            cancelOpenMenus: { cancelOpenMenus(appEl: appEl, window: window, anchor: anchor) },
-            remainingOpenMenuCount: { findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count },
-            allowEscapeFallback: allowEscapeFallback)
+    internal static func evaluateShouldSendEscapeAfterCancelAsync(
+        initialOpenMenuCount: Int,
+        cancelOpenMenus: () -> Bool,
+        remainingOpenMenuCount: () -> Int,
+        allowEscapeFallback: Bool,
+        pollIntervalsNanoseconds: [UInt64] = [15_000_000, 15_000_000, 15_000_000, 15_000_000],
+        sleepFn: (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) }
+    ) async -> Bool {
+        guard initialOpenMenuCount > 0 else { return false }
+        _ = cancelOpenMenus()
+        guard allowEscapeFallback, remainingOpenMenuCount() > 0 else { return false }
+        for stepNs in pollIntervalsNanoseconds {
+            if stepNs > 0 { await sleepFn(stepNs) }
+            if remainingOpenMenuCount() == 0 { return false }
+        }
+        return remainingOpenMenuCount() > 0
     }
 
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = false, allowEscapeFallback: Bool = true
+        allowEscapeFallback: Bool = true
     ) {
-        if shouldSendEscapeAfterCancel(
-            appEl: appEl, window: window, anchor: anchor,
-            alwaysSendEscapeFallback: alwaysSendEscapeFallback, allowEscapeFallback: allowEscapeFallback)
-        {
-            postEscapeToPid(pid)
-        }
+        let initialCount = findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count
+        let shouldEscape = Self.evaluateShouldSendEscapeAfterCancel(
+            initialOpenMenuCount: initialCount,
+            cancelOpenMenus: { cancelOpenMenus(appEl: appEl, window: window, anchor: anchor) },
+            remainingOpenMenuCount: {
+                findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count
+            },
+            allowEscapeFallback: allowEscapeFallback)
+        if shouldEscape { postEscapeToPid(pid) }
     }
 
     public func dismissMenuSafelyAsync(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = false, allowEscapeFallback: Bool = true
+        allowEscapeFallback: Bool = true
     ) async {
-        if shouldSendEscapeAfterCancel(
-            appEl: appEl, window: window, anchor: anchor,
-            alwaysSendEscapeFallback: alwaysSendEscapeFallback, allowEscapeFallback: allowEscapeFallback)
-        {
-            await postEscapeToPidAsync(pid)
-        }
+        let initialCount = findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count
+        let shouldEscape = await Self.evaluateShouldSendEscapeAfterCancelAsync(
+            initialOpenMenuCount: initialCount,
+            cancelOpenMenus: { cancelOpenMenus(appEl: appEl, window: window, anchor: anchor) },
+            remainingOpenMenuCount: {
+                findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count
+            },
+            allowEscapeFallback: allowEscapeFallback)
+        if shouldEscape { await postEscapeToPidAsync(pid) }
     }
 
     @discardableResult public func setFocused(_ element: AXUIElement) -> AXError {

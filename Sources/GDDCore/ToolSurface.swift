@@ -39,7 +39,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
 }
 
 public enum Tools {
-    public static let version = "5.8.1"
+    public static let version = "5.8.2"
     private static let strOrObjItems: JSONValue = .object([
         "anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])
     ])
@@ -599,7 +599,9 @@ public struct ToolExecutor: Sendable {
             switch action {
             case "wait", "tick", "harvest":
                 if action == "tick" {
-                    _ = pipeline.reapStaleRuns()
+                    if await pipeline.driver.sessionInteractiveState() == .active {
+                        _ = pipeline.reapStaleRuns(now: pipeline.nowProvider())
+                    }
                     _ = await pipeline.drainQueueIfPossible()
                 }
                 var ids = jobIds.isEmpty ? ([jobId].compactMap { $0 }) : jobIds
@@ -716,7 +718,9 @@ public struct ToolExecutor: Sendable {
         let scopedSid = resolveScopedSessionId(for: boundIdentity)
         switch scope {
         case "summary":
-            _ = pipeline.reapStaleRuns()
+            if await pipeline.driver.sessionInteractiveState() == .active {
+                _ = pipeline.reapStaleRuns(now: pipeline.nowProvider())
+            }
             let stateDir = profileStateDir ?? pipeline.configStateDir
             let cfg = GDDConfigStore.load(stateDir: profileStateDir)
             let profile = cfg.profile
@@ -770,7 +774,7 @@ public struct ToolExecutor: Sendable {
                     isError: !smoke.ok && !smoke.skipped)
             }
             if await pipeline.driver.sessionInteractiveState() == .active {
-                _ = pipeline.reapStaleRuns()
+                _ = pipeline.reapStaleRuns(now: pipeline.nowProvider())
             }
             let incM = args["include_models"]?.boolValue ?? false
             let listF = args["list_folders"]?.boolValue ?? false

@@ -198,11 +198,10 @@ extension GeminiDriver {
         pid: pid_t, shouldAbort: (@Sendable () async -> Bool)?
     ) async -> Bool {
         let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
-        func dismissMenu() {
+        func dismissMenu() async {
             let allowEsc = !forbidEscape && !windowPositioner.isGeminiFrontmost()
-            ax.dismissMenuSafely(
-                appEl: appEl, window: window, anchor: btn, pid: pid,
-                alwaysSendEscapeFallback: allowEsc && !menuToken.isFinished, allowEscapeFallback: allowEsc)
+            await ax.dismissMenuSafelyAsync(
+                appEl: appEl, window: window, anchor: btn, pid: pid, allowEscapeFallback: allowEsc)
         }
         let menuItem = try? await Self.awaitCondition(
             timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
@@ -218,7 +217,13 @@ extension GeminiDriver {
             }?.element
         }
         if await shouldAbortSidebarCleanup(shouldAbort) {
-            dismissMenu()
+            await dismissMenu()
+            if !menuToken.isFinished {
+                await Self.nonCancellableSleep(nanoseconds: 60_000_000)
+                if !windowPositioner.isGeminiFrontmost() {
+                    _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: btn)
+                }
+            }
             return false
         }
         if let menuItem { ax.setMessagingTimeout(menuItem, seconds: 1.0) }
@@ -226,7 +231,7 @@ extension GeminiDriver {
             if !menuToken.isFinished, !(await shouldAbortSidebarCleanup(shouldAbort)) {
                 try? await Task.sleep(nanoseconds: 120_000_000)
             }
-            dismissMenu()
+            await dismissMenu()
             return false
         }
         return true
@@ -431,9 +436,8 @@ extension GeminiDriver {
             }
         )
         let allowEsc = !forbidEscape && !windowPositioner.isGeminiFrontmost()
-        ax.dismissMenuSafely(
-            appEl: appEl, window: window, anchor: btn, pid: pid,
-            alwaysSendEscapeFallback: false, allowEscapeFallback: allowEsc)
+        await ax.dismissMenuSafelyAsync(
+            appEl: appEl, window: window, anchor: btn, pid: pid, allowEscapeFallback: allowEsc)
         return false
     }
 
@@ -945,7 +949,8 @@ extension GeminiDriver {
             AXNode(role: outerSnap.role, children: (outerSnap.children ?? []) + [$0])
         } ?? outerSnap
         return GeminiSelectors.matchesRightPaneConversationFingerprint(
-            in: combined, runNonce: meta.runNonce, promptPrefix: meta.promptPrefix)
+            in: combined, runNonce: meta.runNonce, promptPrefix: meta.promptPrefix,
+            promptTail: meta.promptTail)
     }
 
     internal func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t)

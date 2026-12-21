@@ -25,9 +25,19 @@ public final class CallbackTokenRegistry<Target: AnyObject>: Sendable {
     }
 
     public func register(_ target: Target) -> UnsafeMutableRawPointer {
+        var retainedAlive: [Target] = []
         let token: UInt = lock.withLockUnchecked { state in
             if state.entries.count >= 64 {
-                state.entries = state.entries.filter { $0.value.target != nil }
+                retainedAlive.reserveCapacity(state.entries.count)
+                var pruned: [UInt: WeakEntry] = [:]
+                pruned.reserveCapacity(state.entries.count)
+                for (key, entry) in state.entries {
+                    if let alive = entry.target {
+                        retainedAlive.append(alive)
+                        pruned[key] = entry
+                    }
+                }
+                state.entries = pruned
             }
             var candidate = state.nextToken == 0 ? 1 : state.nextToken
             while state.entries[candidate] != nil {
@@ -38,6 +48,8 @@ public final class CallbackTokenRegistry<Target: AnyObject>: Sendable {
             state.entries[candidate] = WeakEntry(target: target)
             return candidate
         }
+        withExtendedLifetime(retainedAlive) {}
+        retainedAlive.removeAll()
         guard let rawPtr = UnsafeMutableRawPointer(bitPattern: token) else {
             preconditionFailure("CallbackTokenRegistry allocated invalid zero token")
         }

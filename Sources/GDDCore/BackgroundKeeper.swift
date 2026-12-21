@@ -393,9 +393,9 @@ extension ExecutionPipeline {
             }
             for run in ledger.listActiveSlotRuns(limit: 24) {
                 if Task.isCancelled { break }
-                guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)) else {
-                    continue
-                }
+                guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)),
+                    !Self.isDeferredVerifyReworkPending(run)
+                else { continue }
                 if let slotPath = run.folder,
                     let st = workspace.readValidBeacon(
                         slotPath: slotPath, expectedNonce: run.runNonce)?.status?.lowercased(),
@@ -409,17 +409,30 @@ extension ExecutionPipeline {
                 }
             }
             for slot in ledger.loadAllSlots()
-            where slot.status == "leased" || slot.status == "acquiring" {
+            where ["leased", "acquiring", "harvested"].contains(slot.status) {
                 guard let rid = slot.runId, let liveRun = ledger.getRun(rid),
                     liveRun.status == .running || liveRun.status == .needsApproval,
                     Self.slotOwnsRun(slot, liveRun)
                 else { continue }
-                workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now)
+                let deferred = Self.isDeferredVerifyReworkPending(liveRun)
+                guard slot.status != "harvested" || deferred else { continue }
+                renewInactiveSlotLease(
+                    slotId: slot.slotId, expectedLeaseId: slot.leaseId,
+                    restoreLeased: deferred, now: now)
             }
             for activeRun in ledger.listRuns(limit: 64, activeOnly: true)
-            where activeRun.status == .running && activeRun.conversationId.hasPrefix("pending-") {
-                _ = observePendingBindElapsed(
-                    runId: activeRun.runId, createdAt: activeRun.createdAt, now: now, isActive: false)
+            where activeRun.status == .running {
+                if activeRun.conversationId.hasPrefix("pending-") {
+                    _ = observePendingBindElapsed(
+                        runId: activeRun.runId, createdAt: activeRun.createdAt, now: now, isActive: false)
+                }
+                if !activeRun.strategy.usesSlot,
+                    (now - (activeRun.lastProgressAt ?? activeRun.updatedAt)) >= 15.0
+                {
+                    _ = try? ledger.mutateRun(activeRun.runId) {
+                        if $0.status == .running { $0.lastProgressAt = now }
+                    }
+                }
             }
             return report
         }
@@ -561,42 +574,22 @@ extension ExecutionPipeline {
             let liveSlotBeforeReap = ledger.loadAllSlots().first(where: { $0.slotId == sid })
             let initialReapConvId =
                 !run.conversationId.isEmpty ? run.conversationId : (liveSlotBeforeReap?.convId ?? "")
-            let stopOutcome: (stopped: Bool, convId: String)
-            if frontmostForReap {
-                stopOutcome = (false, initialReapConvId)
-            } else {
-                stopOutcome =
+            let stopOutcome: (stopped: Bool, convId: String) =
+                if frontmostForReap {
+                    (false, initialReapConvId)
+                } else {
                     (try? await uiActor.withSerialUI {
-                        var resolvedId = initialReapConvId
-                        if resolvedId.hasPrefix("pending-") {
-                            let knownIds = self.ledger.allKnownManagedConversationIds(excludingRunId: run.runId)
-                                .union(
-                                    self.workspace.slotStatus().filter { $0.runId != run.runId }.compactMap(\.convId)
-                                        .filter { !$0.isEmpty && !$0.hasPrefix("pending-") }
-                                )
-                            if let resolved = try? await self.driver.resolvePendingConversation(
-                                run.conversationRef, knownExistingConversationIds: knownIds
-                            ), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
-                                resolvedId = resolved.id
-                                self.workspace.bindConversation(slotId: sid, convId: resolved.id)
-                                _ = try? self.ledger.mutateRun(run.runId) { $0.conversationId = resolved.id }
-                            }
-                        }
-                        let ok = await self.driver.stopTurn(resolvedId, allowUnminimize: false)
-                        return (ok, resolvedId)
+                        let resolvedId = await self.resolvePendingSlotConversationLocked(run, slotId: sid)
+                        return (await self.driver.stopTurn(resolvedId, allowUnminimize: false), resolvedId)
                     }) ?? (false, initialReapConvId)
-            }
-            let stopped = stopOutcome.stopped
-            let reapConvId = stopOutcome.convId
+                }
             let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
                 .appendingPathComponent("workspace", isDirectory: true).path
-            let wsExists = FileManager.default.fileExists(atPath: wsPath)
-            let snap =
-                ((run.strategy == .slotGit && wsExists)
-                    || Self.slotOutputsContainAnyFile(slotPath: slotPath))
+            let hasWork = (run.strategy == .slotGit && FileManager.default.fileExists(atPath: wsPath))
+                || Self.slotOutputsContainAnyFile(slotPath: slotPath)
+            let snap = hasWork
                 ? ((try? await workspace.snapshotPartial(
-                    slotPath: slotPath, runId: run.runId, tag: "orphan"))
-                    ?? run.partialSnapshotPath)
+                    slotPath: slotPath, runId: run.runId, tag: "orphan")) ?? run.partialSnapshotPath)
                 : run.partialSnapshotPath
             if cancelOrphanedSlotRun(
                 run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).",
@@ -604,25 +597,16 @@ extension ExecutionPipeline {
                 let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
                 Self.slotOwnsRun(rechecked, run)
             {
-                if stopped {
+                if stopOutcome.stopped {
                     if let releaseKey = rechecked.leaseId ?? run.leaseId {
                         _ = try? workspace.releaseSlot(releaseKey, force: true)
                     }
                 } else {
                     _ = workspace.quarantineSlot(
-                        sid,
-                        expectedLeaseId: rechecked.leaseId,
-                        runId: run.runId,
-                        convId: reapConvId,
-                        now: now,
-                        ttlSec: WorkspaceEngine.quarantineRetrySeconds
-                    )
+                        sid, expectedLeaseId: rechecked.leaseId, runId: run.runId,
+                        convId: stopOutcome.convId, now: now, ttlSec: WorkspaceEngine.quarantineRetrySeconds)
                 }
             }
-        }
-        if !Task.isCancelled {
-            report.reapedOrphanIds.append(
-                contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
         }
         func drainQueuedIfReady() async {
             if !Task.isCancelled && ledger.queuedRunCount() > 0 && shouldAutoDrainProvider() {
@@ -643,16 +627,14 @@ extension ExecutionPipeline {
                     guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
                     let convId = run.conversationId
                     let isPending = convId.isEmpty || convId.hasPrefix("pending-")
-                    let isStale =
-                        (now - (run.lastProgressAt ?? run.updatedAt)) >= 30.0 && (now - run.createdAt) < 3600.0
+                    let lastTouch = run.lastProgressAt ?? run.updatedAt
+                    let isStale = (now - lastTouch) >= 30.0
                     guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStale
-                    else {
-                        continue
-                    }
+                    else { continue }
                     if let u = try? await pollSingleRunOnce(
                         run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
                     {
-                        if isStale && u.status == .running {
+                        if isStale && u.status == .running && (now - run.createdAt) < 3600.0 {
                             _ = try? ledger.mutateRun(run.runId) { $0.lastProgressAt = now }
                         }
                         if u.status.isTerminal {
@@ -666,6 +648,10 @@ extension ExecutionPipeline {
                     }
                 }
             }
+        }
+        if !Task.isCancelled {
+            report.reapedOrphanIds.append(
+                contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
         }
         await drainQueuedIfReady()
         return report

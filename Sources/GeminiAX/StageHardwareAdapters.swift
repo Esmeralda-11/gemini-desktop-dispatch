@@ -18,40 +18,24 @@ extension NSScreen {
 
 internal func fallbackVisibleMainFrame(_ b: StageRect) -> StageRect {
     let topBar = b.height > 440.0 ? 38.0 : 0.0
-    return StageRect(
-        x: b.minX,
-        y: b.minY + topBar,
-        width: b.width,
-        height: max(1.0, b.height - topBar))
+    return StageRect(x: b.minX, y: b.minY + topBar, width: b.width, height: max(1.0, b.height - topBar))
 }
 
 extension StagePoint {
-    public init(_ point: CGPoint) {
-        self.init(x: Double(point.x), y: Double(point.y))
-    }
-
-    public var cgPoint: CGPoint {
-        CGPoint(x: x, y: y)
-    }
+    public init(_ point: CGPoint) { self.init(x: Double(point.x), y: Double(point.y)) }
+    public var cgPoint: CGPoint { CGPoint(x: x, y: y) }
 }
 
 extension StageSize {
-    public init(_ size: CGSize) {
-        self.init(width: Double(size.width), height: Double(size.height))
-    }
-
-    public var cgSize: CGSize {
-        CGSize(width: width, height: height)
-    }
+    public init(_ size: CGSize) { self.init(width: Double(size.width), height: Double(size.height)) }
+    public var cgSize: CGSize { CGSize(width: width, height: height) }
 }
 
 extension StageRect {
     public init(_ rect: CGRect) {
         self.init(
-            x: Double(rect.origin.x),
-            y: Double(rect.origin.y),
-            width: Double(rect.size.width),
-            height: Double(rect.size.height))
+            x: Double(rect.origin.x), y: Double(rect.origin.y),
+            width: Double(rect.size.width), height: Double(rect.size.height))
     }
 }
 
@@ -66,11 +50,7 @@ public struct VirtualDisplaySpec: Sendable, Equatable {
     public var serialNumber: UInt32
 
     public init(
-        name: String,
-        width: Int,
-        height: Int,
-        refreshRate: Double = 60.0,
-        hiDPI: Bool = false,
+        name: String, width: Int, height: Int, refreshRate: Double = 60.0, hiDPI: Bool = false,
         productID: UInt32 = StageDisplayConstants.gddStageProductID,
         vendorID: UInt32 = StageDisplayConstants.gddVendorID,
         serialNumber: UInt32 = StageDisplayConstants.gddStageSerialNumber
@@ -106,12 +86,9 @@ public enum VirtualStageError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .virtualDisplayUnavailable(let m),
-            .virtualDisplayCreateFailed(let m),
-            .virtualDisplayReconfigureFailed(let m),
-            .displayConfigurationFailed(let m),
-            .usurpedMainDisplayRolledBack(let m),
-            .windowMoveVerificationFailed(let m):
+        case .virtualDisplayUnavailable(let m), .virtualDisplayCreateFailed(let m),
+            .virtualDisplayReconfigureFailed(let m), .displayConfigurationFailed(let m),
+            .usurpedMainDisplayRolledBack(let m), .windowMoveVerificationFailed(let m):
             m
         }
     }
@@ -126,12 +103,8 @@ public struct CursorFenceGeometry: Sendable, Equatable {
     public let allowHardwareWarp: Bool
 
     public init(
-        stageFrame: StageRect,
-        mainFrame: StageRect,
-        otherPhysicalFrames: [StageRect] = [],
-        attachedEdge: StageAttachedEdge? = nil,
-        hostFrame: StageRect? = nil,
-        allowHardwareWarp: Bool = true
+        stageFrame: StageRect, mainFrame: StageRect, otherPhysicalFrames: [StageRect] = [],
+        attachedEdge: StageAttachedEdge? = nil, hostFrame: StageRect? = nil, allowHardwareWarp: Bool = true
     ) {
         self.stageFrame = stageFrame
         self.mainFrame = mainFrame
@@ -143,19 +116,13 @@ public struct CursorFenceGeometry: Sendable, Equatable {
 }
 
 public typealias StageSystemEnvironmentReader =
-    @Sendable (
-        _ mainFrame: StageRect?, _ visibleMainFrame: StageRect?
-    ) -> StageSystemEnvironment
+    @Sendable (_ mainFrame: StageRect?, _ visibleMainFrame: StageRect?) -> StageSystemEnvironment
 
 public enum StageSystemEnvironmentResolver {
-    public static func isHotCornerActionEnabled(_ rawCode: Int?) -> Bool {
-        (rawCode ?? 0) >= 2
-    }
+    public static func isHotCornerActionEnabled(_ rawCode: Int?) -> Bool { (rawCode ?? 0) >= 2 }
 
     public static func resolveDockOrientation(
-        defaultsOrientation: StageDockOrientation,
-        mainFrame: StageRect?,
-        visibleMainFrame: StageRect?
+        defaultsOrientation: StageDockOrientation, mainFrame: StageRect?, visibleMainFrame: StageRect?
     ) -> StageDockOrientation {
         if let mf = mainFrame, let vf = visibleMainFrame,
             mf.width > 0, mf.height > 0, vf.width > 0, vf.height > 0, mf.intersects(vf)
@@ -165,22 +132,17 @@ public enum StageSystemEnvironmentResolver {
             let bottomInset = max(0.0, mf.maxY - vf.maxY)
             if leftInset >= 16.0 && leftInset > rightInset && leftInset > bottomInset { return .left }
             if rightInset >= 16.0 && rightInset > leftInset && rightInset > bottomInset { return .right }
-            if bottomInset >= 16.0 && bottomInset > leftInset && bottomInset > rightInset {
-                return .bottom
-            }
+            if bottomInset >= 16.0 && bottomInset > leftInset && bottomInset > rightInset { return .bottom }
         }
         return defaultsOrientation == .unknown ? .bottom : defaultsOrientation
     }
 
-    public static func liveRead(mainFrame: StageRect?, visibleMainFrame: StageRect?)
-        -> StageSystemEnvironment
-    {
+    public static func liveRead(mainFrame: StageRect?, visibleMainFrame: StageRect?) -> StageSystemEnvironment {
         let appID = "com.apple.dock" as CFString
         let rawOrient = CFPreferencesCopyAppValue("orientation" as CFString, appID) as? String
         let dock = resolveDockOrientation(
             defaultsOrientation: StageDockOrientation.parse(rawOrient),
-            mainFrame: mainFrame,
-            visibleMainFrame: visibleMainFrame)
+            mainFrame: mainFrame, visibleMainFrame: visibleMainFrame)
         func cornerInt(_ key: String) -> Int? {
             (CFPreferencesCopyAppValue(key as CFString, appID) as? NSNumber)?.intValue
         }
@@ -188,24 +150,19 @@ public enum StageSystemEnvironmentResolver {
             topLeft: isHotCornerActionEnabled(cornerInt("wvous-tl-corner")),
             topRight: isHotCornerActionEnabled(cornerInt("wvous-tr-corner")),
             bottomLeft: isHotCornerActionEnabled(cornerInt("wvous-bl-corner")),
-            bottomRight: isHotCornerActionEnabled(cornerInt("wvous-br-corner"))
-        )
+            bottomRight: isHotCornerActionEnabled(cornerInt("wvous-br-corner")))
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let trusted = AXIsProcessTrustedWithOptions([promptKey: false] as CFDictionary)
         return StageSystemEnvironment(dockOrientation: dock, hotCorners: corners, axTrusted: trusted)
     }
 
     public static func deterministicDefault(
-        mainFrame: StageRect?,
-        visibleMainFrame: StageRect?
+        mainFrame: StageRect?, visibleMainFrame: StageRect?
     ) -> StageSystemEnvironment {
         StageSystemEnvironment(
             dockOrientation: resolveDockOrientation(
-                defaultsOrientation: .bottom,
-                mainFrame: mainFrame,
-                visibleMainFrame: visibleMainFrame),
-            hotCorners: .allEnabled,
-            axTrusted: true)
+                defaultsOrientation: .bottom, mainFrame: mainFrame, visibleMainFrame: visibleMainFrame),
+            hotCorners: .allEnabled, axTrusted: true)
     }
 }
 
@@ -215,12 +172,8 @@ public enum SystemSessionProbe {
 
     public static func isScreenLocked(in sessionDict: [String: Any]?) -> Bool {
         guard let sessionDict else { return false }
-        if (sessionDict[screenIsLockedKey] as? NSNumber)?.boolValue == true {
-            return true
-        }
-        if let onConsole = (sessionDict[onConsoleKey] as? NSNumber)?.boolValue, !onConsole {
-            return true
-        }
+        if (sessionDict[screenIsLockedKey] as? NSNumber)?.boolValue == true { return true }
+        if let onConsole = (sessionDict[onConsoleKey] as? NSNumber)?.boolValue, !onConsole { return true }
         return false
     }
 
@@ -229,37 +182,23 @@ public enum SystemSessionProbe {
     }
 
     public static func defaultScreenLockReader(forLiveDisplay: Bool) -> (@Sendable () -> Bool) {
-        if forLiveDisplay {
-            return { SystemSessionProbe.liveIsScreenLocked() }
-        }
+        if forLiveDisplay { return { SystemSessionProbe.liveIsScreenLocked() } }
         return { false }
     }
 
     public static func areAllOnlineHumanViewersAsleep(
-        displays: [DisplayInfo],
-        ownedStageIDs: Set<UInt32> = []
+        displays: [DisplayInfo], ownedStageIDs: Set<UInt32> = []
     ) -> Bool {
-        let humanViewers = displays.filter {
-            !ownedStageIDs.contains($0.id)
-                && $0.frame.isValidPositive
-                && $0.reclassified(ownedStageIDs: ownedStageIDs).role.isHumanViewer
-        }
+        let humanViewers = StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: ownedStageIDs)
         return !humanViewers.isEmpty && humanViewers.allSatisfy(\.isAsleep)
     }
 
     public static func resolveInteractiveState(
-        isScreenLocked: Bool,
-        screenLockLatched: Bool = false,
-        displaySleepLatched: Bool = false,
-        sleepPaused: Bool = false,
-        displays: [DisplayInfo],
-        ownedStageIDs: Set<UInt32> = []
+        isScreenLocked: Bool, screenLockLatched: Bool = false, displaySleepLatched: Bool = false,
+        sleepPaused: Bool = false, displays: [DisplayInfo], ownedStageIDs: Set<UInt32> = []
     ) -> SessionInteractiveState {
-        if isScreenLocked || screenLockLatched {
-            return .screenLocked
-        }
-        if displaySleepLatched
-            || sleepPaused
+        if isScreenLocked || screenLockLatched { return .screenLocked }
+        if displaySleepLatched || sleepPaused
             || areAllOnlineHumanViewersAsleep(displays: displays, ownedStageIDs: ownedStageIDs)
         {
             return .displayAsleepUnlocked
@@ -274,20 +213,16 @@ public protocol SystemDisplayControlling: Sendable {
     func onlineDisplays() -> [DisplayInfo]
     func mainDisplayID() -> UInt32
     func createVirtualDisplay(_ spec: VirtualDisplaySpec) throws -> VirtualDisplayAllocation
-    func reconfigureVirtualDisplay(
-        token: UUID, width: Int, height: Int, refreshRate: Double, hiDPI: Bool) throws
+    func reconfigureVirtualDisplay(token: UUID, width: Int, height: Int, refreshRate: Double, hiDPI: Bool) throws
     func destroyVirtualDisplay(token: UUID)
     func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws
     func configureDisplayTopology(
-        origins: [(displayID: UInt32, origin: StagePoint)],
-        unmirrorDisplayIDs: [UInt32]
-    ) throws
+        origins: [(displayID: UInt32, origin: StagePoint)], unmirrorDisplayIDs: [UInt32]) throws
 }
 
 extension SystemDisplayControlling {
     public func configureDisplayTopology(
-        origins: [(displayID: UInt32, origin: StagePoint)],
-        unmirrorDisplayIDs: [UInt32]
+        origins: [(displayID: UInt32, origin: StagePoint)], unmirrorDisplayIDs: [UInt32]
     ) throws {
         _ = unmirrorDisplayIDs
         try configureDisplayOrigins(origins)
@@ -329,10 +264,8 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     public var productNamesByKey: [VendorProductKey: String]
 
     public init(
-        isClamshellClosed: Bool = false,
-        physicalVendorProducts: Set<VendorProductKey> = [],
-        physicalVendors: Set<UInt32> = [],
-        productNamesByKey: [VendorProductKey: String] = [:]
+        isClamshellClosed: Bool = false, physicalVendorProducts: Set<VendorProductKey> = [],
+        physicalVendors: Set<UInt32> = [], productNamesByKey: [VendorProductKey: String] = [:]
     ) {
         self.isClamshellClosed = isClamshellClosed
         self.physicalVendorProducts = physicalVendorProducts
@@ -341,27 +274,16 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     }
 
     public mutating func recordPhysicalFramebuffer(
-        vendor: UInt32,
-        product: UInt32,
-        isBuiltInPanel: Bool = false,
-        productName: String? = nil
+        vendor: UInt32, product: UInt32, isBuiltInPanel: Bool = false, productName: String? = nil
     ) {
-        guard vendor != 0,
-            vendor != StageDisplayConstants.gddVendorID,
-            vendor != StageDisplayConstants.unknownEDIDVendorID,
-            vendor != 0xFFFF_FFFF
-        else {
-            return
-        }
-        if isBuiltInPanel && isClamshellClosed {
-            return
-        }
+        guard vendor != 0, vendor != StageDisplayConstants.gddVendorID,
+            vendor != StageDisplayConstants.unknownEDIDVendorID, vendor != 0xFFFF_FFFF,
+            !(isBuiltInPanel && isClamshellClosed)
+        else { return }
         let key = VendorProductKey(vendor: vendor, product: product)
         physicalVendorProducts.insert(key)
         physicalVendors.insert(vendor)
-        if let trimmed = productName?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !trimmed.isEmpty
-        {
+        if let trimmed = productName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             productNamesByKey[key] = trimmed
         }
     }
@@ -377,50 +299,30 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     }
 
     public func hasPhysicalPort(vendorNumber: UInt32, modelNumber: UInt32) -> Bool {
-        guard vendorNumber != 0,
-            vendorNumber != StageDisplayConstants.gddVendorID,
-            vendorNumber != StageDisplayConstants.unknownEDIDVendorID,
-            vendorNumber != 0xFFFF_FFFF
-        else {
-            return false
-        }
-        let key = VendorProductKey(vendor: vendorNumber, product: modelNumber)
-        return physicalVendorProducts.contains(key)
+        guard vendorNumber != 0, vendorNumber != StageDisplayConstants.gddVendorID,
+            vendorNumber != StageDisplayConstants.unknownEDIDVendorID, vendorNumber != 0xFFFF_FFFF
+        else { return false }
+        return physicalVendorProducts.contains(VendorProductKey(vendor: vendorNumber, product: modelNumber))
     }
 
     public static func decodePnPManufacturerID(_ raw: String?) -> UInt32? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
             trimmed.utf8.count == 3
-        else {
-            return nil
-        }
+        else { return nil }
         let bytes = Array(trimmed.utf8)
         guard bytes.allSatisfy({ $0 >= 65 && $0 <= 90 }) else { return nil }
-        let c0 = UInt32(bytes[0] - 64) & 0x1F
-        let c1 = UInt32(bytes[1] - 64) & 0x1F
-        let c2 = UInt32(bytes[2] - 64) & 0x1F
-        return (c0 << 10) | (c1 << 5) | c2
+        return ((UInt32(bytes[0] - 64) & 0x1F) << 10)
+            | ((UInt32(bytes[1] - 64) & 0x1F) << 5)
+            | (UInt32(bytes[2] - 64) & 0x1F)
     }
 
     public static func readAppleClamshellClosed() -> Bool {
-        let service = IOServiceGetMatchingService(
-            kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard service != IO_OBJECT_NULL else { return false }
         defer { IOObjectRelease(service) }
-        guard
-            let prop = IORegistryEntryCreateCFProperty(
-                service,
-                "AppleClamshellState" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue()
-        else {
-            return false
-        }
-        if let cfBool = cfSafeCast(prop, expectedTypeID: CFBooleanGetTypeID(), as: CFBoolean.self) {
-            return CFBooleanGetValue(cfBool)
-        }
-        return (prop as? NSNumber)?.boolValue ?? false
+        let prop = IORegistryEntryCreateCFProperty(
+            service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        return cfPropertyBool(prop) ?? false
     }
 
     public static func liveProbe() -> KernelPhysicalFramebufferTruth {
@@ -433,8 +335,7 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
             if CGGetOnlineDisplayList(32, &ids, &count) == .success {
                 for dispID in ids.prefix(Int(count)) where CGDisplayIsBuiltin(dispID) != 0 {
                     truth.excludeClosedClamshellBuiltin(
-                        vendor: CGDisplayVendorNumber(dispID),
-                        product: CGDisplayModelNumber(dispID))
+                        vendor: CGDisplayVendorNumber(dispID), product: CGDisplayModelNumber(dispID))
                 }
             }
         }
@@ -450,143 +351,89 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     }
 
     private static func isBuiltInIOServiceEntry(
-        _ entry: io_service_t,
-        displayAttributes: [String: Any]? = nil,
-        displayInfo: [String: Any]? = nil
+        _ entry: io_service_t, displayAttributes: [String: Any]? = nil, displayInfo: [String: Any]? = nil
     ) -> Bool {
-        if (displayInfo?["IODisplayIsBuiltIn"] as? NSNumber)?.boolValue == true {
-            return true
-        }
-        if (displayAttributes?["BuiltIn"] as? NSNumber)?.boolValue == true {
-            return true
-        }
+        if (displayInfo?["IODisplayIsBuiltIn"] as? NSNumber)?.boolValue == true { return true }
+        if (displayAttributes?["BuiltIn"] as? NSNumber)?.boolValue == true { return true }
         if let transport = displayAttributes?["Transport"] as? [String: Any],
             let downstream = (transport["Downstream"] as? String)?.lowercased(),
-            downstream == "edp" || downstream == "internal" || downstream == "mipi"
+            ["edp", "internal", "mipi"].contains(downstream)
         {
             return true
         }
         let parentFlags = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
-        for key in ["BuiltIn", "built-in"] {
-            let prop = IORegistryEntrySearchCFProperty(
-                entry,
-                kIOServicePlane,
-                key as CFString,
-                kCFAllocatorDefault,
-                parentFlags)
-            if cfPropertyBool(prop) == true {
-                return true
-            }
+        return ["BuiltIn", "built-in"].contains { key in
+            cfPropertyBool(
+                IORegistryEntrySearchCFProperty(
+                    entry, kIOServicePlane, key as CFString, kCFAllocatorDefault, parentFlags)) == true
         }
-        return false
     }
 
     private static func isVirtualIOServiceEntry(_ entry: io_service_t) -> Bool {
         let virtualFlag = IORegistryEntryCreateCFProperty(
-            entry,
-            "Virtual" as CFString,
-            kCFAllocatorDefault,
-            0
-        )?.takeRetainedValue()
-        if cfPropertyBool(virtualFlag) == true {
-            return true
-        }
+            entry, "Virtual" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        if cfPropertyBool(virtualFlag) == true { return true }
         var className = [CChar](repeating: 0, count: 128)
         if IOObjectGetClass(entry, &className) == KERN_SUCCESS {
             let cls = String(
                 decoding: className.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self
-            )
-            .lowercased()
-            if cls.contains("virtual") {
-                return true
-            }
+            ).lowercased()
+            if cls.contains("virtual") { return true }
         }
         var pathBuf = [CChar](repeating: 0, count: 512)
         if IORegistryEntryGetPath(entry, kIOServicePlane, &pathBuf) == KERN_SUCCESS {
             let path = String(
                 decoding: pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self
-            )
-            .lowercased()
-            if path.contains("virtualdisplay") || path.contains("cgvirtualdisplay") {
-                return true
-            }
+            ).lowercased()
+            if path.contains("virtualdisplay") || path.contains("cgvirtualdisplay") { return true }
         }
         return false
     }
 
-    private static func collectAppleSiliconMobileFramebuffers(
-        into truth: inout KernelPhysicalFramebufferTruth
-    ) {
+    private static func forEachNonVirtualIOService(matching serviceName: String, _ body: (io_service_t) -> Void) {
         var iterator: io_iterator_t = IO_OBJECT_NULL
-        let rc = IOServiceGetMatchingServices(
-            kIOMainPortDefault,
-            IOServiceMatching("IOMobileFramebuffer"),
-            &iterator
-        )
-        guard rc == KERN_SUCCESS, iterator != IO_OBJECT_NULL else { return }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceName), &iterator)
+            == KERN_SUCCESS, iterator != IO_OBJECT_NULL
+        else { return }
         defer { IOObjectRelease(iterator) }
-
         while true {
             let entry = IOIteratorNext(iterator)
             guard entry != IO_OBJECT_NULL else { break }
             defer { IOObjectRelease(entry) }
-            guard !isVirtualIOServiceEntry(entry) else { continue }
+            if !isVirtualIOServiceEntry(entry) { body(entry) }
+        }
+    }
+
+    private static func collectAppleSiliconMobileFramebuffers(into truth: inout KernelPhysicalFramebufferTruth) {
+        forEachNonVirtualIOService(matching: "IOMobileFramebuffer") { entry in
             guard
                 let rawAttrs = IORegistryEntryCreateCFProperty(
-                    entry,
-                    "DisplayAttributes" as CFString,
-                    kCFAllocatorDefault,
-                    0
+                    entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0
                 )?.takeRetainedValue() as? [String: Any],
-                let prodAttrs = rawAttrs["ProductAttributes"] as? [String: Any]
-            else {
-                continue
-            }
-            let legacyVendor = (prodAttrs["LegacyManufacturerID"] as? NSNumber)?.uint32Value
-            let pnpVendor = decodePnPManufacturerID(prodAttrs["ManufacturerID"] as? String)
-            guard let vendor = legacyVendor ?? pnpVendor else { continue }
+                let prodAttrs = rawAttrs["ProductAttributes"] as? [String: Any],
+                let vendor = (prodAttrs["LegacyManufacturerID"] as? NSNumber)?.uint32Value
+                    ?? decodePnPManufacturerID(prodAttrs["ManufacturerID"] as? String)
+            else { return }
             let product = (prodAttrs["ProductID"] as? NSNumber)?.uint32Value ?? 0
-            let builtin = isBuiltInIOServiceEntry(entry, displayAttributes: rawAttrs)
             truth.recordPhysicalFramebuffer(
-                vendor: vendor,
-                product: product,
-                isBuiltInPanel: builtin,
+                vendor: vendor, product: product,
+                isBuiltInPanel: isBuiltInIOServiceEntry(entry, displayAttributes: rawAttrs),
                 productName: prodAttrs["ProductName"] as? String)
         }
     }
 
-    private static func collectIODisplayConnectFallback(
-        into truth: inout KernelPhysicalFramebufferTruth
-    ) {
-        var iterator: io_iterator_t = IO_OBJECT_NULL
-        let rc = IOServiceGetMatchingServices(
-            kIOMainPortDefault,
-            IOServiceMatching("IODisplayConnect"),
-            &iterator
-        )
-        guard rc == KERN_SUCCESS, iterator != IO_OBJECT_NULL else { return }
-        defer { IOObjectRelease(iterator) }
-
-        while true {
-            let entry = IOIteratorNext(iterator)
-            guard entry != IO_OBJECT_NULL else { break }
-            defer { IOObjectRelease(entry) }
-            guard !isVirtualIOServiceEntry(entry) else { continue }
+    private static func collectIODisplayConnectFallback(into truth: inout KernelPhysicalFramebufferTruth) {
+        forEachNonVirtualIOService(matching: "IODisplayConnect") { entry in
             guard
                 let info = IODisplayCreateInfoDictionary(
-                    entry,
-                    UInt32(kIODisplayOnlyPreferredName)
+                    entry, UInt32(kIODisplayOnlyPreferredName)
                 )?.takeRetainedValue() as? [String: Any],
                 let vendor = (info[kDisplayVendorID] as? NSNumber)?.uint32Value
-            else {
-                continue
-            }
+            else { return }
             let product = (info[kDisplayProductID] as? NSNumber)?.uint32Value ?? 0
-            let builtin = isBuiltInIOServiceEntry(entry, displayInfo: info)
             truth.recordPhysicalFramebuffer(
-                vendor: vendor,
-                product: product,
-                isBuiltInPanel: builtin)
+                vendor: vendor, product: product,
+                isBuiltInPanel: isBuiltInIOServiceEntry(entry, displayInfo: info))
         }
     }
 }
@@ -601,13 +448,10 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
             self.displayID = displayID
         }
 
-        deinit {
-            gdd_vd_destroy(rawHandle)
-        }
+        deinit { gdd_vd_destroy(rawHandle) }
     }
 
-    private static let cachedScreenNames = OSAllocatedUnfairLock<[CGDirectDisplayID: String]>(
-        initialState: [:])
+    private static let cachedScreenNames = OSAllocatedUnfairLock<[CGDirectDisplayID: String]>(initialState: [:])
     private let handles = OSAllocatedUnfairLock<[UUID: HandleBox]>(initialState: [:])
     private let kernelTruthProbe: @Sendable () -> KernelPhysicalFramebufferTruth
 
@@ -618,17 +462,10 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
         self.kernelTruthProbe = kernelTruthProbe
     }
 
-    deinit {
-        handles.withLock { $0.removeAll() }
-    }
+    deinit { handles.withLock { $0.removeAll() } }
 
-    public var isVirtualDisplayAvailable: Bool {
-        gdd_vd_is_available()
-    }
-
-    public func mainDisplayID() -> UInt32 {
-        CGMainDisplayID()
-    }
+    public var isVirtualDisplayAvailable: Bool { gdd_vd_is_available() }
+    public func mainDisplayID() -> UInt32 { CGMainDisplayID() }
 
     @MainActor
     public static func refreshCachedScreenNamesOnMainThread() {
@@ -644,19 +481,13 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
     }
 
     internal static func currentScreenNamesByID() -> [CGDirectDisplayID: String] {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { refreshCachedScreenNamesOnMainThread() }
-        }
+        if Thread.isMainThread { MainActor.assumeIsolated { refreshCachedScreenNamesOnMainThread() } }
         return cachedScreenNames.withLock { $0 }
     }
 
     internal func activeOwnedDisplayIDs() -> Set<UInt32> {
         let snapshot = handles.withLock { Array($0.values) }
-        var ids = Set<UInt32>()
-        for box in snapshot where !gdd_vd_is_terminated(box.rawHandle) {
-            ids.insert(box.displayID)
-        }
-        return ids
+        return Set(snapshot.filter { !gdd_vd_is_terminated($0.rawHandle) }.map(\.displayID))
     }
 
     public func onlineDisplays() -> [DisplayInfo] {
@@ -672,14 +503,8 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
             let builtin = CGDisplayIsBuiltin(dispID) != 0
             let vendor = CGDisplayVendorNumber(dispID)
             let model = CGDisplayModelNumber(dispID)
-            let serial = CGDisplaySerialNumber(dispID)
-            let active = CGDisplayIsActive(dispID) != 0
-            let asleep = CGDisplayIsAsleep(dispID) != 0
-            let inMirrorSet = CGDisplayIsInMirrorSet(dispID) != 0
-            let mirrorsID = CGDisplayMirrorsDisplay(dispID)
-            let isOpenBuiltin = builtin && !truth.isClamshellClosed
             let hasPhysFB =
-                isOpenBuiltin
+                (builtin && !truth.isClamshellClosed)
                 || (!builtin && truth.hasPhysicalPort(vendorNumber: vendor, modelNumber: model))
             let key = KernelPhysicalFramebufferTruth.VendorProductKey(vendor: vendor, product: model)
             let resolvedName: String? =
@@ -690,47 +515,28 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
                 } else {
                     truth.productNamesByKey[key]
                 }
-
             return DisplayInfo(
-                id: dispID,
-                frame: StageRect(CGDisplayBounds(dispID)),
-                isMain: dispID == mainID,
-                isBuiltin: builtin,
-                vendorNumber: vendor,
-                modelNumber: model,
-                serialNumber: serial,
-                name: resolvedName,
-                isActive: active,
-                isAsleep: asleep,
-                isInMirrorSet: inMirrorSet,
-                mirrorsDisplayID: mirrorsID,
-                isClamshellClosed: truth.isClamshellClosed,
-                hasPhysicalFramebuffer: hasPhysFB,
-                ownedStageIDs: ownedIDs
-            )
+                id: dispID, frame: StageRect(CGDisplayBounds(dispID)), isMain: dispID == mainID,
+                isBuiltin: builtin, vendorNumber: vendor, modelNumber: model,
+                serialNumber: CGDisplaySerialNumber(dispID), name: resolvedName,
+                isActive: CGDisplayIsActive(dispID) != 0, isAsleep: CGDisplayIsAsleep(dispID) != 0,
+                isInMirrorSet: CGDisplayIsInMirrorSet(dispID) != 0,
+                mirrorsDisplayID: CGDisplayMirrorsDisplay(dispID), isClamshellClosed: truth.isClamshellClosed,
+                hasPhysicalFramebuffer: hasPhysFB, ownedStageIDs: ownedIDs)
         }
     }
 
     public func createVirtualDisplay(_ spec: VirtualDisplaySpec) throws -> VirtualDisplayAllocation {
         guard isVirtualDisplayAvailable else {
-            throw VirtualStageError.virtualDisplayUnavailable(
-                "CGVirtualDisplay runtime API is unavailable.")
+            throw VirtualStageError.virtualDisplayUnavailable("CGVirtualDisplay runtime API is unavailable.")
         }
         var createdID: CGDirectDisplayID = kCGNullDirectDisplay
         var rawErr: UnsafePointer<CChar>?
         guard
             let handle = spec.name.withCString({
                 gdd_vd_create(
-                    $0,
-                    UInt32(max(320, spec.width)),
-                    UInt32(max(240, spec.height)),
-                    spec.refreshRate,
-                    spec.hiDPI,
-                    spec.productID,
-                    spec.vendorID,
-                    spec.serialNumber,
-                    &createdID,
-                    &rawErr)
+                    $0, UInt32(max(320, spec.width)), UInt32(max(240, spec.height)), spec.refreshRate,
+                    spec.hiDPI, spec.productID, spec.vendorID, spec.serialNumber, &createdID, &rawErr)
             }),
             createdID != kCGNullDirectDisplay
         else {
@@ -744,11 +550,7 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
     }
 
     public func reconfigureVirtualDisplay(
-        token: UUID,
-        width: Int,
-        height: Int,
-        refreshRate: Double = 60.0,
-        hiDPI: Bool = false
+        token: UUID, width: Int, height: Int, refreshRate: Double = 60.0, hiDPI: Bool = false
     ) throws {
         guard let box = handles.withLock({ $0[token] }) else {
             throw VirtualStageError.virtualDisplayReconfigureFailed(
@@ -756,13 +558,7 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
         }
         var rawErr: UnsafePointer<CChar>?
         let ok = gdd_vd_reconfigure(
-            box.rawHandle,
-            UInt32(max(320, width)),
-            UInt32(max(240, height)),
-            refreshRate,
-            hiDPI,
-            &rawErr
-        )
+            box.rawHandle, UInt32(max(320, width)), UInt32(max(240, height)), refreshRate, hiDPI, &rawErr)
         if !ok {
             throw VirtualStageError.virtualDisplayReconfigureFailed(
                 rawErr.map { String(cString: $0) } ?? "CGVirtualDisplay reconfigure failed")
@@ -774,14 +570,11 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
     }
 
     public func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws {
-        try configureDisplayTopology(
-            origins: origins,
-            unmirrorDisplayIDs: Array(activeOwnedDisplayIDs()))
+        try configureDisplayTopology(origins: origins, unmirrorDisplayIDs: Array(activeOwnedDisplayIDs()))
     }
 
     public func configureDisplayTopology(
-        origins: [(displayID: UInt32, origin: StagePoint)],
-        unmirrorDisplayIDs: [UInt32]
+        origins: [(displayID: UInt32, origin: StagePoint)], unmirrorDisplayIDs: [UInt32]
     ) throws {
         let targetUnmirror = Set(unmirrorDisplayIDs).union(activeOwnedDisplayIDs())
         guard !origins.isEmpty || !targetUnmirror.isEmpty else { return }
@@ -793,19 +586,13 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
 
         var displaysToUnmirror: [CGDirectDisplayID] = []
         for candidate in targetUnmirror where candidate != kCGNullDirectDisplay {
-            if CGDisplayIsInMirrorSet(candidate) != 0
-                || CGDisplayMirrorsDisplay(candidate) != kCGNullDirectDisplay
-            {
+            if CGDisplayIsInMirrorSet(candidate) != 0 || CGDisplayMirrorsDisplay(candidate) != kCGNullDirectDisplay {
                 displaysToUnmirror.append(candidate)
             }
-            for peer in activeList
-            where peer != candidate && CGDisplayMirrorsDisplay(peer) == candidate {
-                if !displaysToUnmirror.contains(peer) {
-                    displaysToUnmirror.append(peer)
-                }
+            for peer in activeList where peer != candidate && CGDisplayMirrorsDisplay(peer) == candidate {
+                if !displaysToUnmirror.contains(peer) { displaysToUnmirror.append(peer) }
             }
         }
-
         guard !origins.isEmpty || !displaysToUnmirror.isEmpty else { return }
 
         var cfg: CGDisplayConfigRef?
@@ -821,11 +608,7 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
         }
         if let bad = origins.first(where: {
             CGConfigureDisplayOrigin(
-                cfg,
-                $0.displayID,
-                Int32($0.origin.x.rounded()),
-                Int32($0.origin.y.rounded())
-            ) != .success
+                cfg, $0.displayID, Int32($0.origin.x.rounded()), Int32($0.origin.y.rounded())) != .success
         }) {
             _ = CGCancelDisplayConfiguration(cfg)
             throw VirtualStageError.displayConfigurationFailed(
@@ -841,19 +624,14 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
     private static let cachedVisibleMainFrame = OSAllocatedUnfairLock<StageRect?>(initialState: nil)
     private let ax: AXClient
 
-    public init(ax: AXClient = AXClient()) {
-        self.ax = ax
-    }
+    public init(ax: AXClient = AXClient()) { self.ax = ax }
 
     public func readGeminiWindowFrame() -> StageRect? {
         guard let win = locateWindow(),
             let pos: CGPoint = copyAXValue(win, kAXPositionAttribute, .cgPoint, .zero),
             let size: CGSize = copyAXValue(win, kAXSizeAttribute, .cgSize, .zero),
-            size.width > 0,
-            size.height > 0
-        else {
-            return nil
-        }
+            size.width > 0, size.height > 0
+        else { return nil }
         return StageRect(CGRect(origin: pos, size: size))
     }
 
@@ -876,43 +654,29 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
             return
         }
         let mainID = CGMainDisplayID()
-        guard let firstScreen = s.first,
-            firstScreen.cgDisplayID == mainID,
+        guard let firstScreen = s.first, firstScreen.cgDisplayID == mainID,
             let matchedMain = s.first(where: { $0.cgDisplayID == mainID })
-        else {
-            return
-        }
+        else { return }
         let vf = matchedMain.visibleFrame
         let h = Double(firstScreen.frame.height)
         guard vf.width > 0 && vf.height > 0 && h > 0 else { return }
         cachedVisibleMainFrame.withLock {
             $0 = StageRect(
-                x: Double(vf.minX),
-                y: h - Double(vf.maxY),
-                width: Double(vf.width),
-                height: Double(vf.height))
+                x: Double(vf.minX), y: h - Double(vf.maxY), width: Double(vf.width), height: Double(vf.height))
         }
     }
 
     public func visibleMainDisplayFrame() -> StageRect? {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { Self.refreshCachedVisibleMainFrameOnMainThread() }
-        }
+        if Thread.isMainThread { MainActor.assumeIsolated { Self.refreshCachedVisibleMainFrameOnMainThread() } }
         let bounds = StageRect(CGDisplayBounds(CGMainDisplayID()))
         guard bounds.width > 0 && bounds.height > 0 else { return nil }
-        let cached = Self.cachedVisibleMainFrame.withLock { $0 }.flatMap {
-            bounds.contains($0.center) ? $0 : nil
-        }
+        let cached = Self.cachedVisibleMainFrame.withLock { $0 }.flatMap { bounds.contains($0.center) ? $0 : nil }
         return cached ?? fallbackVisibleMainFrame(bounds)
     }
 
     public func isGeminiFrontmost() -> Bool {
         guard let r = ax.runningApp() else { return false }
-        let axFront =
-            ax.isAXTrusted()
-            ? copyAXBool(ax.appElement(for: r.processIdentifier), kAXFrontmostAttribute)
-            : nil
-        if let axFront {
+        if ax.isAXTrusted(), let axFront = copyAXBool(ax.appElement(for: r.processIdentifier), kAXFrontmostAttribute) {
             return axFront
         }
         if let liveFront = FocusGuard.liveFrontmostApp() {
@@ -932,9 +696,7 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         }
         let win = locateWindow(in: appEl, allowFallback: true)
         if let win {
-            if copyAXBool(win, kAXMinimizedAttribute) == true {
-                setAX(win, kAXMinimizedAttribute, kCFBooleanFalse)
-            }
+            if copyAXBool(win, kAXMinimizedAttribute) == true { setAX(win, kAXMinimizedAttribute, kCFBooleanFalse) }
             setAX(win, kAXMainAttribute, kCFBooleanTrue)
             _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
         }
@@ -947,54 +709,34 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         AXUIElementSetAttributeValue(el, attr as CFString, val) == .success
     }
 
-    private func locateWindow(in providedAppEl: AXUIElement? = nil, allowFallback: Bool = false)
-        -> AXUIElement?
-    {
+    private func locateWindow(in providedAppEl: AXUIElement? = nil, allowFallback: Bool = false) -> AXUIElement? {
         guard ax.isAXTrusted(),
-            let appEl =
-                providedAppEl ?? ax.runningApp().map({ ax.appElement(for: $0.processIdentifier) })
+            let appEl = providedAppEl ?? ax.runningApp().map({ ax.appElement(for: $0.processIdentifier) })
         else { return nil }
-        let wins = ax.copyElementArrayAttribute(appEl, attribute: kAXWindowsAttribute)
-        return ax.selectBestWindowElement(in: wins, allowFallback: allowFallback)
+        return ax.selectBestWindowElement(
+            in: ax.copyElementArrayAttribute(appEl, attribute: kAXWindowsAttribute), allowFallback: allowFallback)
     }
 
-    private func setWindowAXValue(_ type: AXValueType, _ ptr: UnsafeRawPointer, _ attr: String)
-        -> Bool
-    {
+    private func setWindowAXValue(_ type: AXValueType, _ ptr: UnsafeRawPointer, _ attr: String) -> Bool {
         guard let win = locateWindow(), let axVal = AXValueCreate(type, ptr) else { return false }
         return setAX(win, attr, axVal)
     }
 
-    private func copyAXAttr<T>(
-        _ el: AXUIElement, _ attr: String, _ tid: CFTypeID, as targetType: T.Type
-    ) -> T? {
+    private func copyAXAttr<T>(_ el: AXUIElement, _ attr: String, _ tid: CFTypeID, as targetType: T.Type) -> T? {
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success else {
-            return nil
-        }
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success else { return nil }
         return cfSafeCast(raw, expectedTypeID: tid, as: targetType)
     }
 
-    private func copyAXValue<T>(
-        _ el: AXUIElement,
-        _ attr: String,
-        _ type: AXValueType,
-        _ initial: T
-    ) -> T? {
+    private func copyAXValue<T>(_ el: AXUIElement, _ attr: String, _ type: AXValueType, _ initial: T) -> T? {
         guard let axVal = copyAXAttr(el, attr, AXValueGetTypeID(), as: AXValue.self),
             AXValueGetType(axVal) == type
-        else {
-            return nil
-        }
+        else { return nil }
         var out = initial
-        return withUnsafeMutablePointer(to: &out) {
-            AXValueGetValue(axVal, type, $0)
-        } ? out : nil
+        return withUnsafeMutablePointer(to: &out) { AXValueGetValue(axVal, type, $0) } ? out : nil
     }
 
     private func copyAXBool(_ el: AXUIElement, _ attr: String) -> Bool? {
-        copyAXAttr(el, attr, CFBooleanGetTypeID(), as: CFBoolean.self).map {
-            CFBooleanGetValue($0)
-        }
+        copyAXAttr(el, attr, CFBooleanGetTypeID(), as: CFBoolean.self).map { CFBooleanGetValue($0) }
     }
 }

@@ -60,8 +60,7 @@ public struct StageRect: Codable, Sendable, Equatable {
 
     public func intersects(_ o: StageRect) -> Bool {
         width > 0 && height > 0 && o.width > 0 && o.height > 0
-            && max(minX, o.minX) < min(maxX, o.maxX)
-            && max(minY, o.minY) < min(maxY, o.maxY)
+            && max(minX, o.minX) < min(maxX, o.maxX) && max(minY, o.minY) < min(maxY, o.maxY)
     }
 }
 
@@ -104,9 +103,7 @@ public final class StageAutomationState: Sendable {
             s.lastReleasedMs = nowMs
             return (wasActive && s.activeDepth == 0) ? Array(s.idleReleaseHandlers.values) : []
         }
-        for notify in releaseHandlers {
-            notify()
-        }
+        for notify in releaseHandlers { notify() }
     }
 
     public func registerIdleReleaseHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
@@ -130,11 +127,8 @@ public final class StageAutomationState: Sendable {
         tailDebounceMs: Int64 = StageAutomationState.defaultTailDebounceMs
     ) -> AutomationGateState {
         lock.withLock { s in
-            if s.activeDepth > 0 {
-                return .active
-            }
-            if tailDebounceMs > 0,
-                let released = s.lastReleasedMs,
+            if s.activeDepth > 0 { return .active }
+            if tailDebounceMs > 0, let released = s.lastReleasedMs,
                 (-1_000...tailDebounceMs).contains(nowMs - released)
             {
                 return .tailDebounce
@@ -147,9 +141,7 @@ public final class StageAutomationState: Sendable {
         lock.withLock { $0.latestHumanSummonMs = atMs }
     }
 
-    public func latestHumanSummonMs() -> Int64? {
-        lock.withLock { $0.latestHumanSummonMs }
-    }
+    public func latestHumanSummonMs() -> Int64? { lock.withLock { $0.latestHumanSummonMs } }
 }
 
 public struct StageWindowPrefs: Codable, Sendable, Equatable {
@@ -168,8 +160,7 @@ public struct StageWindowPrefsStore: Sendable {
     public let fileURL: URL
 
     public init(stateDir: URL? = nil, filePath: String? = nil) {
-        let resolvedPath = filePath ?? GDDPaths.stageWindowPrefsPath(stateDir: stateDir)
-        self.fileURL = URL(fileURLWithPath: resolvedPath)
+        self.fileURL = URL(fileURLWithPath: filePath ?? GDDPaths.stageWindowPrefsPath(stateDir: stateDir))
     }
 
     public static func isValidMainScreenFrame(_ f: StageRect) -> Bool {
@@ -178,26 +169,22 @@ public struct StageWindowPrefsStore: Sendable {
 
     @discardableResult
     public func saveLastMainScreenFrame(
-        _ frame: StageRect,
-        updatedAtMs: Int64 = StageAutomationState.currentEpochMs()
+        _ frame: StageRect, updatedAtMs: Int64 = StageAutomationState.currentEpochMs()
     ) -> Bool {
-        guard Self.isValidMainScreenFrame(frame) else { return false }
-        let payload = StageWindowPrefs(lastMainScreenFrame: frame, updatedAtMs: updatedAtMs)
-        guard let encoded = try? JSONEncoder().encode(payload) else { return false }
+        guard Self.isValidMainScreenFrame(frame),
+            let encoded = try? JSONEncoder().encode(
+                StageWindowPrefs(lastMainScreenFrame: frame, updatedAtMs: updatedAtMs))
+        else { return false }
         return (try? GDDPaths.atomicWritePrivate(encoded, to: fileURL)) != nil
     }
 
-    public func loadLastMainScreenFrame() -> StageRect? {
-        loadPrefs()?.lastMainScreenFrame
-    }
+    public func loadLastMainScreenFrame() -> StageRect? { loadPrefs()?.lastMainScreenFrame }
 
     public func loadPrefs() -> StageWindowPrefs? {
         guard let raw = try? Data(contentsOf: fileURL),
             let decoded = try? JSONDecoder().decode(StageWindowPrefs.self, from: raw),
             Self.isValidMainScreenFrame(decoded.lastMainScreenFrame)
-        else {
-            return nil
-        }
+        else { return nil }
         return decoded
     }
 }
@@ -205,27 +192,19 @@ public struct StageWindowPrefsStore: Sendable {
 // MARK: - Adaptive Edge Topology, Cursor Wall & Persistent Stage Preferences
 
 public enum StageBackendPreference: String, Codable, Sendable, Equatable, CaseIterable {
-    case auto
-    case none
+    case auto, none
 
     public static func parse(_ raw: String) -> StageBackendPreference? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "auto", "on", "enable", "enabled", "virtual_stage", "stage":
-            StageBackendPreference.auto
-        case "none", "off", "disable", "disabled":
-            StageBackendPreference.none
-        default:
-            nil
+        case "auto", "on", "enable", "enabled", "virtual_stage", "stage": StageBackendPreference.auto
+        case "none", "off", "disable", "disabled": StageBackendPreference.none
+        default: nil
         }
     }
 }
 
 public enum StageEdgePreference: String, Codable, Sendable, Equatable, CaseIterable {
-    case auto
-    case right
-    case left
-    case top
-    case corner
+    case auto, right, left, top, corner
 
     public static func parse(_ raw: String) -> StageEdgePreference? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -248,21 +227,15 @@ public enum StagePassthroughHotkey: String, Codable, Sendable, Equatable, CaseIt
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "ctrl+opt", "ctrl-opt", "ctrl_opt", "control+option", "ctrl+option", "opt+ctrl":
             StagePassthroughHotkey.ctrlOpt
-        case "opt", "option", "alt":
-            StagePassthroughHotkey.opt
-        case "none", "off", "disabled":
-            StagePassthroughHotkey.none
-        default:
-            nil
+        case "opt", "option", "alt": StagePassthroughHotkey.opt
+        case "none", "off", "disabled": StagePassthroughHotkey.none
+        default: nil
         }
     }
 }
 
 public enum StageDockOrientation: String, Codable, Sendable, Equatable, CaseIterable {
-    case bottom
-    case left
-    case right
-    case unknown
+    case bottom, left, right, unknown
 
     public static func parse(_ raw: String?) -> StageDockOrientation {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -280,20 +253,14 @@ public struct HotCornerConfig: Codable, Sendable, Equatable {
     public var bottomLeft: Bool
     public var bottomRight: Bool
 
-    public init(
-        topLeft: Bool = true,
-        topRight: Bool = true,
-        bottomLeft: Bool = true,
-        bottomRight: Bool = true
-    ) {
+    public init(topLeft: Bool = true, topRight: Bool = true, bottomLeft: Bool = true, bottomRight: Bool = true) {
         self.topLeft = topLeft
         self.topRight = topRight
         self.bottomLeft = bottomLeft
         self.bottomRight = bottomRight
     }
 
-    public static let allEnabled = HotCornerConfig(
-        topLeft: true, topRight: true, bottomLeft: true, bottomRight: true)
+    public static let allEnabled = HotCornerConfig()
     public static let allDisabled = HotCornerConfig(
         topLeft: false, topRight: false, bottomLeft: false, bottomRight: false)
 }
@@ -322,11 +289,8 @@ public struct StageUserPrefs: Codable, Sendable, Equatable {
     public var updatedAtMs: Int64
 
     public init(
-        backend: StageBackendPreference = .auto,
-        edge: StageEdgePreference = .auto,
-        cursorWall: Bool = true,
-        passthroughHotkey: StagePassthroughHotkey = .ctrlOpt,
-        updatedAtMs: Int64 = StageAutomationState.currentEpochMs()
+        backend: StageBackendPreference = .auto, edge: StageEdgePreference = .auto, cursorWall: Bool = true,
+        passthroughHotkey: StagePassthroughHotkey = .ctrlOpt, updatedAtMs: Int64 = StageAutomationState.currentEpochMs()
     ) {
         self.backend = backend
         self.edge = edge
@@ -363,24 +327,19 @@ public struct StageUserPrefsStore: Sendable {
     }
 
     public func loadSavedPrefs() -> StageUserPrefs? {
-        guard GDDConfigStore.hasSavedStagePrefs(stateDir: stateDir) else { return nil }
-        return GDDConfigStore.load(stateDir: stateDir).stage
+        GDDConfigStore.hasSavedStagePrefs(stateDir: stateDir) ? GDDConfigStore.load(stateDir: stateDir).stage : nil
     }
 
-    public func loadPrefs() -> StageUserPrefs {
-        loadSavedPrefs() ?? StageUserPrefs(updatedAtMs: 0)
-    }
+    public func loadPrefs() -> StageUserPrefs { loadSavedPrefs() ?? StageUserPrefs(updatedAtMs: 0) }
 
     @discardableResult
     public func savePrefs(_ prefs: StageUserPrefs) -> Bool {
-        (try? GDDConfigStore.update(stateDir: stateDir, nowMs: prefs.updatedAtMs) { $0.stage = prefs })
-            != nil
+        (try? GDDConfigStore.update(stateDir: stateDir, nowMs: prefs.updatedAtMs) { $0.stage = prefs }) != nil
     }
 
     @discardableResult
     public func update(
-        nowMs: Int64 = StageAutomationState.currentEpochMs(),
-        _ transform: (inout StageUserPrefs) -> Void
+        nowMs: Int64 = StageAutomationState.currentEpochMs(), _ transform: (inout StageUserPrefs) -> Void
     ) -> StageUserPrefs {
         var cur = loadPrefs()
         transform(&cur)
@@ -391,9 +350,7 @@ public struct StageUserPrefsStore: Sendable {
 }
 
 public enum StageAttachedEdge: String, Codable, Sendable, Equatable, CaseIterable {
-    case right
-    case left
-    case top
+    case right, left, top
     case diagonalCorner = "diagonal_corner"
 }
 
@@ -423,8 +380,7 @@ public struct StageSystemEnvironment: Codable, Sendable, Equatable {
     public var axTrusted: Bool
 
     public init(
-        dockOrientation: StageDockOrientation = .bottom,
-        hotCorners: HotCornerConfig = .allEnabled,
+        dockOrientation: StageDockOrientation = .bottom, hotCorners: HotCornerConfig = .allEnabled,
         axTrusted: Bool = true
     ) {
         self.dockOrientation = dockOrientation
@@ -440,17 +396,13 @@ public enum StageMode: String, Codable, Sendable, Equatable, CaseIterable {
     case autoHide = "auto_hide"
 
     public static func parse(_ raw: String) -> StageMode? {
-        let lookup: [String: StageMode] = [
-            "auto": .auto,
-            "virtual_stage": .virtualStage,
-            "virtualstage": .virtualStage,
-            "stage": .virtualStage,
-            "keep_behind": .keepBehind,
-            "keepbehind": .keepBehind,
-            "auto_hide": .autoHide,
-            "autohide": .autoHide,
-        ]
-        return lookup[raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auto": .auto
+        case "virtual_stage", "virtualstage", "stage": .virtualStage
+        case "keep_behind", "keepbehind": .keepBehind
+        case "auto_hide", "autohide": .autoHide
+        default: nil
+        }
     }
 }
 
@@ -480,21 +432,11 @@ public enum DisplayRole: String, Codable, Sendable, Equatable, CaseIterable {
     case externalVirtualViewer = "external_virtual_viewer"
     case inactiveOrDummy = "inactive_or_dummy"
 
-    public var isHumanViewer: Bool {
-        self == .physicalViewer || self == .externalVirtualViewer
-    }
+    public var isHumanViewer: Bool { self == .physicalViewer || self == .externalVirtualViewer }
 
     public static func classify(
-        id: UInt32,
-        frame: StageRect,
-        isMain: Bool = false,
-        isBuiltin: Bool,
-        isActive: Bool,
-        isAsleep: Bool,
-        isClamshellClosed: Bool,
-        hasPhysicalFramebuffer: Bool,
-        vendorNumber: UInt32,
-        modelNumber: UInt32,
+        id: UInt32, frame: StageRect, isMain: Bool = false, isBuiltin: Bool, isActive: Bool, isAsleep: Bool,
+        isClamshellClosed: Bool, hasPhysicalFramebuffer: Bool, vendorNumber: UInt32, modelNumber: UInt32,
         ownedStageIDs: Set<UInt32> = []
     ) -> DisplayRole {
         _ = isMain
@@ -504,16 +446,10 @@ public enum DisplayRole: String, Codable, Sendable, Equatable, CaseIterable {
         {
             return .gddOwnedStage
         }
-        if id == 0
-            || (!isActive && !isAsleep)
-            || (isBuiltin && isClamshellClosed)
-            || !frame.isValidPositive
-        {
+        if id == 0 || (!isActive && !isAsleep) || (isBuiltin && isClamshellClosed) || !frame.isValidPositive {
             return .inactiveOrDummy
         }
-        if isBuiltin || hasPhysicalFramebuffer {
-            return .physicalViewer
-        }
+        if isBuiltin || hasPhysicalFramebuffer { return .physicalViewer }
         if frame.width < StageDisplayConstants.minimumViewerWidth
             || frame.height < StageDisplayConstants.minimumViewerHeight
         {
@@ -540,35 +476,17 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
     public var hasPhysicalFramebuffer: Bool
     public var role: DisplayRole
 
-    public static func inferSyntheticPhysicalFramebuffer(
-        isBuiltin: Bool,
-        vendorNumber: UInt32
-    ) -> Bool {
-        if isBuiltin {
-            return true
-        }
-        return vendorNumber != 0
-            && vendorNumber != StageDisplayConstants.unknownEDIDVendorID
-            && vendorNumber != 0xFFFF_FFFF
-            && vendorNumber != StageDisplayConstants.gddVendorID
+    public static func inferSyntheticPhysicalFramebuffer(isBuiltin: Bool, vendorNumber: UInt32) -> Bool {
+        isBuiltin
+            || (vendorNumber != 0 && vendorNumber != StageDisplayConstants.unknownEDIDVendorID
+                && vendorNumber != 0xFFFF_FFFF && vendorNumber != StageDisplayConstants.gddVendorID)
     }
 
     public init(
-        id: UInt32,
-        frame: StageRect,
-        isMain: Bool,
-        isBuiltin: Bool,
-        vendorNumber: UInt32 = 0,
-        modelNumber: UInt32 = 0,
-        serialNumber: UInt32 = 0,
-        name: String? = nil,
-        isActive: Bool = true,
-        isAsleep: Bool = false,
-        isInMirrorSet: Bool = false,
-        mirrorsDisplayID: UInt32 = 0,
-        isClamshellClosed: Bool = false,
-        hasPhysicalFramebuffer: Bool? = nil,
-        ownedStageIDs: Set<UInt32> = [],
+        id: UInt32, frame: StageRect, isMain: Bool, isBuiltin: Bool, vendorNumber: UInt32 = 0,
+        modelNumber: UInt32 = 0, serialNumber: UInt32 = 0, name: String? = nil, isActive: Bool = true,
+        isAsleep: Bool = false, isInMirrorSet: Bool = false, mirrorsDisplayID: UInt32 = 0,
+        isClamshellClosed: Bool = false, hasPhysicalFramebuffer: Bool? = nil, ownedStageIDs: Set<UInt32> = [],
         role: DisplayRole? = nil
     ) {
         let resolvedPhysicalFB =
@@ -591,17 +509,9 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
         self.role =
             role
             ?? DisplayRole.classify(
-                id: id,
-                frame: frame,
-                isMain: isMain,
-                isBuiltin: isBuiltin,
-                isActive: isActive,
-                isAsleep: isAsleep,
-                isClamshellClosed: isClamshellClosed,
-                hasPhysicalFramebuffer: resolvedPhysicalFB,
-                vendorNumber: vendorNumber,
-                modelNumber: modelNumber,
-                ownedStageIDs: ownedStageIDs)
+                id: id, frame: frame, isMain: isMain, isBuiltin: isBuiltin, isActive: isActive, isAsleep: isAsleep,
+                isClamshellClosed: isClamshellClosed, hasPhysicalFramebuffer: resolvedPhysicalFB,
+                vendorNumber: vendorNumber, modelNumber: modelNumber, ownedStageIDs: ownedStageIDs)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -612,53 +522,30 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let id = try c.decode(UInt32.self, forKey: .id)
-        let frame = try c.decode(StageRect.self, forKey: .frame)
-        let isMain = try c.decode(Bool.self, forKey: .isMain)
-        let isBuiltin = try c.decode(Bool.self, forKey: .isBuiltin)
-        let vendorNumber = (try? c.decodeIfPresent(UInt32.self, forKey: .vendorNumber)) ?? 0
-        let modelNumber = (try? c.decodeIfPresent(UInt32.self, forKey: .modelNumber)) ?? 0
-        let serialNumber = (try? c.decodeIfPresent(UInt32.self, forKey: .serialNumber)) ?? 0
-        let name = try? c.decodeIfPresent(String.self, forKey: .name)
-        let isActive = (try? c.decodeIfPresent(Bool.self, forKey: .isActive)) ?? true
-        let isAsleep = (try? c.decodeIfPresent(Bool.self, forKey: .isAsleep)) ?? false
-        let isInMirrorSet = (try? c.decodeIfPresent(Bool.self, forKey: .isInMirrorSet)) ?? false
-        let mirrorsDisplayID = (try? c.decodeIfPresent(UInt32.self, forKey: .mirrorsDisplayID)) ?? 0
-        let isClamshellClosed = (try? c.decodeIfPresent(Bool.self, forKey: .isClamshellClosed)) ?? false
-        let hasPhysicalFB = try? c.decodeIfPresent(Bool.self, forKey: .hasPhysicalFramebuffer)
-        let explicitRole = try? c.decodeIfPresent(DisplayRole.self, forKey: .role)
         self.init(
-            id: id,
-            frame: frame,
-            isMain: isMain,
-            isBuiltin: isBuiltin,
-            vendorNumber: vendorNumber,
-            modelNumber: modelNumber,
-            serialNumber: serialNumber,
-            name: name,
-            isActive: isActive,
-            isAsleep: isAsleep,
-            isInMirrorSet: isInMirrorSet,
-            mirrorsDisplayID: mirrorsDisplayID,
-            isClamshellClosed: isClamshellClosed,
-            hasPhysicalFramebuffer: hasPhysicalFB,
-            role: explicitRole)
+            id: try c.decode(UInt32.self, forKey: .id),
+            frame: try c.decode(StageRect.self, forKey: .frame),
+            isMain: try c.decode(Bool.self, forKey: .isMain),
+            isBuiltin: try c.decode(Bool.self, forKey: .isBuiltin),
+            vendorNumber: (try? c.decodeIfPresent(UInt32.self, forKey: .vendorNumber)) ?? 0,
+            modelNumber: (try? c.decodeIfPresent(UInt32.self, forKey: .modelNumber)) ?? 0,
+            serialNumber: (try? c.decodeIfPresent(UInt32.self, forKey: .serialNumber)) ?? 0,
+            name: try? c.decodeIfPresent(String.self, forKey: .name),
+            isActive: (try? c.decodeIfPresent(Bool.self, forKey: .isActive)) ?? true,
+            isAsleep: (try? c.decodeIfPresent(Bool.self, forKey: .isAsleep)) ?? false,
+            isInMirrorSet: (try? c.decodeIfPresent(Bool.self, forKey: .isInMirrorSet)) ?? false,
+            mirrorsDisplayID: (try? c.decodeIfPresent(UInt32.self, forKey: .mirrorsDisplayID)) ?? 0,
+            isClamshellClosed: (try? c.decodeIfPresent(Bool.self, forKey: .isClamshellClosed)) ?? false,
+            hasPhysicalFramebuffer: try? c.decodeIfPresent(Bool.self, forKey: .hasPhysicalFramebuffer),
+            role: try? c.decodeIfPresent(DisplayRole.self, forKey: .role))
     }
 
     public func reclassified(ownedStageIDs: Set<UInt32>) -> DisplayInfo {
         var copy = self
         copy.role = DisplayRole.classify(
-            id: id,
-            frame: frame,
-            isMain: isMain,
-            isBuiltin: isBuiltin,
-            isActive: isActive,
-            isAsleep: isAsleep,
-            isClamshellClosed: isClamshellClosed,
-            hasPhysicalFramebuffer: hasPhysicalFramebuffer,
-            vendorNumber: vendorNumber,
-            modelNumber: modelNumber,
-            ownedStageIDs: ownedStageIDs)
+            id: id, frame: frame, isMain: isMain, isBuiltin: isBuiltin, isActive: isActive, isAsleep: isAsleep,
+            isClamshellClosed: isClamshellClosed, hasPhysicalFramebuffer: hasPhysicalFramebuffer,
+            vendorNumber: vendorNumber, modelNumber: modelNumber, ownedStageIDs: ownedStageIDs)
         return copy
     }
 }
@@ -688,12 +575,8 @@ public struct StageResolvedPlacement: Codable, Sendable, Equatable {
     public var viewerDisplays: [DisplayInfo]
 
     public init(
-        action: StageTopologyAction,
-        attachedEdge: StageAttachedEdge? = nil,
-        hostDisplay: DisplayInfo? = nil,
-        stageFrame: StageRect? = nil,
-        cornerMargins: StageCornerMargins? = nil,
-        viewerDisplays: [DisplayInfo] = []
+        action: StageTopologyAction, attachedEdge: StageAttachedEdge? = nil, hostDisplay: DisplayInfo? = nil,
+        stageFrame: StageRect? = nil, cornerMargins: StageCornerMargins? = nil, viewerDisplays: [DisplayInfo] = []
     ) {
         self.action = action
         self.attachedEdge = attachedEdge
@@ -755,31 +638,15 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
     public var axTrusted: Bool?
 
     public init(
-        daemonRunning: Bool,
-        daemonPID: Int32? = nil,
-        virtualDisplayAvailable: Bool,
-        activeMode: StageMode,
-        isHeadless: Bool,
-        reusedExternalDisplay: Bool = false,
-        mainDisplay: DisplayInfo? = nil,
-        stageDisplay: DisplayInfo? = nil,
-        geminiWindowFrame: StageRect? = nil,
-        isGeminiParked: Bool = false,
-        recallHoldReason: String? = nil,
-        degradedReason: String? = nil,
-        onlineDisplayCount: Int = 0,
-        windowState: StageWindowState? = nil,
-        lastMainScreenFrame: StageRect? = nil,
-        attachedEdge: StageAttachedEdge? = nil,
-        hostDisplayID: UInt32? = nil,
-        cornerMargins: StageCornerMargins? = nil,
-        cursorWallBackend: CursorWallBackend? = nil,
-        cursorWallActive: Bool? = nil,
-        cursorWallTripped: Bool? = nil,
-        dockOrientation: StageDockOrientation? = nil,
-        hotCorners: HotCornerConfig? = nil,
-        stagePrefs: StageUserPrefs? = nil,
-        axTrusted: Bool? = nil
+        daemonRunning: Bool, daemonPID: Int32? = nil, virtualDisplayAvailable: Bool, activeMode: StageMode,
+        isHeadless: Bool, reusedExternalDisplay: Bool = false, mainDisplay: DisplayInfo? = nil,
+        stageDisplay: DisplayInfo? = nil, geminiWindowFrame: StageRect? = nil, isGeminiParked: Bool = false,
+        recallHoldReason: String? = nil, degradedReason: String? = nil, onlineDisplayCount: Int = 0,
+        windowState: StageWindowState? = nil, lastMainScreenFrame: StageRect? = nil,
+        attachedEdge: StageAttachedEdge? = nil, hostDisplayID: UInt32? = nil,
+        cornerMargins: StageCornerMargins? = nil, cursorWallBackend: CursorWallBackend? = nil,
+        cursorWallActive: Bool? = nil, cursorWallTripped: Bool? = nil, dockOrientation: StageDockOrientation? = nil,
+        hotCorners: HotCornerConfig? = nil, stagePrefs: StageUserPrefs? = nil, axTrusted: Bool? = nil
     ) {
         self.daemonRunning = daemonRunning
         self.daemonPID = daemonPID
@@ -810,13 +677,7 @@ public struct StageStatusSnapshot: Codable, Sendable, Equatable {
 }
 
 public enum StageAction: String, Codable, Sendable, Equatable {
-    case status
-    case ensure
-    case park
-    case recall
-    case summon
-    case stop
-    case configure
+    case status, ensure, park, recall, summon, stop, configure
     case releaseHold = "release_hold"
 }
 
@@ -832,14 +693,9 @@ public struct StageDirective: Codable, Sendable, Equatable {
     public var passthroughHotkey: StagePassthroughHotkey?
 
     public init(
-        action: StageAction,
-        windowSize: StageSize? = nil,
-        reason: String? = nil,
-        respectRecallHold: Bool? = nil,
-        source: String? = nil,
-        backendPreference: StageBackendPreference? = nil,
-        edgePreference: StageEdgePreference? = nil,
-        cursorWallEnabled: Bool? = nil,
+        action: StageAction, windowSize: StageSize? = nil, reason: String? = nil, respectRecallHold: Bool? = nil,
+        source: String? = nil, backendPreference: StageBackendPreference? = nil,
+        edgePreference: StageEdgePreference? = nil, cursorWallEnabled: Bool? = nil,
         passthroughHotkey: StagePassthroughHotkey? = nil
     ) {
         self.action = action
@@ -878,19 +734,12 @@ public struct StageDirective: Codable, Sendable, Equatable {
     }
 
     public static func configure(
-        backend: StageBackendPreference? = nil,
-        edge: StageEdgePreference? = nil,
-        cursorWall: Bool? = nil,
-        passthroughHotkey: StagePassthroughHotkey? = nil,
-        reason: String? = nil
+        backend: StageBackendPreference? = nil, edge: StageEdgePreference? = nil, cursorWall: Bool? = nil,
+        passthroughHotkey: StagePassthroughHotkey? = nil, reason: String? = nil
     ) -> StageDirective {
         StageDirective(
-            action: .configure,
-            reason: reason,
-            backendPreference: backend,
-            edgePreference: edge,
-            cursorWallEnabled: cursorWall,
-            passthroughHotkey: passthroughHotkey)
+            action: .configure, reason: reason, backendPreference: backend, edgePreference: edge,
+            cursorWallEnabled: cursorWall, passthroughHotkey: passthroughHotkey)
     }
 }
 
@@ -900,12 +749,7 @@ public struct StageOutcome: Codable, Sendable, Equatable {
     public var message: String?
     public var errorCode: String?
 
-    public init(
-        ok: Bool,
-        status: StageStatusSnapshot? = nil,
-        message: String? = nil,
-        errorCode: String? = nil
-    ) {
+    public init(ok: Bool, status: StageStatusSnapshot? = nil, message: String? = nil, errorCode: String? = nil) {
         self.ok = ok
         self.status = status
         self.message = message
@@ -926,43 +770,28 @@ extension StageControlling {
 // MARK: - Top-Level `gdd stage` CLI Contract & Pure Parser
 
 public enum StageCLISubcommand: Sendable, Equatable {
-    case status
-    case doctor
-    case on
-    case off
+    case status, doctor, on, off, park, recall
     case edge(StageEdgePreference)
     case wall(Bool)
     case hotkey(StagePassthroughHotkey)
-    case park
-    case recall
 
     public var directive: StageDirective {
         switch self {
-        case .status, .doctor:
-            .status
-        case .on:
-            .configure(backend: StageBackendPreference.auto, reason: "cli_stage_on")
-        case .off:
-            .configure(backend: StageBackendPreference.none, reason: "cli_stage_off")
-        case .edge(let pref):
-            .configure(edge: pref, reason: "cli_stage_edge")
-        case .wall(let enabled):
-            .configure(cursorWall: enabled, reason: "cli_stage_wall")
-        case .hotkey(let key):
-            .configure(passthroughHotkey: key, reason: "cli_stage_hotkey")
-        case .park:
-            .park
-        case .recall:
-            .recall(reason: "cli")
+        case .status, .doctor: .status
+        case .on: .configure(backend: StageBackendPreference.auto, reason: "cli_stage_on")
+        case .off: .configure(backend: StageBackendPreference.none, reason: "cli_stage_off")
+        case .edge(let pref): .configure(edge: pref, reason: "cli_stage_edge")
+        case .wall(let enabled): .configure(cursorWall: enabled, reason: "cli_stage_wall")
+        case .hotkey(let key): .configure(passthroughHotkey: key, reason: "cli_stage_hotkey")
+        case .park: .park
+        case .recall: .recall(reason: "cli")
         }
     }
 
     public var shouldAutoBootstrapDaemon: Bool {
         switch self {
-        case .status, .doctor, .off:
-            false
-        case .on, .edge, .wall, .hotkey, .park, .recall:
-            true
+        case .status, .doctor, .off: false
+        case .on, .edge, .wall, .hotkey, .park, .recall: true
         }
     }
 }
@@ -974,9 +803,7 @@ public struct StageCLIOptions: Sendable, Equatable {
     public var outputJSON = false
 
     public init(
-        subcommand: StageCLISubcommand = .status,
-        stateDirPath: String? = nil,
-        socketPath: String? = nil,
+        subcommand: StageCLISubcommand = .status, stateDirPath: String? = nil, socketPath: String? = nil,
         outputJSON: Bool = false
     ) {
         self.subcommand = subcommand
@@ -1006,27 +833,17 @@ public enum StageCLIParser {
         let parsed: ParsedCLIArgs
         do {
             parsed = try CLIParser.parse(
-                args,
-                valued: ["--socket", "--state-dir"],
-                allowedFlags: ["--json"],
-                helpTokens: ["-h", "--help", "help"],
-                commandLabel: "`gdd stage`"
-            )
+                args, valued: ["--socket", "--state-dir"], allowedFlags: ["--json"],
+                helpTokens: ["-h", "--help", "help"], commandLabel: "`gdd stage`")
         } catch {
             return .error(message: error.localizedDescription, outputJSON: wantJSON)
         }
-        if parsed.helpRequested {
-            return .helpRequested
-        }
+        if parsed.helpRequested { return .helpRequested }
         var opts = StageCLIOptions(
-            stateDirPath: parsed.expandedPath("--state-dir"),
-            socketPath: parsed.expandedPath("--socket"),
-            outputJSON: parsed.has("--json")
-        )
+            stateDirPath: parsed.expandedPath("--state-dir"), socketPath: parsed.expandedPath("--socket"),
+            outputJSON: parsed.has("--json"))
         let positionals = parsed.positional
-        guard let first = positionals.first?.lowercased() else {
-            return .options(opts)
-        }
+        guard let first = positionals.first?.lowercased() else { return .options(opts) }
         func noExtra(_ sub: StageCLISubcommand) -> StageCLIParseResult {
             guard positionals.count == 1 else {
                 return .error(
@@ -1037,18 +854,12 @@ public enum StageCLIParser {
             return .options(opts)
         }
         switch first {
-        case "status":
-            return noExtra(.status)
-        case "doctor":
-            return noExtra(.doctor)
-        case "on":
-            return noExtra(.on)
-        case "off":
-            return noExtra(.off)
-        case "park":
-            return noExtra(.park)
-        case "recall":
-            return noExtra(.recall)
+        case "status": return noExtra(.status)
+        case "doctor": return noExtra(.doctor)
+        case "on": return noExtra(.on)
+        case "off": return noExtra(.off)
+        case "park": return noExtra(.park)
+        case "recall": return noExtra(.recall)
         case "edge":
             guard positionals.count == 2 else {
                 return .error(
@@ -1063,9 +874,7 @@ public enum StageCLIParser {
             opts.subcommand = .edge(pref)
         case "wall":
             guard positionals.count == 2 else {
-                return .error(
-                    message: "Usage: gdd stage wall <on|off> [--json]",
-                    outputJSON: opts.outputJSON)
+                return .error(message: "Usage: gdd stage wall <on|off> [--json]", outputJSON: opts.outputJSON)
             }
             let raw = positionals[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if ["on", "true", "1", "enable", "enabled"].contains(raw) {
@@ -1080,8 +889,7 @@ public enum StageCLIParser {
         case "hotkey":
             guard positionals.count == 2 else {
                 return .error(
-                    message: "Usage: gdd stage hotkey <ctrl+opt|opt|none> [--json]",
-                    outputJSON: opts.outputJSON)
+                    message: "Usage: gdd stage hotkey <ctrl+opt|opt|none> [--json]", outputJSON: opts.outputJSON)
             }
             guard let hk = StagePassthroughHotkey.parse(positionals[1]) else {
                 return .error(

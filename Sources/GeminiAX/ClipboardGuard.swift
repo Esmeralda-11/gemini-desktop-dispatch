@@ -18,13 +18,16 @@ public struct PasteboardSnapshot: Sendable, Equatable {
     public var items: [PasteboardItemSnapshot]
     public var totalBytes: Int
     public var truncated, hadSkippedLargeOrPromised: Bool
+    public var capturedChangeCount: Int?
 
     public init(
         items: [PasteboardItemSnapshot] = [], totalBytes: Int = 0,
-        truncated: Bool = false, hadSkippedLargeOrPromised: Bool = false
+        truncated: Bool = false, hadSkippedLargeOrPromised: Bool = false,
+        capturedChangeCount: Int? = nil
     ) {
-        (self.items, self.totalBytes, self.truncated, self.hadSkippedLargeOrPromised) =
-            (items, totalBytes, truncated, hadSkippedLargeOrPromised)
+        (self.items, self.totalBytes) = (items, totalBytes)
+        (self.truncated, self.hadSkippedLargeOrPromised) = (truncated, hadSkippedLargeOrPromised)
+        self.capturedChangeCount = capturedChangeCount
     }
 }
 
@@ -162,11 +165,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     public func snapshotItems(maxTotalBytes: Int) -> PasteboardSnapshot {
         Self.onMainThreadSync {
             autoreleasepool {
-                guard let pbItems = pasteboardItemsFn(pasteboardOnMain), !pbItems.isEmpty else {
-                    return PasteboardSnapshot()
+                let pb = pasteboardOnMain
+                let snapCount = changeCountFn(pb)
+                guard let pbItems = pasteboardItemsFn(pb), !pbItems.isEmpty else {
+                    return PasteboardSnapshot(capturedChangeCount: snapCount)
                 }
                 var snapshots: [PasteboardItemSnapshot] = []
-                var (totalBytes, truncated, hadSkipped) = (0, false, false)
+                var totalBytes = 0
                 for item in pbItems {
                     let hasPNG = item.types.contains(.png)
                     var pairs: [(String, Data)] = []
@@ -174,13 +179,17 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                         let raw = pbType.rawValue
                         if Self.isBenignDynamicType(raw) || (hasPNG && pbType == .tiff) { continue }
                         if Self.isPromisedType(raw) {
-                            hadSkipped = true
-                            continue
+                            return PasteboardSnapshot(
+                                items: [], totalBytes: totalBytes,
+                                truncated: false, hadSkippedLargeOrPromised: true,
+                                capturedChangeCount: snapCount)
                         }
                         guard let data = item.data(forType: pbType) else { continue }
                         if totalBytes + data.count > maxTotalBytes {
-                            (truncated, hadSkipped) = (true, true)
-                            continue
+                            return PasteboardSnapshot(
+                                items: [], totalBytes: totalBytes,
+                                truncated: true, hadSkippedLargeOrPromised: true,
+                                capturedChangeCount: snapCount)
                         }
                         totalBytes += data.count
                         pairs.append((raw, data))
@@ -188,8 +197,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                     if !pairs.isEmpty { snapshots.append(PasteboardItemSnapshot(typesAndData: pairs)) }
                 }
                 return PasteboardSnapshot(
-                    items: snapshots, totalBytes: totalBytes,
-                    truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
+                    items: snapshots, totalBytes: totalBytes, capturedChangeCount: snapCount)
             }
         }
     }
@@ -348,6 +356,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
             supportedFileURLExtensions.contains(URL(fileURLWithPath: kernelPath).pathExtension.lowercased()),
             !isUnsafeClipboardFilePath(kernelPath)
         else { return nil }
+        let canonPath = Security.canonicalizePath(path)
+        let canonKernel = Security.canonicalizePath(kernelPath)
+        let inSharedTmp =
+            Security.isSubpath(path, of: "/tmp") || Security.isSubpath(canonPath, of: "/private/tmp")
+            || Security.isSubpath(kernelPath, of: "/tmp")
+            || Security.isSubpath(canonKernel, of: "/private/tmp")
+        if inSharedTmp && fstatBuf.st_uid != Darwin.getuid() { return nil }
         let expectedSize = Int(fstatBuf.st_size)
         let probeTarget = min(16, expectedSize)
         var header = Data(count: probeTarget)
@@ -394,7 +409,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     }
 
     public func readImageData() -> Data? {
-        let legacy = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        let maxBytes = Self.maxClipboardFileURLBytes
         let probe: MainThreadPasteboardImageProbe = Self.onMainThreadSync {
             let pb = pasteboardOnMain
             let items = pasteboardItemsFn(pb) ?? []
@@ -406,16 +421,14 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
                 return nil
             }
             for pbType in Self.supportedDirectImageTypes {
-                if let direct = readTypeOnMain(pbType) { return .directData(direct) }
+                if let direct = readTypeOnMain(pbType) {
+                    return direct.count <= maxBytes ? .directData(direct) : .none
+                }
             }
-            if let fileURLData = readTypeOnMain(.fileURL) { return .candidateFileURL(fileURLData) }
-            let hasFileURL =
-                pb.types?.contains(.fileURL) == true || pb.types?.contains(legacy) == true
-                || items.contains { $0.types.contains(.fileURL) || $0.types.contains(legacy) }
-            if hasFileURL { return .none }
-            return autoreleasepool {
-                NSImage(pasteboard: pb)?.tiffRepresentation.flatMap { $0.isEmpty ? nil : .directData($0) } ?? .none
+            if let fileURLData = readTypeOnMain(.fileURL), fileURLData.count <= 65_536 {
+                return .candidateFileURL(fileURLData)
             }
+            return .none
         }
         switch probe {
         case .directData(let data): return data
@@ -757,19 +770,24 @@ public actor ClipboardGuard {
                     stagedFileURL: stagedURL)
             }
 
-            func observeExternalChange(_ count: Int) -> Bool {
+            func inspectEchoSnapshot() -> (isEcho: Bool, verifiedCount: Int) {
+                let preCount = pasteboard.changeCount
+                let snap = pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes)
+                let snapCount = snap.capturedChangeCount ?? preCount
                 _ = pasteboardTracker.externalIdleSeconds(
-                    currentCount: count, nowUptime: ProcessInfo.processInfo.systemUptime)
-                return Self.isSameOriginStagedEcho(
-                    pasteboard.snapshotItems(maxTotalBytes: maxSnapshotBytes), spec: spec,
+                    currentCount: snapCount, nowUptime: ProcessInfo.processInfo.systemUptime)
+                let isEcho = Self.isSameOriginStagedEcho(
+                    snap, spec: spec,
                     keyboardIdleSeconds: idleTimeProvider(), minKeyboardIdleSeconds: minEchoIdle)
+                return (isEcho, snapCount)
             }
 
             func restoreInitialIfOwned(expectedCount: Int) -> Bool {
                 if restoreIfUnchanged(initialSnapshot, expectedCount: expectedCount) { return true }
-                let cur = pasteboard.changeCount
-                guard cur != expectedCount, observeExternalChange(cur) else { return false }
-                return restoreIfUnchanged(initialSnapshot, expectedCount: pasteboard.changeCount)
+                guard pasteboard.changeCount != expectedCount else { return false }
+                let echo = inspectEchoSnapshot()
+                guard echo.verifiedCount != expectedCount, echo.isEcho else { return false }
+                return restoreIfUnchanged(initialSnapshot, expectedCount: echo.verifiedCount)
             }
 
             func settleAndRestore(expectedCount: Int, userPreempted: Bool) async throws -> Bool {
@@ -787,8 +805,7 @@ public actor ClipboardGuard {
                         _ = restoreInitialIfOwned(expectedCount: prevEcho)
                         throw error
                     }
-                    let cur = pasteboard.changeCount
-                    if cur != prevEcho && !observeExternalChange(cur) {
+                    if pasteboard.changeCount != prevEcho && !inspectEchoSnapshot().isEcho {
                         return makeOutcome(mounted: await hasMountedOrUploading(), restored: false)
                     }
                 } else {
@@ -803,10 +820,12 @@ public actor ClipboardGuard {
                 var echoObservedCount: Int?
 
                 func inspectDrift() {
-                    guard !userPreempted, echoObservedCount == nil else { return }
-                    let cur = pasteboard.changeCount
-                    guard cur != expectedCount else { return }
-                    if observeExternalChange(cur) { echoObservedCount = cur } else { userPreempted = true }
+                    guard !userPreempted, echoObservedCount == nil,
+                        pasteboard.changeCount != expectedCount
+                    else { return }
+                    let echo = inspectEchoSnapshot()
+                    guard echo.verifiedCount != expectedCount else { return }
+                    if echo.isEcho { echoObservedCount = echo.verifiedCount } else { userPreempted = true }
                 }
 
                 func checkMounted() async throws -> ReferenceImagePasteOutcome? {

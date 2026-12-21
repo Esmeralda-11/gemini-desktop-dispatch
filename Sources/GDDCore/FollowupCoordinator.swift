@@ -193,7 +193,7 @@ extension ExecutionPipeline {
             }
         }
         if let ex = existing, ex.strategy.usesSlot, let sid = ex.slotId {
-            workspace.renewSlotLease(slotId: sid, expectedLeaseId: ex.leaseId)
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: ex.leaseId, now: nowProvider())
         }
         if !inputFiles.isEmpty {
             _ = try Security.validateReferenceImageFiles(inputFiles)
@@ -249,14 +249,15 @@ extension ExecutionPipeline {
                 }
                 let sub = try await driver.submit(req)
                 didSubmitBox.withLock { $0 = true }
-                let now = Date().timeIntervalSince1970
+                let now = nowProvider()
                 if let ex = existing {
                     let resolvedConvId = !sub.conversation.id.isEmpty ? sub.conversation.id : ex.conversationId
                     if ex.strategy.usesSlot, let sid = ex.slotId {
                         if !resolvedConvId.isEmpty && resolvedConvId != ex.conversationId {
                             workspace.bindConversation(slotId: sid, convId: resolvedConvId)
                         }
-                        workspace.renewSlotLease(slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId)
+                        workspace.renewSlotLease(
+                            slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId, now: now)
                     }
                     return try ledger.mutateRun(ex.runId) {
                         // Preserve concurrent cancellation (and terminal transitions on UI approvals); for normal

@@ -171,12 +171,13 @@ extension GeminiDriver {
     }
 
     internal func recordSubmissionForTesting(
-        conversationId: String, promptPrefix: String? = nil, runNonce: String? = nil,
-        folder: String? = nil, pid: pid_t? = nil, beforeSidebarIDs: Set<String> = []
+        conversationId: String, promptPrefix: String? = nil, promptTail: String? = nil,
+        runNonce: String? = nil, folder: String? = nil, pid: pid_t? = nil,
+        beforeSidebarIDs: Set<String> = []
     ) async {
         await state.recordSubmission(
-            conversationId: conversationId, promptPrefix: promptPrefix, runNonce: runNonce,
-            folder: folder, pid: pid, beforeSidebarIDs: beforeSidebarIDs)
+            conversationId: conversationId, promptPrefix: promptPrefix, promptTail: promptTail,
+            runNonce: runNonce, folder: folder, pid: pid, beforeSidebarIDs: beforeSidebarIDs)
     }
 
     internal func migrateConversationIdForTesting(from oldId: String, to newId: String) async {
@@ -185,10 +186,6 @@ extension GeminiDriver {
 
     internal func metaPromptPrefixForTesting(_ conversationId: String) async -> String? {
         await state.meta(for: conversationId)?.promptPrefix
-    }
-
-    internal func metaRunNonceForTesting(_ conversationId: String) async -> String? {
-        await state.meta(for: conversationId)?.runNonce
     }
 
     internal func evaluateBackgroundSidebarCleanupAllowed(
@@ -461,39 +458,35 @@ extension GeminiDriver {
             })
             ?? displays.first(where: \.isMain) ?? displays[0]
         let (clampBounds, inset) = effectiveBoundsAndInset(for: targetDisplay)
-        let stageTopClearance =
-            (!targetDisplay.isMain && clampBounds.height > 440.0) ? max(inset, 38.0) : inset
-        let maxSafeW = max(StageWindowPrefsStore.minimumValidWidth, clampBounds.width - inset * 2.0)
+        let stageTopClearance = StageTopologyPlanner.initialTopClearance(
+            isMainDisplay: targetDisplay.isMain, bounds: clampBounds, inset: inset)
         func runClampPass(
             currentSize: StageSize, preferredOrigin: StagePoint, topReserve: Double,
             useEffectiveSize: Bool
         ) async -> (contained: Bool, originUsed: StagePoint, liveFrame: StageRect?) {
-            let passMaxH = max(
-                StageWindowPrefsStore.minimumValidHeight, clampBounds.height - topReserve - inset)
+            let maxSafe = StageTopologyPlanner.maxSafeWindowSize(
+                within: clampBounds, inset: inset, topClearance: topReserve)
             let passFit = StageSize(
-                width: min(currentSize.width, maxSafeW), height: min(currentSize.height, passMaxH))
+                width: min(currentSize.width, maxSafe.width),
+                height: min(currentSize.height, maxSafe.height))
             var sizeForOrigin = passFit
-            if currentSize.width > maxSafeW + 0.5 || currentSize.height > passMaxH + 0.5 {
+            if currentSize.width > maxSafe.width + 0.5 || currentSize.height > maxSafe.height + 0.5 {
                 let resized = windowPositioner.setGeminiWindowSize(passFit)
                 if useEffectiveSize && !resized { sizeForOrigin = currentSize }
             } else if useEffectiveSize {
                 sizeForOrigin = currentSize
             }
-            var targetOrigin = StageTopologyPlanner.clampWindowOrigin(
-                sizeForOrigin, within: clampBounds, preferredOrigin: preferredOrigin, inset: inset)
-            if useEffectiveSize && !targetDisplay.isMain && clampBounds.height > 440.0 {
-                let minY = clampBounds.minY + topReserve
-                let maxY = max(clampBounds.minY + inset, clampBounds.maxY - inset - sizeForOrigin.height)
-                if targetOrigin.y < minY { targetOrigin.y = min(minY, maxY) }
-            }
+            let targetOrigin = StageTopologyPlanner.clampOriginWithTopClearance(
+                sizeForOrigin, within: clampBounds, preferredOrigin: preferredOrigin,
+                inset: inset, topClearance: topReserve,
+                applyTopClearance: useEffectiveSize && !targetDisplay.isMain)
             _ = windowPositioner.setGeminiWindowOrigin(targetOrigin)
             if settleNanoseconds > 0 { try? await Task.sleep(nanoseconds: settleNanoseconds) }
             let after = windowPositioner.readGeminiWindowFrame()
             return (
                 after.map {
                     StageTopologyPlanner.isWindowFullyContained($0, within: clampBounds, inset: inset)
-                }
-                    ?? false, targetOrigin, after
+                } ?? false, targetOrigin, after
             )
         }
         let first = await runClampPass(
@@ -501,19 +494,12 @@ extension GeminiDriver {
             useEffectiveSize: false)
         if first.contained { return true }
         guard let afterFirst = first.liveFrame else { return false }
-        let onTargetHorizontally =
-            afterFirst.midX >= clampBounds.minX && afterFirst.midX <= clampBounds.maxX
-        let rawObservedTop = ceil(afterFirst.minY - clampBounds.minY)
-        let observedTop =
-            (onTargetHorizontally && rawObservedTop > stageTopClearance && rawObservedTop <= 96.0)
-            ? rawObservedTop : stageTopClearance
+        let refinedTop = StageTopologyPlanner.refinedObservedTopClearance(
+            afterFrame: afterFirst, bounds: clampBounds,
+            currentTopClearance: stageTopClearance, inset: inset)
         let second = await runClampPass(
             currentSize: afterFirst.size, preferredOrigin: first.originUsed,
-            topReserve: min(
-                observedTop,
-                max(
-                    stageTopClearance, clampBounds.height - StageWindowPrefsStore.minimumValidHeight - inset)),
-            useEffectiveSize: true)
+            topReserve: refinedTop, useEffectiveSize: true)
         return second.contained
     }
 
@@ -530,47 +516,28 @@ extension GeminiDriver {
         pollMenu: (Button) -> (menuCount: Int, matchedItem: Item?),
         cleanupFailedAttempt: (Button, AXAsyncPressToken) -> Void
     ) async throws -> (matchedItem: Item?, finalButton: Button, finalToken: AXAsyncPressToken?) {
-        var activeButton = initialButton
-        if await clampWindowForPopupMenuIfNeeded(
-            force: false, settleNanoseconds: preOpenSettleNanoseconds),
-            let refreshed = refreshButton()
-        {
-            activeButton = refreshed
+        let result: (matchedItem: Item?, finalButton: Button, finalToken: AXAsyncPressToken?)? =
+            try await Self.drivePopupMenuLoop(
+                initialButton: initialButton,
+            initialMaxAttempts: maxAttempts ?? 2,
+            expandToThreeOnFlashKill: maxAttempts == nil,
+            pollIntervalsNanoseconds: pollIntervalsNanoseconds,
+            mouseClickBackoffNanoseconds: mouseClickBackoffNanoseconds,
+            recentMouseClickAgeSeconds: recentMouseClickAgeSeconds,
+            clampBeforeAttempt: { force in
+                await self.clampWindowForPopupMenuIfNeeded(
+                    force: force,
+                    settleNanoseconds: force ? retrySettleNanoseconds : preOpenSettleNanoseconds)
+            },
+            refreshButton: refreshButton,
+            openMenu: openMenu,
+            pollMenu: pollMenu,
+            cleanupAttempt: cleanupFailedAttempt
+        ) { attempt, attemptLimit, button, token, _, lastMenuCount, matchedItem in
+            if let matchedItem { return .finish((matchedItem, button, token)) }
+            if lastMenuCount == 0 && attempt + 1 < attemptLimit { return .retryOrFail }
+            return .finish((nil, button, token))
         }
-        var attemptLimit = max(1, maxAttempts ?? 2)
-        var attempt = 0
-        while attempt < attemptLimit {
-            let token = openMenu(activeButton)
-            var sawAnyPopupMenu = false
-            var lastMenuCount = 0
-            for delayNs in pollIntervalsNanoseconds {
-                try Task.checkCancellation()
-                if delayNs > 0 { try await Task.sleep(nanoseconds: delayNs) }
-                let (menuCount, matched) = pollMenu(activeButton)
-                lastMenuCount = menuCount
-                if menuCount > 0 { sawAnyPopupMenu = true }
-                if let matched { return (matched, activeButton, token) }
-                let tokenFailed = token.resultError.map { !Self.isPressAccepted($0) } ?? false
-                if token.isFinished && menuCount == 0 && (sawAnyPopupMenu || tokenFailed) { break }
-            }
-            let flashKilled = sawAnyPopupMenu && lastMenuCount == 0
-            if flashKilled && maxAttempts == nil && attemptLimit < 3 {
-                attemptLimit = 3
-            }
-            if lastMenuCount == 0 && attempt + 1 < attemptLimit {
-                cleanupFailedAttempt(activeButton, token)
-                if mouseClickBackoffNanoseconds > 0 && recentMouseClickAgeSeconds() < 0.20 {
-                    try Task.checkCancellation()
-                    try await Task.sleep(nanoseconds: mouseClickBackoffNanoseconds)
-                }
-                _ = await clampWindowForPopupMenuIfNeeded(
-                    force: true, settleNanoseconds: retrySettleNanoseconds)
-                if let refreshed = refreshButton() { activeButton = refreshed }
-                attempt += 1
-                continue
-            }
-            return (nil, activeButton, token)
-        }
-        return (nil, activeButton, nil)
+        return result ?? (nil, initialButton, nil)
     }
 }

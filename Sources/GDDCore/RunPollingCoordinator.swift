@@ -233,7 +233,7 @@ extension ExecutionPipeline {
             return current
         }
         if current.strategy.usesSlot, let sid = current.slotId {
-            workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId)
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId, now: now)
         }
         var didEnterApproval = false
         let updated = try mutateActiveGeneration(current) {
@@ -333,6 +333,15 @@ extension ExecutionPipeline {
         guard let beacon, let initialSt = beacon.status?.lowercased(),
             ["done", "failed", "needs_approval", "blocked"].contains(initialSt)
         else { return nil }
+        if initialSt == "done", Self.isDeferredVerifyReworkPending(current),
+            await driver.sessionInteractiveState() != .active
+        {
+            if let sid = current.slotId {
+                renewInactiveSlotLease(
+                    slotId: sid, expectedLeaseId: current.leaseId, restoreLeased: true, now: ctx.now)
+            }
+            return Self.withElapsed(current, ctx.wallElapsed)
+        }
         return try await withClaimedHarvest(current) {
             if let latest = ledger.getRun(current.runId),
                 !Self.isSameActiveSlotGeneration(latest, as: current)
@@ -345,6 +354,16 @@ extension ExecutionPipeline {
                 let st = freshBeacon.status?.lowercased()
             else { return active }
             if st == "done" {
+                if Self.isDeferredVerifyReworkPending(active),
+                    await driver.sessionInteractiveState() != .active
+                {
+                    if let sid = active.slotId {
+                        renewInactiveSlotLease(
+                            slotId: sid, expectedLeaseId: active.leaseId,
+                            restoreLeased: true, now: ctx.now)
+                    }
+                    return Self.withElapsed(active, ctx.wallElapsed)
+                }
                 return try await uiActor.runNonCancellableAtomicWrite {
                     try await finalizeSlotRunClaimed(
                         active, beaconMarkdown: freshBeacon.summary, verifyProfile: ctx.verifyProfile,
@@ -719,7 +738,9 @@ extension ExecutionPipeline {
                     runId: current.runId, createdAt: current.createdAt, now: now, isActive: false)
             }
             if current.strategy.usesSlot, let sid = current.slotId {
-                workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId, now: now)
+                renewInactiveSlotLease(
+                    slotId: sid, expectedLeaseId: current.leaseId,
+                    restoreLeased: Self.isDeferredVerifyReworkPending(current), now: now)
             }
             return Self.withElapsed(current, ctx.wallElapsed)
         }
@@ -742,7 +763,7 @@ extension ExecutionPipeline {
         case .running(let elapsed):
             let renewSlot = active.strategy.usesSlot && active.slotId != nil && (now - active.updatedAt) >= 60
             if renewSlot, let sid = active.slotId {
-                workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId)
+                workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId, now: now)
             }
             let effectiveElapsed = max(elapsed, ctx.wallElapsed)
             guard

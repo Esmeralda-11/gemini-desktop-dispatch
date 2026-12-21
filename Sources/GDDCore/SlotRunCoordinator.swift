@@ -3,6 +3,51 @@ import Foundation
 import os
 
 extension ExecutionPipeline {
+    internal static func deferredVerifyReworkNote(for runNonce: String) -> String {
+        "verify_rework_deferred:\(StatusBeacon.normalizeNonce(runNonce))"
+    }
+
+    internal static func isDeferredVerifyReworkPending(_ run: RunRecord) -> Bool {
+        let norm = StatusBeacon.normalizeNonce(run.runNonce)
+        return !norm.isEmpty && run.note == deferredVerifyReworkNote(for: norm)
+    }
+
+    internal func renewInactiveSlotLease(
+        slotId: String, expectedLeaseId: String?, restoreLeased: Bool = false, now: Double? = nil
+    ) {
+        workspace.renewSlotLease(
+            slotId: slotId, restoreLeased: restoreLeased, accrueActiveTime: false,
+            expectedLeaseId: expectedLeaseId, now: now ?? nowProvider())
+    }
+
+    internal func resolvePendingSlotConversationLocked(_ run: RunRecord, slotId: String?) async -> String {
+        let slotConv = ledger.loadAllSlots()
+            .first(where: { $0.status != "idle" && Self.slotOwnsRun($0, run) })?.convId
+        let initialId = !run.conversationId.isEmpty ? run.conversationId : (slotConv ?? "")
+        guard initialId.hasPrefix("pending-") else { return initialId }
+        let knownIds = ledger.allKnownManagedConversationIds(excludingRunId: run.runId).union(
+            workspace.slotStatus().filter { $0.runId != run.runId }.compactMap(\.convId)
+                .filter { !$0.isEmpty && !$0.hasPrefix("pending-") })
+        guard let resolved = try? await driver.resolvePendingConversation(
+            run.conversationRef, knownExistingConversationIds: knownIds),
+            !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-")
+        else { return initialId }
+        if let sid = slotId ?? run.slotId { workspace.bindConversation(slotId: sid, convId: resolved.id) }
+        _ = try? ledger.mutateRun(run.runId) { $0.conversationId = resolved.id }
+        return resolved.id
+    }
+
+    private func releaseOwnedSlotLease(for current: RunRecord, slotId: String?) {
+        if let lease = current.leaseId {
+            _ = try? workspace.releaseSlot(lease, force: true)
+        } else if let sid = slotId ?? current.slotId,
+            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            Self.slotOwnsRun(slot, current)
+        {
+            _ = try? workspace.releaseSlot(slot.leaseId ?? sid, force: true)
+        }
+    }
+
     internal static func isSameActiveSlotGeneration(_ latest: RunRecord, as expected: RunRecord) -> Bool {
         !latest.status.isTerminal
             && StatusBeacon.matchesNormalizedNonce(expected.runNonce, candidate: latest.runNonce)
@@ -44,13 +89,7 @@ extension ExecutionPipeline {
                 extraMutation?(&rec)
             } ?? current
         guard didFail else { return failedRec }
-        if let lease = current.leaseId {
-            _ = try? workspace.releaseSlot(lease, force: true)
-        } else if let sid = current.slotId, let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
-            Self.slotOwnsRun(slot, current)
-        {
-            _ = try? workspace.releaseSlot(slot.leaseId ?? sid, force: true)
-        }
+        releaseOwnedSlotLease(for: current, slotId: current.slotId)
         await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
         await autoDrainIfAllowed(autoDrain)
         return failedRec
@@ -86,7 +125,7 @@ extension ExecutionPipeline {
                 current, reason: normalizedReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
         }
         if await driver.sessionInteractiveState() != .active {
-            workspace.renewSlotLease(slotId: slotId, expectedLeaseId: current.leaseId, now: nowProvider())
+            renewInactiveSlotLease(slotId: slotId, expectedLeaseId: current.leaseId)
             return current
         }
         return try await withClaimedHarvest(current) {
@@ -106,7 +145,8 @@ extension ExecutionPipeline {
             let snap = try? await workspace.snapshotPartial(
                 slotPath: slotPath, runId: current.runId, tag: "attempt-\(attempt)")
             try Task.checkCancellation()
-            workspace.renewSlotLease(slotId: slotId, restoreLeased: true)
+            workspace.renewSlotLease(
+                slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId, now: nowProvider())
             let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
             let backedUpBeacon = GDDPaths.readPrivateRegularFile(atPath: beaconURL.path)
             workspace.removeStaleBeacon(slotPath: slotPath)
@@ -310,29 +350,6 @@ extension ExecutionPipeline {
         }
         guard let slotPath = current.folder, let slotId = current.slotId else { return current }
         let previousStage = current.stage
-        let slotBaseCommit =
-            workspace.slotStatus().first(where: { $0.slotId == slotId && $0.leaseId == current.leaseId })?.baseCommit
-            ?? current.baseCommit
-        let harvest: HarvestReport
-        do {
-            harvest = try await workspace.harvest(
-                slotPath: slotPath, slotId: slotId, mode: Self.slotMode(for: current.strategy),
-                sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
-                runId: current.runId, expectedNonce: current.runNonce, expectedLeaseId: current.leaseId)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return try await failAndReleaseSlot(
-                current, reason: "harvest_failed: \(Security.scrubSecrets(error.localizedDescription))",
-                snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain)
-        }
-        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
-            return latest
-        }
-        let primaryMd =
-            harvest.primaryMarkdown ?? beaconMarkdown ?? harvest.beacon?.summary ?? "Completed in \(slotId)."
-        let snapshotDir = try? await workspace.snapshotStage(
-            slotPath: slotPath, runId: current.runId, stage: previousStage)
         let storedVerify =
             current.requestedVerifyProfile.flatMap(VerifyProfile.init(rawValue:))
             ?? current.verifyJSON?.data(using: .utf8).flatMap {
@@ -342,44 +359,101 @@ extension ExecutionPipeline {
             verifyProfile != .none
             ? verifyProfile
             : (storedVerify ?? ((current.reviewGate && current.strategy == .slotGit) ? .auto : .none))
-        let verifyDir =
-            snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
+        var cachedHarvest: HarvestReport? = nil
+        let primaryMd: String
+        let snapshotDir: String?
         let verifyOut: VerifyOutcome
-        if current.strategy == .slotGit && effVerify != .none && effVerify != .htmlCheck {
-            let sanitized: Bool =
-                if let snap = snapshotDir, let vd = verifyDir {
-                    await workspace.sanitizeIsolatedGitWorktree(at: vd, expectedParent: snap)
-                } else { false }
-            if sanitized {
+        let harvestStr: String
+        let verifyStr: String
+        if Self.isDeferredVerifyReworkPending(current),
+            let deferredVerify = VerifyOutcome.fromJSONString(current.verifyJSON),
+            !deferredVerify.passed && !deferredVerify.nonReworkable && current.reworkCount < current.maxRework
+        {
+            if await driver.sessionInteractiveState() != .active {
+                renewInactiveSlotLease(
+                    slotId: slotId, expectedLeaseId: current.leaseId, restoreLeased: true)
+                return Self.withElapsed(current, wallElapsed)
+            }
+            primaryMd = current.markdown ?? beaconMarkdown ?? "Completed in \(slotId)."
+            snapshotDir = nil
+            verifyOut = deferredVerify
+            harvestStr = current.harvestJSON ?? "{}"
+            verifyStr = current.verifyJSON ?? deferredVerify.toJSON().prettyPrintedJSONString()
+        } else {
+            let slotBaseCommit =
+                workspace.slotStatus()
+                .first(where: { $0.slotId == slotId && $0.leaseId == current.leaseId })?.baseCommit
+                ?? current.baseCommit
+            let harvested: HarvestReport
+            do {
+                harvested = try await workspace.harvest(
+                    slotPath: slotPath, slotId: slotId, mode: Self.slotMode(for: current.strategy),
+                    sourceRepo: current.sourceRepo, baseCommit: slotBaseCommit, branch: current.branch,
+                    runId: current.runId, expectedNonce: current.runNonce, expectedLeaseId: current.leaseId)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return try await failAndReleaseSlot(
+                    current, reason: "harvest_failed: \(Security.scrubSecrets(error.localizedDescription))",
+                    snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain)
+            }
+            if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+                return latest
+            }
+            cachedHarvest = harvested
+            primaryMd =
+                harvested.primaryMarkdown ?? beaconMarkdown ?? harvested.beacon?.summary
+                ?? "Completed in \(slotId)."
+            snapshotDir = try? await workspace.snapshotStage(
+                slotPath: slotPath, runId: current.runId, stage: previousStage)
+            let verifyDir =
+                snapshotDir.map { current.strategy == .slotGit ? "\($0)/workspace" : $0 } ?? current.workDir
+            if current.strategy == .slotGit && effVerify != .none && effVerify != .htmlCheck {
+                let sanitized: Bool =
+                    if let snap = snapshotDir, let vd = verifyDir {
+                        await workspace.sanitizeIsolatedGitWorktree(at: vd, expectedParent: snap)
+                    } else { false }
+                if sanitized {
+                    verifyOut = await VerifyGate.run(
+                        profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
+                        inlineMarkdown: primaryMd, changedFiles: harvested.changedFiles,
+                        allowHostBuildExecution: true)
+                } else {
+                    verifyOut = VerifyOutcome(
+                        profile: effVerify.rawValue, passed: false,
+                        summary:
+                            "Security redline: failed to snapshot or sanitize "
+                            + "isolated git worktree before host verification.",
+                        command: nil, exitCode: nil, outputTail: nil,
+                        issues: ["Failed to snapshot or sanitize isolated git worktree."], nonReworkable: true,
+                        durationSec: 0)
+                }
+            } else {
                 verifyOut = await VerifyGate.run(
                     profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
-                    inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: true
-                )
-            } else {
-                verifyOut = VerifyOutcome(
-                    profile: effVerify.rawValue, passed: false,
-                    summary:
-                        "Security redline: failed to snapshot or sanitize "
-                        + "isolated git worktree before host verification.",
-                    command: nil, exitCode: nil, outputTail: nil,
-                    issues: ["Failed to snapshot or sanitize isolated git worktree."], nonReworkable: true,
-                    durationSec: 0)
+                    inlineMarkdown: primaryMd, changedFiles: harvested.changedFiles,
+                    allowHostBuildExecution: false)
             }
-        } else {
-            verifyOut = await VerifyGate.run(
-                profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
-                inlineMarkdown: primaryMd, changedFiles: harvest.changedFiles, allowHostBuildExecution: false)
+            if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
+                return latest
+            }
+            harvestStr = harvested.toJSON().prettyPrintedJSONString()
+            verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
         }
-        if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
-            return latest
-        }
-        let harvestStr = harvest.toJSON().prettyPrintedJSONString()
-        let verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
         if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
             if await driver.sessionInteractiveState() != .active {
-                workspace.renewSlotLease(
-                    slotId: slotId, expectedLeaseId: current.leaseId, now: nowProvider())
-                return current
+                renewInactiveSlotLease(
+                    slotId: slotId, expectedLeaseId: current.leaseId, restoreLeased: true)
+                return try ledger.mutateRun(current.runId) {
+                    guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
+                    $0.stage = previousStage
+                    $0.markdown = primaryMd
+                    $0.harvestJSON = harvestStr
+                    $0.verifyJSON = verifyStr
+                    $0.requestedVerifyProfile = effVerify.rawValue
+                    $0.elapsedSeconds = wallElapsed
+                    $0.note = Self.deferredVerifyReworkNote(for: current.runNonce)
+                } ?? current
             }
             let nextRound = current.reworkCount + 1
             let newNonce = UUID().uuidString.lowercased()
@@ -405,7 +479,9 @@ extension ExecutionPipeline {
                 if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
                     workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
                 }
-                workspace.renewSlotLease(slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId)
+                let reworkNow = nowProvider()
+                workspace.renewSlotLease(
+                    slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId, now: reworkNow)
                 return try ledger.mutateRun(current.runId) {
                     guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
                     $0.stage = previousStage
@@ -421,7 +497,7 @@ extension ExecutionPipeline {
                         (
                             effVerify.rawValue, verifyStr,
                             "auto_rework_verify round \(nextRound)/\(current.maxRework)", wallElapsed,
-                            Date().timeIntervalSince1970
+                            reworkNow
                         )
                 } ?? current
             } catch is CancellationError {
@@ -445,6 +521,7 @@ extension ExecutionPipeline {
                 }
             }
         }
+        guard let harvest = cachedHarvest else { return current }
         if effVerify != .none && !verifyOut.passed {
             return try await failAndReleaseSlot(
                 current, reason: "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)",
@@ -502,13 +579,7 @@ extension ExecutionPipeline {
                 if let writeErr { ($0.errorReason, $0.note) = (writeErr, Self.joinNotes($0.note, writeErr)) }
             } ?? current
         guard didCommitDone else { return committed }
-        if let lease = current.leaseId {
-            _ = try? workspace.releaseSlot(lease, force: true)
-        } else if let slot = ledger.loadAllSlots().first(where: { $0.slotId == slotId }),
-            Self.slotOwnsRun(slot, current)
-        {
-            _ = try? workspace.releaseSlot(slot.leaseId ?? slotId, force: true)
-        }
+        releaseOwnedSlotLease(for: current, slotId: slotId)
         await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
         await autoDrainIfAllowed(autoDrain)
         if current.reviewGate && previousStage == "build" && verifyOut.passed {
@@ -791,25 +862,7 @@ extension ExecutionPipeline {
                         live.strategy.usesSlot,
                         live.status == .running || live.status == .needsApproval
                     else { return true }
-                    let slotConv = self.ledger.loadAllSlots()
-                        .first(where: { $0.status != "idle" && Self.slotOwnsRun($0, live) })?.convId
-                    var convId = !live.conversationId.isEmpty ? live.conversationId : (slotConv ?? "")
-                    if convId.hasPrefix("pending-") {
-                        let knownIds = self.ledger.allKnownManagedConversationIds(excludingRunId: live.runId)
-                            .union(
-                                self.workspace.slotStatus().filter { $0.runId != live.runId }.compactMap(\.convId)
-                                    .filter { !$0.isEmpty && !$0.hasPrefix("pending-") }
-                            )
-                        if let resolved = try? await self.driver.resolvePendingConversation(
-                            live.conversationRef, knownExistingConversationIds: knownIds
-                        ), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
-                            convId = resolved.id
-                            if let sid = live.slotId {
-                                self.workspace.bindConversation(slotId: sid, convId: resolved.id)
-                            }
-                            _ = try? self.ledger.mutateRun(live.runId) { $0.conversationId = resolved.id }
-                        }
-                    }
+                    let convId = await self.resolvePendingSlotConversationLocked(live, slotId: live.slotId)
                     return await self.driver.stopTurn(convId)
                 }) ?? false
         }

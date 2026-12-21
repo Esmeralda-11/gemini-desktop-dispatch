@@ -364,14 +364,6 @@ public enum GeminiSelectors {
             || text.contains("not saved to recent chats")
     }
 
-    /// Matches a single AX node indicating a user-opened Temporary Chat surface (active exit control,
-    /// temporary-chat composer description/title — never `AXValue` — or empty-state temporary-chat banner).
-    internal static func isTemporaryChatNode(_ node: AXNode) -> Bool {
-        isActiveExitTempChatButton(node)
-            || isTemporaryChatComposerNode(node)
-            || isTemporaryChatBannerNode(node)
-    }
-
     /// Detects a user-opened Temporary Chat screen strictly so `submitNewChat` and `readOnce` never
     /// false-positive on persistent conversations whose title or message prose contains `"临时对话"`.
     internal static func isUserOpenedTemporaryChatView(
@@ -420,10 +412,16 @@ public enum GeminiSelectors {
         raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    public static func extractPromptTail(_ raw: String, maxNonWhitespaceChars: Int = 32) -> String? {
+        guard maxNonWhitespaceChars > 0 else { return nil }
+        let compact = String(raw.filter { !$0.isWhitespace }.suffix(maxNonWhitespaceChars))
+        return compact.isEmpty ? nil : compact
+    }
+
     /// Two-factor right-pane fingerprint check used strictly when `kAXSelectedRowsAttribute` reports
     /// zero selected sidebar conversations after pressing the target conversation row.
     public static func matchesRightPaneConversationFingerprint(
-        in rightPane: AXNode, runNonce: String?, promptPrefix: String?
+        in rightPane: AXNode, runNonce: String?, promptPrefix: String?, promptTail: String? = nil
     ) -> Bool {
         let cleanNonce = StatusBeacon.normalizeNonce(runNonce)
         let cleanPrefix = (promptPrefix ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -439,8 +437,15 @@ public enum GeminiSelectors {
                 && !ExecutionPipeline.containsMismatchedRunNonce(in: joined, expectedNonce: cleanNonce)
         }
         let collapsedPrefix = collapseWhitespace(cleanPrefix.lowercased())
-        guard collapsedPrefix.count >= 24 else { return false }
-        return collapseWhitespace(lowerJoined).contains(collapsedPrefix)
+        guard collapsedPrefix.count >= 24,
+            collapseWhitespace(lowerJoined).contains(collapsedPrefix)
+        else { return false }
+        if let rawTail = promptTail,
+            let cleanTail = extractPromptTail(rawTail.lowercased(), maxNonWhitespaceChars: 32)
+        {
+            return String(lowerJoined.filter { !$0.isWhitespace }).contains(cleanTail)
+        }
+        return true
     }
 
     public static func extractSidebarConversations(from outline: AXNode) -> [SidebarConversation] {

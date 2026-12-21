@@ -170,6 +170,7 @@ public enum StageTopologyPlanner {
             .filter { !excludingIDs.contains($0.id) && $0.frame.isValidPositive && $0.role.isHumanViewer }
             .sorted { a, b in
                 if a.isMain != b.isMain { return a.isMain }
+                if a.isAsleep != b.isAsleep { return !a.isAsleep }
                 if a.isBuiltin != b.isBuiltin { return a.isBuiltin }
                 if (a.role == .physicalViewer) != (b.role == .physicalViewer) {
                     return a.role == .physicalViewer
@@ -567,6 +568,49 @@ public enum StageTopologyPlanner {
             y: min(max(frame.y.isFinite ? frame.y : vm.minY, vm.minY), max(vm.minY, vm.maxY - h)),
             width: w,
             height: h)
+    }
+
+    public static func initialTopClearance(
+        isMainDisplay: Bool, bounds: StageRect, inset: Double
+    ) -> Double {
+        (!isMainDisplay && bounds.height > 440.0) ? max(inset, 38.0) : inset
+    }
+
+    public static func maxSafeWindowSize(
+        within bounds: StageRect, inset: Double, topClearance: Double,
+        minWidth: Double = StageWindowPrefsStore.minimumValidWidth,
+        minHeight: Double = StageWindowPrefsStore.minimumValidHeight
+    ) -> StageSize {
+        StageSize(
+            width: max(minWidth, bounds.width - inset * 2.0),
+            height: max(minHeight, bounds.height - topClearance - inset))
+    }
+
+    public static func clampOriginWithTopClearance(
+        _ windowSize: StageSize, within bounds: StageRect, preferredOrigin: StagePoint? = nil,
+        inset: Double, topClearance: Double, applyTopClearance: Bool
+    ) -> StagePoint {
+        var origin = clampWindowOrigin(
+            windowSize, within: bounds, preferredOrigin: preferredOrigin, inset: inset)
+        if applyTopClearance && bounds.height > 440.0 {
+            let minY = bounds.minY + topClearance
+            let maxY = max(bounds.minY + inset, bounds.maxY - inset - windowSize.height)
+            if origin.y < minY { origin.y = min(minY, maxY) }
+        }
+        return origin
+    }
+
+    public static func refinedObservedTopClearance(
+        afterFrame: StageRect, bounds: StageRect, currentTopClearance: Double, inset: Double,
+        minHeight: Double = StageWindowPrefsStore.minimumValidHeight
+    ) -> Double {
+        let onTargetX = afterFrame.midX >= bounds.minX && afterFrame.midX <= bounds.maxX
+        let observed = ceil(afterFrame.minY - bounds.minY)
+        let maxAllowed = max(currentTopClearance, bounds.height - minHeight - inset)
+        guard onTargetX, observed > currentTopClearance, observed <= 96.0 else {
+            return currentTopClearance
+        }
+        return min(observed, maxAllowed)
     }
 
     public static func isPointInSummonHotzone(

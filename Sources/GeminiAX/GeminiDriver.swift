@@ -14,7 +14,7 @@ internal final class SidebarDeleteActivityTracker: Sendable {
 
 /// Single-engine macOS `AXUIElement` driver for `/Applications/Gemini.app`.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "5.8.1", sidebarOutlineRowLimit = 250
+    public static let driverVersion = Tools.version, sidebarOutlineRowLimit = 250
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
     internal static let followupMountGateWindowSeconds: TimeInterval = 30.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0,
@@ -41,8 +41,9 @@ public struct GeminiDriver: GeminiDriving {
 
     internal actor DriverState {
         struct Meta {
-            var startedAt: Date, promptPrefix: String?, runNonce: String?, lastFolder: String?,
-                submittedPID: pid_t?, beforeSidebarIDs: Set<String>, followupMountGate: FollowupMountGate?
+            var startedAt: Date, promptPrefix: String?, promptTail: String?, runNonce: String?,
+                lastFolder: String?, submittedPID: pid_t?, beforeSidebarIDs: Set<String>,
+                followupMountGate: FollowupMountGate?
         }
         private static let maxMetadataEntries = 256
         private var metadata: [String: Meta] = [:], insertionOrder: [String] = []
@@ -51,18 +52,19 @@ public struct GeminiDriver: GeminiDriving {
         private var attachedFolderEntry: (pid: pid_t, path: String, updatedAt: Date)?
 
         func recordSubmission(
-            conversationId: String, promptPrefix: String?, runNonce: String? = nil,
-            folder: String? = nil, pid: pid_t? = nil, beforeSidebarIDs: Set<String> = [],
-            followupMountGate: FollowupMountGate? = nil
+            conversationId: String, promptPrefix: String?, promptTail: String? = nil,
+            runNonce: String? = nil, folder: String? = nil, pid: pid_t? = nil,
+            beforeSidebarIDs: Set<String> = [], followupMountGate: FollowupMountGate? = nil
         ) {
             let normalizedNonce = StatusBeacon.normalizeNonce(runNonce)
             let effectiveNonce =
                 !normalizedNonce.isEmpty ? normalizedNonce : metadata[conversationId]?.runNonce
+            let effectiveTail = promptTail ?? metadata[conversationId]?.promptTail
             if metadata[conversationId] == nil { insertionOrder.append(conversationId) }
             metadata[conversationId] = Meta(
-                startedAt: Date(), promptPrefix: promptPrefix, runNonce: effectiveNonce,
-                lastFolder: folder, submittedPID: pid, beforeSidebarIDs: beforeSidebarIDs,
-                followupMountGate: followupMountGate)
+                startedAt: Date(), promptPrefix: promptPrefix, promptTail: effectiveTail,
+                runNonce: effectiveNonce, lastFolder: folder, submittedPID: pid,
+                beforeSidebarIDs: beforeSidebarIDs, followupMountGate: followupMountGate)
             while insertionOrder.count > Self.maxMetadataEntries {
                 metadata.removeValue(forKey: insertionOrder.removeFirst())
             }
@@ -1020,6 +1022,52 @@ public struct GeminiDriver: GeminiDriving {
         }
     }
 
+    public static func resolveCLILiveSmokePayload(
+        rpcOutcome: ToolCallOutcome,
+        customStateDir: URL? = nil,
+        runLocalFallback: ((GeminiDriver) async -> LiveSmokeReport)? = nil
+    ) async -> JSONValue {
+        let rpcCode = rpcOutcome.payload["error_code"]?.stringValue ?? ""
+        if rpcCode == "daemon_timeout" {
+            let detail = rpcOutcome.payload["error"]?.stringValue ?? "Timed out waiting for gdd daemon."
+            return LiveSmokeReport(
+                ok: false, exitCode: 1,
+                notes: ["daemon_timeout_live_smoke_aborted: \(detail)"]
+            ).toJSON(version: Tools.version, executionMode: "daemon")
+        }
+        if rpcCode != "daemon_unavailable" {
+            if rpcOutcome.payload["live_smoke"]?.boolValue == true { return rpcOutcome.payload }
+            let detail =
+                rpcOutcome.payload["error"]?.stringValue
+                ?? "Online gdd daemon does not support live_smoke; restart daemon to upgrade."
+            return LiveSmokeReport(
+                ok: false, exitCode: LiveSmokeReport.skippedExitCode,
+                notes: ["daemon_live_smoke_unsupported: \(detail)"]
+            ).toJSON(version: Tools.version, executionMode: "daemon")
+        }
+        let stagePrefsStore = StageUserPrefsStore(stateDir: customStateDir)
+        let stagePrefs = stagePrefsStore.loadPrefs()
+        let localStageMgr: VirtualStageManager? =
+            stagePrefs.backend != .none
+            ? VirtualStageManager(
+                prefsStore: StageWindowPrefsStore(stateDir: customStateDir),
+                stagePrefsStore: stagePrefsStore)
+            : nil
+        let localDriver = GeminiDriver(stageController: localStageMgr, stagePrefsStore: stagePrefsStore)
+        let localReport: LiveSmokeReport
+        if let runLocalFallback {
+            localReport = await runLocalFallback(localDriver)
+        } else if let exec = try? ToolExecutor(driver: localDriver, profileStateDir: customStateDir) {
+            localReport = await exec.pipeline.runDoctorLiveSmoke()
+        } else {
+            localReport = await localDriver.runLiveSmoke()
+        }
+        if let localStageMgr {
+            _ = await localStageMgr.shutdown(reason: "live_smoke_local_cleanup")
+        }
+        return localReport.toJSON(version: Tools.version, executionMode: "local_fallback")
+    }
+
     public func runLiveSmoke() async -> LiveSmokeReport {
         let preSession = await sessionInteractiveState()
         if let gated = LiveSmokeReport.evaluatePreflightGate(
@@ -1043,12 +1091,9 @@ public struct GeminiDriver: GeminiDriving {
             let window: AXUIElement
             do {
                 pid = try await ax.ensureRunningInBackground()
-                let appEl = ax.appElement(for: pid)
-                window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 2)
+                window = try await ax.findMainWindow(appEl: ax.appElement(for: pid), maxAttempts: 2)
                 await state.setCachedWindow(AXElementHandle(window), pid: pid)
-                if !windowPositioner.isGeminiFrontmost() {
-                    await parkWindowOnStageIfEnabled()
-                }
+                if !windowPositioner.isGeminiFrontmost() { await parkWindowOnStageIfEnabled() }
             } catch {
                 return LiveSmokeReport(
                     ok: false, exitCode: 1, sessionState: await sessionInteractiveState(),
@@ -1056,14 +1101,17 @@ public struct GeminiDriver: GeminiDriving {
             }
             let winHandle = AXElementHandle(window)
             let appHandle = AXElementHandle(ax.appElement(for: pid))
+            let resetDraft: @Sendable () async throws -> Void = {
+                try await self.resetBlankAskDraftForLiveSmoke(
+                    in: winHandle.element, appEl: appHandle.element, pid: pid)
+            }
             let hooks = LiveSmokeExecutionHooks(
                 sessionState: { await self.sessionInteractiveState() },
                 isGeminiFrontmost: { self.windowPositioner.isGeminiFrontmost() },
                 frontmostPID: { FocusGuard.liveFrontmostApp()?.processIdentifier },
                 geminiPID: { self.ax.runningApp()?.processIdentifier },
                 step1PasteAndRestore: {
-                    try await self.resetBlankAskDraftForLiveSmoke(
-                        in: winHandle.element, appEl: appHandle.element, pid: pid)
+                    try await resetDraft()
                     let tmpURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("gdd-smoke-\(UUID().uuidString.lowercased()).png")
                     defer { try? FileManager.default.removeItem(at: tmpURL) }
@@ -1072,12 +1120,10 @@ public struct GeminiDriver: GeminiDriving {
                         pngData, to: tmpURL, preserveExistingParentPermissions: true)
                     let beforeAtt = await self.countComposerAttachments(in: winHandle.element)
                     let pasted = try await self.pasteReferenceImageWithOutcome(
-                        atPath: tmpURL.path, in: winHandle.element,
-                        appEl: appHandle.element, pid: pid)
+                        atPath: tmpURL.path, in: winHandle.element, appEl: appHandle.element, pid: pid)
                     defer { ImageTranscoder.cleanupStagedReferenceFiles(pasted.stagedURLs) }
                     let afterAtt = await self.countComposerAttachments(in: winHandle.element)
-                    try? await self.resetBlankAskDraftForLiveSmoke(
-                        in: winHandle.element, appEl: appHandle.element, pid: pid)
+                    try? await resetDraft()
                     guard afterAtt >= beforeAtt + 1 else {
                         throw DriverError.submissionFailed(
                             "Expected attachment count >= \(beforeAtt + 1), got \(afterAtt).")
@@ -1089,13 +1135,10 @@ public struct GeminiDriver: GeminiDriving {
                     )
                 },
                 step2ImageToolAndAspectRatio: {
-                    try await self.resetBlankAskDraftForLiveSmoke(
-                        in: winHandle.element, appEl: appHandle.element, pid: pid)
                     try await self.configureImageGenerationIfNeeded(
-                        ImageGenerationOptions(aspectRatio: "16:9"),
-                        promptText: "gdd-live-smoke",
-                        expectedConversationId: nil,
-                        in: winHandle.element, appEl: appHandle.element, pid: pid)
+                        ImageGenerationOptions(aspectRatio: "16:9"), promptText: "gdd-live-smoke",
+                        expectedConversationId: nil, in: winHandle.element,
+                        appEl: appHandle.element, pid: pid)
                     let openMenus = self.ax.findOpenPopupMenus(
                         appEl: appHandle.element, window: winHandle.element, anchor: nil)
                     if !openMenus.isEmpty {
@@ -1112,8 +1155,7 @@ public struct GeminiDriver: GeminiDriving {
                     return "Generate image enabled, 16:9 verified, 0 leftover open menus"
                 },
                 step3BlankDraftAndSidebarScan: {
-                    try await self.resetBlankAskDraftForLiveSmoke(
-                        in: winHandle.element, appEl: appHandle.element, pid: pid)
+                    try await resetDraft()
                     let remAtt = await self.countComposerAttachments(in: winHandle.element)
                     let hasDraft = self.hasUnsentUserComposerDraft(in: winHandle.element)
                     guard remAtt == 0 && !hasDraft else {
@@ -1129,37 +1171,53 @@ public struct GeminiDriver: GeminiDriving {
                 step4StageAndSessionHealth: {
                     await self.parkWindowOnStageIfEnabled()
                     let liveSession = await self.sessionInteractiveState()
-                    guard liveSession == .active else {
-                        throw DriverError.unavailable(
-                            "Session became '\(liveSession.rawValue)' during live-smoke.")
-                    }
-                    let snap = await self.stageController?.statusSnapshot(daemonRunning: true)
-                    if let snap {
-                        if let deg = snap.degradedReason, deg != "manual_stage_off" {
-                            throw DriverError.unavailable(
-                                "Virtual stage reported degradedReason='\(deg)'.")
-                        }
-                        if snap.virtualDisplayAvailable,
-                            snap.stagePrefs?.backend != StageBackendPreference.none,
-                            !snap.isHeadless,
-                            snap.recallHoldReason == nil,
-                            !(snap.activeMode == .virtualStage && snap.isGeminiParked)
-                        {
-                            throw DriverError.unavailable(
-                                "Expected parked virtual_stage, got mode=\(snap.activeMode.rawValue) "
-                                    + "parked=\(snap.isGeminiParked).")
-                        }
-                    }
-                    let modeDesc = snap?.activeMode.rawValue ?? "standalone"
-                    let parkedDesc = snap?.isGeminiParked ?? false
-                    return (
-                        snap,
-                        "session=\(liveSession.rawValue), stage_mode=\(modeDesc), "
-                            + "parked=\(parkedDesc)"
-                    )
+                    let persistedPrefs =
+                        self.stagePrefsStore?.loadPrefs() ?? StageUserPrefs(updatedAtMs: 0)
+                    return try await Self.validateLiveSmokeStageHealth(
+                        stageController: self.stageController,
+                        persistedPrefs: persistedPrefs,
+                        liveSession: liveSession)
                 }
             )
             return await Self.executeLiveSmokeSteps(hooks: hooks)
         }
+    }
+
+    internal static func validateLiveSmokeStageHealth(
+        stageController: (any StageControlling)?,
+        persistedPrefs: StageUserPrefs,
+        liveSession: SessionInteractiveState
+    ) async throws -> (snapshot: StageStatusSnapshot?, detail: String) {
+        guard liveSession == .active else {
+            throw DriverError.unavailable(
+                "Session became '\(liveSession.rawValue)' during live-smoke.")
+        }
+        if stageController == nil && persistedPrefs.backend != .none {
+            throw DriverError.unavailable(
+                "daemon_unavailable_stage_unverified: stageController is nil while "
+                    + "stage backend is '\(persistedPrefs.backend.rawValue)'.")
+        }
+        let snap = await stageController?.statusSnapshot(daemonRunning: true)
+        if let snap {
+            if let deg = snap.degradedReason, deg != "manual_stage_off" {
+                throw DriverError.unavailable(
+                    "Virtual stage reported degradedReason='\(deg)'.")
+            }
+            if snap.virtualDisplayAvailable,
+                snap.stagePrefs?.backend != StageBackendPreference.none,
+                !snap.isHeadless, snap.recallHoldReason == nil,
+                !(snap.activeMode == .virtualStage && snap.isGeminiParked)
+            {
+                throw DriverError.unavailable(
+                    "Expected parked virtual_stage, got mode=\(snap.activeMode.rawValue) "
+                        + "parked=\(snap.isGeminiParked).")
+            }
+        }
+        let modeDesc = snap?.activeMode.rawValue ?? "standalone"
+        let parkedDesc = snap?.isGeminiParked ?? false
+        return (
+            snap,
+            "session=\(liveSession.rawValue), stage_mode=\(modeDesc), parked=\(parkedDesc)"
+        )
     }
 }

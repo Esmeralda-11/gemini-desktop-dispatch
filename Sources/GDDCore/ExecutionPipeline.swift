@@ -50,7 +50,10 @@ public struct ExecutionPipeline: Sendable {
     ) -> Double {
         autoDrainGate.withLock { state in
             if state.pendingBindPauses.count > 256, state.pendingBindPauses[runId] == nil {
-                state.pendingBindPauses.removeAll(keepingCapacity: true)
+                state.pendingBindPauses = state.pendingBindPauses.filter { _, existing in
+                    let lastSeen = max(existing.lastActiveAt ?? 0, existing.inactiveSince ?? 0)
+                    return (now - lastSeen) <= 3600.0
+                }
             }
             var entry = state.pendingBindPauses[runId] ?? PendingBindPauseEntry()
             if isActive {
