@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="5.8.0"
+VERSION="5.8.1"
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
@@ -180,10 +180,20 @@ if [[ -n "${DAEMON_STATUS_JSON}" ]]; then
 fi
 
 STAGE_MODE_ACTIVE=""
+STAGE_PREF_BACKEND=""
+STAGE_WAS_ENABLED="false"
 if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
   STAGE_STATUS_JSON="$("${PROBE_BIN}" stage status --json 2>/dev/null || true)"
   if [[ -n "${STAGE_STATUS_JSON}" ]] && [[ -x "/usr/bin/plutil" ]]; then
-    STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
+    STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" \
+      | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
+    STAGE_PREF_BACKEND="$(printf '%s' "${STAGE_STATUS_JSON}" \
+      | /usr/bin/plutil -extract status.stagePrefs.backend raw - 2>/dev/null || echo "")"
+  fi
+  if [[ -n "${STAGE_PREF_BACKEND}" && "${STAGE_PREF_BACKEND}" != "none" ]]; then
+    STAGE_WAS_ENABLED="true"
+  elif [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${STAGE_MODE_ACTIVE}" == "headless_dormant" ]]; then
+    STAGE_WAS_ENABLED="true"
   fi
 fi
 
@@ -484,9 +494,34 @@ if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1
   fi
 fi
 
-if [[ "${STAGE_MODE_ACTIVE}" == "virtual_stage" && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
-  "${TARGET_DIR}/bin/gdd" stage on >/dev/null 2>&1 || true
-  echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
+if [[ "${STAGE_WAS_ENABLED}" == "true" && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
+  POST_STAGE_JSON="$("${TARGET_DIR}/bin/gdd" stage on --json 2>/dev/null || true)"
+  POST_STAGE_OK="false"
+  POST_STAGE_MODE=""
+  POST_STAGE_HEADLESS=""
+  POST_STAGE_DEGRADED=""
+  if [[ -n "${POST_STAGE_JSON}" && -x "/usr/bin/plutil" ]]; then
+    POST_STAGE_OK="$(printf '%s' "${POST_STAGE_JSON}" \
+      | /usr/bin/plutil -extract ok raw - 2>/dev/null || echo "false")"
+    POST_STAGE_MODE="$(printf '%s' "${POST_STAGE_JSON}" \
+      | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
+    POST_STAGE_HEADLESS="$(printf '%s' "${POST_STAGE_JSON}" \
+      | /usr/bin/plutil -extract status.isHeadless raw - 2>/dev/null || echo "")"
+    POST_STAGE_DEGRADED="$(printf '%s' "${POST_STAGE_JSON}" \
+      | /usr/bin/plutil -extract status.degradedReason raw - 2>/dev/null || echo "")"
+  fi
+  if [[ "${POST_STAGE_MODE}" == "virtual_stage" ]]; then
+    echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
+  elif [[ "${POST_STAGE_MODE}" == "headless_dormant" ]] \
+    || [[ "${POST_STAGE_DEGRADED}" == "headless_dormant" ]] \
+    || [[ ( "${POST_STAGE_OK}" == "true" || "${POST_STAGE_OK}" == "1" ) \
+      && ( "${POST_STAGE_HEADLESS}" == "true" || "${POST_STAGE_HEADLESS}" == "1" ) ]]; then
+    echo "✓ 已由新版单引擎 gdd daemon 恢复虚拟舞台偏好（当前处于无头静默 0 屏待机，将按需挂载画布）。"
+  elif [[ "${POST_STAGE_OK}" == "true" || "${POST_STAGE_OK}" == "1" ]]; then
+    echo "✓ 已由新版单引擎 gdd daemon 同步虚拟舞台偏好 (mode=${POST_STAGE_MODE:-keep_behind})。"
+  else
+    echo "⚠️  新版 gdd daemon 暂未激活虚拟舞台（若刚用临时签名升级，重授辅助功能权限后将自动生效）。"
+  fi
 fi
 
 if [[ "${UPGRADE_MODE}" -eq 0 && -e "${SCRIPT_DIR}/.git" && ! -L "${SCRIPT_DIR}/.git" ]]; then

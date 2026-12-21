@@ -170,8 +170,25 @@ extension GeminiDriver {
         var dismissPopover: (Popover?) async -> Void
         var findMatchingOptionButton: (Popover, MentionPopoverOption) -> Button?
         var pressOptionButton: (Button) -> AXError
-        var dismissUnexpectedModalsIfPresent: () -> Bool
+        var dismissUnexpectedModalsIfPresent: () async -> Bool
         var appendPromptBodyAtCaret: (String) async throws -> Void
+    }
+
+    internal static func dismissUnexpectedModals<Modal>(
+        candidates: [Modal],
+        isDeleteConfirmationModal: (Modal) async -> Bool,
+        dismissModal: (Modal) -> Void
+    ) async -> Bool {
+        guard !candidates.isEmpty else { return false }
+        var dismissedAny = false
+        for modal in candidates {
+            if await isDeleteConfirmationModal(modal) {
+                continue
+            }
+            dismissedAny = true
+            dismissModal(modal)
+        }
+        return dismissedAny
     }
 
     internal static func formatAvailableConnectedApps(in parsed: MentionPopoverParseResult) -> String {
@@ -297,7 +314,7 @@ extension GeminiDriver {
                         + "in mention popover (AXError \(pressErr.rawValue))."))
         }
         let closed = (try await pollUntil(timeout: closeTimeout) { ops.findOpenPopover() == nil ? true : nil }) == true
-        if ops.dismissUnexpectedModalsIfPresent() {
+        if await ops.dismissUnexpectedModalsIfPresent() {
             if let openPop = ops.findOpenPopover() { await ops.dismissPopover(openPop) }
             try? ops.focusAndClearComposer()
             throw DriverError.connectedAppUnavailable(
@@ -349,7 +366,7 @@ extension GeminiDriver {
             }
         }
         if hasBlockingPreExistingModal {
-            throw DriverError.transientWindowLost(
+            throw DriverError.windowBlockedByModal(
                 "Gemini.app window is blocked by an open modal dialog.")
         }
         let composer = try await awaitComposerElement(in: window)
@@ -360,7 +377,7 @@ extension GeminiDriver {
             ops: MentionSelectionOps(
                 ensureNoPreExistingBlockingModal: {
                     if hasBlockingPreExistingModal {
-                        throw DriverError.transientWindowLost(
+                        throw DriverError.windowBlockedByModal(
                             "Gemini.app window is blocked by an open modal dialog.")
                     }
                 },
@@ -405,27 +422,27 @@ extension GeminiDriver {
                         candidate in
                         !preExistingModals.contains { CFEqual($0, candidate) }
                     }
-                    guard !modals.isEmpty else { return false }
-                    var dismissedAny = false
-                    for modal in modals {
-                        if GeminiSelectors.isSidebarDeleteConfirmationModal(self.ax.readShallowNode(modal)) {
-                            continue
+                    return await Self.dismissUnexpectedModals(
+                        candidates: modals,
+                        isDeleteConfirmationModal: { modal in
+                            await self.isLiveSidebarDeleteModal(modal)
+                        },
+                        dismissModal: { modal in
+                            self.ax.setMessagingTimeout(modal, seconds: 0.8)
+                            if self.ax.cancel(modal) != .success,
+                                let cancelBtn = self.ax.findFirstElement(
+                                    in: modal, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
+                                    matching: {
+                                        $0.role == "AXButton"
+                                            && ["cancel", "close", "取消", "关闭"].contains(
+                                                GeminiSelectors.normalizeControlLabel(
+                                                    $0.primaryLabel ?? ""))
+                                    })
+                            {
+                                _ = self.ax.press(cancelBtn)
+                            }
                         }
-                        dismissedAny = true
-                        self.ax.setMessagingTimeout(modal, seconds: 0.8)
-                        if self.ax.cancel(modal) != .success,
-                            let cancelBtn = self.ax.findFirstElement(
-                                in: modal, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-                                matching: {
-                                    $0.role == "AXButton"
-                                        && ["cancel", "close", "取消", "关闭"].contains(
-                                            GeminiSelectors.normalizeControlLabel($0.primaryLabel ?? ""))
-                                })
-                        {
-                            _ = self.ax.press(cancelBtn)
-                        }
-                    }
-                    return dismissedAny
+                    )
                 },
                 appendPromptBodyAtCaret: { remainingBody in
                     let liveComp = resolveLiveComposer()

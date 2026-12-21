@@ -297,8 +297,11 @@ struct AuditAXBugFixesTests {
         #expect(cancelAttempts.withLock { $0 } == 1)
     }
 
-    @Test("executeReferenceImagePasteTransaction uses 6.0s default mount timeout and restores on timeout or cancel")
-    func referencePasteTransactionRestoreOnTimeoutAndCancel() async throws {
+    @Test(
+        "executeReferenceImagePasteTransaction enforces 1.5s default poll timeout (6.0s send mount) & restores"
+    )
+    func referencePasteTransactionDefaultPollTimeoutAndRestoreOnTimeoutOrCancel() async throws {
+        #expect(ClipboardGuard.defaultPasteMountPollTimeoutSeconds == 1.5)
         #expect(GeminiDriver.defaultAttachmentMountTimeoutSeconds == 6.0)
 
         let fm = FileManager.default
@@ -314,23 +317,24 @@ struct AuditAXBugFixesTests {
             items: [PasteboardItemSnapshot(typesAndData: [("public.utf8-plain-text", Data("keep-note".utf8))])],
             totalBytes: 9)
 
-        // 1. Poll timeout (.unmounted) restores user clipboard inside lock before returning.
+        // 1. Omitting mountPollTimeoutSeconds exercises the real 1.5s default poll budget and restores inside lock.
         let timeoutPB = MockPasteboardAccess()
         timeoutPB.lock.withLock { $0.snapshot = userSnap }
+        let accumulatedPollSeconds = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
         let timeoutGuard = ClipboardGuard(
             pasteboard: timeoutPB, idleThresholdSeconds: 0, maxIdleBackoffSeconds: 0,
             harvestBreathingGapSeconds: 0, stagingDirectory: stageDir,
-            sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(max(0.002, sec) * 1_000_000_000)) })
+            sleepFn: { sec in accumulatedPollSeconds.withLock { $0 += sec } })
         let unmounted = try await timeoutGuard.executeReferenceImagePasteTransaction(
             imagePath: imgURL.path,
             skipIdleWait: true,
-            mountPollTimeoutSeconds: 0.03,
-            mountPollIntervalSeconds: 0.01,
             triggerPaste: { _ in true },
             hasMountedOrUploading: { false }
         )
         #expect(unmounted.mountedOrUploading == false)
         #expect(unmounted.clipboardRestored == true)
+        let polledBudget = accumulatedPollSeconds.withLock { $0 }
+        #expect(polledBudget >= 1.49 && polledBudget <= 1.55)
         #expect(timeoutPB.lock.withLock { $0.restoreCalls } == 1)
         ImageTranscoder.cleanupStagedReferenceFiles([unmounted.stagedFileURL])
 
@@ -345,8 +349,6 @@ struct AuditAXBugFixesTests {
             _ = try await cancelGuard.executeReferenceImagePasteTransaction(
                 imagePath: imgURL.path,
                 skipIdleWait: true,
-                mountPollTimeoutSeconds: 0.5,
-                mountPollIntervalSeconds: 0.02,
                 triggerPaste: { _ in true },
                 hasMountedOrUploading: { false }
             )

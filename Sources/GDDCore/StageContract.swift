@@ -698,19 +698,36 @@ public struct StageResolvedPlacement: Codable, Sendable, Equatable {
     public var hostDisplay: DisplayInfo?
     public var stageFrame: StageRect?
     public var cornerMargins: StageCornerMargins?
+    public var viewerDisplays: [DisplayInfo]
 
     public init(
         action: StageTopologyAction,
         attachedEdge: StageAttachedEdge? = nil,
         hostDisplay: DisplayInfo? = nil,
         stageFrame: StageRect? = nil,
-        cornerMargins: StageCornerMargins? = nil
+        cornerMargins: StageCornerMargins? = nil,
+        viewerDisplays: [DisplayInfo] = []
     ) {
         self.action = action
         self.attachedEdge = attachedEdge
         self.hostDisplay = hostDisplay
         self.stageFrame = stageFrame
         self.cornerMargins = cornerMargins
+        self.viewerDisplays = viewerDisplays
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case action, attachedEdge, hostDisplay, stageFrame, cornerMargins, viewerDisplays
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = try c.decode(StageTopologyAction.self, forKey: .action)
+        self.attachedEdge = try? c.decodeIfPresent(StageAttachedEdge.self, forKey: .attachedEdge)
+        self.hostDisplay = try? c.decodeIfPresent(DisplayInfo.self, forKey: .hostDisplay)
+        self.stageFrame = try? c.decodeIfPresent(StageRect.self, forKey: .stageFrame)
+        self.cornerMargins = try? c.decodeIfPresent(StageCornerMargins.self, forKey: .cornerMargins)
+        self.viewerDisplays = (try? c.decodeIfPresent([DisplayInfo].self, forKey: .viewerDisplays)) ?? []
     }
 }
 

@@ -30,7 +30,7 @@ description: Mac Gemini 任务模式槽位交付规范：首步读取 BRIEF.md �
    - 使用编码护栏 MCP 时，片段修改用 `file_edit`、新建用 `file_create`、删除用 `file_delete`（禁止通过 `cmd_run` 执行 `rm`）；高风险多文件重构前用 `checkpoint_manage`（`action="create"`）建立快照，失误时用 `action="revert"` 回滚，禁止执行 `git reset --hard`。
 3. **实测校验与沙盒环境变量**：
    - 修改完成后运行项目构建/单测与 `git diff` 核验（编码护栏 MCP 依次调用 `verify_run` 与 `git_diff_summary`；若后台任务返回 `status: "running"` 与 `jobId`，用 `cmd_poll` 轮询直至完成，超长日志用 `log_read` 分页查看）。
-   - **沙盒 Git 与 SwiftPM 要点**：在 macOS 默认沙盒内运行 Git 命令时，若宿主未预注入环境变量，可附加 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` 避开 `~/.gitconfig` 读取限制；验证 SwiftPM 项目时使用 `swift test --disable-sandbox` 避免嵌套沙盒报错。
+   - **沙盒 Git、SwiftPM 与免联网审批要点**：在 macOS 默认沙盒内运行 Git 命令时，若宿主未预注入环境变量，可附加 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` 避开 `~/.gitconfig` 读取限制；验证 SwiftPM 项目时使用 `swift test --disable-sandbox` 避免嵌套沙盒报错。使用内置终端工具在已授权槽位内执行纯本地构建、测试、格式化、Git 或文件探查命令时，务必将联网参数 `RequiresNetworkAccess` 保持为 `false`（免弹窗自动放行），仅在确需访问外网时才设为 `true`。
 
 ## 3. 20 分钟阶段落盘、断点接力与 `STATUS.json` 原子收尾
 

@@ -48,12 +48,9 @@ static const uint32_t kGDDHardCapPixelsHigh = 4320u;
 @property (nonatomic, strong, nullable) id<GDDVDDisplayProto> display;
 @property (nonatomic, strong, nonnull) dispatch_queue_t queue;
 @property (nonatomic, assign, nonnull) void *queueToken;
-@property (nonatomic, assign) CGDirectDisplayID cachedDisplayID;
 @property (nonatomic, assign) uint32_t maxPixelsWide;
 @property (nonatomic, assign) uint32_t maxPixelsHigh;
 @property (nonatomic, assign) BOOL terminated;
-@property (nonatomic, assign, nullable) GDDVirtualDisplayTerminationCallback terminationCallback;
-@property (nonatomic, assign, nullable) void *terminationContext;
 @end
 
 @implementation GDDVirtualDisplayBox
@@ -69,6 +66,10 @@ static void gdd_sync_on_box_queue(GDDVirtualDisplayBox * _Nonnull box, dispatch_
     } else {
         dispatch_sync(box.queue, work);
     }
+}
+
+static uint32_t gdd_effective_hidpi_scale(uint32_t width, uint32_t height, bool hiDPI) {
+    return (hiDPI && width <= 3840u && height <= 2160u) ? 2u : 1u;
 }
 
 static uint32_t gdd_compute_max_pixels_wide(uint32_t width, uint32_t scale) {
@@ -102,7 +103,7 @@ static id _Nullable gdd_build_settings(uint32_t width, uint32_t height, double r
         }
         NSMutableArray *modes = [NSMutableArray arrayWithObject:mode1x];
         id<GDDVDModeProto> mode2x = nil;
-        if (hiDPI && width <= 3840u && height <= 2160u) {
+        if (gdd_effective_hidpi_scale(width, height, hiDPI) == 2u) {
             mode2x = [((id<GDDVDModeProto>)[modeCls alloc]) initWithWidth:(width * 2u)
                                                                    height:(height * 2u)
                                                               refreshRate:hz];
@@ -182,7 +183,8 @@ GDDVirtualDisplayRef _Nullable gdd_vd_create(
     }
     @autoreleasepool {
         @try {
-            dispatch_queue_t serialQ = dispatch_queue_create("com.gdd.virtual-display.serial", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_t serialQ = dispatch_queue_create(
+                "com.gdd.virtual-display.serial", DISPATCH_QUEUE_SERIAL);
             if (!serialQ) {
                 if (outError) {
                     *outError = "Failed to allocate serial dispatch queue for CGVirtualDisplay";
@@ -228,7 +230,7 @@ GDDVirtualDisplayRef _Nullable gdd_vd_create(
             if ([desc respondsToSelector:@selector(setName:)]) {
                 [desc setName:resolvedName];
             }
-            uint32_t scale = hiDPI ? 2u : 1u;
+            uint32_t scale = gdd_effective_hidpi_scale(width, height, hiDPI);
             uint32_t maxW = gdd_compute_max_pixels_wide(width, scale);
             uint32_t maxH = gdd_compute_max_pixels_high(height, scale);
             box.maxPixelsWide = maxW;
@@ -279,14 +281,10 @@ GDDVirtualDisplayRef _Nullable gdd_vd_create(
                     if (!strongBox) {
                         return;
                     }
-                    strongBox.terminated = YES;
-                    strongBox.display = nil;
-                    GDDVirtualDisplayTerminationCallback cb = strongBox.terminationCallback;
-                    void *ctx = strongBox.terminationContext;
-                    CGDirectDisplayID dispID = strongBox.cachedDisplayID;
-                    if (cb != NULL) {
-                        cb(dispID, ctx);
-                    }
+                    gdd_sync_on_box_queue(strongBox, ^{
+                        strongBox.terminated = YES;
+                        strongBox.display = nil;
+                    });
                 }];
             }
 
@@ -309,7 +307,6 @@ GDDVirtualDisplayRef _Nullable gdd_vd_create(
                     terminatedDuringCreate = YES;
                 } else {
                     box.display = display;
-                    box.cachedDisplayID = resolvedID;
                 }
             });
             if (terminatedDuringCreate) {
@@ -331,33 +328,6 @@ GDDVirtualDisplayRef _Nullable gdd_vd_create(
                 *outError = "ObjC exception thrown while creating CGVirtualDisplay";
             }
             return NULL;
-        }
-    }
-}
-
-void gdd_vd_set_termination_handler(
-    GDDVirtualDisplayRef _Nullable handle,
-    GDDVirtualDisplayTerminationCallback _Nullable callback,
-    void * _Nullable context
-) {
-    if (!handle) {
-        return;
-    }
-    @autoreleasepool {
-        @try {
-            GDDVirtualDisplayBox *box = (__bridge GDDVirtualDisplayBox *)handle;
-            if (!box || !box.queue) {
-                return;
-            }
-            gdd_sync_on_box_queue(box, ^{
-                box.terminationCallback = callback;
-                box.terminationContext = context;
-                if (callback != NULL && box.terminated) {
-                    callback(box.cachedDisplayID, context);
-                }
-            });
-        } @catch (NSException *ex) {
-            (void)ex;
         }
     }
 }
@@ -384,22 +354,6 @@ bool gdd_vd_is_terminated(GDDVirtualDisplayRef _Nullable handle) {
     }
 }
 
-uint32_t gdd_vd_max_pixels_wide(GDDVirtualDisplayRef _Nullable handle) {
-    if (!handle) {
-        return 0u;
-    }
-    GDDVirtualDisplayBox *box = (__bridge GDDVirtualDisplayBox *)handle;
-    return box ? box.maxPixelsWide : 0u;
-}
-
-uint32_t gdd_vd_max_pixels_high(GDDVirtualDisplayRef _Nullable handle) {
-    if (!handle) {
-        return 0u;
-    }
-    GDDVirtualDisplayBox *box = (__bridge GDDVirtualDisplayBox *)handle;
-    return box ? box.maxPixelsHigh : 0u;
-}
-
 bool gdd_vd_reconfigure(
     GDDVirtualDisplayRef _Nonnull handle,
     uint32_t width,
@@ -408,7 +362,11 @@ bool gdd_vd_reconfigure(
     bool hiDPI,
     const char * _Nullable * _Nullable outError
 ) {
-    if (!handle || width < 320u || height < 240u || width > kGDDHardCapPixelsWide || height > kGDDHardCapPixelsHigh) {
+    if (!handle
+        || width < 320u
+        || height < 240u
+        || width > kGDDHardCapPixelsWide
+        || height > kGDDHardCapPixelsHigh) {
         if (outError) {
             *outError = "Invalid handle or dimensions for virtual display reconfigure";
         }
@@ -423,7 +381,7 @@ bool gdd_vd_reconfigure(
                 }
                 return false;
             }
-            uint32_t scale = hiDPI ? 2u : 1u;
+            uint32_t scale = gdd_effective_hidpi_scale(width, height, hiDPI);
             if ((width * scale) > box.maxPixelsWide || (height * scale) > box.maxPixelsHigh) {
                 if (outError) {
                     *outError = "Requested mode exceeds descriptor maxPixels bounds";
@@ -514,8 +472,6 @@ void gdd_vd_destroy(GDDVirtualDisplayRef _Nullable handle) {
             if (box && box.queue) {
                 gdd_sync_on_box_queue(box, ^{
                     @try {
-                        box.terminationCallback = NULL;
-                        box.terminationContext = NULL;
                         box.display = nil;
                     } @catch (NSException *ex) {
                         (void)ex;

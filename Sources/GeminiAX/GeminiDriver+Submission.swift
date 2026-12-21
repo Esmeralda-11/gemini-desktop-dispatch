@@ -71,7 +71,7 @@ extension GeminiDriver {
             _ = await dismissSidebarDeleteModalsInWindow(appEl: appEl, window: window)
         }
         if await hasNonDeleteOpenModal(appEl: appEl, window: window) {
-            throw DriverError.transientWindowLost(
+            throw DriverError.windowBlockedByModal(
                 "Gemini.app window is blocked by an open modal dialog.")
         }
     }

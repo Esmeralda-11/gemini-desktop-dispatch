@@ -156,7 +156,12 @@ struct Batch1RegressionTests {
         let driver = Batch1MockDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+            ledger: ledger,
+            slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0 } },
+            uptimeProvider: { clock.withLock { $0 } }
+        )
         let slots = try ws.initSlots(count: 2)
         let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
         await driver.setAuthorized(auth)
@@ -395,7 +400,12 @@ struct Batch1RegressionTests {
         let driver = Batch1MockDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+            ledger: ledger,
+            slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0 } },
+            uptimeProvider: { clock.withLock { $0 } }
+        )
         let slots = try ws.initSlots(count: 1)
         await driver.setAuthorized(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
         let pipeline = ExecutionPipeline(
@@ -573,7 +583,12 @@ struct Batch1RegressionTests {
         let driver = Batch1MockDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slotsRoot, runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+            ledger: ledger,
+            slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0 } },
+            uptimeProvider: { clock.withLock { $0 } }
+        )
         let slots = try ws.initSlots(count: 2)
         await driver.setAuthorized(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
         let executor = try ToolExecutor(

@@ -175,7 +175,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.8.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.8.1", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [],
         availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
@@ -202,12 +202,16 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
     case unavailable(String)
     case submissionFailed(String)
     case transientWindowLost(String)
+    case windowBlockedByModal(String)
     case unauthorizedFolder(String)
     case conversationNotFound(String)
     case emptyResponse(String)
     case connectedAppUnavailable(String)
     public var isRecoverableTransient: Bool {
-        if case .transientWindowLost = self { true } else { false }
+        switch self {
+        case .transientWindowLost, .windowBlockedByModal: true
+        default: false
+        }
     }
     public var isRetryableImageExtract: Bool {
         guard case .submissionFailed(let message) = self else { return false }
@@ -222,6 +226,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
         case .unavailable: "UNAVAILABLE"
         case .submissionFailed: "SUBMISSION_FAILED"
         case .transientWindowLost: "WINDOW_NOT_FOUND"
+        case .windowBlockedByModal: "WINDOW_BLOCKED_BY_MODAL"
         case .unauthorizedFolder: "FOLDER_NOT_AUTHORIZED"
         case .conversationNotFound: "CONVERSATION_NOT_FOUND"
         case .emptyResponse: "EMPTY_RESPONSE"
@@ -231,7 +236,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
     public var errorDescription: String? {
         switch self {
         case .notImplemented(let m), .unavailable(let m), .submissionFailed(let m),
-            .transientWindowLost(let m),
+            .transientWindowLost(let m), .windowBlockedByModal(let m),
             .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m),
             .connectedAppUnavailable(let m):
             m

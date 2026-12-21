@@ -78,7 +78,7 @@ private actor AffinityHintDriver: GeminiDriving {
     }
 }
 
-@Suite("v5.7.0 Dual Blind-Review Core Regressions: Modal/Recall Queue Gate & Monotonic Lease Durability")
+@Suite("v5.8 Dual Blind-Review Core Regressions: Modal/Recall Queue Gate & Monotonic Lease Durability")
 struct V570BlindReviewCoreRegressionTests {
     private func makeTempDir(_ prefix: String) throws -> URL {
         let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -490,5 +490,234 @@ struct V570BlindReviewCoreRegressionTests {
         let tickReport = await engine2.tickBackgroundKeeper(now: wallClock.withLock { $0 })
         #expect(tickReport.reapedOrphanIds.contains("job-long-active"))
         #expect(ledger2.getRun("job-long-active")?.status == .cancelled)
+    }
+
+    @Test(
+        "v5.8 Slot B: strict monotonic uptime, startup TTL cap, slotId+leaseId approval & windowBlockedByModal"
+    )
+    func v58StrictMonotonicUptimeStartupCapLeaseIdApprovalAndTypedModalError() async throws {
+        let root = try makeTempDir("gdd-v58-slotb")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let runsRoot = stateDir.appendingPathComponent("runs", isDirectory: true)
+
+        // 1. Default-init WorkspaceEngine & custom-provider WorkspaceEngine strictly use uptimeProvider
+        //    with ZERO >5s wall-clock delta backdoor on NTP jump or clock rollback.
+        let defaultLedger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("default-state", isDirectory: true)
+        )
+        let defaultWS = WorkspaceEngine(
+            ledger: defaultLedger,
+            slotsRoot: root.appendingPathComponent("default-slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("default-runs", isDirectory: true)
+        )
+        let defaultSlots = try defaultWS.initSlots(count: 1)
+        let defaultAuth = defaultSlots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        _ = try await defaultWS.acquireSlot(
+            mode: "pack",
+            runId: "job-default-mono",
+            runNonce: "nonce-default-mono",
+            brief: "Strict monotonic check",
+            preferredSlot: "slot-1",
+            ttlSec: 1800,
+            authorizedFolders: defaultAuth
+        )
+        let liveSlot = try #require(defaultLedger.loadAllSlots().first { $0.slotId == "slot-1" })
+        let realNow = Date().timeIntervalSince1970
+        let remAtReal = try #require(
+            defaultWS.remainingMonotonicLeaseSeconds(for: liveSlot, at: realNow)
+        )
+        let remForwardJump = try #require(
+            defaultWS.remainingMonotonicLeaseSeconds(for: liveSlot, at: realNow + 7_200.0)
+        )
+        let remBackwardJump = try #require(
+            defaultWS.remainingMonotonicLeaseSeconds(for: liveSlot, at: realNow - 7_200.0)
+        )
+        #expect(abs(remForwardJump - remAtReal) < 2.0)
+        #expect(abs(remBackwardJump - remAtReal) < 2.0)
+        let elapsedForwardJump = defaultWS.activeLeaseElapsedSeconds(
+            for: liveSlot,
+            wallNow: realNow + 7_200.0,
+            fallbackCreatedAt: realNow
+        )
+        #expect(elapsedForwardJump < 5.0)
+
+        // 2. seedStartupLeaseProtection caps targetMonoRemaining & expiresAt strictly to defaultTTLSeconds
+        //    even if a pre-restart clock rollback left SQLite expiresAt 10 hours in the future.
+        let wallClock = OSAllocatedUnfairLock<Double>(initialState: 1_760_000_000.0)
+        let monoClock = OSAllocatedUnfairLock<Double>(initialState: 400.0)
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let wsSeed = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: slotsRoot,
+            runsRoot: runsRoot,
+            wallNowProvider: { wallClock.withLock { $0 } },
+            uptimeProvider: { monoClock.withLock { $0 } }
+        )
+        let slots = try wsSeed.initSlots(count: 2)
+        let authFolders = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        let refNow = wallClock.withLock { $0 }
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-clock-rollback",
+                conversationId: "c_rollback",
+                mode: .task,
+                strategy: .slotPack,
+                status: .running,
+                slotId: "slot-1",
+                leaseId: "lease-rollback-1",
+                folder: slots[0].path,
+                workDir: slots[0].path,
+                runNonce: "nonce-rollback-1",
+                createdAt: refNow - 60,
+                updatedAt: refNow - 60
+            )
+        )
+        try ledger.withSlotTransaction { map in
+            map["slot-1"]?.status = "leased"
+            map["slot-1"]?.runId = "job-clock-rollback"
+            map["slot-1"]?.leaseId = "lease-rollback-1"
+            map["slot-1"]?.acquiredAt = refNow - 60
+            map["slot-1"]?.expiresAt = refNow + 36_000.0
+        }
+        wsSeed.seedStartupLeaseProtection(now: refNow)
+        let cappedSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(cappedSlot.expiresAt == refNow + WorkspaceEngine.defaultTTLSeconds)
+        let cappedMonoRem = try #require(
+            wsSeed.remainingMonotonicLeaseSeconds(for: cappedSlot, at: refNow)
+        )
+        #expect(abs(cappedMonoRem - WorkspaceEngine.defaultTTLSeconds) < 0.01)
+        _ = try wsSeed.releaseSlot("lease-rollback-1")
+        _ = try ledger.mutateRun("job-clock-rollback") { $0.status = .cancelled }
+
+        // 3. reserveEligibleSlot matches slotId + leaseId atomically inside withSlotTransaction:
+        //    - Active .needsApproval run with matching slotId + leaseId blocks reclamation after expiry.
+        //    - Stale .needsApproval run with matching slotId & mismatched leaseId does NOT block reclaim.
+        let acqProtected = try await wsSeed.acquireSlot(
+            mode: "pack",
+            runId: "job-approval-owner",
+            runNonce: "nonce-appr-owner",
+            brief: "Needs human approval",
+            preferredSlot: "slot-1",
+            ttlSec: 60,
+            authorizedFolders: authFolders
+        )
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-approval-owner",
+                conversationId: "c_appr_owner",
+                mode: .task,
+                strategy: .slotPack,
+                status: .needsApproval,
+                slotId: "slot-1",
+                leaseId: acqProtected.leaseId,
+                folder: acqProtected.slotPath,
+                runNonce: "nonce-appr-owner"
+            )
+        )
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-stale-old-approval",
+                conversationId: "c_stale_appr",
+                mode: .task,
+                strategy: .slotPack,
+                status: .needsApproval,
+                slotId: "slot-2",
+                leaseId: "lease-stale-old"
+            )
+        )
+        let acqOther = try await wsSeed.acquireSlot(
+            mode: "pack",
+            runId: "job-other-expired",
+            runNonce: "nonce-other-exp",
+            brief: "Temporary owner",
+            preferredSlot: "slot-2",
+            ttlSec: 60,
+            authorizedFolders: authFolders
+        )
+        #expect(acqOther.leaseId != "lease-stale-old")
+        wallClock.withLock { $0 += 120.0 }
+        monoClock.withLock { $0 += 120.0 }
+
+        let slot1ExpiredAppr = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        let slot2MismatchedAppr = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-2" })
+        #expect(wsSeed.isSlotClaimable(slot1ExpiredAppr, at: wallClock.withLock { $0 }) == false)
+        #expect(wsSeed.isSlotClaimable(slot2MismatchedAppr, at: wallClock.withLock { $0 }) == true)
+
+        let reclaimed = try await wsSeed.acquireSlot(
+            mode: "pack",
+            runId: "job-new-claimant",
+            runNonce: "nonce-new-claimant",
+            brief: "Must skip slot-1 and reclaim slot-2",
+            preferredSlot: "slot-1",
+            ttlSec: 1800,
+            authorizedFolders: authFolders
+        )
+        #expect(reclaimed.slotId == "slot-2")
+        #expect(ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.runId == "job-approval-owner")
+
+        // 4. DriverError.windowBlockedByModal strong-typed properties & mid-submit queueing.
+        let modalMsg = "Gemini.app window is blocked by an open modal dialog."
+        let modalErr = DriverError.windowBlockedByModal(modalMsg)
+        #expect(modalErr.isRecoverableTransient == true)
+        #expect(modalErr.errorCode == "WINDOW_BLOCKED_BY_MODAL")
+        #expect(modalErr.errorDescription == modalMsg)
+        #expect(modalErr.localizedDescription.contains("blocked by an open modal"))
+
+        _ = try wsSeed.releaseSlot(reclaimed.leaseId)
+        let raceDriver = SharedMockGeminiDriver(conversationPrefix: "c_modal_race")
+        await raceDriver.setAuthorizedFolders(authFolders)
+        await raceDriver.setOpenBlockingModal(false)
+        await raceDriver.setSubmitHook { _, _ in
+            throw DriverError.windowBlockedByModal(modalMsg)
+        }
+        let racePipeline = ExecutionPipeline(
+            driver: raceDriver,
+            ledger: ledger,
+            workspace: wsSeed,
+            pollIntervalNanoseconds: 5_000_000,
+            nowProvider: { wallClock.withLock { $0 } }
+        )
+        let (slotRaceRuns, _) = try await racePipeline.launchPlan(
+            tracks: [
+                CompiledTrack(
+                    roleLabel: "Mid-Submit Modal Slot",
+                    prompt: "Pack under modal race",
+                    strategy: .slotPack,
+                    mode: .task,
+                    model: "carbon",
+                    attachDiff: false,
+                    downgradeBlocked: false
+                )
+            ],
+            detach: true,
+            authorizedFolders: authFolders
+        )
+        let slotRace = try #require(slotRaceRuns.first)
+        #expect(slotRace.status == .queued)
+        #expect(slotRace.slotId == nil)
+        #expect(slotRace.leaseId == nil)
+        #expect(slotRace.note?.contains("queued_waiting_for_window_unblock") == true)
+        #expect(ledger.loadAllSlots().first { $0.slotId == "slot-2" }?.status == "idle")
+
+        let (askRaceRuns, _) = try await racePipeline.launchPlan(
+            tracks: [
+                CompiledTrack(
+                    roleLabel: "Mid-Submit Modal Ask",
+                    prompt: "Ask under modal race",
+                    strategy: .ask,
+                    mode: .ask,
+                    model: "carbon",
+                    attachDiff: false,
+                    downgradeBlocked: false
+                )
+            ],
+            detach: true,
+            authorizedFolders: authFolders
+        )
+        let askRace = try #require(askRaceRuns.first)
+        #expect(askRace.status == .queued)
+        #expect(askRace.note?.contains("queued_waiting_for_window_unblock") == true)
     }
 }

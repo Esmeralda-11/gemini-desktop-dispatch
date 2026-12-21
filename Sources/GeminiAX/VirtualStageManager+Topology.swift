@@ -9,7 +9,9 @@ import os
 extension VirtualStageManager {
     internal func maybeHotUpgradeCursorWallIfTrusted(displays: [DisplayInfo]) {
         guard stagePrefs.cursorWall else { return }
-        let (diag, upgrader) = cursorFenceSync.withLock { ($0.wallDiagnostics, $0.upgradeWallIfNeeded) }
+        let (diag, upgrader) = cursorFenceSync.withLock {
+            ($0.wallDiagnostics, $0.upgradeWallIfNeeded)
+        }
         guard diag.backend == .nseventFallback, !diag.isTripped, let upgrader else { return }
         guard readEnvironment(for: displays).axTrusted else { return }
         upgrader()
@@ -45,14 +47,41 @@ extension VirtualStageManager {
         return provider?() ?? false
     }
 
+    nonisolated public var isPerformingInternalTopologyMutation: Bool {
+        cursorFenceSync.withLock { $0.internalTopologyMutationDepth > 0 }
+    }
+
+    nonisolated internal func beginInternalTopologyMutation() {
+        cursorFenceSync.withLock { $0.internalTopologyMutationDepth += 1 }
+    }
+
+    nonisolated internal func endInternalTopologyMutation(refreshFence: Bool) {
+        let reachedZero = cursorFenceSync.withLock { s -> Bool in
+            s.internalTopologyMutationDepth = max(0, s.internalTopologyMutationDepth - 1)
+            return s.internalTopologyMutationDepth == 0
+        }
+        if reachedZero && refreshFence {
+            refreshCursorFenceGeometry()
+        }
+    }
+
+    internal func withInternalTopologyMutationAsync<T>(
+        refreshFence: Bool = true,
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        beginInternalTopologyMutation()
+        defer { endInternalTopologyMutation(refreshFence: refreshFence) }
+        return try await body()
+    }
+
     nonisolated public var currentTopologyReconfigurationFreezeGeneration: UInt64 {
         cursorFenceSync.withLock { $0.reconfigFreezeGeneration }
     }
 
-    /// 0ms atomic freeze invoked synchronously upon `CGDisplayReconfigurationCallBack(.beginConfigurationFlag)`.
-    /// Immediately disables `CursorWallController` (0 mouse intercepts, 0 `CGWarpMouseCursorPosition`),
-    /// blocks `recordMainScreenWindowFrameIfValid` until topology reconciliation completes, and schedules
-    /// a generation-checked fallback task (`5s` default) to re-enable the air-wall if cancelled without completion.
+    /// 0ms atomic freeze invoked synchronously upon external
+    /// `CGDisplayReconfigurationCallBack(.beginConfigurationFlag)`.
+    /// Self-triggered callbacks fired while `internalTopologyMutationDepth > 0` are ignored atomically so
+    /// `reconcileTopologyAfterSystemEvent` never loses its `entryFreezeGeneration` unfreeze match.
     @discardableResult
     nonisolated public func beginTopologyReconfigurationFreeze(
         reason: String = "cg_display_begin_configuration"
@@ -60,12 +89,16 @@ extension VirtualStageManager {
         _ = reason
         let nowNs = uptimeNanosecondsProvider()
         let timeoutNs = reconfigFreezeTimeoutNanoseconds
-        let (gen, sink, prevTask) = cursorFenceSync.withLock {
+        let (gen, skippedSelfMutation, sink, prevTask) = cursorFenceSync.withLock {
             s -> (
                 UInt64,
+                Bool,
                 (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?,
                 Task<Void, Never>?
             ) in
+            if s.internalTopologyMutationDepth > 0 {
+                return (s.reconfigFreezeGeneration, true, nil, nil)
+            }
             let oldTask = s.reconfigFreezeTimeoutTask
             s.reconfigFreezeTimeoutTask = nil
             s.reconfigFreezeSequence &+= 1
@@ -75,7 +108,10 @@ extension VirtualStageManager {
             let nextGen = s.reconfigFreezeSequence
             s.reconfigFreezeGeneration = nextGen
             s.reconfigFreezeExpiresAtNs = nowNs &+ timeoutNs
-            return (nextGen, s.fastSnapshotSink, oldTask)
+            return (nextGen, false, s.fastSnapshotSink, oldTask)
+        }
+        if skippedSelfMutation {
+            return gen
         }
         prevTask?.cancel()
         sink?(CursorWallFastSnapshot(), false)
@@ -184,7 +220,8 @@ extension VirtualStageManager {
             if state.reconfigFreezeGeneration != 0 && nowNs >= state.reconfigFreezeExpiresAtNs {
                 expiredGen = state.reconfigFreezeGeneration
             }
-            let paused = state.sleepPaused || (state.reconfigFreezeGeneration != 0 && expiredGen == 0)
+            let paused =
+                state.sleepPaused || (state.reconfigFreezeGeneration != 0 && expiredGen == 0)
             return (state.geometry, state.stagePrefs, paused, expiredGen)
         }
         if s.3 != 0 {
@@ -293,6 +330,9 @@ extension VirtualStageManager {
             ($0.id != mainDisp.id && $0.frame.width > 0 && $0.frame.height > 0) ? $0.frame : nil
         }
         let allViewerFrames = [mainDisp.frame] + otherViewerFrames
+        guard !allViewerFrames.contains(where: { stageDisp.frame.intersects($0) }) else {
+            return nil
+        }
         let inferred = StageTopologyPlanner.inferAttachedEdge(
             stageFrame: stageDisp.frame,
             hostFrames: allViewerFrames)
@@ -322,7 +362,8 @@ extension VirtualStageManager {
 
     internal func isolatedStage(in displays: [DisplayInfo]) -> DisplayInfo? {
         guard
-            leaseMode == .isolatedStage || (ownedStageAllocation == nil && activeStageDisplayID != nil)
+            leaseMode == .isolatedStage
+                || (ownedStageAllocation == nil && activeStageDisplayID != nil)
         else {
             return nil
         }
@@ -334,7 +375,10 @@ extension VirtualStageManager {
             !stage.isInMirrorSet,
             stage.mirrorsDisplayID == 0,
             stage.id != mainDisplay(in: displays)?.id,
-            !displays.contains(where: { $0.id != stage.id && $0.mirrorsDisplayID == stage.id })
+            !displays.contains(where: { $0.id != stage.id && $0.mirrorsDisplayID == stage.id }),
+            !allHumanViewers(in: displays, excludingStageID: stage.id).contains(where: {
+                $0.frame.intersects(stage.frame)
+            })
         else {
             return nil
         }
@@ -467,8 +511,9 @@ extension VirtualStageManager {
             return (false, true, false)
         }
         let live = displayController.onlineDisplays()
+        let allHuman = allHumanViewers(in: live, excludingStageID: stageID)
         guard let liveStage = live.first(where: { $0.id == stageID }),
-            let liveMain = live.first(where: { $0.id == mainID })
+            allHuman.contains(where: { $0.id == mainID })
         else {
             return (false, currentMainID != mainID, true)
         }
@@ -476,7 +521,10 @@ extension VirtualStageManager {
             liveStage.isInMirrorSet
             || liveStage.mirrorsDisplayID != 0
             || live.contains(where: { $0.id != stageID && $0.mirrorsDisplayID == stageID })
-        let overlapped = liveStage.isMain || liveStage.frame.intersects(liveMain.frame)
+            || allHuman.contains(where: { $0.isInMirrorSet && $0.mirrorsDisplayID == stageID })
+        let overlapped =
+            liveStage.isMain
+            || allHuman.contains(where: { liveStage.frame.intersects($0.frame) })
         if mirrored || overlapped {
             return (false, false, true)
         }
@@ -490,29 +538,38 @@ extension VirtualStageManager {
         stageID: UInt32,
         stageOrigin: StagePoint
     ) async -> (StageFallbackReason, String)? {
+        _ = stageOrigin
+        let unmirrorIDs = Array(Set([stageID, mainID] + origins.map(\.displayID)))
         do {
-            try displayController.configureDisplayTopology(
-                origins: origins,
-                unmirrorDisplayIDs: [stageID, mainID]
-            )
+            try await withInternalTopologyMutationAsync(refreshFence: true) {
+                try displayController.configureDisplayTopology(
+                    origins: origins,
+                    unmirrorDisplayIDs: unmirrorIDs
+                )
+                await sleepIfNeeded(topologySettleDelayNanoseconds)
+            }
         } catch {
             return (
                 .displayConfigurationFailed,
                 "Display topology configuration failed: \(error.localizedDescription)"
             )
         }
-        await sleepIfNeeded(topologySettleDelayNanoseconds)
 
         var check = isStageIsolatedFromViewer(mainID: mainID, stageID: stageID)
-        for _ in 0..<maxMainDisplayCorrections where !check.ok {
-            try? displayController.configureDisplayTopology(
-                origins: [
-                    (mainID, StagePoint(x: 0, y: 0)),
-                    (stageID, StagePoint(x: stageOrigin.x - mainOrigin.x, y: stageOrigin.y - mainOrigin.y)),
-                ],
-                unmirrorDisplayIDs: [stageID, mainID]
+        let normalizedOrigins: [(displayID: UInt32, origin: StagePoint)] = origins.map { item in
+            (
+                item.displayID,
+                StagePoint(x: item.origin.x - mainOrigin.x, y: item.origin.y - mainOrigin.y)
             )
-            await sleepIfNeeded(topologySettleDelayNanoseconds)
+        }
+        for _ in 0..<maxMainDisplayCorrections where !check.ok {
+            await withInternalTopologyMutationAsync(refreshFence: true) {
+                try? displayController.configureDisplayTopology(
+                    origins: normalizedOrigins,
+                    unmirrorDisplayIDs: unmirrorIDs
+                )
+                await sleepIfNeeded(topologySettleDelayNanoseconds)
+            }
             check = isStageIsolatedFromViewer(mainID: mainID, stageID: stageID)
         }
         if check.ok {
@@ -546,17 +603,22 @@ extension VirtualStageManager {
                 from: r.candidates,
                 excludingOwned: true)
         }
-        if let token = ownedStageAllocation?.token {
-            displayController.destroyVirtualDisplay(token: token)
-        }
+        let tokenToDestroy = ownedStageAllocation?.token
         ownedStageAllocation = nil
-        if !restoreOrigins.isEmpty {
-            try? displayController.configureDisplayOrigins(
-                restoreOrigins.map { ($0.id, $0.frame.origin) }
-            )
-        }
-        if settle {
-            await sleepIfNeeded(topologySettleDelayNanoseconds)
+        if tokenToDestroy != nil || !restoreOrigins.isEmpty || settle {
+            await withInternalTopologyMutationAsync(refreshFence: false) {
+                if let token = tokenToDestroy {
+                    displayController.destroyVirtualDisplay(token: token)
+                }
+                if !restoreOrigins.isEmpty {
+                    try? displayController.configureDisplayOrigins(
+                        restoreOrigins.map { ($0.id, $0.frame.origin) }
+                    )
+                }
+                if settle {
+                    await sleepIfNeeded(topologySettleDelayNanoseconds)
+                }
+            }
         }
         return setStage(
             id: nil,

@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -149,6 +150,17 @@ struct PlanEClipboardAndSelectorTests {
                 s.count += 1
                 s.items = [PasteboardItemSnapshot(typesAndData: [("public.png", data)])]
                 s.imageData = data
+            }
+        }
+
+        func simulateSameOriginEchoStrippingTransientMarkers() {
+            state.withLock { s in
+                s.count += 1
+                let transientSet = Set(SystemPasteboardAccess.transientPasteboardTypes)
+                s.items = s.items.compactMap { item in
+                    let stripped = item.typesAndData.filter { !transientSet.contains($0.type) }
+                    return stripped.isEmpty ? nil : PasteboardItemSnapshot(typesAndData: stripped)
+                }
             }
         }
     }
@@ -2232,7 +2244,7 @@ struct PlanEClipboardAndSelectorTests {
         ImageTranscoder.cleanupStagedReferenceFiles([outcome1.stagedFileURL])
 
         // 2. Transparent PNG preserves public.png alongside transient markers + public.file-url,
-        //    and UU Remote changeCount preemption triggers 180ms backoff, re-snapshots latest clipboard, and retries!
+        //    and UU Remote same-origin echo triggers 180ms backoff & restores origUserClip!
         recordedSleeps.withLock { $0.removeAll() }
         let attemptPolls = OSAllocatedUnfairLock<Int>(initialState: 0)
         let outcome2 = try await guardActor.executeReferenceImagePasteTransaction(
@@ -2247,8 +2259,8 @@ struct PlanEClipboardAndSelectorTests {
                 #expect(types.contains("public.png"))
                 #expect(types.contains("public.file-url"))
                 if attempt == 0 {
-                    // Simulate UU Remote `checkForChangesInPasteboard` overwriting clipboard mid-flight!
-                    mock.simulateExternalCopy(text: "uu-remote-synced-clip")
+                    // Simulate UU Remote `checkForChangesInPasteboard` echoing image without markers!
+                    mock.simulateSameOriginEchoStrippingTransientMarkers()
                 }
                 return true
             },
@@ -2257,8 +2269,8 @@ struct PlanEClipboardAndSelectorTests {
                     c += 1
                     return c
                 }
-                // Attempt 0 fails to mount because UU Remote stole clipboard; attempt 1 mounts on second check.
-                return callNum >= 3
+                // Attempt 0 fails to mount during UU Remote echo, attempt 1 mounts on second check.
+                return callNum >= 2
             }
         )
         #expect(outcome2.mountedOrUploading == true)
@@ -2267,10 +2279,7 @@ struct PlanEClipboardAndSelectorTests {
         #expect(outcome2.clipboardRestored == true)
         let sleeps = recordedSleeps.withLock { $0 }
         #expect(sleeps.contains { abs($0 - 0.18) < 0.001 })
-        #expect(
-            mock.state.withLock { $0.items.first?.typesAndData.first?.data }
-                == Data("uu-remote-synced-clip".utf8)
-        )
+        #expect(mock.state.withLock { $0.items } == [origUserClip])
         ImageTranscoder.cleanupStagedReferenceFiles([outcome2.stagedFileURL])
 
         // 3. Menu-bar direct Paste matcher & isolated `.privateState` Cmd+V event pair verification.
@@ -2639,5 +2648,274 @@ struct PlanEClipboardAndSelectorTests {
                 baseCtx, paneHydrated: { true }, hasStopButton: { false }
             ) == .notGenerating
         )
+    }
+
+    @Test(
+        "v5.8 Slot B: P0-1 single initialSnapshot vs user copy, P1-6 currentHostOnly, P2-2 modal & AXSheet"
+    )
+    func v58SlotBClipboardAntiOverwriteCurrentHostOnlyTypedModalAndAXSheetDelete() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("gdd-v58-ax-\(UUID().uuidString)")
+        let stageDir = root.appendingPathComponent("staging", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let refURL = root.appendingPathComponent("staged_ref.png")
+        try makePhotographicPNGData(width: 240, height: 180, transparentCenter: true).write(
+            to: refURL
+        )
+        let otherUserPNG = try makeSolidPNGData(width: 48, height: 48)
+
+        // 1. P0-1a: Repeated UU Remote same-origin echoes NEVER overwrite initialSnapshot!
+        let initialUserItem = PasteboardItemSnapshot(
+            typesAndData: [("public.utf8-plain-text", Data("original-user-clipboard".utf8))]
+        )
+        let echoMock = MockPasteboardAccess(initialItems: [initialUserItem])
+        let echoGuard = ClipboardGuard(
+            pasteboard: echoMock,
+            idleThresholdSeconds: 0,
+            maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0,
+            stagingDirectory: stageDir,
+            sleepFn: { _ in }
+        )
+        let exhaustedEcho = try await echoGuard.executeReferenceImagePasteTransaction(
+            imagePath: refURL.path,
+            skipIdleWait: true,
+            maxPreemptionRetries: 1,
+            preemptionBackoffSeconds: 0.18,
+            mountPollTimeoutSeconds: 0.06,
+            mountPollIntervalSeconds: 0.02,
+            triggerPaste: { _ in
+                echoMock.simulateSameOriginEchoStrippingTransientMarkers()
+                return true
+            },
+            hasMountedOrUploading: { false }
+        )
+        #expect(exhaustedEcho.mountedOrUploading == false)
+        #expect(exhaustedEcho.preemptionRetries == 1)
+        #expect(exhaustedEcho.attemptsExecuted == 2)
+        #expect(exhaustedEcho.clipboardRestored == true)
+        #expect(echoMock.state.withLock { $0.items } == [initialUserItem])
+        ImageTranscoder.cleanupStagedReferenceFiles([exhaustedEcho.stagedFileURL])
+
+        // 2. P0-1b: Genuine user copy (new text, different PNG, or during backoff) is NEVER overwritten!
+        let userCopyMock = MockPasteboardAccess(initialItems: [initialUserItem])
+        let userCopyGuard = ClipboardGuard(
+            pasteboard: userCopyMock,
+            idleThresholdSeconds: 0,
+            maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0,
+            stagingDirectory: stageDir,
+            sleepFn: { _ in }
+        )
+        let fallbackInvoked = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let userTextOutcome = try await userCopyGuard.executeReferenceImagePasteTransaction(
+            imagePath: refURL.path,
+            skipIdleWait: true,
+            maxPreemptionRetries: 2,
+            mountPollTimeoutSeconds: 0.09,
+            mountPollIntervalSeconds: 0.03,
+            fallbackTriggerDelaySeconds: 0.03,
+            triggerPaste: { _ in
+                userCopyMock.simulateExternalCopy(text: "user-copied-fresh-secret")
+                return true
+            },
+            fallbackPaste: { _ in fallbackInvoked.withLock { $0 += 1 } },
+            hasMountedOrUploading: { false }
+        )
+        #expect(userTextOutcome.clipboardRestored == false)
+        #expect(userTextOutcome.preemptionRetries == 0)
+        #expect(userTextOutcome.attemptsExecuted == 1)
+        #expect(fallbackInvoked.withLock { $0 } == 0)
+        #expect(userCopyMock.state.withLock { $0.restoreCalls } == 0)
+        #expect(
+            userCopyMock.state.withLock { $0.items.first?.typesAndData.first?.data }
+                == Data("user-copied-fresh-secret".utf8)
+        )
+        ImageTranscoder.cleanupStagedReferenceFiles([userTextOutcome.stagedFileURL])
+
+        let userImageOutcome = try await userCopyGuard.executeReferenceImagePasteTransaction(
+            imagePath: refURL.path,
+            skipIdleWait: true,
+            maxPreemptionRetries: 2,
+            mountPollTimeoutSeconds: 0.06,
+            mountPollIntervalSeconds: 0.02,
+            triggerPaste: { _ in
+                userCopyMock.simulateGeminiCopyImage(otherUserPNG)
+                return true
+            },
+            hasMountedOrUploading: { false }
+        )
+        #expect(userImageOutcome.clipboardRestored == false)
+        #expect(userImageOutcome.preemptionRetries == 0)
+        #expect(userCopyMock.state.withLock { $0.restoreCalls } == 0)
+        #expect(
+            userCopyMock.state.withLock { $0.items.first?.typesAndData.first?.data } == otherUserPNG
+        )
+        ImageTranscoder.cleanupStagedReferenceFiles([userImageOutcome.stagedFileURL])
+
+        let backoffMock = MockPasteboardAccess(initialItems: [initialUserItem])
+        let backoffGuard = ClipboardGuard(
+            pasteboard: backoffMock,
+            idleThresholdSeconds: 0,
+            maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0,
+            stagingDirectory: stageDir,
+            sleepFn: { sec in
+                if abs(sec - 0.18) < 0.001 {
+                    backoffMock.simulateExternalCopy(text: "copied-during-backoff")
+                }
+            }
+        )
+        let backoffOutcome = try await backoffGuard.executeReferenceImagePasteTransaction(
+            imagePath: refURL.path,
+            skipIdleWait: true,
+            maxPreemptionRetries: 2,
+            preemptionBackoffSeconds: 0.18,
+            mountPollTimeoutSeconds: 0.05,
+            mountPollIntervalSeconds: 0.02,
+            triggerPaste: { attempt in
+                #expect(attempt == 0)
+                backoffMock.simulateSameOriginEchoStrippingTransientMarkers()
+                return true
+            },
+            hasMountedOrUploading: { false }
+        )
+        #expect(backoffOutcome.clipboardRestored == false)
+        #expect(backoffOutcome.attemptsExecuted == 1)
+        #expect(backoffMock.state.withLock { $0.restoreCalls } == 0)
+        #expect(
+            backoffMock.state.withLock { $0.items.first?.typesAndData.first?.data }
+                == Data("copied-during-backoff".utf8)
+        )
+        ImageTranscoder.cleanupStagedReferenceFiles([backoffOutcome.stagedFileURL])
+
+        // 3. P1-6: SystemPasteboardAccess invokes prepareForNewContents(with: [.currentHostOnly]).
+        #expect(SystemPasteboardAccess.stagedContentsOptions == [.currentHostOnly])
+        let isolatedPB = NSPasteboard.withUniqueName()
+        defer { isolatedPB.releaseGlobally() }
+        let recordedOptions = OSAllocatedUnfairLock<[NSPasteboard.ContentsOptions]>(
+            initialState: []
+        )
+        let syntheticCount = OSAllocatedUnfairLock<Int>(initialState: 100)
+        var capturedTransientItem: NSPasteboardItem?
+        var capturedURLObject: NSURL?
+        let sysAccess = SystemPasteboardAccess(
+            pasteboard: isolatedPB,
+            prepareContentsFn: { pb, opts in
+                recordedOptions.withLock { $0.append(opts) }
+                let live = pb.prepareForNewContents(with: opts)
+                if live != 0 { return live }
+                return syntheticCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+            },
+            writeObjectsFn: { pb, objs in
+                if let item = objs.first as? NSPasteboardItem {
+                    capturedTransientItem = item
+                } else if let nsURL = objs.first as? NSURL {
+                    capturedURLObject = nsURL
+                }
+                return pb.writeObjects(objs)
+            }
+        )
+        let countBefore = sysAccess.changeCount
+        let countAfterImg = sysAccess.writeTransientReferenceImage(
+            data: otherUserPNG,
+            imageUTI: UTType.png.identifier,
+            fileURL: refURL
+        )
+        #expect(countAfterImg > countBefore)
+        let liveItem = try #require(capturedTransientItem)
+        for marker in SystemPasteboardAccess.transientPasteboardTypes {
+            #expect(liveItem.types.contains(NSPasteboard.PasteboardType(marker)))
+        }
+        #expect(liveItem.data(forType: .png) == otherUserPNG)
+        #expect(liveItem.data(forType: .fileURL) == refURL.standardizedFileURL.dataRepresentation)
+        let countAfterURL = sysAccess.writeFileURL(refURL)
+        #expect(countAfterURL > countAfterImg)
+        #expect((capturedURLObject as URL?) == refURL)
+        #expect(recordedOptions.withLock { $0 } == [[.currentHostOnly], [.currentHostOnly]])
+
+        // 4. P2-2: resolveWindowModalAttribution throws DriverError.windowBlockedByModal
+        //    and executeReadWithTransientReconnect fast-fails without 3x reconnect retries.
+        let foreignApprovalSheet = AXNode(
+            role: "AXSheet",
+            children: [
+                AXNode(role: "AXStaticText", value: "Allow command execution?"),
+                AXNode(role: "AXButton", title: "Allow", enabled: true),
+                AXNode(role: "AXButton", title: "Deny", enabled: true),
+            ]
+        )
+        do {
+            _ = try GeminiDriver.resolveWindowModalAttribution(
+                modalSnapshots: [foreignApprovalSheet],
+                targetConversationId: "c_target",
+                selectedSidebarConversationId: "c_other"
+            )
+            Issue.record("Expected DriverError.windowBlockedByModal")
+        } catch DriverError.windowBlockedByModal(let msg) {
+            #expect(msg.contains("blocked by an open modal dialog for another conversation"))
+        }
+
+        let readAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        do {
+            _ = try await GeminiDriver.executeReadWithTransientReconnect(
+                backoffNanoseconds: [0, 0, 0],
+                operation: {
+                    readAttempts.withLock { $0 += 1 }
+                    throw DriverError.windowBlockedByModal(
+                        "Gemini.app window is blocked by an open modal dialog."
+                    )
+                }
+            )
+            Issue.record("Expected windowBlockedByModal fast rethrow")
+        } catch DriverError.windowBlockedByModal {
+            #expect(readAttempts.withLock { $0 } == 1)
+        }
+
+        // 5. Item 5: dismissUnexpectedModals inspects full AXSheet tree so delete confirmation sheets
+        //    (whose shallow node lacks children) are NEVER blindly cancelled, while OAuth sheets are.
+        let shallowSheetOnly = AXNode(role: "AXSheet")
+        let fullDeleteSheet = AXNode(
+            role: "AXSheet",
+            children: [
+                AXNode(role: "AXStaticText", value: "删除此对话？"),
+                AXNode(role: "AXButton", title: "取消", enabled: true),
+                AXNode(role: "AXButton", title: "删除", enabled: true),
+            ]
+        )
+        let unexpectedOAuthSheet = AXNode(
+            role: "AXSheet",
+            children: [
+                AXNode(role: "AXStaticText", value: "Connect Google Workspace to continue"),
+                AXNode(role: "AXButton", title: "Cancel", enabled: true),
+            ]
+        )
+        #expect(GeminiSelectors.isSidebarDeleteConfirmationModal(shallowSheetOnly) == false)
+        #expect(GeminiSelectors.isSidebarDeleteConfirmationModal(fullDeleteSheet) == true)
+
+        let dismissedModals = OSAllocatedUnfairLock<[Int]>(initialState: [])
+        let onlyDeleteResult = await GeminiDriver.dismissUnexpectedModals(
+            candidates: [(id: 1, tree: fullDeleteSheet)],
+            isDeleteConfirmationModal: {
+                GeminiSelectors.isSidebarDeleteConfirmationModal($0.tree)
+            },
+            dismissModal: { pair in dismissedModals.withLock { $0.append(pair.id) } }
+        )
+        #expect(onlyDeleteResult == false)
+        #expect(dismissedModals.withLock { $0 }.isEmpty)
+
+        let mixedResult = await GeminiDriver.dismissUnexpectedModals(
+            candidates: [(id: 1, tree: fullDeleteSheet), (id: 2, tree: unexpectedOAuthSheet)],
+            isDeleteConfirmationModal: {
+                GeminiSelectors.isSidebarDeleteConfirmationModal($0.tree)
+            },
+            dismissModal: { pair in dismissedModals.withLock { $0.append(pair.id) } }
+        )
+        #expect(mixedResult == true)
+        #expect(dismissedModals.withLock { $0 } == [2])
     }
 }

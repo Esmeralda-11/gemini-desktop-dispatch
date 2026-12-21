@@ -426,11 +426,18 @@ struct QueueKeeperAndOrphanTests {
             p.waitUntilExit()
         }
 
+        let baseNow = Date().timeIntervalSince1970
+        let clock = OSAllocatedUnfairLock<Double>(initialState: baseNow)
+
         let driver = KeeperMockDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
         let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: slotsRoot,
-            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+            ledger: ledger,
+            slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0 } },
+            uptimeProvider: { clock.withLock { $0 } }
+        )
         let slots = try ws.initSlots(count: 2)
         let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
         await driver.setAuthorized(auth)
@@ -438,10 +445,9 @@ struct QueueKeeperAndOrphanTests {
             driver: driver,
             ledger: ledger,
             workspace: ws,
-            pollIntervalNanoseconds: 10_000_000
+            pollIntervalNanoseconds: 10_000_000,
+            nowProvider: { clock.withLock { $0 } }
         )
-
-        let baseNow = Date().timeIntervalSince1970
 
         // 1. Deep directory (`depth = 5`), directory mtime, and `.git/index` activity detection (skipping `.build`).
         let probeSlot = root.appendingPathComponent("probe-slot", isDirectory: true)
@@ -537,8 +543,10 @@ struct QueueKeeperAndOrphanTests {
                 atPath: URL(fileURLWithPath: acq1.slotPath).appendingPathComponent("outputs/draft.md").path)
         )
 
-        // 3. Advance clock to `futureNow = baseNow + 2600` so `slot-2` (`slot_git` with empty `outputs/`) is expired >600s & inactive >600s!
+        // 3. Advance clock to `futureNow = baseNow + 2600` so `slot-2` (`slot_git` with empty `outputs/`)
+        //    is expired >600s & inactive >600s!
         let futureNow = baseNow + 2600
+        clock.withLock { $0 = futureNow }
         try FileManager.default.setAttributes(
             [.modificationDate: Date(timeIntervalSince1970: futureNow - 60)],
             ofItemAtPath: URL(fileURLWithPath: acq1.slotPath).appendingPathComponent("outputs/draft.md")
@@ -581,10 +589,12 @@ struct QueueKeeperAndOrphanTests {
                 runId: "job-review-fin", mode: .task, strategy: .slotPack, status: .running, stage: "build",
                 reviewGate: true, slotId: "slot-2", leaseId: acqRev.leaseId, folder: acqRev.slotPath,
                 runNonce: "nonce-rev-1",
-                createdAt: baseNow - 100, updatedAt: baseNow - 100
+                createdAt: futureNow - 100, updatedAt: futureNow - 100
             ))
 
-        let harvestRev = await pipeline.tickBackgroundKeeper(now: baseNow + 5)
+        let harvestNow = futureNow + 5
+        clock.withLock { $0 = harvestNow }
+        let harvestRev = await pipeline.tickBackgroundKeeper(now: harvestNow)
         #expect(harvestRev.harvestedIds == ["job-review-fin"])
         let doneRev = try #require(ledger.getRun("job-review-fin"))
         #expect(doneRev.status == .done)

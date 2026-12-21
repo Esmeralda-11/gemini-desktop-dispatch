@@ -164,6 +164,13 @@ public final class CursorWallController: Sendable {
         | (1 << CGEventType.leftMouseDragged.rawValue)
         | (1 << CGEventType.rightMouseDragged.rawValue)
         | (1 << CGEventType.otherMouseDragged.rawValue)
+        | (1 << CGEventType.leftMouseDown.rawValue)
+        | (1 << CGEventType.leftMouseUp.rawValue)
+        | (1 << CGEventType.rightMouseDown.rawValue)
+        | (1 << CGEventType.rightMouseUp.rawValue)
+        | (1 << CGEventType.otherMouseDown.rawValue)
+        | (1 << CGEventType.otherMouseUp.rawValue)
+        | (1 << CGEventType.scrollWheel.rawValue)
     public static let circuitWindowNanoseconds: UInt64 = 10_000_000_000
     public static let maxTimeoutsInWindow: Int = 5
     public static let circuitCooldownNanoseconds: UInt64 = 30_000_000_000
@@ -178,6 +185,12 @@ public final class CursorWallController: Sendable {
         @Sendable (CGEventTapCallBack, UnsafeMutableRawPointer?) -> CFMachPort?
     public typealias TapEnabler = @Sendable (CFMachPort?, Bool) -> Void
     public typealias DiagnosticsSink = @Sendable (CursorWallDiagnosticState) -> Void
+
+    private enum TapEventDisposition: Sendable, Equatable {
+        case passthrough
+        case clampedMove(StagePoint)
+        case swallow
+    }
 
     private struct TimeoutRing: Sendable {
         var t0: UInt64 = 0
@@ -377,14 +390,17 @@ public final class CursorWallController: Sendable {
 
     public var diagnosticState: CursorWallDiagnosticState {
         let tripped = timeoutRingLock.withLock { $0.tripped }
-        let snapEnabled = fastSnapshotLock.withLock { $0.isEnabled }
+        let snap = fastSnapshotLock.withLock { $0 }
         let backend = runtimeLock.withLock { $0.backend }
         if tripped {
             return CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: true)
         }
+        let canEnforce =
+            (backend == .cgeventtap)
+            || (backend == .nseventFallback && snap.allowHardwareWarp)
         return CursorWallDiagnosticState(
             backend: backend,
-            isActive: backend != .disabled && snapEnabled,
+            isActive: snap.isEnabled && canEnforce,
             isTripped: false)
     }
 
@@ -650,18 +666,38 @@ public final class CursorWallController: Sendable {
     }
 
     @inline(__always)
-    private func processTapCallback(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        _ = handleEventCore(type: type, event: event)
-        return Unmanaged.passUnretained(event)
+    private static func isClickOrScrollEvent(_ type: CGEventType) -> Bool {
+        switch type {
+        case .leftMouseDown, .leftMouseUp,
+            .rightMouseDown, .rightMouseUp,
+            .otherMouseDown, .otherMouseUp,
+            .scrollWheel:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always)
+    internal func processTapCallback(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        switch evaluateTapDisposition(type: type, event: event) {
+        case .swallow:
+            return nil
+        case .passthrough, .clampedMove:
+            return Unmanaged.passUnretained(event)
+        }
     }
 
     @discardableResult
     internal func handleSimulatedEvent(type: CGEventType, event: CGEvent) -> StagePoint? {
-        handleEventCore(type: type, event: event)
+        if case .clampedMove(let clamped) = evaluateTapDisposition(type: type, event: event) {
+            return clamped
+        }
+        return nil
     }
 
     @inline(__always)
-    private func handleEventCore(type: CGEventType, event: CGEvent) -> StagePoint? {
+    private func evaluateTapDisposition(type: CGEventType, event: CGEvent) -> TapEventDisposition {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let port = runtimeLock.withLockUnchecked { $0.tapPort }
             if type == .tapDisabledByTimeout {
@@ -672,17 +708,33 @@ public final class CursorWallController: Sendable {
                     runtimeLock.withLockUnchecked { $0.backend = .disabled }
                     tapEnabler(port, false)
                     publishDiagnosticsAsync()
-                    return nil
+                    return .passthrough
                 }
             } else if timeoutRingLock.withLock({ $0.tripped }) {
-                return nil
+                return .passthrough
             }
             tapEnabler(port, true)
-            return nil
+            return .passthrough
         }
 
         let snap = fastSnapshotLock.withLock { $0 }
-        guard snap.isEnabled else { return nil }
+        guard snap.isEnabled else { return .passthrough }
+
+        if Self.isClickOrScrollEvent(type) {
+            if snap.allowHardwareWarp {
+                return .passthrough
+            }
+            let loc = event.location
+            let blocked =
+                snap.evaluatePoint(
+                    x: Double(loc.x),
+                    y: Double(loc.y),
+                    flagsRaw: event.flags.rawValue,
+                    userData: event.getIntegerValueField(.eventSourceUserData)
+                ) != nil
+            return blocked ? .swallow : .passthrough
+        }
+
         let loc = event.location
         guard
             let clamped = snap.evaluatePoint(
@@ -691,13 +743,13 @@ public final class CursorWallController: Sendable {
                 flagsRaw: event.flags.rawValue,
                 userData: event.getIntegerValueField(.eventSourceUserData))
         else {
-            return nil
+            return .passthrough
         }
         event.location = clamped.cgPoint
         if snap.allowHardwareWarp && shouldPerformTapWarp(to: clamped) {
             warpHandler(clamped)
         }
-        return clamped
+        return .clampedMove(clamped)
     }
 
     @inline(__always)

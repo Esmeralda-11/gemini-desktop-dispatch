@@ -1,4 +1,4 @@
-# Gemini Desktop Dispatch（`gdd` v5.8.0）
+# Gemini Desktop Dispatch（`gdd` v5.8.1）
 
 [English](./README.md) | **简体中文**
 
@@ -24,11 +24,11 @@ gdd（约 7 MB 原生 Swift 6 常驻程序 · 本地 SQLite 队列 · 无 Python
 ## 核心亮点
 
 - **体积小，启动快，零运行时依赖**：编译后只有一个约 **7 MB** 的 macOS 原生应用（`~/Applications/gdd.app`），不需要装 Python 或 Node。钩子响应仅 **7–14 ms**，后台空闲时几乎不占 CPU 和内存。
-- **安静待在后台，不抢屏幕焦点**：自动在屏幕边角挂载自有隐形虚拟副屏停放 `Gemini.app`（绝不占用第三方虚拟显示器），配低延迟光标空气墙护住系统触发角。你在主屏照常写代码，点一下程序坞里的 Gemini 图标就能随时召回主屏；不支持虚拟副屏时自动退回后台防抢焦模式 `keep_behind`。
-- **6 路并发执行，12 路自动排队**：支持同时跑 6 个隔离工作槽、6 路问答/关联应用或 6 路桌面生图。单次最多提交 12 个任务，超出部分自动进入本地 SQLite WAL 队列，前序任务一结束立刻按顺序补位。
-- **桌面原生生图池与多模态看图问答**：本机直接驱动 `Gemini.app` 原生「生成图片」，支持 **10 种画幅比例**与最多 **6 张参考图**（单张 `≤20 MB`，自动按透明度智能压缩为 JPEG 或无损 PNG 暂存）。生图完成后保护系统剪贴板，自动导出短边 `≥1024px` 高清原图（`.png`、`.tiff` 或 `0.92` 质量 `.jpg`/`.jpeg`），批量任务同步生成清单文件 `manifest.json`。普通问答也支持通过参考图参数 `input_files` 贴图追问，或通过工作包模式 `slot_mode: "pack"` 将图片零拷贝送入任务槽做多图打分。
+- **按需单屏隐形舞台，零抢焦且适配远程桌面**：基于内核显示角色四分类 `DisplayRole`（读取 IOKit `IOMobileFramebuffer` / `IODisplayConnect` 与合盖状态，彻底淘汰屏幕名猜词）统一管理唯一虚拟副屏（`0x4744:0x4402`）。纯无头机器空闲时保持 **0 块虚拟屏**，任务活跃期间按需租用单块 `1920x1080` 无头画布，空闲 15 秒自动回收归零；接有物理屏时在避开系统触发角的边角挂屏并强制与**全部**在线人类显示器零重叠，配低延迟光标空气墙（支持 `30s` 冷却熔断自愈，每小时上限 3 次）与 `0ms` 拓扑重配冻结；检测到网易 UU 远程等外部虚拟观察屏时自动解镜像、默认切换右下对角停靠并启用零硬件回弹钳制及舞台内点击/滚轮拦截（只读 `nsevent_fallback` 下诚实上报 `cursorWallActive: false`）。点一下程序坞里的 Gemini 图标即可随时召回主屏；`@TaskLocal` 任务局部焦点守护在退回 `keep_behind` 时不再在用户切走应用后把焦点拽回。
+- **6 路并发、12 路 FIFO 排队与弹窗非阻塞门控**：支持同时跑 6 个隔离工作槽、6 路问答/关联应用或 6 路桌面生图，单次最多提交 12 个任务，超出部分自动进入本地 SQLite WAL 队列按序补位。单个槽位进入 `needs_approval` 不再全局堵死其他空闲槽位；仅当窗口存在阻塞模态弹窗或处于人工召回驻留时暂停新 UI 提交并平滑排队（标记 `queued_waiting_for_window_unblock`），非槽位 `needs_approval` 计入 6 路并发上限。
+- **桌面原生生图池、防云同步粘贴与多模态看图问答**：本机直接驱动 `Gemini.app` 原生「生成图片」（空白新对话优先点选左侧静态「图片 / Images」零弹窗开启），支持 **10 种画幅比例**与最多 **6 张参考图**（单张 `≤20 MB`，自动按透明度智能压缩为 JPEG 或无损 PNG 暂存）。参考图粘贴采用本机专属防同步双载荷瞬态写入（Apple 官方 `prepareForNewContents(with: [.currentHostOnly])` 阻断 iCloud 通用剪贴板 + 3 项 `org.nspasteboard.*` 标记 + 图片字节与 `public.file-url` 双载荷）及菜单栏零抢焦粘贴，空闲等待仅监测键盘与外部剪贴板静默（忽略远程桌面鼠标微抖动），重试前单次快照原剪贴板并结合 SHA-256 同源回声比对，确保远控回写不丢原内容、用户中途新复制不被覆盖，在剪贴板锁内确认附件挂载后恢复原剪贴板。生图完成后导出短边 `≥1024px` 高清原图（`.png`、`.tiff` 或 `0.92` 质量 `.jpg`/`.jpeg`）并生成清单 `manifest.json`；普通问答也支持 `input_files` 贴图追问，`slot_mode: "pack"` 支持零拷贝送图入槽。
 - **结构化调用关联应用（`@` 菜单）**：在派单工具 `dispatch`（支持 1–12 路队列）或续等工具 `continue(action: "reply")` 中传入关联应用参数 `connected_app`（如 `Gemini Notebook`、`Google Workspace`、`Google Pomelli`、`Verify AI`），即可自动从 `@` 弹层点选应用并保留原生提及标签。单轮回复带图时自动提图落盘，纯文本回复直接交付正文；未连接或不可用时如实返回错误码 `CONNECTED_APP_UNAVAILABLE`，遇到授权、写入或浏览器外跳弹窗一律硬停等待人工确认。生图会话与关联应用会话彼此独立，续聊时不能互相切换。
-- **意外断线不丢进度，自动接力续跑**：槽位任务内置 20 分钟阶段落盘约定。遇到中途异常时，先用 APFS 写时复制（`clonefile`）秒级保存快照，再自动续跑最多 **2 次**（优先原会话接力，会话丢失则新开对话挂接同一槽位）。碰到限流自动冷却 15 分钟，不会反复重试刷爆额度；中断任务随时可通过 `continue({ action: "resume", job_id })` 恢复续跑。
+- **抗休眠单调租约、零空闲电源断言与自动续跑**：槽位任务内置 20 分钟阶段落盘约定。有在途任务或远程调用期间，守护进程按引用计数持有防系统休眠/防 App-Nap 断言（无头或息屏自动化期间附加 `45s` 上限显示唤醒脉冲），任务全部结束后立即清零为 **0 断言、零空闲耗电**。槽位租约严格基于单调运行时间追踪累计活跃时长（`accumulatedActiveSeconds`，硬上限 3 小时；守护进程重启前同步预热 300 秒保护窗口）并配合四态生成探测（窗口未就绪或弹窗遮挡返回 `.indeterminate` 时保守续租不误杀）。遇中途异常先用 APFS `clonefile` 秒级保存快照再自动续跑最多 **2 次**；碰到限流自动冷却 15 分钟，中断任务随时可通过 `continue({ action: "resume", job_id })` 恢复。
 - **零界面打扰后台自洁，侧边栏按需回收**：后台 5 秒心跳**零侧边栏菜单点击、零右键消未读蓝点**。每 10 分钟纯磁盘清理超期重型快照（总上限 4 GB，完结副本 24 小时、半成品 72 小时，永久保留产物目录 `outputs/` 与差异补丁 `changes.patch`）并原地剥离超 7 天历史记录的重字段；侧边栏仅在手动运行 `gdd gc` 时按需回收（执行前自动停靠至自有虚拟副屏），仅清理本地 `0600` 账本登记过的 `c_*` 托管会话（已完成隔离槽位 `0s` 宽限，失败/取消槽位保留 30 分钟排障期，普通问答保留最近 10 条及 5 分钟宽限，生图保留最近 15 张及 10 分钟宽限，未落盘保存的生图对话与个人聊天永不删除）。`inspect(scope: "summary")` 提供只读字段 `reclaimable_sidebar_chats` 安静提示可回收数量，也可随时用 `gdd gc --dry-run` 离线预览。
 - **多客户端共享后台，按需检查与一键升级**：Antigravity、Codex、Claude Desktop 与 Cursor 共用同一常驻守护进程、排队队列与热加载配置文件 `config.json`。后台默认零定时联网轮询，不在 `dispatch` 结果注入更新提示；随时运行 `gdd update --check` 联网核查新版本（缓存在独立私有文件 `update_state.json`，供 `inspect` / `gdd doctor` / `gdd version` 只读展示），空闲时运行 `gdd update` 一键升级。
 
@@ -42,7 +42,7 @@ gdd（约 7 MB 原生 Swift 6 常驻程序 · 本地 SQLite 队列 · 无 Python
 4. **为 `~/Applications/gdd.app` 开启辅助功能权限**：
    - 运行 `./install.sh` 后会生成常驻应用 **`~/Applications/gdd.app`**。桌面操控与虚拟副屏均由它执行，不继承终端权限。
    - 打开 **系统设置 → 隐私与安全性 → 辅助功能**，点击左下角 **`+`**，按 `Cmd + Shift + G` 输入 `~/Applications/gdd.app` 添加并打开开关。
-   - **macOS 26/27 与重编升级提示**：macOS 15 只需开「辅助功能」。在 macOS 26/27 上，若 `gdd stage doctor` 显示空气墙降级为监听模式 `nsevent_fallback`，请在 **隐私与安全性 → 输入监控** 中一并勾选 `~/Applications/gdd.app`，无需重启即可自动切回拦截模式 `cgeventtap`。若本机无 `Apple Development` 开发者证书，升级重编会改变临时签名哈希；一旦 `gdd doctor` 显示辅助功能状态 `ax_trusted: false`，在「辅助功能」里把 `~/Applications/gdd.app` 移除再重加一次即可。
+   - **macOS 26/27 与重编升级提示**：macOS 15 只需开「辅助功能」。在 macOS 26/27 上，若 `gdd stage doctor` 显示空气墙降级为监听模式 `nsevent_fallback`，请在 **隐私与安全性 → 输入监控**（macOS 27 中文文案为「**设备控制和数据访问**」）中一并勾选 `~/Applications/gdd.app`，无需重启即可自动切回拦截模式 `cgeventtap`。若本机无 `Apple Development` 开发者证书，升级重编会改变临时签名哈希；一旦 `gdd doctor` 显示辅助功能状态 `ax_trusted: false`，在「辅助功能」里把 `~/Applications/gdd.app` 移除再重加一次即可。
 
 ### 1. 安装
 
@@ -71,7 +71,7 @@ GDD="$HOME/.gemini/config/plugins/gemini-desktop-dispatch/bin/gdd"
 "$GDD" setup            # 检查权限、初始化 slot-1..6 并核对授权数
 "$GDD" profile          # 查看当前路由档位（默认 balanced）
 "$GDD" profile power    # 切换档位：balanced / power（6 并发）/ fast
-"$GDD" stage doctor     # 查看虚拟副屏位置、四角留白与光标空气墙状态
+"$GDD" stage doctor     # 查看 DisplayRole、虚拟副屏（纯无头空闲 0 屏显示 offline 属正常）、四角留白与空气墙状态
 "$GDD" stage edge left  # 切换虚拟副屏停靠边：auto | right | left | top | corner
 "$GDD" stage wall on    # 开关光标空气墙（另支持 hotkey ctrl+opt|opt|none、on|off、park、recall）
 "$GDD" inspect summary  # 查看档位、6 槽租约、排队任务、限流冷却与可回收会话数
@@ -181,7 +181,7 @@ tool_timeout_sec = 1800
 
 - **`@g` 快捷语法**：消息前加 `@g` 自动按意图路由；需要指定模型与思考深度时写 `@g[carbon high] <内容>` 或 `@g[neon high] review staged <内容>`。未写方括号时，服务端会自动拦截非用户本人发起的降档请求。
 - **主动外包提醒**：未写 `@g` 时的重活提醒与第 5 步中段提醒默认在 `power` 档开启；`balanced` 与 `fast` 档可在 `config.json` 中设置 `"proactive_hook": true` 开启。
-- **Ask 与 Task 模式边界**：Ask 模式同时选择模型与思考深度（`auto` 无深度）；Task 模式与隔离槽位只选模型，自动跳过 `level`。模型支持 `fast` / `deep` / `code` 别名（对应 `Hydrogen` / `Neon` / `Carbon`）。
+- **Ask 与 Task 模式边界及槽位展开**：Ask 模式同时选择模型与思考深度（`auto` 无深度）；Task 模式与隔离槽位只选模型，自动跳过 `level`。槽位模式下传 `parallel: true` 需至少有 `2` 个空闲已授权槽位才会自动展开双视角，否则按单路入槽。模型支持 `fast` / `deep` / `code` 别名（对应 `Hydrogen` / `Neon` / `Carbon`）。
 
 ### 检查更新与一键升级
 
@@ -189,7 +189,7 @@ tool_timeout_sec = 1800
 
 ## 安全与隔离边界
 
-- **审批默认静默挂起，退槽先停生成防串写**：`Gemini.app` 弹出常规工具调用或文件写入确认时，任务默认在后台静默挂起（返回 `needs_approval` 并自动续租槽位，不把窗口拽回主屏抢焦点），仅浏览器外跳或 OAuth 登录授权弹窗才召回主屏；只有你拍板后才会按完整按钮文字精确点击，绝不会把「允许」误点成「始终允许」。取消任务或回收超时孤儿槽位前会先点击停止按钮 `stop_button`；若无法确认已停妥，槽位自动进入隔离状态 `quarantined`（每 180 秒后台重试确认、上限 10 分钟），防止排队新任务撞上仍在写盘的残留会话。
+- **按槽静默挂起审批、跨会话弹窗归因与退槽先停防串写**：`Gemini.app` 弹出常规工具调用或文件写入确认时，仅当前任务在后台静默挂起（返回 `needs_approval` 并自动续租槽位，不把窗口拽回主屏抢焦点，也不再全局堵死其他空闲槽位），仅浏览器外跳或 OAuth 登录授权弹窗才召回主屏；窗口存在阻塞弹窗或人工召回驻留时，新派单自动安全排队（`queued_waiting_for_window_unblock`）；读取前严格核验弹窗与当前选中会话归属防串台，并自动取消中断清理遗留的孤儿删对话弹窗。人工拍板后只按完整按钮文字精确点击，绝不把「允许」误点成「始终允许」。取消任务或回收超时孤儿槽位前会先点击 `stop_button`；无法确认停妥则置为隔离态 `quarantined`（每 180 秒后台重试确认、上限 10 分钟）。另注：纯无头机器无在线观察屏且空闲时，`gdd stage doctor` 显示 `stage: offline | mode=keep_behind` 属正常零占屏待命态，此时执行 `gdd stage recall` 会返回 `primary_display_missing`。
 - **源仓库零污染**：代码修改一律在 `~/gemini-slots/slot-1..6` 的独立克隆分支 `gemini/slot-*` 内运行，不触碰当前工作区与主分支。
 - **密钥拦截与脱敏**：拒绝传入 `.ssh`、`.aws`、`.kube`、`.gcloud`、私钥文件与真实 `.env*`（仅允许 `.env.example` / `.env.sample` / `.env.template`），并对导出补丁与 `0600` 本地日志自动执行敏感凭据脱敏（替换为 `[REDACTED]`）。
 - **防软链越界与危险路径拦截**：基于 `lstat` 校验拦截符号链接逃逸、槽位重叠、系统目录、`LaunchAgents`、Shell 启动配置以及 `Gemini.app` 默认沙盒可读的 7 个工具链目录（`~/.local`、`~/.npm`、`~/.nvm`、`~/.cache`、`~/.cargo`、`~/.bun`、`~/.deno`）。

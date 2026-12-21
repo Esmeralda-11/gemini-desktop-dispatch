@@ -152,7 +152,7 @@ public final class GDDDaemon: Sendable {
     }
 
     deinit {
-        powerController.releaseAll()
+        powerController.shutdown()
         cleanupDescriptors()
     }
 
@@ -186,11 +186,21 @@ public final class GDDDaemon: Sendable {
 
     public func requestStop() {
         let (wake, watch, keeper, sleeper, serve) = state.withLock {
-            s -> (Bool, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+            s -> (
+                Bool,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?
+            ) in
             s.stopRequested = true
             defer { (s.upgradeWatchTask, s.keeperTask, s.keeperSleepTask) = (nil, nil, nil) }
             return (
-                s.appKitRunLoopActive, s.upgradeWatchTask, s.keeperTask, s.keeperSleepTask, s.serveTask
+                s.appKitRunLoopActive,
+                s.upgradeWatchTask,
+                s.keeperTask,
+                s.keeperSleepTask,
+                s.serveTask
             )
         }
         watch?.cancel()
@@ -316,7 +326,8 @@ public final class GDDDaemon: Sendable {
             (engine.upgradeWatcher != nil)
             ? spawnPeriodicTask(intervalNs: upgradeCheckIntervalNanoseconds) { d in
                 guard let up = d.engine.evaluateBinaryUpgrade() else { return false }
-                StderrLog.write("Detected upgraded gdd binary (ino=\(up.ino), size=\(up.size)), draining.")
+                StderrLog.write(
+                    "Detected upgraded gdd binary (ino=\(up.ino), size=\(up.size)), draining.")
                 await d.drainAndStopDaemon(
                     forUpgrade: true,
                     reason: "draining_for_upgrade",
@@ -332,7 +343,8 @@ public final class GDDDaemon: Sendable {
                     self.syncPowerAndWorkloadAssertions()
                 }
                 if self.autoEnsureOnStart, !(await self.manager.isBackendDisabledByPrefs()) {
-                    for attempt in 0..<5 where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
+                    for attempt in 0..<5
+                    where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
                         if await self.manager.isBackendDisabledByPrefs() { break }
                         let displays = self.manager.displayController.onlineDisplays()
                         let isHeadless = StageTopologyPlanner.isHeadlessEnvironment(
@@ -363,7 +375,7 @@ public final class GDDDaemon: Sendable {
         w?.cancel()
         k?.cancel()
         signals.forEach { $0.cancel() }
-        powerController.releaseAll()
+        powerController.shutdown()
         cleanupDescriptors()
     }
 
@@ -384,7 +396,8 @@ public final class GDDDaemon: Sendable {
 
     public func runSynchronouslyOnMainThread(installSignalHandlers: Bool = true) throws {
         precondition(
-            Thread.isMainThread, "GDDDaemon.runSynchronouslyOnMainThread must run on the OS main thread")
+            Thread.isMainThread,
+            "GDDDaemon.runSynchronouslyOnMainThread must run on the OS main thread")
         let svc = try startDaemonServices(installSignalHandlers: installSignalHandlers)
         defer { teardownServices(svc.signals) }
         let serveTask = Task.detached(priority: .userInitiated) { [self] in
@@ -450,7 +463,7 @@ public final class GDDDaemon: Sendable {
         _ = await engine.waitForInFlightDrain(timeoutNanoseconds: timeoutNanoseconds)
         await keeper?.value
         _ = await performSafeShutdownOnce(reason: reason)
-        powerController.releaseAll()
+        powerController.shutdown()
         engine.markStopped()
         requestStop()
     }
@@ -615,7 +628,9 @@ public final class GDDDaemon: Sendable {
             let src = DispatchSource.makeSignalSource(signal: sig, queue: q)
             src.setEventHandler { [weak self] in
                 if let self {
-                    Task.detached(priority: .userInitiated) { await self.handleTerminationSignal(sig) }
+                    Task.detached(priority: .userInitiated) {
+                        await self.handleTerminationSignal(sig)
+                    }
                 }
             }
             src.resume()
@@ -641,13 +656,16 @@ public final class GDDDaemon: Sendable {
     private func acceptNextClient(listenFD: Int32) async -> Int32 {
         while !Task.isCancelled
             && !state.withLock({
-                $0.stopRequested || $0.listenFD < 0 || $0.unreapedServeTasks > $0.activeClientConnections
+                $0.stopRequested || $0.listenFD < 0
+                    || $0.unreapedServeTasks > $0.activeClientConnections
             })
         {
             var storage = sockaddr_storage()
             var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let acc = withUnsafeMutablePointer(to: &storage) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listenFD, $0, &len) }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &len)
+                }
             }
             if acc >= 0 {
                 _ = Darwin.fcntl(acc, F_SETFD, FD_CLOEXEC)
@@ -715,7 +733,8 @@ public final class GDDDaemon: Sendable {
             return
         }
         UnixSocketIO.setNonBlocking(clientFD)
-        let readMs = Int32(min(UInt64(Int32.max), Self.clientRequestReadTimeoutNanoseconds / 1_000_000))
+        let readMs = Int32(
+            min(UInt64(Int32.max), Self.clientRequestReadTimeoutNanoseconds / 1_000_000))
         guard
             case .frame(let lineSlice) = await UnixSocketIO.readLineFrameAsync(
                 from: clientFD,
@@ -798,7 +817,7 @@ public final class GDDDaemon: Sendable {
             }
             keeper?.cancel()
             await keeper?.value
-            powerController.releaseAll()
+            powerController.shutdown()
         }
         _ = await UnixSocketIO.writeLineFrameAsync(
             responseData,
@@ -817,7 +836,7 @@ public final class GDDDaemon: Sendable {
             s.shutdownCompleted = true
             return false
         }
-        powerController.releaseAll()
+        powerController.shutdown()
         return alreadyDone
             ? StageOutcome(
                 ok: true,

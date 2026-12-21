@@ -417,6 +417,21 @@ public enum StageTopologyPlanner {
             copy.isMain = (d.id == primaryViewerCandidate.id)
             return copy
         }
+        let allShiftedViewers: [DisplayInfo] =
+            displays
+            .map { $0.reclassified(ownedStageIDs: ownedStageIDs) }
+            .filter { !ownedStageIDs.contains($0.id) && $0.frame.isValidPositive && $0.role.isHumanViewer }
+            .map { d in
+                var copy = d
+                copy.frame.x += shiftX
+                copy.frame.y += shiftY
+                copy.isMain = (d.id == primaryViewerCandidate.id)
+                return copy
+            }
+            .sorted { a, b in
+                if a.isMain != b.isMain { return a.isMain }
+                return a.id < b.id
+            }
         let main = viewers.first(where: \.isMain) ?? viewers[0]
         let diagonalStageSize = computeStageSize(windowSize: windowSize)
         let obstacles = viewers
@@ -436,7 +451,8 @@ public enum StageTopologyPlanner {
                 attachedEdge: .diagonalCorner,
                 hostDisplay: main,
                 stageFrame: rect,
-                cornerMargins: StageCornerMargins())
+                cornerMargins: StageCornerMargins(),
+                viewerDisplays: allShiftedViewers)
         }
 
         let hasExternalVirtualViewer = viewers.contains { $0.role == .externalVirtualViewer }
@@ -529,7 +545,8 @@ public enum StageTopologyPlanner {
                 attachedEdge: winner.edge,
                 hostDisplay: winner.host,
                 stageFrame: winner.rect,
-                cornerMargins: winner.margins)
+                cornerMargins: winner.margins,
+                viewerDisplays: allShiftedViewers)
         }
 
         return buildDiagonalFallback()

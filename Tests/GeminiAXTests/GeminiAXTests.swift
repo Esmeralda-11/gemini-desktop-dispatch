@@ -703,13 +703,13 @@ struct GeminiAXTests {
     }
 
     @Test(
-        "GeminiDriver doctor(includeModels:includeFolders:) v5.8.0 zero-popover passive report & unauthorized guard"
+        "GeminiDriver doctor(includeModels:includeFolders:) v5.8.1 zero-popover passive report & unauthorized guard"
     )
     func driverDoctorAndZeroUIUnauthorizedGuard() async {
         let mockFolders = [
             AuthorizedFolderEntry(path: "/tmp/gdd-authorized-alpha", name: "gdd-authorized-alpha")
         ]
-        #expect(GeminiDriver.driverVersion == "5.8.0")
+        #expect(GeminiDriver.driverVersion == "5.8.1")
 
         // Default zero-popover doctor(includeModels: true): on cold cache, never actively pops open
         // Gemini.app NSPopover / Thinking Level popover and never poisons the PID cache.
@@ -723,7 +723,7 @@ struct GeminiAXTests {
         #expect(seeded.models == ["auto", "hydrogen", "carbon"])
         await passiveDriver.clearCachedCapabilities()
         let passiveReport = await passiveDriver.doctor(includeModels: true, includeFolders: true)
-        #expect(passiveReport.version == "5.8.0")
+        #expect(passiveReport.version == "5.8.1")
         #expect(passiveReport.focusPreserved == true)
         #expect(passiveReport.availableModels.contains("auto"))
         #expect(passiveReport.availableModels.contains("hydrogen"))
@@ -738,7 +738,7 @@ struct GeminiAXTests {
         }
 
         let reportWithoutFolders = await passiveDriver.doctor(includeModels: false, includeFolders: false)
-        #expect(reportWithoutFolders.version == "5.8.0")
+        #expect(reportWithoutFolders.version == "5.8.1")
         #expect(reportWithoutFolders.availableModels.isEmpty)
         #expect(reportWithoutFolders.authorizedFolders.isEmpty)
 
@@ -926,7 +926,23 @@ struct GeminiAXTests {
             #expect(failAttempts.withLock { $0 } == 4)  // 1 initial + 3 retries
         }
 
-        // 3. Non-transient errors do NOT retry.
+        // 3. Ordinary transientWindowLost (not hidden) retries 3 times before throwing.
+        let lostAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        do {
+            let _: TurnState = try await GeminiDriver.executeReadWithTransientReconnect(
+                backoffNanoseconds: [1_000_000, 1_000_000, 1_000_000],
+                operation: {
+                    lostAttempts.withLock { $0 += 1 }
+                    throw DriverError.transientWindowLost("window momentarily lost")
+                }
+            )
+            Issue.record("Expected DriverError.transientWindowLost after retries")
+        } catch let err as DriverError {
+            #expect(err.errorCode == "WINDOW_NOT_FOUND")
+            #expect(lostAttempts.withLock { $0 } == 4)
+        }
+
+        // 4. Non-transient errors do NOT retry.
         let nonTransientAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
         do {
             let _: TurnState = try await GeminiDriver.executeReadWithTransientReconnect(

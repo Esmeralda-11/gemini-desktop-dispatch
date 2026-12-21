@@ -497,7 +497,6 @@ public struct WorkspaceEngine: Sendable {
     public let ledger: LedgerStore, slotsRoot: URL, runsRoot: URL
     public let wallNowProvider: @Sendable () -> Double
     public let uptimeProvider: @Sendable () -> Double
-    internal let hasCustomUptimeProvider: Bool
 
     public init(
         ledger: LedgerStore, slotsRoot: URL = GDDPaths.defaultSlotsRootURL,
@@ -508,7 +507,6 @@ public struct WorkspaceEngine: Sendable {
         self.runsRoot = runsRoot
         self.wallNowProvider = { Date().timeIntervalSince1970 }
         self.uptimeProvider = { ProcessInfo.processInfo.systemUptime }
-        self.hasCustomUptimeProvider = false
     }
 
     public init(
@@ -523,21 +521,14 @@ public struct WorkspaceEngine: Sendable {
         self.runsRoot = runsRoot
         self.wallNowProvider = wallNowProvider
         self.uptimeProvider = uptimeProvider
-        self.hasCustomUptimeProvider = true
     }
 
     private func monotonicLeaseKey(for slotId: String) -> String {
         "\(Self.normalizePathForAuthMatch(slotsRoot.path))::\(slotId)"
     }
 
-    internal func effectiveUptime(at wallNow: Double) -> Double {
-        let liveUptime = uptimeProvider()
-        guard !hasCustomUptimeProvider else { return liveUptime }
-        let liveWall = wallNowProvider()
-        if abs(wallNow - liveWall) > 5.0 {
-            return liveUptime + (wallNow - liveWall)
-        }
-        return liveUptime
+    internal func effectiveUptime(at _: Double = 0) -> Double {
+        uptimeProvider()
     }
 
     private func recordMonotonicLease(
@@ -597,12 +588,19 @@ public struct WorkspaceEngine: Sendable {
         return remaining > 0
     }
 
+    internal static func matchesPendingApprovalOwner(
+        slot: SlotLeaseRecord,
+        run: RunRecord?
+    ) -> Bool {
+        guard slot.status == "leased", let run else { return false }
+        return run.status == .needsApproval
+            && run.slotId == slot.slotId
+            && ExecutionPipeline.slotOwnsRun(slot, run)
+    }
+
     public func isSlotOwnedByPendingApproval(_ slot: SlotLeaseRecord) -> Bool {
-        guard slot.status == "leased", let rid = slot.runId, let run = ledger.getRun(rid) else {
-            return false
-        }
-        return run.status == .needsApproval && run.slotId == slot.slotId
-            && (run.leaseId == nil || run.leaseId == slot.leaseId)
+        guard slot.status == "leased", let rid = slot.runId else { return false }
+        return Self.matchesPendingApprovalOwner(slot: slot, run: ledger.getRun(rid))
     }
 
     public func isSlotClaimable(_ slot: SlotLeaseRecord, at wallNow: Double? = nil) -> Bool {
@@ -693,8 +691,9 @@ public struct WorkspaceEngine: Sendable {
             let targetWallExp: Double
             let targetMonoRemaining: Double
             if let existingExp = slot.expiresAt, existingExp > refNow {
-                targetWallExp = existingExp
-                targetMonoRemaining = existingExp - refNow
+                let cappedRemaining = min(max(0, existingExp - refNow), Self.defaultTTLSeconds)
+                targetWallExp = refNow + cappedRemaining
+                targetMonoRemaining = cappedRemaining
             } else {
                 targetWallExp = refNow + boundedGrace
                 targetMonoRemaining = boundedGrace
@@ -848,9 +847,14 @@ public struct WorkspaceEngine: Sendable {
         let nowUptime = effectiveUptime(at: now)
         let reserveTTL = max(300, ttlSec)
         let leaseId = "lease-\(UUID().uuidString.prefix(10).lowercased())"
-        let pendingApprovalSlotIds = Set(
-            ledger.listPendingApprovalRuns(limit: 32).compactMap { $0.slotId }
+        var pendingRunsById = Dictionary(
+            uniqueKeysWithValues: ledger.listPendingApprovalRuns(limit: 256).map { ($0.runId, $0) }
         )
+        for rid in existing.compactMap(\.runId) where pendingRunsById[rid] == nil {
+            if let run = ledger.getRun(rid), run.status == .needsApproval {
+                pendingRunsById[rid] = run
+            }
+        }
         var otherExpired: [(slotId: String, reclaimLeaseId: String, dir: URL)] = []
         var expiredRuns: [String] = []
         let (slotId, slotDir, branch) = try ledger.withSlotTransaction {
@@ -864,7 +868,11 @@ public struct WorkspaceEngine: Sendable {
             func isClaimableInTx(_ sid: String) -> Bool {
                 guard eligible.contains(sid), let rec = map[sid] else { return false }
                 if rec.status == "idle" { return true }
-                if pendingApprovalSlotIds.contains(sid) { return false }
+                if let rid = rec.runId,
+                    Self.matchesPendingApprovalOwner(slot: rec, run: pendingRunsById[rid])
+                {
+                    return false
+                }
                 if isMonotonicLeaseActive(for: rec, at: now) { return false }
                 return rec.isClaimable(at: now)
             }

@@ -295,7 +295,7 @@ private final class MockPowerDriver: PowerAssertionDriving, Sendable {
 }
 
 @Suite(
-    "v5.7.0 Headless Single-Canvas Lease, NetEase UU Remote Lifecycle, 0ms Freeze, FocusGuard & Power",
+    "v5.8 Headless Single-Canvas Lease, NetEase UU Remote Lifecycle, 0ms Freeze, FocusGuard & Power",
     .serialized)
 struct HeadlessAndUURemoteLifecycleTests {
     @Test(
@@ -946,5 +946,332 @@ struct HeadlessAndUURemoteLifecycleTests {
         ]
         #expect(jsonObj.keys.count == 25)
         #expect(Set(jsonObj.keys) == expected25Keys)
+    }
+
+    @Test(
+        "v5.8 zero-warp swallows stage clicks/scrolls, fast-passes physical screens, and reports honest fallback"
+    )
+    @MainActor
+    func v58ZeroWarpClickScrollSwallowAndHonestNSEventFallbackDiagnostics() async throws {
+        let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
+        let stageRect = StageRect(x: 1920, y: 1080, width: 1440, height: 900)
+        let warps = OSAllocatedUnfairLock<[StagePoint]>(initialState: [])
+
+        let ctrl = CursorWallController(
+            allowSessionEventTap: true,
+            tapCreator: { _, _ in
+                var ctx = CFMachPortContext(
+                    version: 0, info: nil, retain: nil, release: nil, copyDescription: nil)
+                return CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, &ctx, nil)
+            },
+            tapEnabler: { _, _ in },
+            warpHandler: { pt in warps.withLock { $0.append(pt) } }
+        )
+        ctrl.start(installFallbackMonitorOnMainThread: false)
+        defer { ctrl.stop() }
+
+        // 1. Zero-warp mode (allowHardwareWarp == false): clicks & scrolls inside stageRect return nil (swallowed),
+        //    while viewer clicks, automation magic, and passthrough hotkey pass straight through.
+        let zeroWarpGeom = CursorFenceGeometry(
+            stageFrame: stageRect,
+            mainFrame: mainRect,
+            attachedEdge: .diagonalCorner,
+            hostFrame: mainRect,
+            allowHardwareWarp: false
+        )
+        ctrl.updateSnapshot(
+            CursorWallFastSnapshot(
+                geometry: zeroWarpGeom,
+                cursorWallEnabled: true,
+                passthroughHotkey: .ctrlOpt
+            )
+        )
+
+        let clickTypes: [(CGEventType, CGMouseButton)] = [
+            (.leftMouseDown, .left),
+            (.leftMouseUp, .left),
+            (.rightMouseDown, .right),
+            (.rightMouseUp, .right),
+            (.otherMouseDown, .center),
+            (.otherMouseUp, .center),
+        ]
+        for (evType, btn) in clickTypes {
+            let stageClick = try #require(
+                CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: evType,
+                    mouseCursorPosition: CGPoint(x: 2100, y: 1300),
+                    mouseButton: btn
+                )
+            )
+            #expect(ctrl.processTapCallback(type: evType, event: stageClick) == nil)
+
+            let viewerClick = try #require(
+                CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: evType,
+                    mouseCursorPosition: CGPoint(x: 800, y: 500),
+                    mouseButton: btn
+                )
+            )
+            #expect(ctrl.processTapCallback(type: evType, event: viewerClick) != nil)
+        }
+
+        let stageScroll = try #require(
+            CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: .pixel,
+                wheelCount: 1,
+                wheel1: -12,
+                wheel2: 0,
+                wheel3: 0
+            )
+        )
+        stageScroll.location = CGPoint(x: 2100, y: 1300)
+        #expect(ctrl.processTapCallback(type: .scrollWheel, event: stageScroll) == nil)
+
+        stageScroll.location = CGPoint(x: 600, y: 400)
+        #expect(ctrl.processTapCallback(type: .scrollWheel, event: stageScroll) != nil)
+
+        let magicClick = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .leftMouseDown,
+                mouseCursorPosition: CGPoint(x: 2100, y: 1300),
+                mouseButton: .left
+            )
+        )
+        magicClick.setIntegerValueField(
+            .eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
+        #expect(ctrl.processTapCallback(type: .leftMouseDown, event: magicClick) != nil)
+
+        let hotkeyClick = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .leftMouseDown,
+                mouseCursorPosition: CGPoint(x: 2100, y: 1300),
+                mouseButton: .left
+            )
+        )
+        hotkeyClick.flags = [.maskControl, .maskAlternate]
+        #expect(ctrl.processTapCallback(type: .leftMouseDown, event: hotkeyClick) != nil)
+        #expect(warps.withLock { $0.isEmpty } == true)
+
+        // 2. Physical mode (allowHardwareWarp == true): click/scroll fast-passes in O(1) without swallowing.
+        let physGeom = CursorFenceGeometry(
+            stageFrame: stageRect,
+            mainFrame: mainRect,
+            attachedEdge: .diagonalCorner,
+            hostFrame: mainRect,
+            allowHardwareWarp: true
+        )
+        ctrl.updateSnapshot(
+            CursorWallFastSnapshot(
+                geometry: physGeom,
+                cursorWallEnabled: true,
+                passthroughHotkey: .ctrlOpt
+            )
+        )
+        let physStageClick = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .leftMouseDown,
+                mouseCursorPosition: CGPoint(x: 2100, y: 1300),
+                mouseButton: .left
+            )
+        )
+        #expect(ctrl.processTapCallback(type: .leftMouseDown, event: physStageClick) != nil)
+
+        // 3. Honest .nseventFallback diagnostics when !allowHardwareWarp:
+        //    read-only NSEvent monitor with warp disabled cannot intercept -> isActive == false!
+        let uuViewer = DisplayInfo(
+            id: 301,
+            frame: mainRect,
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0,
+            name: nil,
+            hasPhysicalFramebuffer: false
+        )
+        let harness = LifecycleStageHarness(
+            displays: [uuViewer],
+            mainID: 301,
+            windowFrame: StageRect(x: 80, y: 80, width: 1200, height: 760)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            daemonPID: 5801
+        )
+        let fallbackCtrl = CursorWallController(
+            allowSessionEventTap: true,
+            tapCreator: { _, _ in nil },
+            diagnosticsSink: { diag in manager.updateWallDiagnostics(diag) }
+        )
+        fallbackCtrl.start(installFallbackMonitorOnMainThread: true)
+        defer { fallbackCtrl.stop() }
+        manager.registerWallBindings(
+            subscriberID: UUID(),
+            sink: { snap, reset in fallbackCtrl.updateSnapshot(snap, resetCircuitBreaker: reset) }
+        )
+        let parked = await manager.parkGeminiWindow()
+        #expect(parked.ok == true)
+        #expect(fallbackCtrl.diagnosticState.backend == .nseventFallback)
+        #expect(fallbackCtrl.diagnosticState.isActive == false)
+        let snap = await manager.statusSnapshot()
+        #expect(snap.cursorWallBackend == .nseventFallback)
+        #expect(snap.cursorWallActive == false)
+    }
+
+    @Test(
+        "v5.8 PowerAssertionController 45s cap, shutdown observer detach, display TOCTOU & independent sleep handles"
+    )
+    func v58PowerAssertionShutdownDisplayTOCTOUAndIndependentHandles() async {
+        #expect(PowerAssertionController.defaultDisplayAssertionMaxNanoseconds == 45_000_000_000)
+
+        final class ScriptedPowerDriver: PowerAssertionDriving, @unchecked Sendable {
+            var nextID: UInt32 = 1
+            var failNextSystemSleepCreate = false
+            var failNextProcessActivity = false
+            var onCreateDisplayAssertion: (() -> Void)?
+            var systemCreateCalls = 0
+            var activityBeginCalls = 0
+            var activeAssertions: [UInt32: PowerAssertionKind] = [:]
+            var activeActivities: Set<UUID> = []
+
+            func createAssertion(kind: PowerAssertionKind, reason: String) -> UInt32? {
+                _ = reason
+                if kind == .preventUserIdleSystemSleep {
+                    systemCreateCalls += 1
+                    if failNextSystemSleepCreate {
+                        failNextSystemSleepCreate = false
+                        return nil
+                    }
+                } else if kind == .preventUserIdleDisplaySleep {
+                    onCreateDisplayAssertion?()
+                }
+                let id = nextID
+                nextID += 1
+                activeAssertions[id] = kind
+                return id
+            }
+
+            func releaseAssertion(id: UInt32) {
+                _ = activeAssertions.removeValue(forKey: id)
+            }
+
+            func beginProcessActivity(reason: String) -> (any Sendable)? {
+                _ = reason
+                activityBeginCalls += 1
+                if failNextProcessActivity {
+                    failNextProcessActivity = false
+                    return nil
+                }
+                let tok = UUID()
+                activeActivities.insert(tok)
+                return tok
+            }
+
+            func endProcessActivity(_ token: any Sendable) {
+                if let tok = token as? UUID {
+                    activeActivities.remove(tok)
+                }
+            }
+        }
+
+        let driver = ScriptedPowerDriver()
+        let gate = StageAutomationState()
+
+        // 1. Independent creation of systemAssertionID and processActivityToken:
+        driver.failNextSystemSleepCreate = true
+        let power = PowerAssertionController(
+            driver: driver,
+            automationState: gate,
+            isHeadlessOrDisplayAsleepProvider: { true }
+        )
+        let lease = power.acquireExecutionLease()
+        #expect(power.snapshot.holdingSystemSleepAssertion == false)
+        #expect(power.snapshot.holdingProcessActivity == true)
+        #expect(driver.systemCreateCalls == 1)
+        #expect(driver.activityBeginCalls == 1)
+
+        // Next reconcile creates ONLY the missing systemAssertionID without re-creating processActivityToken!
+        power.syncInFlightWorkloadCount(1)
+        #expect(power.snapshot.holdingSystemSleepAssertion == true)
+        #expect(power.snapshot.holdingProcessActivity == true)
+        #expect(driver.systemCreateCalls == 2)
+        #expect(driver.activityBeginCalls == 1)
+        #expect(driver.activeActivities.count == 1)
+        power.releaseExecutionLease(lease)
+        power.syncInFlightWorkloadCount(0)
+        #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
+
+        // 2. Display assertion TOCTOU: automation ends mid-createAssertion -> immediately releases new assertion!
+        driver.onCreateDisplayAssertion = {
+            gate.end(nowMs: 50_000)
+        }
+        gate.begin(nowMs: 49_900)
+        #expect(power.snapshot.holdingDisplaySleepAssertion == false)
+        #expect(driver.activeAssertions.isEmpty == true)
+        driver.onCreateDisplayAssertion = nil
+
+        // 3. Explicit shutdown() sets isShutdown, unregisters automation observers, and blocks late re-acquisition:
+        let activeLease = power.acquireExecutionLease()
+        gate.begin(nowMs: 60_000)
+        #expect(power.snapshot.holdingSystemSleepAssertion == true)
+        #expect(power.snapshot.holdingDisplaySleepAssertion == true)
+
+        power.shutdown()
+        #expect(power.isShutdown == true)
+        #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
+        #expect(driver.activeAssertions.isEmpty == true)
+        #expect(driver.activeActivities.isEmpty == true)
+
+        gate.end(nowMs: 60_100)
+        gate.begin(nowMs: 60_200)
+        _ = power.acquireExecutionLease()
+        power.syncInFlightWorkloadCount(3)
+        power.releaseExecutionLease(activeLease)
+        #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
+        #expect(driver.activeAssertions.isEmpty == true)
+    }
+
+    @Test(
+        "v5.8 closed-clamshell built-in panel vendor exclusion prevents virtual display modelNumber==0 spoofing"
+    )
+    func v58ClosedClamshellBuiltinVendorExclusionAndModelZeroSpoofRejection() {
+        var closedLaptopTruth = KernelPhysicalFramebufferTruth(isClamshellClosed: true)
+        // Closed built-in Apple panel (0x0610:0xA050) is excluded upon recording:
+        closedLaptopTruth.recordPhysicalFramebuffer(
+            vendor: 0x0610,
+            product: 0xA050,
+            isBuiltInPanel: true,
+            productName: "Color LCD"
+        )
+        #expect(closedLaptopTruth.physicalVendorProducts.isEmpty == true)
+        #expect(closedLaptopTruth.physicalVendors.isEmpty == true)
+        #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0xA050) == false)
+        #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0) == false)
+
+        // Even if an external monitor (e.g. Dell 0x10AC:0xD0B3 or Studio Display 0x0610:0xAE2F) is connected,
+        // a virtual display with modelNumber == 0 MUST NOT match via vendor-only fallback!
+        closedLaptopTruth.recordPhysicalFramebuffer(
+            vendor: 0x0610,
+            product: 0xAE2F,
+            isBuiltInPanel: false,
+            productName: "Studio Display"
+        )
+        closedLaptopTruth.recordPhysicalFramebuffer(
+            vendor: 0x0610,
+            product: 0xA050,
+            isBuiltInPanel: false,
+            productName: "Leaked Builtin Entry"
+        )
+        closedLaptopTruth.excludeClosedClamshellBuiltin(vendor: 0x0610, product: 0xA050)
+        #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0xAE2F) == true)
+        #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0xA050) == false)
+        #expect(closedLaptopTruth.hasPhysicalPort(vendorNumber: 0x0610, modelNumber: 0) == false)
     }
 }

@@ -447,10 +447,7 @@ extension ExecutionPipeline {
                                     if didQueue { queuedCountInBatch += 1 }
                                 }
                             }
-                        } catch let err as DriverError
-                            where err.isRecoverableTransient
-                            && err.localizedDescription.contains("blocked by an open modal")
-                        {
+                        } catch DriverError.windowBlockedByModal {
                             self.releaseSlotsOwnedByRun(runId: runId, knownLeaseId: acquiredLeaseId)
                             var didQueue = false
                             let queuedRec = try self.ledger.mutateRun(runId) { rec in
@@ -571,10 +568,7 @@ extension ExecutionPipeline {
                             }
                         } catch is CancellationError {
                             throw CancellationError()
-                        } catch let err as DriverError
-                            where err.isRecoverableTransient
-                            && err.localizedDescription.contains("blocked by an open modal")
-                        {
+                        } catch DriverError.windowBlockedByModal {
                             launched.append(try enqueueNonSlotTrack(tag: "queued_waiting_for_window_unblock"))
                             queuedCountInBatch += 1
                         } catch {

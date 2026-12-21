@@ -268,8 +268,7 @@ public enum FocusGuard {
         performImmediateRestore(
             snapshot: snapshot,
             geminiApp: geminiApp,
-            rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive,
-            verifyHiddenUnhideAtZeroMs: false)
+            rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive)
     }
 
     public static func restoreIfStolenAsync(
@@ -282,83 +281,73 @@ public enum FocusGuard {
         performImmediateRestore(
             snapshot: snapshot,
             geminiApp: geminiApp,
-            rehideIfWasHidden: effectiveRehide,
-            verifyHiddenUnhideAtZeroMs: effectiveRehide
-                && snapshot.geminiWasHidden
-                && verifyDelayNanoseconds > 0)
+            rehideIfWasHidden: effectiveRehide)
+        guard effectiveRehide, snapshot.geminiWasHidden, verifyDelayNanoseconds > 0 else {
+            return
+        }
+        try? await Task.sleep(nanoseconds: verifyDelayNanoseconds)
+        guard !Task.isCancelled, !isAppHidden(geminiApp) else { return }
+        performImmediateRestore(
+            snapshot: snapshot,
+            geminiApp: geminiApp,
+            rehideIfWasHidden: true)
     }
 
     private static func performImmediateRestore(
         snapshot: FocusSnapshot,
         geminiApp: NSRunningApplication?,
-        rehideIfWasHidden: Bool,
-        verifyHiddenUnhideAtZeroMs: Bool = false
+        rehideIfWasHidden: Bool
     ) {
-        let maxPasses = verifyHiddenUnhideAtZeroMs ? 2 : 1
-        for pass in 0..<maxPasses {
-            let summonMs =
-                if let hooks = testHooks {
-                    hooks.latestHumanSummonMs?()
-                } else {
-                    StageAutomationState.shared.latestHumanSummonMs()
-                }
-            if snapshot.capturedAtMs > 0, let summonMs, summonMs >= snapshot.capturedAtMs {
-                return
-            }
-            let front = currentFrontmostIdentity()
-            let geminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
-            let plan = restorationPlan(
-                snapshot: snapshot,
-                currentFrontmostBundleID: front?.bundleIdentifier,
-                currentFrontmostPID: front?.pid,
-                geminiPID: geminiPID,
-                rehideIfWasHidden: rehideIfWasHidden)
-
-            if pass > 0 && (!plan.shouldRestoreFrontmost || isAppHidden(geminiApp)) {
-                return
-            }
-
-            let needsHide =
-                plan.shouldHideGemini && (!isAppHidden(geminiApp) || plan.shouldRestoreFrontmost)
-            if needsHide {
-                if let hooks = testHooks {
-                    hooks.hideGemini(geminiApp)
-                } else if let geminiApp, !geminiApp.isTerminated {
-                    let gemEl = AXUIElementCreateApplication(geminiApp.processIdentifier)
-                    AXUIElementSetMessagingTimeout(gemEl, 0.5)
-                    _ = AXUIElementSetAttributeValue(gemEl, kAXHiddenAttribute as CFString, kCFBooleanTrue)
-                    _ = geminiApp.hide()
-                }
-            }
-
-            // If current frontmost app is already another third-party app (`!plan.shouldRestoreFrontmost`),
-            // NEVER activate or pull focus back to `previousAppPID`.
-            guard let prevPID = snapshot.previousAppPID, plan.shouldRestoreFrontmost else {
-                return
-            }
-
+        let summonMs =
             if let hooks = testHooks {
-                hooks.restorePreviousApp(
-                    prevPID, snapshot.previousWindow, true, plan.shouldRaisePreviousWindow)
-            } else if let prevApp = NSRunningApplication(processIdentifier: prevPID),
-                !prevApp.isTerminated
-            {
-                let prevEl = AXUIElementCreateApplication(prevPID)
-                AXUIElementSetMessagingTimeout(prevEl, 0.5)
-                _ = AXUIElementSetAttributeValue(prevEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                _ = prevApp.activate()
-                if let targetWin = snapshot.previousWindow ?? copyFocusedOrMainWindow(for: prevPID) {
-                    AXUIElementSetMessagingTimeout(targetWin.element, 0.5)
-                    _ = AXUIElementPerformAction(targetWin.element, kAXRaiseAction as CFString)
-                }
+                hooks.latestHumanSummonMs?()
+            } else {
+                StageAutomationState.shared.latestHumanSummonMs()
             }
+        if snapshot.capturedAtMs > 0, let summonMs, summonMs >= snapshot.capturedAtMs {
+            return
+        }
+        let front = currentFrontmostIdentity()
+        let geminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
+        let plan = restorationPlan(
+            snapshot: snapshot,
+            currentFrontmostBundleID: front?.bundleIdentifier,
+            currentFrontmostPID: front?.pid,
+            geminiPID: geminiPID,
+            rehideIfWasHidden: rehideIfWasHidden)
 
-            let postFront = currentFrontmostIdentity()
-            let stillGemini =
-                (postFront?.bundleIdentifier == AXClient.geminiBundleIdentifier)
-                || (geminiPID != nil && postFront?.pid == geminiPID)
-            if !stillGemini || isAppHidden(geminiApp) {
-                return
+        let needsHide =
+            plan.shouldHideGemini && (!isAppHidden(geminiApp) || plan.shouldRestoreFrontmost)
+        if needsHide {
+            if let hooks = testHooks {
+                hooks.hideGemini(geminiApp)
+            } else if let geminiApp, !geminiApp.isTerminated {
+                let gemEl = AXUIElementCreateApplication(geminiApp.processIdentifier)
+                AXUIElementSetMessagingTimeout(gemEl, 0.5)
+                _ = AXUIElementSetAttributeValue(gemEl, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+                _ = geminiApp.hide()
+            }
+        }
+
+        // If current frontmost app is already another third-party app (`!plan.shouldRestoreFrontmost`),
+        // NEVER activate or pull focus back to `previousAppPID`.
+        guard let prevPID = snapshot.previousAppPID, plan.shouldRestoreFrontmost else {
+            return
+        }
+
+        if let hooks = testHooks {
+            hooks.restorePreviousApp(
+                prevPID, snapshot.previousWindow, true, plan.shouldRaisePreviousWindow)
+        } else if let prevApp = NSRunningApplication(processIdentifier: prevPID),
+            !prevApp.isTerminated
+        {
+            let prevEl = AXUIElementCreateApplication(prevPID)
+            AXUIElementSetMessagingTimeout(prevEl, 0.5)
+            _ = AXUIElementSetAttributeValue(prevEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = prevApp.activate()
+            if let targetWin = snapshot.previousWindow ?? copyFocusedOrMainWindow(for: prevPID) {
+                AXUIElementSetMessagingTimeout(targetWin.element, 0.5)
+                _ = AXUIElementPerformAction(targetWin.element, kAXRaiseAction as CFString)
             }
         }
     }

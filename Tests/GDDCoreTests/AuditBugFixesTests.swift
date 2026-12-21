@@ -287,13 +287,17 @@ struct AuditBugFixesTests {
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         let driver = makeDriver()
         let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let clockBox = OSAllocatedUnfairLock<Double>(initialState: 10_000.0)
         let ws = WorkspaceEngine(
-            ledger: ledger, slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
-            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true))
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clockBox.withLock { $0 } },
+            uptimeProvider: { clockBox.withLock { $0 } }
+        )
         let slots = try ws.initSlots(count: 1)
         let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
         await driver.setAuthorizedFolders(auth)
-        let clockBox = OSAllocatedUnfairLock<Double>(initialState: 10_000.0)
         let pipeline = ExecutionPipeline(
             driver: driver, ledger: ledger, workspace: ws,
             pollIntervalNanoseconds: 5_000_000, nowProvider: { clockBox.withLock { $0 } })

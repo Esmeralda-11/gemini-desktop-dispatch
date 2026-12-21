@@ -14,7 +14,7 @@ internal final class SidebarDeleteActivityTracker: Sendable {
 
 /// Single-engine macOS `AXUIElement` driver for `/Applications/Gemini.app`.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "5.8.0", sidebarOutlineRowLimit = 50
+    public static let driverVersion = "5.8.1", sidebarOutlineRowLimit = 50
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
     internal static let followupMountGateWindowSeconds: TimeInterval = 30.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0,
@@ -435,11 +435,8 @@ public struct GeminiDriver: GeminiDriving {
                 let result: SubmitResult
                 do {
                     result = try await dispatchOnWindow(window)
-                } catch let err as DriverError
-                    where err.isRecoverableTransient
-                    && err.localizedDescription.contains("blocked by an open modal")
-                {
-                    throw err
+                } catch DriverError.windowBlockedByModal(let message) {
+                    throw DriverError.windowBlockedByModal(message)
                 } catch DriverError.transientWindowLost {
                     await rescueWindowIfOffscreen()
                     let refreshed = (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
@@ -554,17 +551,15 @@ public struct GeminiDriver: GeminiDriving {
             }
             do { return try await operation() } catch is CancellationError {
                 throw CancellationError()
-            } catch let err
-                as DriverError
-            {
-                if case .transientWindowLost(let msg) = err,
-                    !msg.contains("while hidden"),
-                    !msg.contains("blocked by an open modal")
-                {
+            } catch let err as DriverError {
+                switch err {
+                case .unavailable:
                     lastTransientError = err
-                } else if case .unavailable = err {
+                case .transientWindowLost(let msg) where !msg.contains("while hidden"):
                     lastTransientError = err
-                } else {
+                case .windowBlockedByModal:
+                    throw err
+                default:
                     throw err
                 }
             }
@@ -681,7 +676,7 @@ public struct GeminiDriver: GeminiDriving {
             && !targetConversationId.hasPrefix("pending-")
             && selectedSidebarConversationId == targetConversationId
         guard targetMatchesActivePane else {
-            throw DriverError.transientWindowLost(
+            throw DriverError.windowBlockedByModal(
                 "Gemini.app window is blocked by an open modal dialog for another conversation."
             )
         }

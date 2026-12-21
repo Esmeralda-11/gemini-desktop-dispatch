@@ -1365,4 +1365,60 @@ struct StageContractTests {
         )
         #expect(explicitEnv["GDD_STATE_DIR"] == dir.path)
     }
+
+    @Test(
+        "v5.8 multi-viewer exit from HeadlessCanvas returns all shifted viewer origins in StageResolvedPlacement"
+    )
+    func v58MultiViewerExitFromHeadlessPopulatesAllShiftedViewerDisplays() {
+        let headlessCanvas = DisplayInfo(
+            id: 900,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.gddVendorID,
+            modelNumber: StageDisplayConstants.gddStageProductID,
+            serialNumber: StageDisplayConstants.gddStageSerialNumber,
+            name: StageDisplayConstants.stageDisplayName,
+            hasPhysicalFramebuffer: false,
+            ownedStageIDs: [900]
+        )
+        let extPrimary = DisplayInfo(
+            id: 101,
+            frame: StageRect(x: 1920, y: 0, width: 2560, height: 1440),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            modelNumber: 0xD0B3,
+            name: "DELL Primary"
+        )
+        let extSecondary = DisplayInfo(
+            id: 102,
+            frame: StageRect(x: 4480, y: 120, width: 1920, height: 1080),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            modelNumber: 0xD0B4,
+            name: "DELL Secondary"
+        )
+
+        let placement = StageTopologyPlanner.resolvePlacement(
+            displays: [headlessCanvas, extPrimary, extSecondary],
+            windowSize: StageSize(width: 1280, height: 800),
+            virtualDisplayAvailable: true,
+            ownedStageIDs: [900],
+            hasActiveRenderDemand: true
+        )
+        #expect(placement.viewerDisplays.map(\.id) == [101, 102])
+        #expect(placement.viewerDisplays[0].isMain == true)
+        #expect(placement.viewerDisplays[0].frame.origin == StagePoint(x: 0, y: 0))
+        #expect(placement.viewerDisplays[1].isMain == false)
+        #expect(placement.viewerDisplays[1].frame.origin == StagePoint(x: 2560, y: 120))
+        if let stageFrame = placement.stageFrame {
+            for viewer in placement.viewerDisplays {
+                #expect(stageFrame.intersects(viewer.frame) == false)
+            }
+        } else {
+            Issue.record("Expected non-nil stageFrame for dual external viewer placement")
+        }
+    }
 }

@@ -206,17 +206,22 @@ public final class StageEventMonitor {
     }
 
     /// 0ms atomic topology reconfiguration handler:
-    /// - `.beginConfigurationFlag`: synchronously freezes cursor air-wall (0 intercepts, 0 warps),
-    ///   freezes `lastMainScreenFrame` writes on `VirtualStageManager`, and cancels pending `.frame` tasks.
+    /// - `.beginConfigurationFlag`: synchronously freezes cursor air-wall for external OS display changes
+    ///   (ignoring self-triggered mutations while `manager.isPerformingInternalTopologyMutation` is active)
+    ///   and cancels pending `.frame` tasks.
     /// - Completion callback: refreshes caches and schedules fast 80ms topology reconciliation.
     internal nonisolated func handleDisplayReconfiguration(flags: CGDisplayChangeSummaryFlags) {
         if flags.contains(.beginConfigurationFlag) {
-            manager.beginTopologyReconfigurationFreeze(reason: "cg_display_begin_configuration")
             cancelTaskNonisolated(.frame)
+            if !manager.isPerformingInternalTopologyMutation {
+                manager.beginTopologyReconfigurationFreeze(reason: "cg_display_begin_configuration")
+            }
             return
         }
         if Thread.isMainThread {
-            MainActor.assumeIsolated { syncCachesAndFence(reconcileReason: "cg_display_reconfigured") }
+            MainActor.assumeIsolated {
+                syncCachesAndFence(reconcileReason: "cg_display_reconfigured")
+            }
         } else {
             Task { @MainActor [weak self] in
                 self?.syncCachesAndFence(reconcileReason: "cg_display_reconfigured")
@@ -248,7 +253,8 @@ public final class StageEventMonitor {
                     _ = AXObserverRemoveNotification(observer, appHandle.element, $0 as CFString)
                 }
             }
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            CFRunLoopRemoveSource(
+                CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         if let ptr = s.axCallbackBoxPtr {
             Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue().monitor = nil
@@ -278,8 +284,10 @@ public final class StageEventMonitor {
             Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeUnretainedValue().monitor = nil
         }
         guard
-            !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty || ex.leftClickMonitorToken != nil
-                || ex.cgDisplayCallbackBoxPtr != nil || ex.axObserver != nil || ex.axCallbackBoxPtr != nil
+            !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty
+                || ex.leftClickMonitorToken != nil
+                || ex.cgDisplayCallbackBoxPtr != nil || ex.axObserver != nil
+                || ex.axCallbackBoxPtr != nil
         else {
             return
         }
@@ -515,8 +523,10 @@ public final class StageEventMonitor {
         let clickAge =
             secondsSinceLastLeftClickOverride
             ?? min(
-                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
-                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp))
+                CGEventSource.secondsSinceLastEventType(
+                    .combinedSessionState, eventType: .leftMouseDown),
+                CGEventSource.secondsSinceLastEventType(
+                    .combinedSessionState, eventType: .leftMouseUp))
         let cursor = cursorLocationOverride ?? CGEvent(source: nil).map { StagePoint($0.location) }
         let viewers = StageTopologyPlanner.extractViewerDisplays(
             from: displays,
@@ -546,7 +556,8 @@ public final class StageEventMonitor {
                     ? [max(1, delayMs)] : deferredRecheckScheduleMilliseconds)
             setTask(
                 .recheck,
-                Task.detached(priority: .userInitiated) { [manager, automationState, windowPositioner] in
+                Task.detached(priority: .userInitiated) {
+                    [manager, automationState, windowPositioner] in
                     for stepMs in ladder {
                         try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
                         guard !Task.isCancelled, windowPositioner.isGeminiFrontmost() else { return }
@@ -611,7 +622,8 @@ public final class StageEventMonitor {
         let settleNs = settleDelayOverrideNanoseconds ?? dockReclickSettleNanoseconds
         setTask(
             .dockReclick,
-            Task.detached(priority: .userInitiated) { [manager, automationState, windowPositioner] in
+            Task.detached(priority: .userInitiated) {
+                [manager, automationState, windowPositioner] in
                 if settleNs > 0 { try? await Task.sleep(nanoseconds: settleNs) }
                 guard !Task.isCancelled, windowPositioner.isGeminiFrontmost() else { return }
                 let snap = await manager.statusSnapshot()
@@ -703,7 +715,8 @@ public final class StageEventMonitor {
             Task.detached(priority: .userInitiated) { [manager] in
                 if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
                 guard !Task.isCancelled else { return }
-                _ = await manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_fallback")
+                _ = await manager.summonIfFrontmostAndParkedWhileIdle(
+                    source: "foreground_parked_fallback")
             })
     }
 
@@ -798,7 +811,9 @@ public final class StageEventMonitor {
                 }
             }
         } else if Self.watchedAXNotifications.contains(notification) {
-            guard !manager.isTopologyReconfigurationFrozen else {
+            guard !manager.isTopologyReconfigurationFrozen,
+                !manager.isPerformingInternalTopologyMutation
+            else {
                 setTask(.frame)
                 return
             }
@@ -809,6 +824,7 @@ public final class StageEventMonitor {
     private func scheduleDebouncedFrameRecord() {
         scheduleDelayed(.frame, ns: 300_000_000) { [manager, automationState, windowPositioner] in
             guard !manager.isTopologyReconfigurationFrozen,
+                !manager.isPerformingInternalTopologyMutation,
                 automationState.probeState() == .idle,
                 let f = windowPositioner.readGeminiWindowFrame()
             else {
@@ -839,7 +855,8 @@ public final class StageEventMonitor {
                 { _, _, notification, refcon in
                     guard let refcon else { return }
                     let name = notification as String
-                    let mon = Unmanaged<WeakCallbackBox>.fromOpaque(refcon).takeUnretainedValue().monitor
+                    let mon =
+                        Unmanaged<WeakCallbackBox>.fromOpaque(refcon).takeUnretainedValue().monitor
                     guard let mon else { return }
                     if Thread.isMainThread {
                         MainActor.assumeIsolated { mon.handleAXNotification(name) }

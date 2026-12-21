@@ -40,7 +40,7 @@ Gemini Coding Harness
 
 | 文件夹 / 压缩包 | 技能名称（`name`） | 用途说明 |
 |---|---|---|
-| `slot-coding-factory/`、`slot-coding-factory.zip` | `slot-coding-factory` | 首步读取 `BRIEF.md` 与 `inputs/` 并区分 `git` / `readonly` / `pack` 三种模式；配合写前必读锁、快照回滚与 20 分钟阶段落盘；支持自动续跑断点接力；所有产物写完后最后一步按 `run_nonce` 原子写入 `STATUS.json` |
+| `slot-coding-factory/`、`slot-coding-factory.zip` | `slot-coding-factory` | 首步读取 `BRIEF.md` 与 `inputs/` 并区分 `git` / `readonly` / `pack` 三种模式；配合写前必读锁、本地命令免联网审批（`RequiresNetworkAccess: false`）、快照回滚与 20 分钟阶段落盘；支持自动续跑断点接力；所有产物写完后最后一步按 `run_nonce` 原子写入 `STATUS.json` |
 
 **导入方式（二选一）**：
 - **方式 A（推荐）**：打开 `Gemini.app` 顶部 **技能** 面板，直接上传本目录下的 `slot-coding-factory.zip`。
@@ -59,7 +59,7 @@ Gemini Coding Harness
 - `~/gemini-slots/slot-5`
 - `~/gemini-slots/slot-6`
 
-> **说明**：即使曾授权过主目录 `~` 或父目录 `~/gemini-slots`，也必须在 `Gemini.app` 中**逐个选中上述 6 个子目录**（`gdd` 按子目录精确核对安全书签，确保多槽并发互不干扰）。若暂仅授权 `slot-1` 至 `slot-4`，`gdd` 会自动只调度已授权槽位；补齐 `slot-5`、`slot-6` 后即刻解锁 6 路并发。
+> **说明**：即使曾授权过主目录 `~` 或父目录 `~/gemini-slots`，也必须在 `Gemini.app` 中**逐个选中上述 6 个子目录**（`gdd` 按子目录精确核对安全书签，确保多槽并发互不干扰）。若后台 `gdd` 已将 `Gemini.app` 停靠在虚拟副屏，直接点击程序坞中的 `Gemini` 图标（或运行 `gdd stage recall`）即可一键召回主屏完成授权。若暂仅授权 `slot-1` 至 `slot-4`，`gdd` 会自动只调度已授权槽位；补齐 `slot-5`、`slot-6` 后即刻解锁 6 路并发。在网易 UU 远程等远程桌面环境下使用本套配置无需手动关闭虚拟舞台，`gdd v5.8+` 已自动适配按需无头画布与对角零回弹停靠。
 
 ### 代码槽位隔离机制
 

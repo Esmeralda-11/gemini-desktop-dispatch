@@ -259,7 +259,7 @@ private final class PasteRestoreMockPasteboard: PasteboardAccessing, @unchecked 
     }
 }
 
-@Suite("v5.7.0 Dual Blind-Review AX & Stage Regressions: Groups 1b, 1c, 2, 3, 4, 6 & 7")
+@Suite("v5.8 Dual Blind-Review AX & Stage Regressions: Groups 1b, 1c, 2, 3, 4, 6 & 7")
 struct V570BlindReviewAXAndStageRegressionTests {
     private func makeTinyPNG(at url: URL) throws {
         let cs = CGColorSpaceCreateDeviceRGB()
@@ -304,7 +304,7 @@ struct V570BlindReviewAXAndStageRegressionTests {
                     now: { 0 },
                     sleep: { _ in },
                     ensureNoPreExistingBlockingModal: {
-                        throw DriverError.transientWindowLost(
+                        throw DriverError.windowBlockedByModal(
                             "Gemini.app window is blocked by an open modal dialog."
                         )
                     },
@@ -409,7 +409,7 @@ struct V570BlindReviewAXAndStageRegressionTests {
                 backoffNanoseconds: [10_000_000, 10_000_000, 10_000_000],
                 operation: {
                     modalReadAttempts.withLock { $0 += 1 }
-                    throw DriverError.transientWindowLost(
+                    throw DriverError.windowBlockedByModal(
                         "Gemini.app window is blocked by an open modal dialog for another conversation."
                     )
                 }
@@ -417,6 +417,7 @@ struct V570BlindReviewAXAndStageRegressionTests {
             Issue.record("Expected fast passthrough throw on modal block")
         } catch let err as DriverError {
             #expect(err.isRecoverableTransient == true)
+            #expect(err.errorCode == "WINDOW_BLOCKED_BY_MODAL")
         }
         #expect(modalReadAttempts.withLock { $0 } == 1)
     }
@@ -640,7 +641,6 @@ struct V570BlindReviewAXAndStageRegressionTests {
 
         // Group 6: C bridge null/boundary safety & LiveSystemDisplayController lock-free C query.
         #expect(gdd_vd_is_terminated(nil) == true)
-        gdd_vd_set_termination_handler(nil, nil, nil)
         let liveDisplayCtrl = LiveSystemDisplayController()
         _ = liveDisplayCtrl.onlineDisplays()
 
@@ -702,5 +702,268 @@ struct V570BlindReviewAXAndStageRegressionTests {
         #expect(pushedSnapshots.withLock { $0.last?.isEnabled } == true)
         #expect(manager.isTopologyReconfigurationFrozen == false)
         #expect(manager.currentFastSnapshot.isEnabled == true)
+    }
+
+    @Test(
+        "v5.8 P0-2 & P1-4: 2-viewer headless exit shifts all viewers, rejects 2nd overlap & reparks recreate"
+    )
+    func v58MultiViewerHeadlessExitSecondaryOverlapRejectionAndEnsureRecreateRepark() async throws {
+        let harness = ReconfigFailureStageHarness(
+            displays: [],
+            mainID: 0,
+            windowFrame: StageRect(x: 80, y: 80, width: 1200, height: 760)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            moveVerifyDelayNanoseconds: 0,
+            topologySettleDelayNanoseconds: 0,
+            maxMainDisplayCorrections: 1,
+            daemonPID: 5810
+        )
+
+        // 1. Lease headless 1920x1080 canvas at (0, 0) and park Gemini.app:
+        let headlessPark = await manager.parkGeminiWindow()
+        #expect(headlessPark.ok == true)
+        #expect(headlessPark.status?.isHeadless == true)
+
+        // 2. Connect TWO external displays at shifted origins (1920, 0) and (4480, 0) while canvas holds (0, 0):
+        let viewer1 = DisplayInfo(
+            id: 501,
+            frame: StageRect(x: 1920, y: 0, width: 2560, height: 1440),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            modelNumber: 0xD0B3,
+            name: "DELL Primary"
+        )
+        let viewer2 = DisplayInfo(
+            id: 502,
+            frame: StageRect(x: 4480, y: 0, width: 1920, height: 1080),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            modelNumber: 0xD0B4,
+            name: "DELL Secondary"
+        )
+        harness.state.withLock { s in
+            s.displays.append(contentsOf: [viewer1, viewer2])
+            s.originRequests.removeAll()
+        }
+
+        let reconciled = await manager.reconcileTopologyAfterSystemEvent(
+            reason: "two_external_monitors_connected"
+        )
+        #expect(reconciled.ok == true)
+        let firstOrigins = try #require(harness.state.withLock { $0.originRequests.first })
+        #expect(firstOrigins.first(where: { $0.displayID == 501 })?.origin == StagePoint(x: 0, y: 0))
+        #expect(firstOrigins.first(where: { $0.displayID == 502 })?.origin == StagePoint(x: 2560, y: 0))
+        let isolatedStage = try #require(reconciled.status?.stageDisplay)
+        let liveDisplays = harness.onlineDisplays()
+        let live501 = try #require(liveDisplays.first { $0.id == 501 })
+        let live502 = try #require(liveDisplays.first { $0.id == 502 })
+        #expect(live501.frame.origin == StagePoint(x: 0, y: 0))
+        #expect(live502.frame.origin == StagePoint(x: 2560, y: 0))
+        #expect(isolatedStage.frame.intersects(live501.frame) == false)
+        #expect(isolatedStage.frame.intersects(live502.frame) == false)
+        #expect(reconciled.status?.isGeminiParked == true)
+
+        // 3. ensureStage recreate fallback MUST re-park Gemini.app onto the newly recreated stage:
+        let oldStageID = isolatedStage.id
+        harness.state.withLock { $0.failReconfigureCount = 1 }
+        let ensuredRecreate = await manager.ensureStage(
+            requestedWindowSize: StageSize(width: 1520, height: 840)
+        )
+        #expect(ensuredRecreate.ok == true)
+        let recreated = try #require(ensuredRecreate.status?.stageDisplay)
+        #expect(recreated.id != oldStageID)
+        #expect(ensuredRecreate.status?.isGeminiParked == true)
+        #expect(ensuredRecreate.status?.windowState == .cloakedOnStage)
+
+        // 4. Secondary-viewer overlap detection: if stage overlaps viewer 502 (even with 0 overlap on main 501),
+        //    isStageIsolatedFromViewer & isolatedStage MUST reject it!
+        harness.state.withLock { s in
+            if let idx = s.displays.firstIndex(where: { $0.id == recreated.id }) {
+                s.displays[idx].frame.x = 2600
+                s.displays[idx].frame.y = 40
+            }
+        }
+        let check = await manager.isStageIsolatedFromViewer(mainID: 501, stageID: recreated.id)
+        #expect(check.ok == false)
+        #expect(check.mainUsurped == false)
+        #expect(check.mirrorOrOverlap == true)
+        #expect(await manager.statusSnapshot().stageDisplay == nil)
+    }
+
+    @Test(
+        "v5.8 P1-3 & P1-4: self-triggered .beginConfigurationFlag never hangs freeze & FIFO queue serializes mutations"
+    )
+    @MainActor
+    func v58SelfTriggeredBeginConfigUnfreezesAndFIFOTransactionSerializes() async throws {
+        final class SelfCallbackAndSlowStageHarness: SystemDisplayControlling, GeminiWindowPositioning,
+            @unchecked Sendable
+        {
+            let inner: ReconfigFailureStageHarness
+            var onTopologyMutation: (@Sendable () -> Void)?
+            private let txGate = OSAllocatedUnfairLock<(active: Int, maxOverlap: Int)>(
+                initialState: (0, 0)
+            )
+            var maxConcurrentTokens = 0
+
+            init(displays: [DisplayInfo], mainID: UInt32, windowFrame: StageRect?) {
+                self.inner = ReconfigFailureStageHarness(
+                    displays: displays,
+                    mainID: mainID,
+                    windowFrame: windowFrame
+                )
+            }
+
+            private func recordMutationCallback() {
+                txGate.withLock { g in
+                    g.active += 1
+                    g.maxOverlap = max(g.maxOverlap, g.active)
+                }
+                onTopologyMutation?()
+                txGate.withLock { g in g.active -= 1 }
+            }
+
+            var observedMaxOverlap: Int { txGate.withLock { $0.maxOverlap } }
+            var isVirtualDisplayAvailable: Bool { inner.isVirtualDisplayAvailable }
+            func onlineDisplays() -> [DisplayInfo] { inner.onlineDisplays() }
+            func mainDisplayID() -> UInt32 { inner.mainDisplayID() }
+
+            func createVirtualDisplay(_ spec: VirtualDisplaySpec) throws -> VirtualDisplayAllocation {
+                recordMutationCallback()
+                let alloc = try inner.createVirtualDisplay(spec)
+                let count = inner.state.withLock { $0.activeTokens.count }
+                maxConcurrentTokens = max(maxConcurrentTokens, count)
+                return alloc
+            }
+
+            func reconfigureVirtualDisplay(
+                token: UUID,
+                width: Int,
+                height: Int,
+                refreshRate: Double,
+                hiDPI: Bool
+            ) throws {
+                recordMutationCallback()
+                try inner.reconfigureVirtualDisplay(
+                    token: token,
+                    width: width,
+                    height: height,
+                    refreshRate: refreshRate,
+                    hiDPI: hiDPI
+                )
+            }
+
+            func destroyVirtualDisplay(token: UUID) {
+                recordMutationCallback()
+                inner.destroyVirtualDisplay(token: token)
+            }
+
+            func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws {
+                recordMutationCallback()
+                try inner.configureDisplayOrigins(origins)
+            }
+
+            func configureDisplayTopology(
+                origins: [(displayID: UInt32, origin: StagePoint)],
+                unmirrorDisplayIDs: [UInt32]
+            ) throws {
+                recordMutationCallback()
+                try inner.configureDisplayTopology(
+                    origins: origins,
+                    unmirrorDisplayIDs: unmirrorDisplayIDs
+                )
+            }
+
+            func readGeminiWindowFrame() -> StageRect? { inner.readGeminiWindowFrame() }
+            func setGeminiWindowOrigin(_ origin: StagePoint) -> Bool {
+                inner.setGeminiWindowOrigin(origin)
+            }
+            func setGeminiWindowSize(_ size: StageSize) -> Bool { inner.setGeminiWindowSize(size) }
+            func visibleMainDisplayFrame() -> StageRect? { nil }
+            func isGeminiFrontmost() -> Bool { inner.isGeminiFrontmost() }
+            func revealAndRaiseGeminiWindow() -> Bool { inner.revealAndRaiseGeminiWindow() }
+        }
+
+        let physMain = DisplayInfo(
+            id: 1,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            name: "Built-in Retina Display"
+        )
+        let harness = SelfCallbackAndSlowStageHarness(
+            displays: [physMain],
+            mainID: 1,
+            windowFrame: StageRect(x: 100, y: 90, width: 1200, height: 760)
+        )
+        let manager = VirtualStageManager(
+            displayController: harness,
+            windowPositioner: harness,
+            moveVerifyDelayNanoseconds: 5_000_000,
+            topologySettleDelayNanoseconds: 5_000_000,
+            reconfigFreezeTimeoutNanoseconds: 5_000_000_000,
+            daemonPID: 5811
+        )
+        let monitor = StageEventMonitor(
+            manager: manager,
+            displayController: harness,
+            windowPositioner: harness,
+            allowLiveSessionEventTap: false
+        )
+        monitor.start()
+        defer { monitor.stop() }
+
+        // Simulate CoreGraphics firing `.beginConfigurationFlag` synchronously on EVERY internal topology call:
+        harness.onTopologyMutation = { [weak monitor] in
+            monitor?.handleDisplayReconfiguration(flags: [.beginConfigurationFlag])
+        }
+
+        // 1. Self-triggered `.beginConfigurationFlag` during park/ensure never leaves air-wall frozen:
+        let parked = await manager.parkGeminiWindow()
+        #expect(parked.ok == true)
+        #expect(manager.isTopologyReconfigurationFrozen == false)
+        #expect(manager.currentFastSnapshot.isEnabled == true)
+
+        // 2. External `.beginConfigurationFlag` freezes wall, then `reconcileTopologyAfterSystemEvent` triggers
+        //    an internal `configureDisplayTopology` (which fires self `.beginConfigurationFlag` again) and MUST
+        //    still unfreeze immediately upon reconcile exit without waiting 5s!
+        let rightMonitor = DisplayInfo(
+            id: 77,
+            frame: StageRect(x: 1920, y: 0, width: 2560, height: 1440),
+            isMain: false,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            name: "DELL U2723QE"
+        )
+        harness.inner.state.withLock { $0.displays.append(rightMonitor) }
+        monitor.handleDisplayReconfiguration(flags: [.beginConfigurationFlag])
+        #expect(manager.isTopologyReconfigurationFrozen == true)
+        #expect(manager.currentFastSnapshot.isEnabled == false)
+
+        let rec = await manager.reconcileTopologyAfterSystemEvent(reason: "cg_display_reconfigured")
+        #expect(rec.ok == true)
+        #expect(manager.isTopologyReconfigurationFrozen == false)
+        #expect(manager.currentFastSnapshot.isEnabled == true)
+        #expect(manager.currentFenceGeometry?.otherPhysicalFrames == [rightMonitor.frame])
+
+        // 3. Concurrent stage transactions across `await` suspension points execute strictly serially in FIFO order
+        //    and NEVER allocate >1 virtual display token!
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { _ = await manager.ensureStage(requestedWindowSize: StageSize(width: 1400, height: 820)) }
+            group.addTask { _ = await manager.reconcileTopologyAfterSystemEvent(reason: "concurrent_1") }
+            group.addTask { _ = await manager.parkGeminiWindow() }
+            group.addTask { _ = await manager.reclaimHeadlessCanvasIfIdle() }
+            group.addTask { _ = await manager.reconcileTopologyAfterSystemEvent(reason: "concurrent_2") }
+            await group.waitForAll()
+        }
+        #expect(harness.observedMaxOverlap == 1)
+        #expect(harness.maxConcurrentTokens == 1)
+        #expect(harness.inner.state.withLock { $0.activeTokens.count } == 1)
+        #expect(await manager.statusSnapshot().isGeminiParked == true)
     }
 }

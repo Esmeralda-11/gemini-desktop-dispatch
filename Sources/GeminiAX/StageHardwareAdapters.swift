@@ -281,6 +281,42 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
         self.productNamesByKey = productNamesByKey
     }
 
+    public mutating func recordPhysicalFramebuffer(
+        vendor: UInt32,
+        product: UInt32,
+        isBuiltInPanel: Bool = false,
+        productName: String? = nil
+    ) {
+        guard vendor != 0,
+            vendor != StageDisplayConstants.gddVendorID,
+            vendor != StageDisplayConstants.unknownEDIDVendorID,
+            vendor != 0xFFFF_FFFF
+        else {
+            return
+        }
+        if isBuiltInPanel && isClamshellClosed {
+            return
+        }
+        let key = VendorProductKey(vendor: vendor, product: product)
+        physicalVendorProducts.insert(key)
+        physicalVendors.insert(vendor)
+        if let trimmed = productName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty
+        {
+            productNamesByKey[key] = trimmed
+        }
+    }
+
+    public mutating func excludeClosedClamshellBuiltin(vendor: UInt32, product: UInt32) {
+        guard isClamshellClosed, vendor != 0 else { return }
+        let key = VendorProductKey(vendor: vendor, product: product)
+        physicalVendorProducts.remove(key)
+        productNamesByKey.removeValue(forKey: key)
+        if !physicalVendorProducts.contains(where: { $0.vendor == vendor }) {
+            physicalVendors.remove(vendor)
+        }
+    }
+
     public func hasPhysicalPort(vendorNumber: UInt32, modelNumber: UInt32) -> Bool {
         guard vendorNumber != 0,
             vendorNumber != StageDisplayConstants.gddVendorID,
@@ -290,13 +326,7 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
             return false
         }
         let key = VendorProductKey(vendor: vendorNumber, product: modelNumber)
-        if physicalVendorProducts.contains(key) {
-            return true
-        }
-        if modelNumber == 0 && physicalVendors.contains(vendorNumber) {
-            return true
-        }
-        return false
+        return physicalVendorProducts.contains(key)
     }
 
     public static func decodePnPManufacturerID(_ raw: String?) -> UInt32? {
@@ -338,24 +368,69 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
         var truth = KernelPhysicalFramebufferTruth(isClamshellClosed: readAppleClamshellClosed())
         collectAppleSiliconMobileFramebuffers(into: &truth)
         collectIODisplayConnectFallback(into: &truth)
+        if truth.isClamshellClosed {
+            var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+            var count: UInt32 = 0
+            if CGGetOnlineDisplayList(32, &ids, &count) == .success {
+                for dispID in ids.prefix(Int(count)) where CGDisplayIsBuiltin(dispID) != 0 {
+                    truth.excludeClosedClamshellBuiltin(
+                        vendor: CGDisplayVendorNumber(dispID),
+                        product: CGDisplayModelNumber(dispID))
+                }
+            }
+        }
         return truth
     }
 
+    private static func cfPropertyBool(_ value: CFTypeRef?) -> Bool? {
+        guard let value else { return nil }
+        if CFGetTypeID(value) == CFBooleanGetTypeID() {
+            return CFBooleanGetValue((value as! CFBoolean))
+        }
+        return (value as? NSNumber)?.boolValue
+    }
+
+    private static func isBuiltInIOServiceEntry(
+        _ entry: io_service_t,
+        displayAttributes: [String: Any]? = nil,
+        displayInfo: [String: Any]? = nil
+    ) -> Bool {
+        if (displayInfo?["IODisplayIsBuiltIn"] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        if (displayAttributes?["BuiltIn"] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        if let transport = displayAttributes?["Transport"] as? [String: Any],
+            let downstream = (transport["Downstream"] as? String)?.lowercased(),
+            downstream == "edp" || downstream == "internal" || downstream == "mipi"
+        {
+            return true
+        }
+        let parentFlags = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        for key in ["BuiltIn", "built-in"] {
+            let prop = IORegistryEntrySearchCFProperty(
+                entry,
+                kIOServicePlane,
+                key as CFString,
+                kCFAllocatorDefault,
+                parentFlags)
+            if cfPropertyBool(prop) == true {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func isVirtualIOServiceEntry(_ entry: io_service_t) -> Bool {
-        if let virtualFlag = IORegistryEntryCreateCFProperty(
+        let virtualFlag = IORegistryEntryCreateCFProperty(
             entry,
             "Virtual" as CFString,
             kCFAllocatorDefault,
             0
-        )?.takeRetainedValue() {
-            if CFGetTypeID(virtualFlag) == CFBooleanGetTypeID(),
-                CFBooleanGetValue((virtualFlag as! CFBoolean))
-            {
-                return true
-            }
-            if (virtualFlag as? NSNumber)?.boolValue == true {
-                return true
-            }
+        )?.takeRetainedValue()
+        if cfPropertyBool(virtualFlag) == true {
+            return true
         }
         var className = [CChar](repeating: 0, count: 128)
         if IOObjectGetClass(entry, &className) == KERN_SUCCESS {
@@ -410,22 +485,14 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
             }
             let legacyVendor = (prodAttrs["LegacyManufacturerID"] as? NSNumber)?.uint32Value
             let pnpVendor = decodePnPManufacturerID(prodAttrs["ManufacturerID"] as? String)
-            guard let vendor = legacyVendor ?? pnpVendor,
-                vendor != 0,
-                vendor != StageDisplayConstants.gddVendorID
-            else {
-                continue
-            }
+            guard let vendor = legacyVendor ?? pnpVendor else { continue }
             let product = (prodAttrs["ProductID"] as? NSNumber)?.uint32Value ?? 0
-            let key = VendorProductKey(vendor: vendor, product: product)
-            truth.physicalVendorProducts.insert(key)
-            truth.physicalVendors.insert(vendor)
-            if let prodName = (prodAttrs["ProductName"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-                !prodName.isEmpty
-            {
-                truth.productNamesByKey[key] = prodName
-            }
+            let builtin = isBuiltInIOServiceEntry(entry, displayAttributes: rawAttrs)
+            truth.recordPhysicalFramebuffer(
+                vendor: vendor,
+                product: product,
+                isBuiltInPanel: builtin,
+                productName: prodAttrs["ProductName"] as? String)
         }
     }
 
@@ -450,22 +517,17 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
                 let info = IODisplayCreateInfoDictionary(
                     entry,
                     UInt32(kIODisplayOnlyPreferredName)
-                )?.takeRetainedValue() as? [String: Any]
-            else {
-                continue
-            }
-            guard let vendor = (info[kDisplayVendorID] as? NSNumber)?.uint32Value,
-                vendor != 0,
-                vendor != StageDisplayConstants.gddVendorID,
-                vendor != StageDisplayConstants.unknownEDIDVendorID,
-                vendor != 0xFFFF_FFFF
+                )?.takeRetainedValue() as? [String: Any],
+                let vendor = (info[kDisplayVendorID] as? NSNumber)?.uint32Value
             else {
                 continue
             }
             let product = (info[kDisplayProductID] as? NSNumber)?.uint32Value ?? 0
-            let key = VendorProductKey(vendor: vendor, product: product)
-            truth.physicalVendorProducts.insert(key)
-            truth.physicalVendors.insert(vendor)
+            let builtin = isBuiltInIOServiceEntry(entry, displayInfo: info)
+            truth.recordPhysicalFramebuffer(
+                vendor: vendor,
+                product: product,
+                isBuiltInPanel: builtin)
         }
     }
 }
@@ -556,7 +618,10 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
             let asleep = CGDisplayIsAsleep(dispID) != 0
             let inMirrorSet = CGDisplayIsInMirrorSet(dispID) != 0
             let mirrorsID = CGDisplayMirrorsDisplay(dispID)
-            let hasPhysFB = builtin || truth.hasPhysicalPort(vendorNumber: vendor, modelNumber: model)
+            let isOpenBuiltin = builtin && !truth.isClamshellClosed
+            let hasPhysFB =
+                isOpenBuiltin
+                || (!builtin && truth.hasPhysicalPort(vendorNumber: vendor, modelNumber: model))
             let key = KernelPhysicalFramebufferTruth.VendorProductKey(vendor: vendor, product: model)
             let resolvedName: String? =
                 if let cached = names[dispID], !cached.isEmpty {
@@ -674,7 +739,8 @@ public final class LiveSystemDisplayController: SystemDisplayControlling, Sendab
             {
                 displaysToUnmirror.append(candidate)
             }
-            for peer in activeList where peer != candidate && CGDisplayMirrorsDisplay(peer) == candidate {
+            for peer in activeList
+            where peer != candidate && CGDisplayMirrorsDisplay(peer) == candidate {
                 if !displaysToUnmirror.contains(peer) {
                     displaysToUnmirror.append(peer)
                 }
@@ -826,7 +892,8 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         -> AXUIElement?
     {
         guard ax.isAXTrusted(),
-            let appEl = providedAppEl ?? ax.runningApp().map({ ax.appElement(for: $0.processIdentifier) })
+            let appEl =
+                providedAppEl ?? ax.runningApp().map({ ax.appElement(for: $0.processIdentifier) })
         else { return nil }
         let wins = ax.copyElementArrayAttribute(appEl, attribute: kAXWindowsAttribute)
         return ax.selectBestWindowElement(in: wins, allowFallback: allowFallback)

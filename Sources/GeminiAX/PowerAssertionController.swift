@@ -84,11 +84,11 @@ public struct LivePowerAssertionDriver: PowerAssertionDriving, Sendable {
 
 /// Reference-counted macOS power & App-Nap assertion controller:
 /// - Holds `PreventUserIdleSystemSleep` + `ProcessInfo.beginActivity` while in-flight workload > 0.
-/// - Briefly holds `PreventUserIdleDisplaySleep` (with hard timeout auto-release) when UI automation
+/// - Briefly holds `PreventUserIdleDisplaySleep` (with 45s hard timeout auto-release) when UI automation
 ///   is active while headless or all displays are asleep.
-/// - Releases 100% of assertions immediately when idle (0 assertions, 0 power overhead).
+/// - Releases 100% of assertions immediately when idle or shut down (0 assertions, 0 power overhead).
 public final class PowerAssertionController: Sendable {
-    public static let defaultDisplayAssertionMaxNanoseconds: UInt64 = 30_000_000_000
+    public static let defaultDisplayAssertionMaxNanoseconds: UInt64 = 45_000_000_000
     public static let systemSleepReason = "gdd.active-in-flight-workload"
     public static let displayWakeReason = "gdd.active-headless-or-asleep-ui-automation"
 
@@ -145,27 +145,16 @@ public final class PowerAssertionController: Sendable {
     }
 
     deinit {
-        let (beginID, idleID) = state.withLockUnchecked { s -> (UUID?, UUID?) in
-            let ids = (s.beginObserverID, s.idleObserverID)
-            s.beginObserverID = nil
-            s.idleObserverID = nil
-            return ids
-        }
-        if let beginID {
-            automationState.unregisterBeginHandler(beginID)
-        }
-        if let idleID {
-            automationState.unregisterIdleReleaseHandler(idleID)
-        }
-        releaseAll()
+        shutdown()
     }
 
     public static func evaluateHeadlessOrDisplayAsleep(displays: [DisplayInfo]) -> Bool {
         let viewers = displays.filter { $0.role.isHumanViewer }
-        if viewers.isEmpty {
-            return true
-        }
-        return viewers.allSatisfy(\.isAsleep)
+        return viewers.isEmpty || viewers.allSatisfy(\.isAsleep)
+    }
+
+    public var isShutdown: Bool {
+        state.withLockUnchecked { $0.isShutdown }
     }
 
     public var snapshot: PowerAssertionSnapshot {
@@ -180,14 +169,36 @@ public final class PowerAssertionController: Sendable {
         }
     }
 
+    /// Permanently marks controller shut down, detaches `StageAutomationState` observers,
+    /// and releases all system, display, and `ProcessInfo` activity assertions.
+    public func shutdown() {
+        let (beginID, idleID) = state.withLockUnchecked { s -> (UUID?, UUID?) in
+            s.isShutdown = true
+            let ids = (s.beginObserverID, s.idleObserverID)
+            s.beginObserverID = nil
+            s.idleObserverID = nil
+            return ids
+        }
+        if let beginID {
+            automationState.unregisterBeginHandler(beginID)
+        }
+        if let idleID {
+            automationState.unregisterIdleReleaseHandler(idleID)
+        }
+        releaseAll()
+    }
+
     @discardableResult
     public func acquireExecutionLease() -> UUID {
         let id = UUID()
-        state.withLockUnchecked { s in
-            guard !s.isShutdown else { return }
+        let accepted = state.withLockUnchecked { s -> Bool in
+            guard !s.isShutdown else { return false }
             s.executionLeases.insert(id)
+            return true
         }
-        reconcileSystemSleepAssertion()
+        if accepted {
+            reconcileSystemSleepAssertion()
+        }
         return id
     }
 
@@ -214,6 +225,7 @@ public final class PowerAssertionController: Sendable {
     }
 
     public func evaluateAutomationDisplayPulse() {
+        guard !isShutdown else { return }
         let isActive = (automationState.probeState(tailDebounceMs: 0) == .active)
         guard isActive, isHeadlessOrDisplayAsleepProvider() else {
             if !isActive {
@@ -270,19 +282,22 @@ public final class PowerAssertionController: Sendable {
     }
 
     private func reconcileSystemSleepAssertion() {
-        let shouldHold = state.withLockUnchecked { s in
-            !s.isShutdown && (!s.executionLeases.isEmpty || s.observedWorkloadCount > 0)
+        let (shouldHold, needSys, needAct) = state.withLockUnchecked { s -> (Bool, Bool, Bool) in
+            let active = !s.isShutdown && (!s.executionLeases.isEmpty || s.observedWorkloadCount > 0)
+            guard active else { return (false, false, false) }
+            return (true, s.systemAssertionID == nil, s.processActivityToken == nil)
         }
         if shouldHold {
-            let needsCreate = state.withLockUnchecked { s in
-                s.systemAssertionID == nil || s.processActivityToken == nil
-            }
-            guard needsCreate else { return }
-            let createdSys = driver.createAssertion(
-                kind: .preventUserIdleSystemSleep,
-                reason: Self.systemSleepReason
-            )
-            let createdAct = driver.beginProcessActivity(reason: Self.systemSleepReason)
+            guard needSys || needAct else { return }
+            let createdSys =
+                needSys
+                ? driver.createAssertion(
+                    kind: .preventUserIdleSystemSleep,
+                    reason: Self.systemSleepReason
+                )
+                : nil
+            let createdAct =
+                needAct ? driver.beginProcessActivity(reason: Self.systemSleepReason) : nil
             let (redundantSys, redundantAct) = state.withLockUnchecked {
                 s -> (UInt32?, (any Sendable)?) in
                 let stillNeeded =
@@ -292,15 +307,19 @@ public final class PowerAssertionController: Sendable {
                 }
                 var unusedSys: UInt32?
                 var unusedAct: (any Sendable)?
-                if s.systemAssertionID == nil {
-                    s.systemAssertionID = createdSys
-                } else {
-                    unusedSys = createdSys
+                if let createdSys {
+                    if s.systemAssertionID == nil {
+                        s.systemAssertionID = createdSys
+                    } else {
+                        unusedSys = createdSys
+                    }
                 }
-                if s.processActivityToken == nil {
-                    s.processActivityToken = createdAct
-                } else {
-                    unusedAct = createdAct
+                if let createdAct {
+                    if s.processActivityToken == nil {
+                        s.processActivityToken = createdAct
+                    } else {
+                        unusedAct = createdAct
+                    }
                 }
                 return (unusedSys, unusedAct)
             }
@@ -312,7 +331,8 @@ public final class PowerAssertionController: Sendable {
             }
         } else {
             let (oldSys, oldAct) = state.withLockUnchecked { s -> (UInt32?, (any Sendable)?) in
-                guard s.executionLeases.isEmpty && s.observedWorkloadCount == 0 else {
+                guard s.isShutdown || (s.executionLeases.isEmpty && s.observedWorkloadCount == 0)
+                else {
                     return (nil, nil)
                 }
                 let out = (s.systemAssertionID, s.processActivityToken)
@@ -330,10 +350,11 @@ public final class PowerAssertionController: Sendable {
     }
 
     private func acquireDisplayAssertionIfNeeded() {
-        let alreadyHeld = state.withLockUnchecked { s in
-            s.isShutdown || s.displayAssertionID != nil
+        let startGen: UInt64? = state.withLockUnchecked { s in
+            guard !s.isShutdown, s.displayAssertionID == nil else { return nil }
+            return s.displayAssertionGeneration
         }
-        guard !alreadyHeld else { return }
+        guard let startGen else { return }
         guard
             let newID = driver.createAssertion(
                 kind: .preventUserIdleDisplaySleep,
@@ -344,7 +365,12 @@ public final class PowerAssertionController: Sendable {
         }
         let maxNs = displayAssertionMaxNanoseconds
         let (installedGen, rejectedID) = state.withLockUnchecked { s -> (UInt64?, UInt32?) in
-            guard !s.isShutdown, s.displayAssertionID == nil else {
+            let stillActive =
+                !s.isShutdown
+                && s.displayAssertionID == nil
+                && s.displayAssertionGeneration == startGen
+                && automationState.probeState(tailDebounceMs: 0) == .active
+            guard stillActive else {
                 return (nil, newID)
             }
             s.displayAssertionGeneration &+= 1
@@ -363,7 +389,10 @@ public final class PowerAssertionController: Sendable {
             self.expireDisplayAssertionIfMatching(generation: gen)
         }
         let staleTask = state.withLockUnchecked { s -> Task<Void, Never>? in
-            guard s.displayAssertionGeneration == gen, s.displayAssertionID != nil else {
+            guard !s.isShutdown,
+                s.displayAssertionGeneration == gen,
+                s.displayAssertionID != nil
+            else {
                 return timeoutTask
             }
             let prev = s.displayTimeoutTask
