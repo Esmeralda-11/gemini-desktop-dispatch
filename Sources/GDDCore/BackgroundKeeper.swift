@@ -5,7 +5,8 @@ import os
 extension ExecutionPipeline {
     private func makeSafeSidebarDeleteCheck() -> @Sendable (String) async -> Bool {
         { [self] cid in
-            self.ledger.isManagedConversationSafeForGC(cid, inFlightHarvestRunIds: self.uiActor.inFlightHarvestRunIds())
+            self.ledger.isManagedConversationSafeForGC(
+                cid, inFlightHarvestRunIds: self.uiActor.inFlightHarvestRunIds())
         }
     }
 
@@ -17,7 +18,9 @@ extension ExecutionPipeline {
         }
     }
 
-    public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async -> RunSnapshotGCResult? {
+    public func runDiskSnapshotGC(now: Double? = nil, dryRun: Bool = false) async
+        -> RunSnapshotGCResult?
+    {
         let tickNow = now ?? nowProvider()
         let config = loadConfig().snapshotGC
         guard config.enabled else {
@@ -28,7 +31,8 @@ extension ExecutionPipeline {
         for r in ledger.listRuns(limit: 10_000) + ledger.listRuns(limit: 10_000, activeOnly: true) {
             runsById[r.runId] = r
         }
-        let activeLeased = Set(ledger.loadAllSlots().compactMap { $0.status != "idle" ? $0.runId : nil })
+        let activeLeased = Set(
+            ledger.loadAllSlots().compactMap { $0.status != "idle" ? $0.runId : nil })
         let inFlightHarvest = uiActor.inFlightHarvestRunIds()
         let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: Task.isCancelled)
         let runsRoot = workspace.runsRoot
@@ -137,7 +141,8 @@ extension ExecutionPipeline {
         for cid in allIds where !accounted.contains(cid) {
             finalOutcome.failedOrYieldedIds.append(cid)
         }
-        return SidebarGCResult(dryRun: false, plan: plan, outcome: finalOutcome, diskSnapshots: diskResult)
+        return SidebarGCResult(
+            dryRun: false, plan: plan, outcome: finalOutcome, diskSnapshots: diskResult)
     }
 
     @discardableResult
@@ -193,7 +198,8 @@ extension ExecutionPipeline {
                 let (dir, depth) = queue[head]
                 head += 1
                 guard depth <= 10,
-                    let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                    let items = try? FileManager.default.contentsOfDirectory(
+                        at: dir, includingPropertiesForKeys: nil)
                 else { continue }
                 for item in items {
                     if scannedEntries >= budget { return false }
@@ -211,14 +217,20 @@ extension ExecutionPipeline {
         if scanBFS(root.appendingPathComponent("outputs", isDirectory: true), budget: outputsBudget) {
             return true
         }
-        let gitMarkers = ["workspace/.git/index", "workspace/.git/logs/HEAD", ".git/index", ".git/logs/HEAD"]
+        let gitMarkers = [
+            "workspace/.git/index", "workspace/.git/logs/HEAD", ".git/index", ".git/logs/HEAD",
+        ]
         if gitMarkers.contains(where: {
-            statNonSymlink(root.appendingPathComponent($0).path).map { $0.fmt == S_IFREG && $0.mtime >= cutoff } == true
+            statNonSymlink(root.appendingPathComponent($0).path).map {
+                $0.fmt == S_IFREG && $0.mtime >= cutoff
+            } == true
         }) {
             return true
         }
         let packRootSkip = skip.union(["BRIEF.md", "STATUS.json", "inputs", "outputs", "workspace"])
-        if let rootItems = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+        if let rootItems = try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil)
+        {
             var rootScanned = 0
             for item in rootItems {
                 if rootScanned >= 128 { break }
@@ -228,19 +240,23 @@ extension ExecutionPipeline {
                 if (info.fmt == S_IFREG || info.fmt == S_IFDIR) && info.mtime >= cutoff { return true }
             }
         }
-        return scanBFS(root.appendingPathComponent("workspace", isDirectory: true), budget: maxScannedEntries)
+        return scanBFS(
+            root.appendingPathComponent("workspace", isDirectory: true), budget: maxScannedEntries)
     }
 
     internal func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
-        for slot in ledger.loadAllSlots() where slot.status == "leased" {
-            guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now, let run = ledger.getRun(rid),
+        for rawSlot in ledger.loadAllSlots() where rawSlot.status == "leased" {
+            let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
+            guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now,
+                let run = ledger.getRun(rid),
                 run.status == .running || run.status == .needsApproval, run.slotId == slot.slotId,
                 Self.slotOwnsRun(slot, run)
             else { continue }
             let hasDisk = Self.hasRecentSlotDiskActivity(
                 slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now)
             let idleAge = max(0, now - (run.lastProgressAt ?? run.createdAt))
-            let withinInitialGrace = now <= exp + 600 && idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
+            let withinInitialGrace =
+                now <= exp + 600 && idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
             if run.status == .needsApproval || hasDisk || withinInitialGrace {
                 workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now)
             }
@@ -248,7 +264,9 @@ extension ExecutionPipeline {
     }
 
     private func reconcileExpiredQuarantinedSlots(now: Double) async -> Bool {
-        let dueSlots = ledger.loadAllSlots().filter { $0.status == "quarantined" && $0.isExpired(at: now) }
+        let dueSlots = ledger.loadAllSlots().filter {
+            $0.status == "quarantined" && $0.isExpired(at: now)
+        }
         guard !dueSlots.isEmpty else { return false }
         let frontmost = await driver.isGeminiWindowFrontmost()
         var didMutateAny = false
@@ -262,9 +280,10 @@ extension ExecutionPipeline {
                 if !hitHardCap { continue }
                 stopped = false
             } else {
-                stopped = (try? await uiActor.withSerialUI {
-                    await driver.stopTurn(convId, allowUnminimize: false)
-                }) ?? false
+                stopped =
+                    (try? await uiActor.withSerialUI {
+                        await driver.stopTurn(convId, allowUnminimize: false)
+                    }) ?? false
             }
             guard let live = ledger.loadAllSlots().first(where: { $0.slotId == qSlot.slotId }),
                 live.status == "quarantined", live.leaseId == qSlot.leaseId
@@ -286,7 +305,9 @@ extension ExecutionPipeline {
         return didMutateAny
     }
 
-    public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
+    public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async
+        -> BackgroundKeeperTickReport
+    {
         let counts = Task.isCancelled ? (running: 0, queued: 0) : ledger.activeRunningAndQueuedCounts()
         if Task.isCancelled { return BackgroundKeeperTickReport(shortCircuited: true) }
         let cfg = loadConfig()
@@ -294,7 +315,8 @@ extension ExecutionPipeline {
         var diskDeletedCount = 0
         var diskReclaimedBytes: UInt64 = 0
         if cfg.snapshotGC.enabled,
-            await uiActor.canRunDiskSnapshotGC(now: now, intervalSeconds: cfg.snapshotGC.backgroundIntervalSeconds)
+            await uiActor.canRunDiskSnapshotGC(
+                now: now, intervalSeconds: cfg.snapshotGC.backgroundIntervalSeconds)
         {
             await uiActor.recordDiskSnapshotGCCompleted(at: now)
             if let snapRes = await runDiskSnapshotGC(now: now, dryRun: false) {
@@ -348,10 +370,12 @@ extension ExecutionPipeline {
             let frontmostForApproval = await driver.isGeminiWindowFrontmost()
             for approvalRun in ledger.listPendingApprovalRuns(limit: 16) {
                 if Task.isCancelled { break }
-                guard approvalRun.status == .needsApproval, !(await uiActor.isHarvestInFlight(approvalRun.runId))
+                guard approvalRun.status == .needsApproval,
+                    !(await uiActor.isHarvestInFlight(approvalRun.runId))
                 else { continue }
                 if approvalRun.strategy.usesSlot, let slotPath = approvalRun.folder,
-                    let st = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: approvalRun.runNonce)?
+                    let st = workspace.readValidBeacon(
+                        slotPath: slotPath, expectedNonce: approvalRun.runNonce)?
                         .status?.lowercased(),
                     ["done", "failed"].contains(st)
                 {
@@ -362,7 +386,8 @@ extension ExecutionPipeline {
                     }
                     continue
                 }
-                guard !frontmostForApproval, (now - (approvalRun.lastProgressAt ?? approvalRun.updatedAt)) >= 30.0
+                guard !frontmostForApproval,
+                    (now - (approvalRun.lastProgressAt ?? approvalRun.updatedAt)) >= 30.0
                 else { continue }
                 if let u = try? await pollSingleRunOnce(
                     approvalRun, verifyProfile: .none, checkAXNow: true, autoDrain: false)
@@ -382,23 +407,33 @@ extension ExecutionPipeline {
                     .lowercased(),
                 ["done", "failed", "needs_approval", "blocked"].contains(st)
             {
-                if let u = try? await pollSingleRunOnce(run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+                if let u = try? await pollSingleRunOnce(
+                    run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
                 {
                     recordPollOutcome(u)
                 }
                 continue
             }
-            guard let sid = run.slotId, let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }) else {
+            guard let sid = run.slotId,
+                let rawSlot = ledger.loadAllSlots().first(where: { $0.slotId == sid })
+            else {
                 continue
             }
             func verifyOwned(_ candidate: SlotLeaseRecord?) -> Bool {
                 if let candidate, Self.slotOwnsRun(candidate, run) { return true }
-                _ = cancelOrphanedSlotRun(run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).")
+                _ = cancelOrphanedSlotRun(
+                    run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).")
                 return false
             }
-            guard verifyOwned(slot), let expiresAt = slot.expiresAt else { continue }
+            guard verifyOwned(rawSlot) else { continue }
+            let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
+            guard let expiresAt = slot.expiresAt else { continue }
+            if workspace.isMonotonicLeaseActive(for: slot, at: now) {
+                continue
+            }
             let slotPath = run.folder ?? slot.path
-            let hasDiskActivity = Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now)
+            let hasDiskActivity = Self.hasRecentSlotDiskActivity(
+                slotPath: slotPath, withinSeconds: 600, now: now)
             if hasDiskActivity {
                 if expiresAt - now < 300 {
                     workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, now: now)
@@ -411,12 +446,23 @@ extension ExecutionPipeline {
             if now <= expiresAt + 600 {
                 continue
             }
-            let wallElapsed = max(0, now - run.createdAt)
+            let activeElapsed = workspace.activeLeaseElapsedSeconds(
+                for: slot, wallNow: now, fallbackCreatedAt: run.createdAt)
             let activeConvId = !run.conversationId.isEmpty ? run.conversationId : (slot.convId ?? "")
-            if wallElapsed < 10_800, !activeConvId.isEmpty, !activeConvId.hasPrefix("pending-") {
+            if activeElapsed < 10_800, !activeConvId.isEmpty {
+                if activeConvId.hasPrefix("pending-") {
+                    _ = try? await uiActor.withSerialUI {
+                        await driver.dismissOrphanSidebarDeleteModals()
+                    }
+                    workspace.renewSlotLease(
+                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+                    continue
+                }
                 let probe =
-                    (try? await uiActor.withSerialUI { await driver.probeConversationGeneration(activeConvId) })
-                    ?? .notGenerating
+                    (try? await uiActor.withSerialUI {
+                        await driver.probeConversationGeneration(activeConvId)
+                    })
+                    ?? .indeterminate(reason: "serial_ui_interrupted")
                 switch probe {
                 case .generating:
                     workspace.renewSlotLease(
@@ -427,20 +473,29 @@ extension ExecutionPipeline {
                     }
                     continue
                 case .deferredForeground:
-                    workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+                    workspace.renewSlotLease(
+                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+                    continue
+                case .indeterminate:
+                    _ = try? await uiActor.withSerialUI {
+                        await driver.dismissOrphanSidebarDeleteModals()
+                    }
+                    workspace.renewSlotLease(
+                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
                     continue
                 case .notGenerating:
                     break
                 }
             }
             let frontmostForReap = await driver.isGeminiWindowFrontmost()
-            if frontmostForReap && wallElapsed < 10_800 {
+            if frontmostForReap && activeElapsed < 10_800 {
                 continue
             }
             guard await uiActor.tryClaimHarvest(run.runId) else { continue }
             defer { uiActor.releaseHarvestSync(run.runId) }
             guard verifyOwned(ledger.loadAllSlots().first(where: { $0.slotId == sid })) else { continue }
-            if let lateStatus = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: run.runNonce)?.status?
+            if let lateStatus = workspace.readValidBeacon(
+                slotPath: slotPath, expectedNonce: run.runNonce)?.status?
                 .lowercased(),
                 ["done", "failed", "needs_approval", "blocked"].contains(lateStatus)
             {
@@ -480,12 +535,15 @@ extension ExecutionPipeline {
                 .appendingPathComponent("workspace", isDirectory: true).path
             let wsExists = FileManager.default.fileExists(atPath: wsPath)
             let snap =
-                ((run.strategy == .slotGit && wsExists) || Self.slotOutputsContainAnyFile(slotPath: slotPath))
-                ? ((try? await workspace.snapshotPartial(slotPath: slotPath, runId: run.runId, tag: "orphan"))
+                ((run.strategy == .slotGit && wsExists)
+                    || Self.slotOutputsContainAnyFile(slotPath: slotPath))
+                ? ((try? await workspace.snapshotPartial(
+                    slotPath: slotPath, runId: run.runId, tag: "orphan"))
                     ?? run.partialSnapshotPath)
                 : run.partialSnapshotPath
             if cancelOrphanedSlotRun(
-                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).", partialSnapshot: snap),
+                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).",
+                partialSnapshot: snap),
                 let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
                 Self.slotOwnsRun(rechecked, run)
             {
@@ -506,19 +564,19 @@ extension ExecutionPipeline {
             }
         }
         if !Task.isCancelled {
-            report.reapedOrphanIds.append(contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
+            report.reapedOrphanIds.append(
+                contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
         }
         func drainQueuedIfReady() async {
-            if !Task.isCancelled && ledger.queuedRunCount() > 0 && !hasPendingApprovalRuns()
-                && shouldAutoDrainProvider()
-            {
+            if !Task.isCancelled && ledger.queuedRunCount() > 0 && shouldAutoDrainProvider() {
                 report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
             }
         }
         await drainQueuedIfReady()
         if !Task.isCancelled {
             let sidebarRuns =
-                ledger.listActiveRuns(strategy: .askImage) + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
+                ledger.listActiveRuns(strategy: .askImage)
+                + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
             if !sidebarRuns.isEmpty {
                 let snap =
                     (try? await uiActor.withSerialUI { await driver.readSidebarReadySnapshot() })
@@ -530,7 +588,8 @@ extension ExecutionPipeline {
                     let isPending = convId.isEmpty || convId.hasPrefix("pending-")
                     let isStale =
                         (now - (run.lastProgressAt ?? run.updatedAt)) >= 30.0 && (now - run.createdAt) < 3600.0
-                    guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStale else {
+                    guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStale
+                    else {
                         continue
                     }
                     if let u = try? await pollSingleRunOnce(

@@ -20,6 +20,8 @@ actor SharedMockGeminiDriver: GeminiDriving {
     var submitErrorOnce: Error?
     var submitErrorByApp: [String: Error] = [:]
     var beforeCardCountForFollowup: Int?
+    var openBlockingModal = false
+    var recallHoldActive = false
     var submitHook: (@Sendable (SubmitRequest, Int) async throws -> SubmitResult?)?
     var readHook: (@Sendable (ConversationRef) async throws -> TurnState?)?
     var pendingResolveHook: (@Sendable (ConversationRef) async throws -> ConversationRef?)?
@@ -37,6 +39,10 @@ actor SharedMockGeminiDriver: GeminiDriving {
 
     func setAuthorizedFolders(_ folders: [AuthorizedFolderEntry]) { authorizedFolders = folders }
     func setDefaultTurnState(_ state: TurnState) { defaultTurnState = state }
+    func setOpenBlockingModal(_ blocked: Bool) { openBlockingModal = blocked }
+    func setRecallHoldActive(_ active: Bool) { recallHoldActive = active }
+    func hasOpenBlockingWindowModal() async -> Bool { openBlockingModal }
+    func hasRecallHold() async -> Bool { recallHoldActive }
     func setResponses(for convId: String, states: [TurnState]) {
         readOutcomesByConv[convId] = states.map(Result.success)
     }

@@ -351,7 +351,10 @@ struct V5BlindReview11GroupsTests {
             reconnectBudgetNanoseconds: 500_000_000,
             enableAutoBootstrap: false,
             transportOverride: { req, _ in
-                let n = attemptCounter.withLock { $0 += 1; return $0 }
+                let n = attemptCounter.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
                 if n == 1 {
                     return .success(DaemonRPCResponse(
                         requestId: req.requestId,

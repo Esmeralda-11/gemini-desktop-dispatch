@@ -162,6 +162,7 @@ extension GeminiDriver {
     internal struct MentionSelectionOps<Popover, Button> {
         var now: () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 }
         var sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+        var ensureNoPreExistingBlockingModal: () throws -> Void = {}
         var focusAndClearComposer: () throws -> Void
         var typeMentionQuery: (String) throws -> Void
         var findOpenPopover: () -> Popover?
@@ -230,6 +231,7 @@ extension GeminiDriver {
         ops: MentionSelectionOps<Popover, Button>
     ) async throws -> ConnectedAppMentionSelectionOutcome {
         let cleanApp = try Security.validateConnectedAppName(rawConnectedApp)
+        try ops.ensureNoPreExistingBlockingModal()
 
         func pollUntil<T>(timeout: TimeInterval, _ check: () -> T?) async throws -> T? {
             let deadline = ops.now() + max(0, timeout)
@@ -332,13 +334,36 @@ extension GeminiDriver {
     internal func selectConnectedAppMentionAndAppendPrompt(
         rawConnectedApp: String, prompt: String, in window: AXUIElement, pid: pid_t
     ) async throws -> ConnectedAppMentionSelectionOutcome {
-        let composer = try await awaitComposerElement(in: window)
         let appEl = ax.appElement(for: pid)
+        if !sidebarDeleteTracker.isActive,
+            !ax.findOpenModalContainers(appEl: appEl, window: window).isEmpty
+        {
+            _ = await dismissSidebarDeleteModalsInWindow(appEl: appEl, window: window)
+        }
+        let preExistingModals = ax.findOpenModalContainers(appEl: appEl, window: window)
+        var hasBlockingPreExistingModal = false
+        for modal in preExistingModals {
+            if !(await isLiveSidebarDeleteModal(modal)) {
+                hasBlockingPreExistingModal = true
+                break
+            }
+        }
+        if hasBlockingPreExistingModal {
+            throw DriverError.transientWindowLost(
+                "Gemini.app window is blocked by an open modal dialog.")
+        }
+        let composer = try await awaitComposerElement(in: window)
         let resolveLiveComposer = { self.liveComposerElement(in: window) ?? composer }
         return try await Self.driveConnectedAppMentionSelection(
             rawConnectedApp: rawConnectedApp,
             prompt: prompt,
             ops: MentionSelectionOps(
+                ensureNoPreExistingBlockingModal: {
+                    if hasBlockingPreExistingModal {
+                        throw DriverError.transientWindowLost(
+                            "Gemini.app window is blocked by an open modal dialog.")
+                    }
+                },
                 focusAndClearComposer: {
                     let liveComp = resolveLiveComposer()
                     _ = self.ax.setFocused(liveComp)
@@ -376,9 +401,17 @@ extension GeminiDriver {
                     return self.ax.press(btn)
                 },
                 dismissUnexpectedModalsIfPresent: {
-                    let modals = self.ax.findOpenModalContainers(appEl: appEl, window: window)
+                    let modals = self.ax.findOpenModalContainers(appEl: appEl, window: window).filter {
+                        candidate in
+                        !preExistingModals.contains { CFEqual($0, candidate) }
+                    }
                     guard !modals.isEmpty else { return false }
+                    var dismissedAny = false
                     for modal in modals {
+                        if GeminiSelectors.isSidebarDeleteConfirmationModal(self.ax.readShallowNode(modal)) {
+                            continue
+                        }
+                        dismissedAny = true
                         self.ax.setMessagingTimeout(modal, seconds: 0.8)
                         if self.ax.cancel(modal) != .success,
                             let cancelBtn = self.ax.findFirstElement(
@@ -392,7 +425,7 @@ extension GeminiDriver {
                             _ = self.ax.press(cancelBtn)
                         }
                     }
-                    return true
+                    return dismissedAny
                 },
                 appendPromptBodyAtCaret: { remainingBody in
                     let liveComp = resolveLiveComposer()

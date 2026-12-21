@@ -55,17 +55,23 @@ extension ExecutionPipeline {
     }
 
     internal func reconcileStaleClaimingRuns(now: Double) {
-        let claiming = ledger.listQueuedRuns(limit: 32).filter { $0.status == .queued && $0.slotId == "claiming" }
+        let claiming = ledger.listQueuedRuns(limit: 32).filter {
+            $0.status == .queued && $0.slotId == "claiming"
+        }
         guard !claiming.isEmpty else { return }
         let allSlots = workspace.slotStatus()
-        let activeLeaseRunIds = Set(allSlots.compactMap { !$0.isClaimable(at: now) ? $0.runId : nil })
+        let activeLeaseRunIds = Set(
+            allSlots.compactMap { !workspace.isSlotClaimable($0, at: now) ? $0.runId : nil })
         for c in claiming where !isClaimingInFlight(c.runId) {
             let boundSlots = allSlots.filter { $0.runId == c.runId && $0.status != "idle" }
             guard
-                (now - c.updatedAt) > 180 || boundSlots.contains(where: { $0.isClaimable(at: now) })
+                (now - c.updatedAt) > 180
+                    || boundSlots.contains(where: { workspace.isSlotClaimable($0, at: now) })
                     || !activeLeaseRunIds.contains(c.runId)
             else { continue }
-            for slot in boundSlots { _ = try? workspace.releaseSlot(slot.leaseId ?? slot.slotId, force: true) }
+            for slot in boundSlots {
+                _ = try? workspace.releaseSlot(slot.leaseId ?? slot.slotId, force: true)
+            }
             _ = try? ledger.mutateRun(c.runId) {
                 if $0.status == .queued && $0.slotId == "claiming" { ($0.slotId, $0.leaseId) = (nil, nil) }
             }
@@ -79,7 +85,8 @@ extension ExecutionPipeline {
             for j in (i + 1)..<tracks.count
             where tracks[j].folder != nil && Security.pathsOverlap(tracks[i].folder!, tracks[j].folder!) {
                 throw SecurityError.forbiddenMountPath(
-                    "Concurrent tasks mount overlapping folders ('\(tracks[i].folder!)' vs '\(tracks[j].folder!)').")
+                    "Concurrent tasks mount overlapping folders ('\(tracks[i].folder!)' vs '\(tracks[j].folder!)')."
+                )
             }
         }
         try files.forEach { _ = try Security.validateInputFile($0.path) }
@@ -89,24 +96,30 @@ extension ExecutionPipeline {
             if let sr = track.sourceRepo, !sr.isEmpty {
                 let validSR = try Security.validateMountFolderPath(sr)
                 if track.strategy == .slotGit
-                    && !FileManager.default.fileExists(atPath: (validSR as NSString).appendingPathComponent(".git"))
+                    && !FileManager.default.fileExists(
+                        atPath: (validSR as NSString).appendingPathComponent(".git"))
                 {
                     throw SecurityError.invalidPath("Not a git repo: \(validSR)")
                 }
             }
             if let ef = track.folder, !ef.isEmpty { _ = try Security.validateMountFolderPath(ef) }
             if let out = track.outputFile, !out.isEmpty { _ = try Security.validateOutputPath(out) }
-            if let imgs = track.inputFiles, !imgs.isEmpty { _ = try Security.validateReferenceImageFiles(imgs) }
+            if let imgs = track.inputFiles, !imgs.isEmpty {
+                _ = try Security.validateReferenceImageFiles(imgs)
+            }
         }
     }
 
     internal static func activateSlotRun(
-        _ rec: inout RunRecord, acq: AcquiredWorkspace, sub: SubmitResult, nonce: String, startedAt: Double,
+        _ rec: inout RunRecord, acq: AcquiredWorkspace, sub: SubmitResult, nonce: String,
+        startedAt: Double,
         note: String?
     ) {
         (rec.status, rec.deliveryState, rec.conversationId, rec.model) =
             (.running, .running, sub.conversation.id, sub.appliedModel)
-        (rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (acq.slotId, acq.leaseId, acq.slotPath, acq.workDir)
+        (rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (
+            acq.slotId, acq.leaseId, acq.slotPath, acq.workDir
+        )
         (rec.branch, rec.baseCommit, rec.sourceRepo) = (
             acq.branch ?? rec.branch, acq.baseCommit ?? rec.baseCommit, acq.sourceRepo ?? rec.sourceRepo
         )
@@ -118,7 +131,8 @@ extension ExecutionPipeline {
     }
 
     private static func activateNonSlotRun(
-        _ rec: inout RunRecord, sub: SubmitResult, appliedMode: GeminiMode, isImage: Bool, fallbackFolder: String?,
+        _ rec: inout RunRecord, sub: SubmitResult, appliedMode: GeminiMode, isImage: Bool,
+        fallbackFolder: String?,
         connectedApp: String?, trackCards: Bool, startedAt: Double, note: String?
     ) {
         (rec.status, rec.deliveryState, rec.conversationId, rec.model) =
@@ -155,7 +169,8 @@ extension ExecutionPipeline {
             rollbackCancelledSlotClaim(acq: acq)
             return (false, preRec ?? ledger.getRun(runId))
         }
-        let req = SubmitRequest(prompt: ignitionPrompt, mode: .task, model: model, level: nil, folder: acq.slotPath)
+        let req = SubmitRequest(
+            prompt: ignitionPrompt, mode: .task, model: model, level: nil, folder: acq.slotPath)
         do {
             return try await submitBoundSlotRequest(req, workspace: acq) { sub in
                 var activated = false
@@ -165,7 +180,8 @@ extension ExecutionPipeline {
                     guard rec.status == .queued else { return }
                     activated = true
                     rec.title = slotTitle
-                    Self.activateSlotRun(&rec, acq: acq, sub: sub, nonce: nonce, startedAt: ts, note: mergedNote)
+                    Self.activateSlotRun(
+                        &rec, acq: acq, sub: sub, nonce: nonce, startedAt: ts, note: mergedNote)
                 }
                 if !activated {
                     self.rollbackCancelledSlotClaim(acq: acq)
@@ -201,7 +217,8 @@ extension ExecutionPipeline {
         let req = SubmitRequest(
             prompt: prompt, mode: effectiveMode, model: model, level: effectiveLevel,
             folder: isImage ? nil : folder,
-            imageGen: isImage ? ImageGenerationOptions(aspectRatio: aspectRatio, inputFiles: inputFiles) : nil,
+            imageGen: isImage
+                ? ImageGenerationOptions(aspectRatio: aspectRatio, inputFiles: inputFiles) : nil,
             referenceImages: isImage ? [] : inputFiles, connectedApp: isImage ? nil : connectedApp)
         return try await uiActor.withSerialUI {
             if let qid = requireQueuedRunId, self.ledger.getRun(qid)?.status != .queued { return nil }
@@ -258,27 +275,33 @@ extension ExecutionPipeline {
     }
 
     public func launchPlan(
-        tracks: [CompiledTrack], files: [ContextFileSpec] = [], repoDir: String? = nil, diff: String? = nil,
+        tracks: [CompiledTrack], files: [ContextFileSpec] = [], repoDir: String? = nil,
+        diff: String? = nil,
         verifyProfile: VerifyProfile = .none, reviewGate: Bool = false, outputFile: String? = nil,
-        sessionId: String? = nil, detach: Bool = false, authorizedFolders: [AuthorizedFolderEntry]? = nil
+        sessionId: String? = nil, detach: Bool = false,
+        authorizedFolders: [AuthorizedFolderEntry]? = nil
     ) async throws -> (runs: [RunRecord], warnings: [String]) {
         let validatedOut = try Self.validateOptionalOutputFile(outputFile)
         try validateLaunchPlanInputs(tracks: tracks, files: files, repoDir: repoDir, diff: diff)
-        let purelyDeferredDetached = detach && tracks.count > 1 && tracks.allSatisfy { !$0.strategy.usesSlot }
+        let purelyDeferredDetached =
+            detach && tracks.count > 1 && tracks.allSatisfy { !$0.strategy.usesSlot }
         let executeBody: @Sendable () async throws -> (runs: [RunRecord], warnings: [String]) = {
             let authFolders: [AuthorizedFolderEntry]
             if purelyDeferredDetached {
                 authFolders = []
             } else {
                 authFolders =
-                    if let provided = authorizedFolders { provided } else { await self.currentAuthorizedFolders() }
-                self.refreshGraceProtectedLeases()
-                if self.shouldAutoDrainProvider() && !self.hasPendingApprovalRuns() {
+                    if let provided = authorizedFolders { provided } else {
+                        await self.currentAuthorizedFolders()
+                    }
+                self.refreshGraceProtectedLeases(now: self.nowProvider())
+                if self.shouldAutoDrainProvider() {
                     _ = await self.drainQueueCore(authorizedFolders: authFolders)
                 }
             }
             var (launched, warnings, queuedCountInBatch): ([RunRecord], [String], Int) = ([], [], 0)
-            let batchId: String? = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
+            let batchId: String? =
+                tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
             let batchOut: String? = tracks.count > 1 ? validatedOut : nil
             let baseNow = Date().timeIntervalSince1970
             let reqVerifyRaw = verifyProfile != .none ? verifyProfile.rawValue : nil
@@ -337,13 +360,19 @@ extension ExecutionPipeline {
                         let hasPriorQueuedSlot = self.ledger.listQueuedRuns(limit: 32).contains {
                             $0.strategy.usesSlot && $0.slotId == nil
                         }
-                        guard !hasPriorQueuedSlot && self.workspace.idleSlotCount(authorizedFolders: authFolders) > 0
+                        let windowBlocked = await self.driver.hasBlockingWindowModalOrRecallHold()
+                        guard
+                            !windowBlocked
+                                && !hasPriorQueuedSlot
+                                && self.workspace.idleSlotCount(authorizedFolders: authFolders) > 0
                         else {
+                            let queueTag =
+                                windowBlocked ? "queued_waiting_for_window_unblock" : "queued_waiting_for_slot"
                             let queued = makeSeedRecord(
                                 title: queuedTitle, mode: .task, level: nil, status: .queued, verifyReq: true
                             ) {
                                 ($0.stage, $0.reviewGate, $0.sourceRepo) = (slotStage, reviewGate, resolvedRepo)
-                                $0.note = Self.joinNotes(track.note, "queued_waiting_for_slot")
+                                $0.note = Self.joinNotes(track.note, queueTag)
                                 $0.queuedSpecJSON = specJSON
                             }
                             launched.append(try self.upsertAndReturn(queued))
@@ -373,6 +402,22 @@ extension ExecutionPipeline {
                             {
                                 acquiredLeaseId = acq.leaseId
                                 warnings.append(contentsOf: acq.warnings)
+                                if await self.driver.hasBlockingWindowModalOrRecallHold() {
+                                    self.rollbackCancelledSlotClaim(acq: acq)
+                                    acquiredLeaseId = nil
+                                    var didQueue = false
+                                    let queuedRec = try self.ledger.mutateRun(runId) { rec in
+                                        guard rec.status == .queued else { return }
+                                        didQueue = true
+                                        (rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (nil, nil, nil, nil)
+                                        rec.note = Self.joinNotes(track.note, "queued_waiting_for_window_unblock")
+                                    }
+                                    if let queuedRec {
+                                        launched.append(queuedRec)
+                                        if didQueue { queuedCountInBatch += 1 }
+                                    }
+                                    continue
+                                }
                                 let slotTitle = track.roleLabel ?? "Slot \(acq.slotId) (\(slotMode))"
                                 let outcome = try await self.activateAndLaunchSlotRun(
                                     runId: runId, acq: acq,
@@ -401,6 +446,22 @@ extension ExecutionPipeline {
                                     launched.append(queuedRec)
                                     if didQueue { queuedCountInBatch += 1 }
                                 }
+                            }
+                        } catch let err as DriverError
+                            where err.isRecoverableTransient
+                            && err.localizedDescription.contains("blocked by an open modal")
+                        {
+                            self.releaseSlotsOwnedByRun(runId: runId, knownLeaseId: acquiredLeaseId)
+                            var didQueue = false
+                            let queuedRec = try self.ledger.mutateRun(runId) { rec in
+                                guard rec.status == .queued else { return }
+                                didQueue = true
+                                (rec.slotId, rec.leaseId, rec.folder, rec.workDir) = (nil, nil, nil, nil)
+                                rec.note = Self.joinNotes(track.note, "queued_waiting_for_window_unblock")
+                            }
+                            if let queuedRec {
+                                launched.append(queuedRec)
+                                if didQueue { queuedCountInBatch += 1 }
                             }
                         } catch {
                             self.releaseSlotsOwnedByRun(runId: runId, knownLeaseId: acquiredLeaseId)
@@ -442,7 +503,8 @@ extension ExecutionPipeline {
                             isImage ? nil : track.folder, isImage ? track.aspectRatio : nil,
                             isImage ? nil : track.connectedApp
                         )
-                        let tracksCards = isImage || effApp != nil || !trackImgs.isEmpty || track.batchOutputDir != nil
+                        let tracksCards =
+                            isImage || effApp != nil || !trackImgs.isEmpty || track.batchOutputDir != nil
 
                         @Sendable func makeNonSlotSeed(
                             title: String?, mode: GeminiMode, status: RunStatus,
@@ -456,13 +518,8 @@ extension ExecutionPipeline {
                             }
                         }
 
-                        let poolCap = isImage ? Self.maxConcurrentDesktopImageRuns : Self.maxConcurrentDesktopAskRuns
-                        let needsPoolGate = isImage || tracks.count > 1 || effApp != nil
-                        let saturated = self.ledger.activeAndClaimingCount(strategy: track.strategy) >= poolCap
-                        if (detach && tracks.count > 1) || (needsPoolGate && saturated) {
+                        @Sendable func enqueueNonSlotTrack(tag: String) throws -> RunRecord {
                             let mergedNote = Self.joinNotes(track.note, packWarning)
-                            let queueTag =
-                                isImage ? "queued_waiting_for_image_slot" : "queued_for_background_dispatch"
                             let specJSON = try Self.encodeSpec(
                                 QueuedTaskSpec(
                                     prompt: Security.scrubSecrets(submitPrompt), slotMode: "none",
@@ -475,9 +532,22 @@ extension ExecutionPipeline {
                                     batchId: batchId, batchOutputFile: batchOut, connectedApp: effApp))
                             let queued = makeNonSlotSeed(title: runTitle, mode: effectiveMode, status: .queued) {
                                 ($0.queuedSpecJSON, $0.beforeImageCardCount) = (specJSON, tracksCards ? 0 : nil)
-                                $0.note = Self.joinNotes(mergedNote, queueTag)
+                                $0.note = Self.joinNotes(mergedNote, tag)
                             }
-                            launched.append(try self.upsertAndReturn(queued))
+                            return try self.upsertAndReturn(queued)
+                        }
+
+                        let poolCap =
+                            isImage ? Self.maxConcurrentDesktopImageRuns : Self.maxConcurrentDesktopAskRuns
+                        let needsPoolGate = isImage || tracks.count > 1 || effApp != nil
+                        let saturated = self.ledger.activeAndClaimingCount(strategy: track.strategy) >= poolCap
+                        let windowBlocked = await self.driver.hasBlockingWindowModalOrRecallHold()
+                        if windowBlocked || (detach && tracks.count > 1) || (needsPoolGate && saturated) {
+                            let queueTag =
+                                windowBlocked
+                                ? "queued_waiting_for_window_unblock"
+                                : (isImage ? "queued_waiting_for_image_slot" : "queued_for_background_dispatch")
+                            launched.append(try enqueueNonSlotTrack(tag: queueTag))
                             queuedCountInBatch += 1
                             continue
                         }
@@ -501,6 +571,12 @@ extension ExecutionPipeline {
                             }
                         } catch is CancellationError {
                             throw CancellationError()
+                        } catch let err as DriverError
+                            where err.isRecoverableTransient
+                            && err.localizedDescription.contains("blocked by an open modal")
+                        {
+                            launched.append(try enqueueNonSlotTrack(tag: "queued_waiting_for_window_unblock"))
+                            queuedCountInBatch += 1
                         } catch {
                             if tracks.count == 1 { throw error }
                             let errMsg = Security.scrubSecrets(error.localizedDescription)
@@ -537,8 +613,11 @@ extension ExecutionPipeline {
             }
             if queuedCountInBatch > 0 {
                 self.notifyQueueEnqueued()
-                if !purelyDeferredDetached && self.shouldAutoDrainProvider() && !self.hasPendingApprovalRuns()
-                    && self.workspace.idleSlotCount(authorizedFolders: authFolders) > 0
+                let hasNonSlotCapacity = tracks.contains { !$0.strategy.usesSlot }
+                if !purelyDeferredDetached,
+                    self.shouldAutoDrainProvider(),
+                    !(await self.driver.hasBlockingWindowModalOrRecallHold()),
+                    self.workspace.idleSlotCount(authorizedFolders: authFolders) > 0 || hasNonSlotCapacity
                 {
                     _ = await self.drainQueueCore(authorizedFolders: authFolders)
                     launched = launched.map { self.ledger.getRun($0.runId) ?? $0 }
@@ -547,13 +626,15 @@ extension ExecutionPipeline {
             return (launched, warnings)
         }
         if purelyDeferredDetached { return try await executeBody() }
-        await parkStageUnlessApprovalPending()
+        if !(await driver.hasBlockingWindowModalOrRecallHold()) {
+            await parkStageUnlessApprovalPending()
+        }
         return try await driver.withBatchFocusScope(executeBody)
     }
 
     @discardableResult
     public func drainQueueIfPossible() async -> [RunRecord] {
-        guard shouldAutoDrainProvider(), ledger.queuedRunCount() > 0, !hasPendingApprovalRuns() else { return [] }
+        guard shouldAutoDrainProvider(), ledger.queuedRunCount() > 0 else { return [] }
         let now = nowProvider()
         refreshGraceProtectedLeases(now: now)
         reconcileStaleClaimingRuns(now: now)
@@ -565,41 +646,56 @@ extension ExecutionPipeline {
         let authFolders = hasQueuedSlot ? await currentAuthorizedFolders() : []
         if hasQueuedSlot {
             let eligibleSlots = workspace.slotStatus(authorizedFolders: authFolders)
-            if !eligibleSlots.contains(where: { $0.isClaimable(at: now) }) {
+            if !eligibleSlots.contains(where: { workspace.isSlotClaimable($0, at: now) }) {
                 let ready = eligibleSlots.compactMap { slot -> RunRecord? in
                     guard slot.status == "leased", let rid = slot.runId, let rec = ledger.getRun(rid),
                         rec.status == .running, let folder = rec.folder,
-                        let st = workspace.readValidBeacon(slotPath: folder, expectedNonce: rec.runNonce)?.status?
+                        let st = workspace.readValidBeacon(slotPath: folder, expectedNonce: rec.runNonce)?
+                            .status?
                             .lowercased(), ["done", "failed", "needs_approval", "blocked"].contains(st)
                     else { return nil }
                     return rec
                 }
                 for rec in ready {
-                    _ = try? await pollSingleRunOnce(rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+                    _ = try? await pollSingleRunOnce(
+                        rec, verifyProfile: .none, checkAXNow: false, autoDrain: false)
                 }
             }
         }
-        let canDrainSlot = hasQueuedSlot && workspace.idleSlotCount(authorizedFolders: authFolders) > 0
+        let canDrainSlot =
+            hasQueuedSlot
+            && workspace.slotStatus(authorizedFolders: authFolders).contains {
+                workspace.isSlotClaimable($0, at: now)
+            }
         let canDrainImage =
-            hasQueuedImage && ledger.activeAndClaimingCount(strategy: .askImage) < Self.maxConcurrentDesktopImageRuns
+            hasQueuedImage
+            && ledger.activeAndClaimingCount(strategy: .askImage) < Self.maxConcurrentDesktopImageRuns
         let canDrainAsk =
-            hasQueuedAsk && ledger.activeAndClaimingCount(strategy: .ask) < Self.maxConcurrentDesktopAskRuns
-        guard shouldAutoDrainProvider(), !hasPendingApprovalRuns(),
+            hasQueuedAsk
+            && ledger.activeAndClaimingCount(strategy: .ask) < Self.maxConcurrentDesktopAskRuns
+        guard shouldAutoDrainProvider(),
             !(await driver.isUserActivelyUsingGeminiForeground()),
+            !(await driver.hasBlockingWindowModalOrRecallHold()),
             ledger.queuedRunCount() > 0, canDrainSlot || canDrainImage || canDrainAsk
         else { return [] }
         await parkStageUnlessApprovalPending()
-        return (try? await driver.withBatchFocusScope { await drainQueueCore(authorizedFolders: authFolders) }) ?? []
+        return
+            (try? await driver.withBatchFocusScope {
+                await drainQueueCore(authorizedFolders: authFolders)
+            }) ?? []
     }
 
     private func claimQueuedCandidate(
         _ candidate: RunRecord, authorizedFolders: [AuthorizedFolderEntry]
     ) -> (spec: QueuedTaskSpec?, blockPool: Bool) {
         if candidate.strategy.usesSlot {
-            guard workspace.idleSlotCount(authorizedFolders: authorizedFolders) > 0 else { return (nil, true) }
+            guard workspace.idleSlotCount(authorizedFolders: authorizedFolders) > 0 else {
+                return (nil, true)
+            }
             var slotSpec: QueuedTaskSpec?
             _ = try? ledger.mutateRun(candidate.runId) { rec in
-                guard rec.status == .queued, rec.slotId == nil, let data = rec.queuedSpecJSON?.data(using: .utf8),
+                guard rec.status == .queued, rec.slotId == nil,
+                    let data = rec.queuedSpecJSON?.data(using: .utf8),
                     let decoded = try? JSONDecoder().decode(QueuedTaskSpec.self, from: data)
                 else { return }
                 rec.slotId = "claiming"
@@ -612,7 +708,8 @@ extension ExecutionPipeline {
             ? Self.maxConcurrentDesktopImageRuns : Self.maxConcurrentDesktopAskRuns
         let spec = ledger.tryClaimQueuedNonSlotRun(
             runId: candidate.runId, strategy: candidate.strategy, maxConcurrent: cap)
-        let saturated = (spec == nil && ledger.activeAndClaimingCount(strategy: candidate.strategy) >= cap)
+        let saturated =
+            (spec == nil && ledger.activeAndClaimingCount(strategy: candidate.strategy) >= cap)
         return (spec, saturated)
     }
 
@@ -625,7 +722,8 @@ extension ExecutionPipeline {
                 snapshotPath: snapPath, mode: spec.slotMode, runId: candidate.runId,
                 oldNonce: candidate.runNonce, newNonce: nonce, fallbackBrief: spec.prompt,
                 sourceRepo: spec.sourceRepo ?? candidate.sourceRepo, baseCommit: candidate.baseCommit,
-                branch: candidate.branch, preferredSlot: preferredSlot, authorizedFolders: authorizedFolders)
+                branch: candidate.branch, preferredSlot: preferredSlot, authorizedFolders: authorizedFolders
+            )
             return (acq, Self.buildPartialRestoreIgnitionPrompt(nonce: nonce, extraPrompt: spec.prompt))
         }
         let acq = try await workspace.acquireSlot(
@@ -638,6 +736,7 @@ extension ExecutionPipeline {
     internal func drainQueueCore(authorizedFolders: [AuthorizedFolderEntry]) async -> [RunRecord] {
         guard uiActor.tryBeginDrain() else { return [] }
         defer { uiActor.endDrain() }
+        guard !(await driver.hasBlockingWindowModalOrRecallHold()) else { return [] }
         reconcileStaleClaimingRuns(now: nowProvider())
         let candidates = ledger.listQueuedRuns(limit: 32)
         guard !candidates.isEmpty else { return [] }
@@ -646,11 +745,13 @@ extension ExecutionPipeline {
 
         for candidate in candidates {
             if Task.isCancelled { break }
+            if await driver.hasBlockingWindowModalOrRecallHold() { break }
             markClaimingInFlight(candidate.runId)
             defer { unmarkClaimingInFlight(candidate.runId) }
             let poolKey: RunStrategyKind = candidate.strategy.usesSlot ? .slotPack : candidate.strategy
             if blockedStrategies.contains(poolKey) { continue }
-            let (claimedSpec, blockPool) = claimQueuedCandidate(candidate, authorizedFolders: authorizedFolders)
+            let (claimedSpec, blockPool) = claimQueuedCandidate(
+                candidate, authorizedFolders: authorizedFolders)
             if blockPool { blockedStrategies.insert(poolKey) }
             guard let spec = claimedSpec else { continue }
 
@@ -667,11 +768,14 @@ extension ExecutionPipeline {
                 _ error: Error, slotId: String?, markImageFalse: Bool = false
             ) -> QueueDrainOutcome {
                 let safeReason = FailureReasonSanitizer.sanitize(
-                    error.localizedDescription, stage: "queue_drain_launch", runId: candidate.runId, slotId: slotId)
+                    error.localizedDescription, stage: "queue_drain_launch", runId: candidate.runId,
+                    slotId: slotId)
                 _ = try? self.ledger.mutateRun(candidate.runId) {
                     if $0.status == .queued {
                         $0.status = .failed
-                        ($0.slotId, $0.leaseId, $0.folder, $0.workDir, $0.queuedSpecJSON) = (nil, nil, nil, nil, nil)
+                        ($0.slotId, $0.leaseId, $0.folder, $0.workDir, $0.queuedSpecJSON) = (
+                            nil, nil, nil, nil, nil
+                        )
                         $0.errorReason = safeReason
                         if markImageFalse { $0.imageGenerated = false }
                     }
@@ -681,7 +785,8 @@ extension ExecutionPipeline {
 
             let preferredSlot: String? =
                 spec.strategy.usesSlot
-                ? await resolvePreferredSlotId(sessionId: candidate.sessionId, authorizedFolders: authorizedFolders)
+                ? await resolvePreferredSlotId(
+                    sessionId: candidate.sessionId, authorizedFolders: authorizedFolders)
                 : nil
             let outcome = try? await uiActor.runNonCancellableAtomicWrite { () -> QueueDrainOutcome in
                 if spec.strategy.usesSlot {
@@ -701,7 +806,8 @@ extension ExecutionPipeline {
                             self.rollbackCancelledSlotClaim(acq: acq)
                         }
                         return .started(launched.activated ? launched.record : nil)
-                    } catch where error is CancellationError
+                    } catch
+                        where error is CancellationError
                         || WorkspaceEngine.isAllSlotsBusyError(error)
                         || (error as? DriverError)?.isRecoverableTransient == true
                     {
@@ -740,7 +846,10 @@ extension ExecutionPipeline {
                             return cancelledMidDequeue ? nil : mutated
                         })
                     return .started(updated)
-                } catch  where error is CancellationError || (error as? DriverError)?.isRecoverableTransient == true {
+                } catch
+                    where error is CancellationError
+                    || (error as? DriverError)?.isRecoverableTransient == true
+                {
                     return releaseClaim()
                 } catch {
                     return failClaimed(error, slotId: nil, markImageFalse: isImage)

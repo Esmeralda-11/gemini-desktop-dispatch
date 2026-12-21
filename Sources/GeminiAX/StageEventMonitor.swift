@@ -1,7 +1,7 @@
 @preconcurrency import AppKit
 @preconcurrency import ApplicationServices
-@preconcurrency import CoreFoundation
 import CVirtualDisplayBridge
+@preconcurrency import CoreFoundation
 import Foundation
 import GDDCore
 import os
@@ -12,18 +12,35 @@ public enum StageActivationDecision: Sendable, Equatable {
 }
 
 public enum StageActivationClassifier {
-    public static let defaultClickRecencyThresholdSeconds: Double = 0.30, defaultDeferredRecheckMilliseconds: Int = 150,
-        defaultDeferredRecheckScheduleMilliseconds: [Int] = [150, 350, 650, 1100, 1800]
+    public static let defaultClickRecencyThresholdSeconds: Double = 0.30
+    public static let defaultDeferredRecheckMilliseconds: Int = 150
+    public static let defaultDeferredRecheckScheduleMilliseconds: [Int] = [150, 350, 650, 1100, 1800]
+
     public static func classify(
-        gateState: AutomationGateState, secondsSinceLastLeftClick: Double?, cursorLocation: StagePoint?,
-        mainFrame: StageRect?, mainVisibleFrame: StageRect?, isCursorOverSystemSummonSurface: Bool = true,
+        gateState: AutomationGateState,
+        secondsSinceLastLeftClick: Double?,
+        cursorLocation: StagePoint?,
+        mainFrame: StageRect?,
+        mainVisibleFrame: StageRect?,
+        isCursorOverSystemSummonSurface: Bool = true,
         clickRecencyThresholdSeconds: Double = defaultClickRecencyThresholdSeconds,
         deferredRecheckMilliseconds: Int = defaultDeferredRecheckMilliseconds
     ) -> StageActivationDecision {
-        if gateState == .idle { return .summonImmediately(source: "human_activate", recordHumanSummon: false) }
-        if isCursorOverSystemSummonSurface, let age = secondsSinceLastLeftClick, age.isFinite, age >= 0.0,
-            age < clickRecencyThresholdSeconds, let pt = cursorLocation, let mainFrame, let mainVisibleFrame,
-            StageTopologyPlanner.isPointInSummonHotzone(pt, mainFrame: mainFrame, mainVisibleFrame: mainVisibleFrame)
+        if gateState == .idle {
+            return .summonImmediately(source: "human_activate", recordHumanSummon: false)
+        }
+        if isCursorOverSystemSummonSurface,
+            let age = secondsSinceLastLeftClick,
+            age.isFinite,
+            age >= 0.0,
+            age < clickRecencyThresholdSeconds,
+            let pt = cursorLocation,
+            let mainFrame,
+            let mainVisibleFrame,
+            StageTopologyPlanner.isPointInSummonHotzone(
+                pt,
+                mainFrame: mainFrame,
+                mainVisibleFrame: mainVisibleFrame)
         {
             return .summonImmediately(source: "human_passthrough_dock", recordHumanSummon: true)
         }
@@ -31,21 +48,26 @@ public enum StageActivationClassifier {
     }
 
     public static func shouldSummonOnDeferredRecheck(
-        gateState: AutomationGateState, isGeminiFrontmost: Bool, isGeminiParkedOnStage: Bool
-    ) -> Bool { gateState == .idle && isGeminiFrontmost && isGeminiParkedOnStage }
+        gateState: AutomationGateState,
+        isGeminiFrontmost: Bool,
+        isGeminiParkedOnStage: Bool
+    ) -> Bool {
+        gateState == .idle && isGeminiFrontmost && isGeminiParkedOnStage
+    }
 }
 
-fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
-    guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
-    StageEventMonitor.handleCGDisplayReconfigurationCallback(userInfo: userInfo)
+private let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+    guard let userInfo else { return }
+    StageEventMonitor.handleCGDisplayReconfigurationCallback(flags: flags, userInfo: userInfo)
 }
 
-@MainActor public final class StageEventMonitor {
-    public nonisolated static let defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000,
-        defaultTopologyDebounceNanoseconds: UInt64 = 1_000_000_000,
-        defaultDockReclickSettleNanoseconds: UInt64 = 80_000_000,
-        defaultIdleFallbackDelayNanoseconds: UInt64 = UInt64(StageAutomationState.defaultTailDebounceMs + 40)
-            * 1_000_000
+@MainActor
+public final class StageEventMonitor {
+    public nonisolated static let defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000
+    public nonisolated static let defaultTopologyDebounceNanoseconds: UInt64 = 80_000_000
+    public nonisolated static let defaultDockReclickSettleNanoseconds: UInt64 = 80_000_000
+    public nonisolated static let defaultIdleFallbackDelayNanoseconds: UInt64 =
+        UInt64(StageAutomationState.defaultTailDebounceMs + 40) * 1_000_000
     public nonisolated static let systemSummonSurfaceBundleIdentifiers: Set<String> = [
         "com.apple.dock",
         "com.apple.notificationcenterui",
@@ -56,12 +78,22 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         _ = CGAssociateMouseAndMouseCursorPosition(1)
     }
 
-    private enum TaskKey: Sendable { case recheck, frame, topology, dockReclick, idleFallback }
+    private enum TaskKey: Sendable {
+        case recheck
+        case frame
+        case topology
+        case dockReclick
+        case idleFallback
+    }
 
     private final class WeakCallbackBox: Sendable {
         private struct WeakRef: @unchecked Sendable { weak var value: StageEventMonitor? }
         private let lock: OSAllocatedUnfairLock<WeakRef>
-        init(_ monitor: StageEventMonitor) { lock = OSAllocatedUnfairLock(initialState: WeakRef(value: monitor)) }
+
+        init(_ monitor: StageEventMonitor) {
+            lock = OSAllocatedUnfairLock(initialState: WeakRef(value: monitor))
+        }
+
         var monitor: StageEventMonitor? {
             get { lock.withLock { $0.value } }
             set { lock.withLock { $0.value = newValue } }
@@ -69,45 +101,71 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     }
 
     private struct CleanupState: @unchecked Sendable {
-        var isStarted = false, workspaceTokens: [NSObjectProtocol] = [], appCenterTokens: [NSObjectProtocol] = [],
-            fenceSubscriberID: UUID?, cursorWallController: CursorWallController?,
-            leftClickMonitorToken: Any?, idleReleaseObserverID: UUID?
-        var cgDisplayCallbackBoxPtr: UnsafeMutableRawPointer?, cgDisplayCallbackRegistered = false
-        var axRegisteredNames: [String] = [], axObserver: AXObserver?, axObservedPID: pid_t?,
-            axObservedAppHandle: AXElementHandle?, axCallbackBoxPtr: UnsafeMutableRawPointer?,
-            tasks: [TaskKey: Task<Void, Never>] = [:]
+        var isStarted = false
+        var workspaceTokens: [NSObjectProtocol] = []
+        var appCenterTokens: [NSObjectProtocol] = []
+        var fenceSubscriberID: UUID?
+        var cursorWallController: CursorWallController?
+        var leftClickMonitorToken: Any?
+        var idleReleaseObserverID: UUID?
+        var cgDisplayCallbackBoxPtr: UnsafeMutableRawPointer?
+        var cgDisplayCallbackRegistered = false
+        var axRegisteredNames: [String] = []
+        var axObserver: AXObserver?
+        var axObservedPID: pid_t?
+        var axObservedAppHandle: AXElementHandle?
+        var axCallbackBoxPtr: UnsafeMutableRawPointer?
+        var tasks: [TaskKey: Task<Void, Never>] = [:]
     }
 
     private static let watchedAXNotifications = [
-        kAXWindowCreatedNotification, kAXMainWindowChangedNotification, kAXWindowDeminiaturizedNotification,
-        kAXMovedNotification, kAXResizedNotification,
+        kAXWindowCreatedNotification,
+        kAXMainWindowChangedNotification,
+        kAXWindowDeminiaturizedNotification,
+        kAXMovedNotification,
+        kAXResizedNotification,
     ]
-    private nonisolated let manager: VirtualStageManager, automationState: StageAutomationState, axClient: AXClient,
-        displayController: any SystemDisplayControlling, windowPositioner: any GeminiWindowPositioning
-    private nonisolated let deferredRecheckScheduleMilliseconds: [Int],
-        cursorFenceEnabled: Bool, cursorLocationProvider: @Sendable () -> StagePoint?,
-        cursorWarpHandler: @Sendable (StagePoint) -> Void,
-        uptimeNanosecondsProvider: @Sendable () -> UInt64,
-        cursorFenceDebounceNanoseconds: UInt64,
-        dockReclickSettleNanoseconds: UInt64,
-        idleFallbackDelayNanoseconds: UInt64,
-        systemSummonSurfaceResolver: @Sendable (StagePoint) -> Bool,
-        dockReclickTargetResolver: @Sendable (StagePoint) -> Bool,
-        allowLiveSessionEventTap: Bool,
-        cleanupState = OSAllocatedUnfairLock<CleanupState>(initialState: CleanupState())
+
+    private nonisolated let manager: VirtualStageManager
+    private nonisolated let automationState: StageAutomationState
+    private nonisolated let axClient: AXClient
+    private nonisolated let displayController: any SystemDisplayControlling
+    private nonisolated let windowPositioner: any GeminiWindowPositioning
+    private nonisolated let deferredRecheckScheduleMilliseconds: [Int]
+    private nonisolated let cursorFenceEnabled: Bool
+    private nonisolated let cursorLocationProvider: @Sendable () -> StagePoint?
+    private nonisolated let cursorWarpHandler: @Sendable (StagePoint) -> Void
+    private nonisolated let uptimeNanosecondsProvider: @Sendable () -> UInt64
+    private nonisolated let cursorFenceDebounceNanoseconds: UInt64
+    private nonisolated let topologyDebounceNanoseconds: UInt64
+    private nonisolated let dockReclickSettleNanoseconds: UInt64
+    private nonisolated let idleFallbackDelayNanoseconds: UInt64
+    private nonisolated let systemSummonSurfaceResolver: @Sendable (StagePoint) -> Bool
+    private nonisolated let dockReclickTargetResolver: @Sendable (StagePoint) -> Bool
+    private nonisolated let allowLiveSessionEventTap: Bool
+    private nonisolated let cleanupState = OSAllocatedUnfairLock<CleanupState>(
+        initialState: CleanupState())
 
     public init(
-        manager: VirtualStageManager, automationState: StageAutomationState = .shared,
+        manager: VirtualStageManager,
+        automationState: StageAutomationState = .shared,
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
-        windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(), axClient: AXClient = AXClient(),
-        deferredRecheckScheduleMilliseconds: [Int] = StageActivationClassifier
-            .defaultDeferredRecheckScheduleMilliseconds,
+        windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
+        axClient: AXClient = AXClient(),
+        deferredRecheckScheduleMilliseconds: [Int] =
+            StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds,
         cursorFenceEnabled: Bool = true,
         cursorLocationProvider: @escaping @Sendable () -> StagePoint? = {
             CGEvent(source: nil).map { StagePoint($0.location) }
-        }, cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
-        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-        cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor.defaultCursorFenceDebounceNanoseconds,
+        },
+        cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor
+            .defaultWarpCursor,
+        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = {
+            DispatchTime.now().uptimeNanoseconds
+        },
+        cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor
+            .defaultCursorFenceDebounceNanoseconds,
+        topologyDebounceNanoseconds: UInt64 = StageEventMonitor.defaultTopologyDebounceNanoseconds,
         dockReclickSettleNanoseconds: UInt64 = StageEventMonitor.defaultDockReclickSettleNanoseconds,
         idleFallbackDelayNanoseconds: UInt64 = StageEventMonitor.defaultIdleFallbackDelayNanoseconds,
         systemSummonSurfaceResolver: (@Sendable (StagePoint) -> Bool)? = nil,
@@ -125,6 +183,7 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         self.cursorWarpHandler = cursorWarpHandler
         self.uptimeNanosecondsProvider = uptimeNanosecondsProvider
         self.cursorFenceDebounceNanoseconds = cursorFenceDebounceNanoseconds
+        self.topologyDebounceNanoseconds = topologyDebounceNanoseconds
         self.dockReclickSettleNanoseconds = dockReclickSettleNanoseconds
         self.idleFallbackDelayNanoseconds = idleFallbackDelayNanoseconds
         self.systemSummonSurfaceResolver =
@@ -133,17 +192,44 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             dockReclickTargetResolver
             ?? systemSummonSurfaceResolver
             ?? { Self.isCursorOverGeminiDockItem(at: $0) }
-        self.allowLiveSessionEventTap = allowLiveSessionEventTap ?? (displayController is LiveSystemDisplayController)
+        self.allowLiveSessionEventTap =
+            allowLiveSessionEventTap ?? (displayController is LiveSystemDisplayController)
     }
 
-    fileprivate nonisolated static func handleCGDisplayReconfigurationCallback(userInfo: UnsafeMutableRawPointer) {
+    fileprivate nonisolated static func handleCGDisplayReconfigurationCallback(
+        flags: CGDisplayChangeSummaryFlags,
+        userInfo: UnsafeMutableRawPointer
+    ) {
         let mon = Unmanaged<WeakCallbackBox>.fromOpaque(userInfo).takeUnretainedValue().monitor
         guard let mon else { return }
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { mon.syncCachesAndFence(reconcileReason: "cg_display_reconfigured") }
-        } else {
-            Task { @MainActor in mon.syncCachesAndFence(reconcileReason: "cg_display_reconfigured") }
+        mon.handleDisplayReconfiguration(flags: flags)
+    }
+
+    /// 0ms atomic topology reconfiguration handler:
+    /// - `.beginConfigurationFlag`: synchronously freezes cursor air-wall (0 intercepts, 0 warps),
+    ///   freezes `lastMainScreenFrame` writes on `VirtualStageManager`, and cancels pending `.frame` tasks.
+    /// - Completion callback: refreshes caches and schedules fast 80ms topology reconciliation.
+    internal nonisolated func handleDisplayReconfiguration(flags: CGDisplayChangeSummaryFlags) {
+        if flags.contains(.beginConfigurationFlag) {
+            manager.beginTopologyReconfigurationFreeze(reason: "cg_display_begin_configuration")
+            cancelTaskNonisolated(.frame)
+            return
         }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { syncCachesAndFence(reconcileReason: "cg_display_reconfigured") }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.syncCachesAndFence(reconcileReason: "cg_display_reconfigured")
+            }
+        }
+    }
+
+    private nonisolated func cancelTaskNonisolated(_ key: TaskKey) {
+        var old: Task<Void, Never>?
+        cleanupState.withLockUnchecked {
+            old = $0.tasks.removeValue(forKey: key)
+        }
+        old?.cancel()
     }
 
     private nonisolated static func performMainThreadCleanup(_ s: CleanupState) {
@@ -164,12 +250,18 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             }
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
-        if let ptr = s.axCallbackBoxPtr { Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue().monitor = nil }
+        if let ptr = s.axCallbackBoxPtr {
+            Unmanaged<WeakCallbackBox>.fromOpaque(ptr).takeRetainedValue().monitor = nil
+        }
     }
 
     private nonisolated func detachAndTeardown(requireStarted: Bool) {
         var ex: CleanupState?
-        cleanupState.withLockUnchecked { if !requireStarted || $0.isStarted { (ex, $0) = ($0, CleanupState()) } }
+        cleanupState.withLockUnchecked {
+            if !requireStarted || $0.isStarted {
+                (ex, $0) = ($0, CleanupState())
+            }
+        }
         guard let ex else { return }
         ex.cursorWallController?.stop()
         if let fenceID = ex.fenceSubscriberID {
@@ -188,7 +280,9 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         guard
             !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty || ex.leftClickMonitorToken != nil
                 || ex.cgDisplayCallbackBoxPtr != nil || ex.axObserver != nil || ex.axCallbackBoxPtr != nil
-        else { return }
+        else {
+            return
+        }
         if Thread.isMainThread {
             Self.performMainThreadCleanup(ex)
         } else {
@@ -196,13 +290,19 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         }
     }
 
-    deinit { detachAndTeardown(requireStarted: false) }
+    deinit {
+        detachAndTeardown(requireStarted: false)
+    }
 
     fileprivate func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
         LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
         LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
-        if fenceID != nil || reconcileReason != nil { manager.refreshCursorFenceGeometry(adding: fenceID) }
-        if let reconcileReason { scheduleTopologyReconcile(reason: reconcileReason) }
+        if fenceID != nil || reconcileReason != nil {
+            manager.refreshCursorFenceGeometry(adding: fenceID)
+        }
+        if let reconcileReason {
+            scheduleTopologyReconcile(reason: reconcileReason)
+        }
     }
 
     public func start() {
@@ -236,7 +336,8 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
             wallCtrl = ctrl
         } else {
-            manager.updateWallDiagnostics(CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: false))
+            manager.updateWallDiagnostics(
+                CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: false))
         }
 
         var cgBoxPtr: UnsafeMutableRawPointer?
@@ -247,37 +348,45 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                 cgBoxPtr = rawPtr
                 cgRegistered = true
             } else {
-                Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).takeRetainedValue().monitor = nil
+                Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).release()
             }
         }
 
         let ws = NSWorkspace.shared.notificationCenter
         var wsTokens = [
-            NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
-            NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
         ].map { name in
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] notif in
                 let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard app?.bundleIdentifier == AXClient.geminiBundleIdentifier, let pid = app?.processIdentifier else {
+                guard app?.bundleIdentifier == AXClient.geminiBundleIdentifier,
+                    let pid = app?.processIdentifier
+                else {
                     return
                 }
                 MainActor.assumeIsolated { self?.handleWorkspaceAppEvent(name, pid: pid) }
             }
         }
         wsTokens.append(
-            ws.addObserver(forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main) {
+            ws.addObserver(
+                forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main
+            ) {
                 [weak self] notif in
                 let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 guard app?.bundleIdentifier != AXClient.geminiBundleIdentifier else { return }
                 MainActor.assumeIsolated { self?.setTask(.dockReclick) }
             })
         wsTokens.append(
-            ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
+                [weak self] _ in
                 MainActor.assumeIsolated { self?.manager.setSleepPaused(true) }
             })
         wsTokens += [
-            (NSWorkspace.didWakeNotification, "system_wake"), (NSWorkspace.screensDidWakeNotification, "screens_wake"),
+            (NSWorkspace.didWakeNotification, "system_wake"),
+            (NSWorkspace.screensDidWakeNotification, "screens_wake"),
             (NSWorkspace.sessionDidBecomeActiveNotification, "session_active"),
         ].map { name, reason in
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -288,9 +397,13 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             }
         }
         let appToken = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.syncCachesAndFence(reconcileReason: "screen_parameters_changed") }
+            MainActor.assumeIsolated {
+                self?.syncCachesAndFence(reconcileReason: "screen_parameters_changed")
+            }
         }
         let leftClickToken: Any? =
             allowLiveSessionEventTap
@@ -315,36 +428,54 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
             $0.cgDisplayCallbackBoxPtr = cgBoxPtr
             $0.cgDisplayCallbackRegistered = cgRegistered
         }
-        if let running = axClient.runningApp() { attachAXObserverIfNeeded(pid: running.processIdentifier) }
+        if let running = axClient.runningApp() {
+            attachAXObserverIfNeeded(pid: running.processIdentifier)
+        }
     }
 
-    public func stop() { detachAndTeardown(requireStarted: true) }
+    public func stop() {
+        detachAndTeardown(requireStarted: true)
+    }
 
-    @discardableResult nonisolated internal func evaluateCursorFence() -> StagePoint? {
-        guard cleanupState.withLock({ $0.fenceSubscriberID != nil }), let cursor = cursorLocationProvider() else {
+    @discardableResult
+    nonisolated internal func evaluateCursorFence() -> StagePoint? {
+        guard cleanupState.withLock({ $0.fenceSubscriberID != nil }),
+            let cursor = cursorLocationProvider()
+        else {
             return nil
         }
         let fast = manager.currentFastSnapshot
-        guard let clamped = fast.evaluatePoint(x: cursor.x, y: cursor.y, flagsRaw: 0, userData: 0) else {
+        guard let clamped = fast.evaluatePoint(x: cursor.x, y: cursor.y, flagsRaw: 0, userData: 0)
+        else {
             return nil
         }
-        cursorWarpHandler(clamped)
+        if fast.allowHardwareWarp {
+            cursorWarpHandler(clamped)
+        }
         return clamped
     }
+
     nonisolated internal var cachedCursorFenceGeometryForTesting: CursorFenceGeometry? {
         cleanupState.withLock({ $0.fenceSubscriberID != nil }) ? manager.currentFenceGeometry : nil
     }
 
     private func handleWorkspaceAppEvent(_ name: Notification.Name, pid: pid_t) {
-        if name == NSWorkspace.didTerminateApplicationNotification { return teardownAXObserver() }
+        if name == NSWorkspace.didTerminateApplicationNotification {
+            teardownAXObserver()
+            return
+        }
         if name == NSWorkspace.didDeactivateApplicationNotification {
             setTask(.dockReclick)
             setTask(.idleFallback)
-            return setTask(.recheck, Task { [manager] in await manager.noteGeminiDeactivated() })
+            setTask(.recheck, Task { [manager] in await manager.noteGeminiDeactivated() })
+            return
         }
-        if pid > 0 { attachAXObserverIfNeeded(pid: pid) }
+        if pid > 0 {
+            attachAXObserverIfNeeded(pid: pid)
+        }
         if name == NSWorkspace.didActivateApplicationNotification
-            || (name == NSWorkspace.didUnhideApplicationNotification && windowPositioner.isGeminiFrontmost())
+            || (name == NSWorkspace.didUnhideApplicationNotification
+                && windowPositioner.isGeminiFrontmost())
         {
             evaluateGeminiActivation()
         }
@@ -356,7 +487,9 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         old?.cancel()
     }
 
-    private func scheduleDelayed(_ key: TaskKey, ns: UInt64, _ work: @escaping @Sendable () async -> Void) {
+    private func scheduleDelayed(
+        _ key: TaskKey, ns: UInt64, _ work: @escaping @Sendable () async -> Void
+    ) {
         setTask(
             key,
             Task.detached(priority: .utility) {
@@ -366,27 +499,43 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     }
 
     internal func evaluateGeminiActivation(
-        secondsSinceLastLeftClickOverride: Double? = nil, cursorLocationOverride: StagePoint? = nil
+        secondsSinceLastLeftClickOverride: Double? = nil,
+        cursorLocationOverride: StagePoint? = nil
     ) {
+        let displays = displayController.onlineDisplays()
+        guard
+            !StageTopologyPlanner.isHeadlessEnvironment(
+                displays: displays,
+                ownedStageIDs: manager.currentOwnedStageDisplayIDs
+            )
+        else {
+            setTask(.recheck)
+            return
+        }
         let clickAge =
             secondsSinceLastLeftClickOverride
             ?? min(
                 CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
                 CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp))
         let cursor = cursorLocationOverride ?? CGEvent(source: nil).map { StagePoint($0.location) }
-        let mainFrame =
-            (displayController.onlineDisplays().first(where: \.isMain) ?? displayController.onlineDisplays().first)?
-            .frame
+        let viewers = StageTopologyPlanner.extractViewerDisplays(
+            from: displays,
+            excludingIDs: manager.currentOwnedStageDisplayIDs)
+        let mainFrame = (viewers.first(where: \.isMain) ?? viewers.first)?.frame
         setTask(.recheck)
         switch StageActivationClassifier.classify(
-            gateState: automationState.probeState(), secondsSinceLastLeftClick: clickAge, cursorLocation: cursor,
-            mainFrame: mainFrame, mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,
+            gateState: automationState.probeState(),
+            secondsSinceLastLeftClick: clickAge,
+            cursorLocation: cursor,
+            mainFrame: mainFrame,
+            mainVisibleFrame: windowPositioner.visibleMainDisplayFrame() ?? mainFrame,
             isCursorOverSystemSummonSurface: (cursorLocationOverride != nil)
-                ? true : (cursor.map(systemSummonSurfaceResolver) ?? false))
-        {
+                ? true : (cursor.map(systemSummonSurfaceResolver) ?? false)
+        ) {
         case .summonImmediately(let source, let recordSummon):
             if recordSummon { automationState.recordHumanSummon() }
-            Task.detached(priority: .userInitiated) { [manager] in _ = await manager.summonToMainDisplay(source: source)
+            Task.detached(priority: .userInitiated) { [manager] in
+                _ = await manager.summonToMainDisplay(source: source)
             }
         case .ignoreAndScheduleRecheck(let delayMs):
             let ladder =
@@ -403,13 +552,16 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                         guard !Task.isCancelled, windowPositioner.isGeminiFrontmost() else { return }
                         guard automationState.probeState() == .idle else { continue }
                         let snap = await manager.statusSnapshot()
+                        guard !snap.isHeadless else { return }
                         let liveGate = automationState.probeState()
                         guard !Task.isCancelled else { return }
                         if StageActivationClassifier.shouldSummonOnDeferredRecheck(
-                            gateState: liveGate, isGeminiFrontmost: windowPositioner.isGeminiFrontmost(),
+                            gateState: liveGate,
+                            isGeminiFrontmost: windowPositioner.isGeminiFrontmost(),
                             isGeminiParkedOnStage: Self.isWindowCurrentlyOnStage(
-                                snapshot: snap, fallbackFrame: windowPositioner.readGeminiWindowFrame()))
-                        {
+                                snapshot: snap,
+                                fallbackFrame: windowPositioner.readGeminiWindowFrame())
+                        ) {
                             _ = await manager.summonToMainDisplay(source: "deferred_cmd_tab")
                         }
                         if liveGate == .idle { return }
@@ -419,9 +571,15 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     }
 
     internal nonisolated static func isWindowCurrentlyOnStage(
-        snapshot: StageStatusSnapshot, fallbackFrame: StageRect?
+        snapshot: StageStatusSnapshot,
+        fallbackFrame: StageRect?
     ) -> Bool {
-        guard snapshot.activeMode == .virtualStage, let stage = snapshot.stageDisplay else { return false }
+        guard !snapshot.isHeadless,
+            snapshot.activeMode == .virtualStage,
+            let stage = snapshot.stageDisplay
+        else {
+            return false
+        }
         if snapshot.isGeminiParked { return true }
         if let frame = snapshot.geminiWindowFrame ?? fallbackFrame {
             return stage.frame.contains(frame.center)
@@ -429,19 +587,27 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         return false
     }
 
-    /// Fallback summon when Gemini.app is already frontmost (so macOS suppresses `didActivateApplicationNotification`)
-    /// and the user clicks Gemini's Dock icon again while Gemini's window is still parked on the stage.
     internal func handleGlobalLeftMouseUp(
-        cursorLocationOverride: StagePoint? = nil, settleDelayOverrideNanoseconds: UInt64? = nil
+        cursorLocationOverride: StagePoint? = nil,
+        settleDelayOverrideNanoseconds: UInt64? = nil
     ) {
         guard windowPositioner.isGeminiFrontmost() else { return }
         guard let cursor = cursorLocationOverride ?? cursorLocationProvider() else { return }
         let displays = displayController.onlineDisplays()
-        guard let mainFrame = (displays.first(where: \.isMain) ?? displays.first)?.frame else { return }
+        let viewers = StageTopologyPlanner.extractViewerDisplays(
+            from: displays,
+            excludingIDs: manager.currentOwnedStageDisplayIDs)
+        guard let mainFrame = (viewers.first(where: \.isMain) ?? viewers.first)?.frame else { return }
         let visibleMain = windowPositioner.visibleMainDisplayFrame() ?? mainFrame
-        guard StageTopologyPlanner.isPointInSummonHotzone(cursor, mainFrame: mainFrame, mainVisibleFrame: visibleMain),
+        guard
+            StageTopologyPlanner.isPointInSummonHotzone(
+                cursor,
+                mainFrame: mainFrame,
+                mainVisibleFrame: visibleMain),
             dockReclickTargetResolver(cursor)
-        else { return }
+        else {
+            return
+        }
         let settleNs = settleDelayOverrideNanoseconds ?? dockReclickSettleNanoseconds
         setTask(
             .dockReclick,
@@ -449,22 +615,32 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                 if settleNs > 0 { try? await Task.sleep(nanoseconds: settleNs) }
                 guard !Task.isCancelled, windowPositioner.isGeminiFrontmost() else { return }
                 let snap = await manager.statusSnapshot()
-                guard !Task.isCancelled, windowPositioner.isGeminiFrontmost(),
+                guard !Task.isCancelled,
+                    !snap.isHeadless,
+                    windowPositioner.isGeminiFrontmost(),
                     Self.isWindowCurrentlyOnStage(
-                        snapshot: snap, fallbackFrame: windowPositioner.readGeminiWindowFrame())
-                else { return }
+                        snapshot: snap,
+                        fallbackFrame: windowPositioner.readGeminiWindowFrame())
+                else {
+                    return
+                }
                 automationState.recordHumanSummon()
-                _ = await manager.summonToMainDisplayPreservingRecallHold(source: "human_dock_reclick_fallback")
+                _ = await manager.summonToMainDisplayPreservingRecallHold(
+                    source: "human_dock_reclick_fallback")
             })
     }
 
     internal nonisolated static func isGeminiDockItemAttributes(
-        role: String?, subrole: String?, title: String?, urlPath: String?
+        role: String?,
+        subrole: String?,
+        title: String?,
+        urlPath: String?
     ) -> Bool {
         guard role == "AXDockItem", subrole == "AXApplicationDockItem" else { return false }
         if let urlPath {
             let lowerURL = urlPath.lowercased()
-            if lowerURL.hasSuffix("/gemini.app") || lowerURL.hasSuffix("/gemini.app/")
+            if lowerURL.hasSuffix("/gemini.app")
+                || lowerURL.hasSuffix("/gemini.app/")
                 || lowerURL.contains("/gemini.app/")
             {
                 return true
@@ -486,18 +662,29 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         windowList: [[String: Any]]? = nil,
         bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
-        guard isCursorOverSystemSurface(
-            at: point, allowedBundleIdentifiers: ["com.apple.dock"], windowList: windowList,
-            bundleIdentifierForPID: bundleIdentifierForPID)
-        else { return false }
+        guard
+            isCursorOverSystemSurface(
+                at: point,
+                allowedBundleIdentifiers: ["com.apple.dock"],
+                windowList: windowList,
+                bundleIdentifierForPID: bundleIdentifierForPID)
+        else {
+            return false
+        }
         let systemWide = AXUIElementCreateSystemWide()
         var element: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success,
+        guard
+            AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element)
+                == .success,
             let hit = element
-        else { return false }
+        else {
+            return false
+        }
         func readString(_ attr: String) -> String? {
             var raw: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(hit, attr as CFString, &raw) == .success else { return nil }
+            guard AXUIElementCopyAttributeValue(hit, attr as CFString, &raw) == .success else {
+                return nil
+            }
             if let s = raw as? String { return s }
             if let u = raw as? URL { return u.path }
             return nil
@@ -526,7 +713,9 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
         bundleIdentifierForPID: (pid_t) -> String? = defaultBundleIdentifier(for:)
     ) -> Bool {
         isCursorOverSystemSurface(
-            at: point, allowedBundleIdentifiers: systemSummonSurfaceBundleIdentifiers, windowList: windowList,
+            at: point,
+            allowedBundleIdentifiers: systemSummonSurfaceBundleIdentifiers,
+            windowList: windowList,
             bundleIdentifierForPID: bundleIdentifierForPID)
     }
 
@@ -538,21 +727,27 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     ) -> Bool {
         let entries =
             windowList
-            ?? ((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            ?? ((CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]]) ?? [])
         var pidBundleCache: [pid_t: String?] = [:]
         for entry in entries {
             guard ((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0) > 0.01,
-                let frame = FocusGuard.extractWindowFrame(from: entry[kCGWindowBounds as String]), frame.width > 10,
-                frame.height > 10, StageRect(frame).contains(point)
-            else { continue }
+                let frame = FocusGuard.extractWindowFrame(from: entry[kCGWindowBounds as String]),
+                frame.width > 10,
+                frame.height > 10,
+                StageRect(frame).contains(point)
+            else {
+                continue
+            }
             if let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber {
                 let pid = pidNum.int32Value
                 let bundleID: String?
                 if let cached = pidBundleCache[pid] {
                     bundleID = cached
                 } else {
-                    let resolved = bundleIdentifierForPID(pid)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolved = bundleIdentifierForPID(pid)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                         .lowercased()
                     pidBundleCache[pid] = resolved
                     bundleID = resolved
@@ -561,7 +756,9 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                     return true
                 }
             }
-            if ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0) == 0 { return false }
+            if ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0) == 0 {
+                return false
+            }
         }
         return false
     }
@@ -569,51 +766,71 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
     internal func handleAXNotification(_ notification: String) {
         if notification == kAXWindowDeminiaturizedNotification {
             Task.detached(priority: .userInitiated) { [manager, automationState] in
-                if automationState.probeState() == .idle {
-                    _ = await manager.summonToMainDisplay(source: "window_deminiaturized")
-                }
+                guard automationState.probeState() == .idle else { return }
+                let snap = await manager.statusSnapshot()
+                guard !snap.isHeadless else { return }
+                _ = await manager.summonToMainDisplay(source: "window_deminiaturized")
             }
-        } else if notification == kAXWindowCreatedNotification || notification == kAXMainWindowChangedNotification {
-            Task.detached(priority: .userInitiated) { [weak self, manager, automationState, windowPositioner] in
+        } else if notification == kAXWindowCreatedNotification
+            || notification == kAXMainWindowChangedNotification
+        {
+            Task.detached(priority: .userInitiated) {
+                [weak self, manager, automationState, windowPositioner] in
                 let snap =
                     (automationState.probeState() == .idle && windowPositioner.isGeminiFrontmost())
                     ? await manager.statusSnapshot() : nil
                 let onStage =
-                    (snap != nil && automationState.probeState() == .idle && windowPositioner.isGeminiFrontmost())
-                    && (snap!.isGeminiParked
-                        || (snap!.stageDisplay.map { st in
-                            (snap!.geminiWindowFrame ?? windowPositioner.readGeminiWindowFrame()).map {
-                                st.frame.contains($0.center)
-                            } ?? false
-                        } ?? false))
+                    (snap != nil && snap!.isHeadless == false
+                        && automationState.probeState() == .idle
+                        && windowPositioner.isGeminiFrontmost())
+                    && Self.isWindowCurrentlyOnStage(
+                        snapshot: snap!,
+                        fallbackFrame: windowPositioner.readGeminiWindowFrame())
                 await MainActor.run {
-                    if onStage { self?.setTask(.frame) } else { self?.scheduleDebouncedFrameRecord() }
+                    if onStage {
+                        self?.setTask(.frame)
+                    } else {
+                        self?.scheduleDebouncedFrameRecord()
+                    }
                 }
-                if onStage { _ = await manager.summonToMainDisplay(source: "window_created_on_stage") }
+                if onStage {
+                    _ = await manager.summonToMainDisplay(source: "window_created_on_stage")
+                }
             }
         } else if Self.watchedAXNotifications.contains(notification) {
+            guard !manager.isTopologyReconfigurationFrozen else {
+                setTask(.frame)
+                return
+            }
             scheduleDebouncedFrameRecord()
         }
     }
 
     private func scheduleDebouncedFrameRecord() {
         scheduleDelayed(.frame, ns: 300_000_000) { [manager, automationState, windowPositioner] in
-            if automationState.probeState() == .idle, let f = windowPositioner.readGeminiWindowFrame() {
-                _ = await manager.recordMainScreenWindowFrameIfValid(f)
+            guard !manager.isTopologyReconfigurationFrozen,
+                automationState.probeState() == .idle,
+                let f = windowPositioner.readGeminiWindowFrame()
+            else {
+                return
             }
+            _ = await manager.recordMainScreenWindowFrameIfValid(f)
         }
     }
 
     private func scheduleTopologyReconcile(reason: String) {
-        scheduleDelayed(.topology, ns: Self.defaultTopologyDebounceNanoseconds) { [manager] in
+        scheduleDelayed(.topology, ns: topologyDebounceNanoseconds) { [manager] in
             _ = await manager.reconcileTopologyAfterSystemEvent(reason: reason)
         }
     }
 
     private func attachAXObserverIfNeeded(pid: pid_t) {
-        guard pid > 0, axClient.isAXTrusted(),
+        guard pid > 0,
+            axClient.isAXTrusted(),
             !cleanupState.withLock({ $0.axObservedPID == pid && $0.axObserver != nil })
-        else { return }
+        else {
+            return
+        }
         teardownAXObserver()
         var created: AXObserver?
         guard
@@ -629,8 +846,12 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                     } else {
                         Task { @MainActor in mon.handleAXNotification(name) }
                     }
-                }, &created) == .success, let observer = created
-        else { return }
+                },
+                &created) == .success,
+            let observer = created
+        else {
+            return
+        }
         let rawPtr = Unmanaged.passRetained(WeakCallbackBox(self)).toOpaque()
         let appEl = AXUIElementCreateApplication(pid)
         let registered = Self.watchedAXNotifications.filter {
@@ -638,7 +859,8 @@ fileprivate let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { 
                 AXObserverAddNotification(observer, appEl, $0 as CFString, rawPtr))
         }
         guard !registered.isEmpty else {
-            return Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).takeRetainedValue().monitor = nil
+            Unmanaged<WeakCallbackBox>.fromOpaque(rawPtr).release()
+            return
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         cleanupState.withLockUnchecked {

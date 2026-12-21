@@ -297,38 +297,62 @@ struct AuditAXBugFixesTests {
         #expect(cancelAttempts.withLock { $0 } == 1)
     }
 
-    @Test("performReferencePasteWithSingleRetry uses 6.0s mount timeout and avoids double-paste when uploading")
-    func referencePasteSingleRetryAndNoDoublePasteOnSpinner() async throws {
+    @Test("executeReferenceImagePasteTransaction uses 6.0s default mount timeout and restores on timeout or cancel")
+    func referencePasteTransactionRestoreOnTimeoutAndCancel() async throws {
         #expect(GeminiDriver.defaultAttachmentMountTimeoutSeconds == 6.0)
 
-        let pasteCalls1 = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let mountedCount1 = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let ok1 = try await GeminiDriver.performReferencePasteWithSingleRetry(
-            beforeCount: 0, initialProbeTimeoutSeconds: 0.03, finalMountTimeoutSeconds: 0.2,
-            pollNanoseconds: 10_000_000,
-            executePasteAttempt: { attempt in
-                pasteCalls1.withLock { $0 += 1 }
-                if attempt == 1 { mountedCount1.withLock { $0 = 1 } }
-            },
-            countAttachments: { mountedCount1.withLock { $0 } },
-            hasUploadingOrNewAttachment: { mountedCount1.withLock { $0 } >= 1 })
-        #expect(ok1 == true && pasteCalls1.withLock { $0 } == 2)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("gdd-audit-tx-\(UUID().uuidString)")
+        let stageDir = root.appendingPathComponent("staging", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
 
-        let pasteCalls2 = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let mountedCount2 = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let ok2 = try await GeminiDriver.performReferencePasteWithSingleRetry(
-            beforeCount: 0, initialProbeTimeoutSeconds: 0.02, finalMountTimeoutSeconds: 0.25,
-            pollNanoseconds: 10_000_000,
-            executePasteAttempt: { _ in
-                pasteCalls2.withLock { $0 += 1 }
-                Task {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    mountedCount2.withLock { $0 = 1 }
-                }
-            },
-            countAttachments: { mountedCount2.withLock { $0 } },
-            hasUploadingOrNewAttachment: { true })
-        #expect(ok2 == true && pasteCalls2.withLock { $0 } == 1)
+        let imgURL = root.appendingPathComponent("ref.png")
+        try makeEncodedImageData(width: 128, height: 128, utType: .png).write(to: imgURL)
+
+        let userSnap = PasteboardSnapshot(
+            items: [PasteboardItemSnapshot(typesAndData: [("public.utf8-plain-text", Data("keep-note".utf8))])],
+            totalBytes: 9)
+
+        // 1. Poll timeout (.unmounted) restores user clipboard inside lock before returning.
+        let timeoutPB = MockPasteboardAccess()
+        timeoutPB.lock.withLock { $0.snapshot = userSnap }
+        let timeoutGuard = ClipboardGuard(
+            pasteboard: timeoutPB, idleThresholdSeconds: 0, maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0, stagingDirectory: stageDir,
+            sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(max(0.002, sec) * 1_000_000_000)) })
+        let unmounted = try await timeoutGuard.executeReferenceImagePasteTransaction(
+            imagePath: imgURL.path,
+            skipIdleWait: true,
+            mountPollTimeoutSeconds: 0.03,
+            mountPollIntervalSeconds: 0.01,
+            triggerPaste: { _ in true },
+            hasMountedOrUploading: { false }
+        )
+        #expect(unmounted.mountedOrUploading == false)
+        #expect(unmounted.clipboardRestored == true)
+        #expect(timeoutPB.lock.withLock { $0.restoreCalls } == 1)
+        ImageTranscoder.cleanupStagedReferenceFiles([unmounted.stagedFileURL])
+
+        // 2. Throw / Task cancellation mid-poll restores user clipboard and cleans staged file.
+        let cancelPB = MockPasteboardAccess()
+        cancelPB.lock.withLock { $0.snapshot = userSnap }
+        let cancelGuard = ClipboardGuard(
+            pasteboard: cancelPB, idleThresholdSeconds: 0, maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0, stagingDirectory: stageDir,
+            sleepFn: { _ in throw CancellationError() })
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelGuard.executeReferenceImagePasteTransaction(
+                imagePath: imgURL.path,
+                skipIdleWait: true,
+                mountPollTimeoutSeconds: 0.5,
+                mountPollIntervalSeconds: 0.02,
+                triggerPaste: { _ in true },
+                hasMountedOrUploading: { false }
+            )
+        }
+        #expect(cancelPB.lock.withLock { $0.restoreCalls } == 1)
+        #expect(((try? fm.contentsOfDirectory(atPath: stageDir.path)) ?? []).isEmpty)
     }
 
     @Test("[P1-4 + P1-2] resolveEmptyDoneTurnWithBackoff preserves transient error and propagates cancellation")

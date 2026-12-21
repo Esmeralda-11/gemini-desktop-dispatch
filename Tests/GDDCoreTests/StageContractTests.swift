@@ -1,47 +1,85 @@
 import Darwin
 import Foundation
-@testable import GDDCore
 import Testing
+
+@testable import GDDCore
 
 @Suite("Virtual Stage Contract, Pure Topology Planner & Unix Socket Client")
 struct StageContractTests {
-    @Test("Headless vs physical display recognition distinguishes 0-screen, OS dummy placeholders, MacBook builtin, and real external monitors")
+    @Test(
+        "4-way DisplayRole & headless detection distinguish 0-screen, dummy/clamshell, UU Remote, and physical monitors"
+    )
     func headlessEnvironmentDetection() {
         // 1. Zero online displays -> headless.
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: []) == true)
 
-        // 2. Single non-builtin display with unknown EDID vendor ('unkn' / 0) or placeholder name -> headless.
-        let unknPlaceholder = DisplayInfo(
+        // 2. Inactive, sleeping, < 640x480 OS dummy, or closed-clamshell builtin -> .inactiveOrDummy (headless).
+        let unknUndersizedDummy = DisplayInfo(
             id: 10,
-            frame: StageRect(x: 0, y: 0, width: 1024, height: 768),
+            frame: StageRect(x: 0, y: 0, width: 600, height: 400),
             isMain: true,
             isBuiltin: false,
             vendorNumber: StageDisplayConstants.unknownEDIDVendorID,
             name: "Display"
         )
-        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [unknPlaceholder]) == true)
+        #expect(unknUndersizedDummy.role == .inactiveOrDummy)
+        #expect(StageTopologyPlanner.isInactiveOrDummyDisplay(unknUndersizedDummy) == true)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [unknUndersizedDummy]) == true)
 
-        let zeroVendorPlaceholder = DisplayInfo(
+        let asleepOrInactive = DisplayInfo(
             id: 11,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            isActive: true,
+            isAsleep: true
+        )
+        #expect(asleepOrInactive.role == .inactiveOrDummy)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [asleepOrInactive]) == true)
+
+        let closedClamshellBuiltin = DisplayInfo(
+            id: 12,
+            frame: StageRect(x: 0, y: 0, width: 1512, height: 982),
+            isMain: true,
+            isBuiltin: true,
+            vendorNumber: 0x0610,
+            isClamshellClosed: true
+        )
+        #expect(closedClamshellBuiltin.role == .inactiveOrDummy)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [closedClamshellBuiltin]) == true)
+
+        // 3. GDD-owned single virtual stage (0x4744:0x4402) -> .gddOwnedStage (still headless without human viewer).
+        let gddCanvas = DisplayInfo(
+            id: 500,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: StageDisplayConstants.gddVendorID,
+            modelNumber: StageDisplayConstants.gddStageProductID,
+            serialNumber: StageDisplayConstants.gddStageSerialNumber,
+            name: StageDisplayConstants.stageDisplayName
+        )
+        #expect(gddCanvas.role == .gddOwnedStage)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [gddCanvas]) == true)
+
+        // 4. NetEase UU Remote / 3rd-party CGVirtualDisplay (vendor==0, name==nil, >=640x480, no physical FB)
+        //    -> .externalVirtualViewer (human viewer, NOT headless, never banished as dummy!).
+        let uuRemoteVirtualViewer = DisplayInfo(
+            id: 15,
             frame: StageRect(x: 0, y: 0, width: 1280, height: 720),
             isMain: true,
             isBuiltin: false,
             vendorNumber: 0,
-            name: nil
+            name: nil,
+            hasPhysicalFramebuffer: false
         )
-        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [zeroVendorPlaceholder]) == true)
+        #expect(uuRemoteVirtualViewer.role == .externalVirtualViewer)
+        #expect(uuRemoteVirtualViewer.role.isHumanViewer == true)
+        #expect(StageTopologyPlanner.isInactiveOrDummyDisplay(uuRemoteVirtualViewer) == false)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [uuRemoteVirtualViewer]) == false)
 
-        let namedHeadlessDummy = DisplayInfo(
-            id: 12,
-            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
-            isMain: true,
-            isBuiltin: false,
-            vendorNumber: 0x1234,
-            name: "Headless Dummy Framebuffer"
-        )
-        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [namedHeadlessDummy]) == true)
-
-        // 3. MacBook built-in Retina screen -> NOT headless.
+        // 5. MacBook open-lid built-in Retina screen -> .physicalViewer (NOT headless).
         let macbookBuiltin = DisplayInfo(
             id: 1,
             frame: StageRect(x: 0, y: 0, width: 1512, height: 982),
@@ -51,9 +89,10 @@ struct StageContractTests {
             modelNumber: 0xA050,
             name: "Built-in Liquid Retina XDR Display"
         )
+        #expect(macbookBuiltin.role == .physicalViewer)
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [macbookBuiltin]) == false)
 
-        // 4. Mac mini / Mac Studio with 1 real physical external monitor -> NOT headless.
+        // 6. Mac mini / Mac Studio with 1 real physical external monitor -> .physicalViewer (NOT headless).
         let realExternalDell = DisplayInfo(
             id: 2,
             frame: StageRect(x: 0, y: 0, width: 2560, height: 1440),
@@ -64,32 +103,40 @@ struct StageContractTests {
             serialNumber: 889900,
             name: "DELL U2723QE"
         )
+        #expect(realExternalDell.role == .physicalViewer)
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [realExternalDell]) == false)
     }
 
-    @Test("Dynamic 16px-aligned stage resolution adapts to 1286px+ window widths and enforces 1440x900 minimum")
+    @Test(
+        "Dynamic 16px-aligned stage resolution adapts to 1286px+ window widths and enforces 1440x900 minimum"
+    )
     func stageSizeAlignmentAnd1286pxWindow() {
         // Minimum clamp for compact windows.
-        let compact = StageTopologyPlanner.computeStageSize(windowSize: StageSize(width: 960, height: 640))
+        let compact = StageTopologyPlanner.computeStageSize(
+            windowSize: StageSize(width: 960, height: 640))
         #expect(compact == StageSize(width: 1440, height: 900))
 
         // Real-machine regression: 1286px wide Gemini.app window previously exceeded 1280px stage and silently failed to move.
         // ceil((1286 + 160) / 16) * 16 = ceil(1446 / 16) * 16 = 91 * 16 = 1456 (> 1286 + 160 = 1446!).
         // ceil((820 + 120) / 16) * 16  = ceil(940 / 16) * 16  = 59 * 16 = 944.
-        let wide1286 = StageTopologyPlanner.computeStageSize(windowSize: StageSize(width: 1286, height: 820))
+        let wide1286 = StageTopologyPlanner.computeStageSize(
+            windowSize: StageSize(width: 1286, height: 820))
         #expect(wide1286 == StageSize(width: 1456, height: 944))
         #expect(Int(wide1286.width) % 16 == 0)
         #expect(Int(wide1286.height) % 16 == 0)
         #expect(wide1286.width >= 1286 + 160)
 
         // Large desktop window scales smoothly with 16px alignment.
-        let large = StageTopologyPlanner.computeStageSize(windowSize: StageSize(width: 1750, height: 1080))
+        let large = StageTopologyPlanner.computeStageSize(
+            windowSize: StageSize(width: 1750, height: 1080))
         #expect(large == StageSize(width: 1920, height: 1200))
         #expect(Int(large.width) % 16 == 0)
         #expect(Int(large.height) % 16 == 0)
     }
 
-    @Test("Diagonal stage origin (mainW, mainH) has zero shared edge length, and park/recall origins stay centered inside target screens")
+    @Test(
+        "Diagonal stage origin (mainW, mainH) has zero shared edge length, and park/recall origins stay centered inside target screens"
+    )
     func diagonalZeroSharedEdgeAndWindowOrigins() {
         let mainFrame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
         let stageOrigin = StageTopologyPlanner.computeDiagonalStageOrigin(mainFrame: mainFrame)
@@ -102,19 +149,23 @@ struct StageContractTests {
         // Touching strictly at vertex (1920, 1080) shares zero edge length and zero area overlap.
         #expect(mainFrame.intersects(stageFrame) == false)
 
-        let parkOrigin = StageTopologyPlanner.computeParkWindowOrigin(stageFrame: stageFrame, windowSize: winSize)
+        let parkOrigin = StageTopologyPlanner.computeParkWindowOrigin(
+            stageFrame: stageFrame, windowSize: winSize)
         let parkedWindow = StageRect(origin: parkOrigin, size: winSize)
         #expect(stageFrame.contains(parkedWindow.center) == true)
         #expect(parkedWindow.minX >= stageFrame.minX)
         #expect(parkedWindow.maxX <= stageFrame.maxX)
 
-        let recallOrigin = StageTopologyPlanner.computeRecallWindowOrigin(mainFrame: mainFrame, windowSize: winSize)
+        let recallOrigin = StageTopologyPlanner.computeRecallWindowOrigin(
+            mainFrame: mainFrame, windowSize: winSize)
         let recalledWindow = StageRect(origin: recallOrigin, size: winSize)
         #expect(mainFrame.contains(recalledWindow.center) == true)
-        #expect(recalledWindow.minY >= 38.0) // Respects macOS menu bar inset
+        #expect(recalledWindow.minY >= 38.0)  // Respects macOS menu bar inset
     }
 
-    @Test("Topology planner never hijacks external displays, places virtual stage on outer free edges, and degrades cleanly when private API is absent")
+    @Test(
+        "Topology planner never hijacks external displays, places virtual stage on outer free edges, and degrades cleanly when private API is absent"
+    )
     func physicalMonitorOuterPlacementHeadlessPairAndGracefulFallback() throws {
         let mainScreen = DisplayInfo(
             id: 1,
@@ -158,11 +209,12 @@ struct StageContractTests {
             virtualDisplayAvailable: true
         ).action
         #expect(
-            dualPhysicalPlan == .createSingleStage(
-                mainDisplay: mainScreen,
-                stageSize: StageSize(width: 1376, height: 880),
-                stageOrigin: StagePoint(x: 1728, y: 118)
-            )
+            dualPhysicalPlan
+                == .createSingleStage(
+                    mainDisplay: mainScreen,
+                    stageSize: StageSize(width: 1376, height: 880),
+                    stageOrigin: StagePoint(x: 1728, y: 118)
+                )
         )
         let explicitCornerDualPlan = StageTopologyPlanner.resolvePlacement(
             displays: [mainScreen, physicalDell],
@@ -171,11 +223,12 @@ struct StageContractTests {
             context: StagePlacementContext(edgePreference: .corner)
         ).action
         #expect(
-            explicitCornerDualPlan == .createSingleStage(
-                mainDisplay: mainScreen,
-                stageSize: StageSize(width: 1456, height: 944),
-                stageOrigin: StagePoint(x: 1728, y: 1440)
-            )
+            explicitCornerDualPlan
+                == .createSingleStage(
+                    mainDisplay: mainScreen,
+                    stageSize: StageSize(width: 1456, height: 944),
+                    stageOrigin: StagePoint(x: 1728, y: 1440)
+                )
         )
 
         // 2b. Left main + right physical monitor standard layout: stage NEVER inserts between physical displays and attaches to outer right free edge of `rightPhysicalDell`!
@@ -193,11 +246,12 @@ struct StageContractTests {
             virtualDisplayAvailable: true
         ).action
         #expect(
-            rightDualPlan == .createSingleStage(
-                mainDisplay: mainScreen,
-                stageSize: StageSize(width: 1376, height: 896),
-                stageOrigin: StagePoint(x: 4288, y: 272)
-            )
+            rightDualPlan
+                == .createSingleStage(
+                    mainDisplay: mainScreen,
+                    stageSize: StageSize(width: 1376, height: 896),
+                    stageOrigin: StagePoint(x: 4288, y: 272)
+                )
         )
         if case .createSingleStage(_, let size, let origin) = rightDualPlan {
             let newStageRect = StageRect(origin: origin, size: size)
@@ -205,35 +259,57 @@ struct StageContractTests {
             #expect(!newStageRect.intersects(rightPhysicalDell.frame))
         }
 
-        // 3. Headless Mac builds primary (1920x1080 @ 0,0) + corner-walled right-edge stage (positive AppKit Y)
-        //    when CGVirtualDisplay is available, avoiding negative-Y diagonal menu poisoning on macOS.
-        let headlessResolved = StageTopologyPlanner.resolvePlacement(
-            displays: [],
-            windowSize: winSize,
-            virtualDisplayAvailable: true
-        )
-        #expect(headlessResolved.attachedEdge == .right)
-        #expect(headlessResolved.cornerMargins == StageCornerMargins(top: 108, bottom: 108))
-        #expect(
-            headlessResolved.action == .createHeadlessPair(
-                primarySize: StageSize(width: 1920, height: 1080),
-                stageSize: StageSize(width: 1376, height: 864),
-                stageOrigin: StagePoint(x: 1920, y: 108)
-            )
-        )
-        let headlessCorner = StageTopologyPlanner.resolvePlacement(
+        // 3. Pure headless Mac: 0 displays when idle (!hasActiveRenderDemand -> .teardownStage),
+        //    and a single 1920x1080 HeadlessCanvas at (0, 0) when active render demand exists.
+        let headlessIdle = StageTopologyPlanner.resolvePlacement(
             displays: [],
             windowSize: winSize,
             virtualDisplayAvailable: true,
-            context: StagePlacementContext(edgePreference: .corner)
+            hasActiveRenderDemand: false
         )
-        #expect(headlessCorner.attachedEdge == .diagonalCorner)
+        #expect(headlessIdle.action == .teardownStage)
+        #expect(headlessIdle.stageFrame == nil)
+        #expect(headlessIdle.attachedEdge == nil)
+
+        let headlessResolved = StageTopologyPlanner.resolvePlacement(
+            displays: [],
+            windowSize: winSize,
+            virtualDisplayAvailable: true,
+            hasActiveRenderDemand: true
+        )
+        #expect(headlessResolved.attachedEdge == nil)
+        #expect(headlessResolved.cornerMargins == nil)
         #expect(
-            headlessCorner.action == .createHeadlessPair(
-                primarySize: StageSize(width: 1920, height: 1080),
-                stageSize: StageSize(width: 1456, height: 944),
-                stageOrigin: StagePoint(x: 1920, y: 1080)
-            )
+            headlessResolved.action
+                == .leaseHeadlessCanvas(
+                    canvasSize: StageSize(width: 1920, height: 1080)
+                )
+        )
+        #expect(headlessResolved.stageFrame == StageRect(x: 0, y: 0, width: 1920, height: 1080))
+
+        // External virtual viewer (such as NetEase UU Remote) defaults to .diagonalCorner in .auto mode.
+        let uuViewer = DisplayInfo(
+            id: 21,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0,
+            name: nil,
+            hasPhysicalFramebuffer: false
+        )
+        let uuResolved = StageTopologyPlanner.resolvePlacement(
+            displays: [uuViewer],
+            windowSize: winSize,
+            virtualDisplayAvailable: true
+        )
+        #expect(uuResolved.attachedEdge == .diagonalCorner)
+        #expect(
+            uuResolved.action
+                == .createSingleStage(
+                    mainDisplay: uuViewer,
+                    stageSize: StageSize(width: 1456, height: 944),
+                    stageOrigin: StagePoint(x: 1920, y: 1080)
+                )
         )
 
         // 4. Private API removed by future macOS -> clean fallback to keepBehind.
@@ -252,16 +328,24 @@ struct StageContractTests {
         #expect(degradedHeadless == .fallbackKeepBehind(reason: .virtualDisplayAPIUnavailable))
     }
 
-    @Test("Offscreen window detection flags windows stranded after display disconnect and DaemonClient fast-returns socketAbsent when offline without bootstrap")
+    @Test(
+        "Offscreen window detection flags windows stranded after display disconnect and DaemonClient fast-returns socketAbsent when offline without bootstrap"
+    )
     func offscreenDetectionAndOfflineClientFastReturn() async throws {
         let mainRect = StageRect(x: 0, y: 0, width: 1920, height: 1080)
         let stageRect = StageRect(x: 1920, y: 1080, width: 1600, height: 1000)
 
         let onStageWindow = StageRect(x: 2050, y: 1150, width: 1280, height: 800)
-        #expect(StageTopologyPlanner.isWindowOffscreen(windowFrame: onStageWindow, onlineDisplayFrames: [mainRect, stageRect]) == false)
+        #expect(
+            StageTopologyPlanner.isWindowOffscreen(
+                windowFrame: onStageWindow, onlineDisplayFrames: [mainRect, stageRect]) == false)
         // Once stageRect disconnects, onStageWindow's center (2690, 1550) is outside mainRect -> detected offscreen!
-        #expect(StageTopologyPlanner.isWindowOffscreen(windowFrame: onStageWindow, onlineDisplayFrames: [mainRect]) == true)
-        #expect(StageTopologyPlanner.isWindowOffscreen(windowFrame: onStageWindow, onlineDisplayFrames: []) == true)
+        #expect(
+            StageTopologyPlanner.isWindowOffscreen(
+                windowFrame: onStageWindow, onlineDisplayFrames: [mainRect]) == true)
+        #expect(
+            StageTopologyPlanner.isWindowOffscreen(windowFrame: onStageWindow, onlineDisplayFrames: [])
+                == true)
 
         // StageMode flexible parser & StageDirective Codable round-trip
         #expect(StageMode.parse("virtual_stage") == .virtualStage)
@@ -279,7 +363,8 @@ struct StageContractTests {
         // DaemonClient with auto-bootstrap disabled returns .socketAbsent immediately (<50ms) when daemon is offline.
         let missingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("gdd-offline-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        let client = DaemonClient(stateDir: missingDir, timeoutMilliseconds: 100, enableAutoBootstrap: false)
+        let client = DaemonClient(
+            stateDir: missingDir, timeoutMilliseconds: 100, enableAutoBootstrap: false)
         let t0 = Date()
         await #expect(throws: DaemonTransportError.self) {
             _ = try await client.stage(.status)
@@ -296,18 +381,22 @@ struct StageContractTests {
         #expect(UnixSocketIO.makeSockAddr(path: safeSockPath) != nil)
     }
 
-    @Test("StageTopologyPlanner.clampFrame clamps oversized cross-resolution windows and respects menu bar and Dock bounds")
+    @Test(
+        "StageTopologyPlanner.clampFrame clamps oversized cross-resolution windows and respects menu bar and Dock bounds"
+    )
     func clampFrameCrossResolutionMenuBarAndDockBounds() {
         // 1. Oversized 1800x1100 window from 4K external monitor restored onto 1440x900 MacBook (visibleMain 1440x800).
         let macbookVisible = StageRect(x: 0, y: 38, width: 1440, height: 800)
         let oversized4K = StageRect(x: 260, y: 140, width: 1800, height: 1100)
-        let clampedOversized = StageTopologyPlanner.clampFrame(oversized4K, toVisibleMain: macbookVisible)
+        let clampedOversized = StageTopologyPlanner.clampFrame(
+            oversized4K, toVisibleMain: macbookVisible)
         #expect(clampedOversized == StageRect(x: 0, y: 38, width: 1440, height: 800))
 
         // 2. Top-left offscreen / intruding into 38pt menu bar is pushed down and right into visibleMain.
-        let desktopVisible = StageRect(x: 0, y: 38, width: 1920, height: 972) // maxY = 1010 (70pt Dock)
+        let desktopVisible = StageRect(x: 0, y: 38, width: 1920, height: 972)  // maxY = 1010 (70pt Dock)
         let intrudingTopLeft = StageRect(x: -120, y: 8, width: 1100, height: 720)
-        let clampedTopLeft = StageTopologyPlanner.clampFrame(intrudingTopLeft, toVisibleMain: desktopVisible)
+        let clampedTopLeft = StageTopologyPlanner.clampFrame(
+            intrudingTopLeft, toVisibleMain: desktopVisible)
         #expect(clampedTopLeft == StageRect(x: 0, y: 38, width: 1100, height: 720))
 
         // 3. Bottom-right overflow intruding into Dock is pulled up and left so maxX <= 1920 and maxY <= 1010.
@@ -319,42 +408,92 @@ struct StageContractTests {
 
         // 4. Valid interior window remains completely untouched.
         let validInterior = StageRect(x: 180, y: 92, width: 1280, height: 800)
-        #expect(StageTopologyPlanner.clampFrame(validInterior, toVisibleMain: desktopVisible) == validInterior)
+        #expect(
+            StageTopologyPlanner.clampFrame(validInterior, toVisibleMain: desktopVisible) == validInterior
+        )
     }
 
-    @Test("StageTopologyPlanner.isPointInSummonHotzone recognizes bottom/left/right visible Docks, auto-hidden Dock 64pt bands, and top-right 360x140 banner")
+    @Test(
+        "StageTopologyPlanner.isPointInSummonHotzone recognizes bottom/left/right visible Docks, auto-hidden Dock 64pt bands, and top-right 360x140 banner"
+    )
     func summonHotzoneDockOrientationsAutoHideAndNotificationBanner() {
         let mainFrame = StageRect(x: 0, y: 0, width: 1920, height: 1080)
 
         // 1. Visible Bottom Dock (38pt menu bar, 70pt bottom Dock -> visible y: 38..<1010).
         let bottomDockVisible = StageRect(x: 0, y: 38, width: 1920, height: 972)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1045), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1750, y: 65), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 24, y: 500), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == false)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == false)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 30, y: 12), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible) == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 960, y: 1045), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 1750, y: 65), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 24, y: 500), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible)
+                == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible)
+                == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 30, y: 12), mainFrame: mainFrame, mainVisibleFrame: bottomDockVisible)
+                == false)
 
         // 2. Visible Left Dock (76pt left Dock, 38pt menu bar).
         let leftDockVisible = StageRect(x: 76, y: 38, width: 1844, height: 1042)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 36, y: 520), mainFrame: mainFrame, mainVisibleFrame: leftDockVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1060), mainFrame: mainFrame, mainVisibleFrame: leftDockVisible) == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 36, y: 520), mainFrame: mainFrame, mainVisibleFrame: leftDockVisible) == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 960, y: 1060), mainFrame: mainFrame, mainVisibleFrame: leftDockVisible)
+                == false)
 
         // 3. Visible Right Dock (76pt right Dock, 38pt menu bar).
         let rightDockVisible = StageRect(x: 0, y: 38, width: 1844, height: 1042)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1880, y: 520), mainFrame: mainFrame, mainVisibleFrame: rightDockVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1060), mainFrame: mainFrame, mainVisibleFrame: rightDockVisible) == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 1880, y: 520), mainFrame: mainFrame, mainVisibleFrame: rightDockVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 960, y: 1060), mainFrame: mainFrame, mainVisibleFrame: rightDockVisible)
+                == false)
 
         // 4. Auto-hidden Dock (0pt Dock delta -> bottom/left/right 64pt bands + top-right 360x140 notification).
         let autoHiddenVisible = StageRect(x: 0, y: 38, width: 1920, height: 1042)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 1040), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 32, y: 600), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1888, y: 600), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 1600, y: 110), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == true)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 24, y: 14), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == false)
-        #expect(StageTopologyPlanner.isPointInSummonHotzone(StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible) == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 960, y: 1040), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 32, y: 600), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 1888, y: 600), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 1600, y: 110), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible)
+                == true)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 24, y: 14), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible)
+                == false)
+        #expect(
+            StageTopologyPlanner.isPointInSummonHotzone(
+                StagePoint(x: 960, y: 540), mainFrame: mainFrame, mainVisibleFrame: autoHiddenVisible)
+                == false)
     }
 
-    @Test("StageAutomationState tracks in-process active depth, 350ms tail debounce window, and human summon timestamp")
+    @Test(
+        "StageAutomationState tracks in-process active depth, 350ms tail debounce window, and human summon timestamp"
+    )
     func stageAutomationStateDepthTailWindowAndHumanSummon() async {
         let gate = StageAutomationState()
         #expect(gate.probeState(nowMs: 1_000) == .idle)
@@ -370,9 +509,9 @@ struct StageContractTests {
         // Final end at 10_200ms -> 350ms tail debounce holds through 10_550ms and clears at 10_551ms.
         gate.end(nowMs: 10_200)
         #expect(gate.probeState(nowMs: 10_200, tailDebounceMs: 350) == .tailDebounce)
-        #expect(gate.probeState(nowMs: 10_549, tailDebounceMs: 350) == .tailDebounce) // +349ms
-        #expect(gate.probeState(nowMs: 10_550, tailDebounceMs: 350) == .tailDebounce) // +350ms
-        #expect(gate.probeState(nowMs: 10_551, tailDebounceMs: 350) == .idle)         // +351ms
+        #expect(gate.probeState(nowMs: 10_549, tailDebounceMs: 350) == .tailDebounce)  // +349ms
+        #expect(gate.probeState(nowMs: 10_550, tailDebounceMs: 350) == .tailDebounce)  // +350ms
+        #expect(gate.probeState(nowMs: 10_551, tailDebounceMs: 350) == .idle)  // +351ms
 
         let scopedActive = await gate.withAutomation { gate.probeState() }
         #expect(scopedActive == .active)
@@ -381,18 +520,24 @@ struct StageContractTests {
         #expect(gate.latestHumanSummonMs() == 55_667)
     }
 
-    @Test("StageWindowPrefsStore enforces 0600 atomic IO, >= 480x360 dimension bounds, and Stage 2.0 IPC Codable compatibility")
+    @Test(
+        "StageWindowPrefsStore enforces 0600 atomic IO, >= 480x360 dimension bounds, and Stage 2.0 IPC Codable compatibility"
+    )
     func stageWindowPrefsStorePermissionsValidationAndIPCCompatibility() throws {
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let tempDir = URL(
+            fileURLWithPath: "/tmp/gdd-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = StageWindowPrefsStore(stateDir: tempDir)
         #expect(store.loadLastMainScreenFrame() == nil)
 
         // Rejects undersized or non-finite frames before touching disk.
-        #expect(store.saveLastMainScreenFrame(StageRect(x: 10, y: 40, width: 479, height: 400)) == false)
-        #expect(store.saveLastMainScreenFrame(StageRect(x: 10, y: 40, width: 640, height: 359)) == false)
-        #expect(store.saveLastMainScreenFrame(StageRect(x: .nan, y: 40, width: 800, height: 600)) == false)
+        #expect(
+            store.saveLastMainScreenFrame(StageRect(x: 10, y: 40, width: 479, height: 400)) == false)
+        #expect(
+            store.saveLastMainScreenFrame(StageRect(x: 10, y: 40, width: 640, height: 359)) == false)
+        #expect(
+            store.saveLastMainScreenFrame(StageRect(x: .nan, y: 40, width: 800, height: 600)) == false)
         #expect(store.loadLastMainScreenFrame() == nil)
 
         // Boundary 480x360 and realistic 1286x820 frames succeed with 0600 permissions.
@@ -414,7 +559,8 @@ struct StageContractTests {
         #expect(store.loadLastMainScreenFrame() == preferred)
 
         // Corrupt / tampered undersized frame on disk is rejected on read.
-        let tamperedJSON = Data(#"{"lastMainScreenFrame":{"x":0,"y":0,"width":240,"height":180},"updatedAtMs":3000}"#.utf8)
+        let tamperedJSON = Data(
+            #"{"lastMainScreenFrame":{"x":0,"y":0,"width":240,"height":180},"updatedAtMs":3000}"#.utf8)
         try GDDPaths.atomicWritePrivate(tamperedJSON, to: store.fileURL)
         #expect(store.loadLastMainScreenFrame() == nil)
 
@@ -430,7 +576,9 @@ struct StageContractTests {
         }
     }
 
-    @Test("Whole-window containment, 24px safeWindowInset clamping, and x=1498 half-hanging offscreen detection")
+    @Test(
+        "Whole-window containment, 24px safeWindowInset clamping, and x=1498 half-hanging offscreen detection"
+    )
     func wholeWindowContainmentSafeInsetAnd1498HalfHangingOffscreenRegression() {
         #expect(StageTopologyPlanner.safeWindowInset == 24.0)
 
@@ -440,8 +588,12 @@ struct StageContractTests {
         // 1. Live x=1498 regression: center (2141, 1530) sits inside stageRect, while left 422px hangs offscreen!
         let halfHanging1498 = StageRect(x: 1498, y: 1154, width: 1286, height: 752)
         #expect(stageRect.contains(halfHanging1498.center) == true)
-        #expect(StageTopologyPlanner.isWindowFullyContained(halfHanging1498, within: stageRect, inset: 0.0) == false)
-        #expect(StageTopologyPlanner.isWindowFullyContained(halfHanging1498, within: stageRect, inset: 24.0) == false)
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(halfHanging1498, within: stageRect, inset: 0.0)
+                == false)
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(halfHanging1498, within: stageRect, inset: 24.0)
+                == false)
         #expect(
             StageTopologyPlanner.isWindowOffscreen(
                 windowFrame: halfHanging1498,
@@ -452,8 +604,12 @@ struct StageContractTests {
         // 2. Border-hugging secondary-display window (4px left margin < 24px safeWindowInset):
         //    on-screen with inset=0, rejected by 24px safeWindowInset!
         let borderHugging = StageRect(x: 1924, y: 1086, width: 1286, height: 752)
-        #expect(StageTopologyPlanner.isWindowFullyContained(borderHugging, within: stageRect, inset: 0.0) == true)
-        #expect(StageTopologyPlanner.isWindowFullyContained(borderHugging, within: stageRect, inset: 24.0) == false)
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(borderHugging, within: stageRect, inset: 0.0)
+                == true)
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(borderHugging, within: stageRect, inset: 24.0)
+                == false)
         #expect(
             StageTopologyPlanner.isWindowOffscreen(
                 windowFrame: borderHugging,
@@ -470,7 +626,9 @@ struct StageContractTests {
         )
         #expect(nearestClamped == StagePoint(x: 1944, y: 1154))
         let clampedRect = StageRect(origin: nearestClamped, size: halfHanging1498.size)
-        #expect(StageTopologyPlanner.isWindowFullyContained(clampedRect, within: stageRect, inset: 24.0) == true)
+        #expect(
+            StageTopologyPlanner.isWindowFullyContained(clampedRect, within: stageRect, inset: 24.0)
+                == true)
         #expect(clampedRect.minX - stageRect.minX >= 24.0)
         #expect(stageRect.maxX - clampedRect.maxX >= 24.0)
         #expect(clampedRect.minY - stageRect.minY >= 24.0)
@@ -492,7 +650,8 @@ struct StageContractTests {
 
         // 5. Adaptive inset for tight windows (1410x870 inside 1440x900 -> 15px margin) & oversized windows (1600x960 -> anchored at origin).
         let tightSize = StageSize(width: 1410, height: 870)
-        let tightOrigin = StageTopologyPlanner.clampWindowOrigin(tightSize, within: stageRect, inset: 24.0)
+        let tightOrigin = StageTopologyPlanner.clampWindowOrigin(
+            tightSize, within: stageRect, inset: 24.0)
         #expect(tightOrigin == StagePoint(x: 1935, y: 1095))
         #expect(
             StageTopologyPlanner.isWindowFullyContained(
@@ -542,7 +701,9 @@ struct StageContractTests {
 
     // MARK: - v5.2.0 Adaptive Edge Topology, Dock/HotCorner Matrix, Multi-Display Solver, Single-Axis Clamping & CLI Tests
 
-    @Test("v5.2.0 adaptive resolution ladder (1280x800 to 2560x1440), 16px alignment, and 1024x640 three-tier smooth degradation")
+    @Test(
+        "v5.2.0 adaptive resolution ladder (1280x800 to 2560x1440), 16px alignment, and 1024x640 three-tier smooth degradation"
+    )
     func v520AdaptiveResolutionLadderAnd1024x640ThreeTierDegradation() {
         // 1. Adaptive side width: min(1600, max(1120, ceil((windowW + 80)/16)*16))
         #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 900) == 1120)
@@ -551,14 +712,18 @@ struct StageContractTests {
         #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 1286) == 1376)
         #expect(StageTopologyPlanner.computeAdaptiveSideStageWidth(windowWidth: 1800) == 1600)
 
-        let winSize = StageSize(width: 1280, height: 800) // sideWidth = 1360
-        let ladderCases: [(w: Double, h: Double, expectedStageH: Double, expectedY: Double, expectedTopMargin: Double, expectedBottomMargin: Double)] = [
-            (1280, 800, 720, 40, 40, 40),
-            (1440, 900, 768, 66, 66, 66),
-            (1512, 982, 816, 83, 83, 83),
-            (1920, 1080, 864, 108, 108, 108),
-            (2560, 1440, 896, 272, 272, 272),
-        ]
+        let winSize = StageSize(width: 1280, height: 800)  // sideWidth = 1360
+        let ladderCases:
+            [(
+                w: Double, h: Double, expectedStageH: Double, expectedY: Double, expectedTopMargin: Double,
+                expectedBottomMargin: Double
+            )] = [
+                (1280, 800, 720, 40, 40, 40),
+                (1440, 900, 768, 66, 66, 66),
+                (1512, 982, 816, 83, 83, 83),
+                (1920, 1080, 864, 108, 108, 108),
+                (2560, 1440, 896, 272, 272, 272),
+            ]
 
         for item in ladderCases {
             let host = DisplayInfo(
@@ -573,10 +738,13 @@ struct StageContractTests {
                 displays: [host],
                 windowSize: winSize,
                 virtualDisplayAvailable: true,
-                context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+                context: StagePlacementContext(
+                    dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
             )
             #expect(resolved.attachedEdge == .right)
-            #expect(resolved.stageFrame == StageRect(x: item.w, y: item.expectedY, width: 1360, height: item.expectedStageH))
+            #expect(
+                resolved.stageFrame
+                    == StageRect(x: item.w, y: item.expectedY, width: 1360, height: item.expectedStageH))
             #expect(Int(item.expectedStageH) % 16 == 0)
             #expect(resolved.cornerMargins?.top == item.expectedTopMargin)
             #expect(resolved.cornerMargins?.bottom == item.expectedBottomMargin)
@@ -599,7 +767,8 @@ struct StageContractTests {
             virtualDisplayAvailable: true,
             context: StagePlacementContext(
                 dockOrientation: .bottom,
-                hotCorners: HotCornerConfig(topLeft: true, topRight: true, bottomLeft: true, bottomRight: false),
+                hotCorners: HotCornerConfig(
+                    topLeft: true, topRight: true, bottomLeft: true, bottomRight: false),
                 edgePreference: .auto
             )
         )
@@ -614,7 +783,8 @@ struct StageContractTests {
             virtualDisplayAvailable: true,
             context: StagePlacementContext(
                 dockOrientation: .bottom,
-                hotCorners: HotCornerConfig(topLeft: true, topRight: false, bottomLeft: true, bottomRight: true),
+                hotCorners: HotCornerConfig(
+                    topLeft: true, topRight: false, bottomLeft: true, bottomRight: true),
                 edgePreference: .auto
             )
         )
@@ -627,7 +797,8 @@ struct StageContractTests {
             displays: [scaled1024],
             windowSize: StageSize(width: 1120, height: 680),
             virtualDisplayAvailable: true,
-            context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+            context: StagePlacementContext(
+                dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
         )
         #expect(tier2TopCentered.attachedEdge == .top)
         #expect(tier2TopCentered.stageFrame == StageRect(x: 64, y: -720, width: 896, height: 720))
@@ -647,13 +818,16 @@ struct StageContractTests {
             displays: [narrow800],
             windowSize: StageSize(width: 960, height: 640),
             virtualDisplayAvailable: true,
-            context: StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+            context: StagePlacementContext(
+                dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
         )
         #expect(tier3Diagonal.attachedEdge == .diagonalCorner)
         #expect(tier3Diagonal.stageFrame == StageRect(x: 800, y: 600, width: 1440, height: 900))
     }
 
-    @Test("v5.2.0 Dock orientation matrix hard-avoids bottom/left/right Dock in auto mode and honors explicit user edgePreference")
+    @Test(
+        "v5.2.0 Dock orientation matrix hard-avoids bottom/left/right Dock in auto mode and honors explicit user edgePreference"
+    )
     func v520DockOrientationMatrixAutoAvoidanceAndExplicitUserEdgeOverride() {
         let host = DisplayInfo(
             id: 1,
@@ -663,7 +837,7 @@ struct StageContractTests {
             vendorNumber: 0x0610,
             name: "Main 1080p"
         )
-        let winSize = StageSize(width: 1280, height: 800) // sideWidth = 1360
+        let winSize = StageSize(width: 1280, height: 800)  // sideWidth = 1360
 
         // 1. Dock bottom -> picks `.right`.
         let bottomDock = StageTopologyPlanner.resolvePlacement(
@@ -720,9 +894,11 @@ struct StageContractTests {
         #expect(forcedCorner.stageFrame == StageRect(x: 1920, y: 1080, width: 1440, height: 928))
     }
 
-    @Test("v5.2.0 multi-physical-display exposed free-edge solver: dual-screen outer edge, vertical stack, MacBook+4K height ranking, 16pt anti-bridge gap, and mirror dedup")
+    @Test(
+        "v5.2.0 multi-physical-display exposed free-edge solver: dual-screen outer edge, vertical stack, MacBook+4K height ranking, 16pt anti-bridge gap, and mirror dedup"
+    )
     func v520MultiPhysicalDisplayFreeEdgeSolverGapGuardAndCrossScreenZeroBlock() {
-        let winSize = StageSize(width: 1280, height: 800) // sideWidth = 1360
+        let winSize = StageSize(width: 1280, height: 800)  // sideWidth = 1360
 
         // 1. MacBook (1512x982) on left + 4K external (3840x2160) on right: internal seam at x=1512 is excluded;
         //    auto solver selects 4K monitor's outer `.right` edge (`x = 5352`, `height = 896`).
@@ -763,7 +939,8 @@ struct StageContractTests {
         )
         let topCornersDisabled = StagePlacementContext(
             dockOrientation: .bottom,
-            hotCorners: HotCornerConfig(topLeft: false, topRight: false, bottomLeft: true, bottomRight: true),
+            hotCorners: HotCornerConfig(
+                topLeft: false, topRight: false, bottomLeft: true, bottomRight: true),
             edgePreference: .auto
         )
         let staggered10ptGap = DisplayInfo(
@@ -802,14 +979,18 @@ struct StageContractTests {
         let mirrorResolved = StageTopologyPlanner.resolvePlacement(
             displays: [host1080, mirroredProjector], windowSize: winSize, virtualDisplayAvailable: true
         )
-        #expect(StageTopologyPlanner.extractPhysicalDisplays(from: [host1080, mirroredProjector]).count == 1)
+        #expect(
+            StageTopologyPlanner.extractPhysicalDisplays(from: [host1080, mirroredProjector]).count == 1)
         #expect(mirrorResolved.attachedEdge == .right)
         #expect(mirrorResolved.stageFrame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
     }
 
-    @Test("v5.4 Wave B: Unified config.json (0600, mtime hot-reload, symlink rejection), CLIParser, and StageStatusSnapshot backward compatibility")
+    @Test(
+        "v5.4 Wave B: Unified config.json (0600, mtime hot-reload, symlink rejection), CLIParser, and StageStatusSnapshot backward compatibility"
+    )
     func v520StageUserPrefsStoreAtomicPermissionsCoexistenceAndSnapshotCompat() throws {
-        let tempDir = URL(fileURLWithPath: "/tmp/gdd-stage-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let tempDir = URL(
+            fileURLWithPath: "/tmp/gdd-stage-prefs-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         #expect(GDDPaths.configFileURL(stateDir: tempDir).path.hasSuffix("/config.json"))
@@ -827,16 +1008,23 @@ struct StageContractTests {
         #expect(GDDConfigStore.loadSnapshot(stateDir: tempDir).source == .defaults)
 
         // 2. Coexists cleanly with `stage_window_prefs.json` and enforces `0600` POSIX permissions on `config.json`.
-        #expect(winStore.saveLastMainScreenFrame(StageRect(x: 120, y: 80, width: 1280, height: 800), updatedAtMs: 1_111) == true)
+        #expect(
+            winStore.saveLastMainScreenFrame(
+                StageRect(x: 120, y: 80, width: 1280, height: 800), updatedAtMs: 1_111) == true)
         let updated = userStore.update(nowMs: 2_222) { prefs in
             prefs.backend = StageBackendPreference.none
             prefs.edge = .left
             prefs.cursorWall = false
             prefs.passthroughHotkey = .opt
         }
-        #expect(updated == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 2_222))
+        #expect(
+            updated
+                == StageUserPrefs(
+                    backend: StageBackendPreference.none, edge: .left, cursorWall: false,
+                    passthroughHotkey: .opt, updatedAtMs: 2_222))
         #expect(userStore.loadSavedPrefs() == updated)
-        #expect(winStore.loadLastMainScreenFrame() == StageRect(x: 120, y: 80, width: 1280, height: 800))
+        #expect(
+            winStore.loadLastMainScreenFrame() == StageRect(x: 120, y: 80, width: 1280, height: 800))
         #expect(GDDConfigStore.loadSnapshot(stateDir: tempDir).source == .configFile)
 
         var st = Darwin.stat()
@@ -844,7 +1032,9 @@ struct StageContractTests {
         #expect((st.st_mode & 0o777) == 0o600)
 
         // 3. Partial JSON on disk hot-reloads immediately and fills omitted keys with safe defaults.
-        try GDDPaths.atomicWritePrivate(Data(#"{"profile":"power","stage":{"backend":"none"},"keep_unread_dot":true}"#.utf8), to: userStore.fileURL)
+        try GDDPaths.atomicWritePrivate(
+            Data(#"{"profile":"power","stage":{"backend":"none"},"keep_unread_dot":true}"#.utf8),
+            to: userStore.fileURL)
         let hotCfg = GDDConfigStore.load(stateDir: tempDir)
         #expect(hotCfg.profile == .power)
         #expect(hotCfg.stage.backend == StageBackendPreference.none)
@@ -856,11 +1046,13 @@ struct StageContractTests {
         try FileManager.default.removeItem(at: userStore.fileURL)
         let targetFile = tempDir.appendingPathComponent("other.json")
         try Data(#"{"stage":{"backend":"none"}}"#.utf8).write(to: targetFile)
-        try FileManager.default.createSymbolicLink(at: userStore.fileURL, withDestinationURL: targetFile)
+        try FileManager.default.createSymbolicLink(
+            at: userStore.fileURL, withDestinationURL: targetFile)
         #expect(userStore.loadSavedPrefs() == nil)
         try FileManager.default.removeItem(at: userStore.fileURL)
 
-        let migDir = URL(fileURLWithPath: "/tmp/gdd-cfg-mig-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let migDir = URL(
+            fileURLWithPath: "/tmp/gdd-cfg-mig-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: migDir) }
 
         // 4B. Unified CLIParser & DaemonClient LaunchServices app-bundle bootstrap:
@@ -893,7 +1085,8 @@ struct StageContractTests {
 
         let fakeBundle = migDir.appendingPathComponent("gdd.app", isDirectory: true)
         let fakeExec = fakeBundle.appendingPathComponent("Contents/MacOS/gdd")
-        try FileManager.default.createDirectory(at: fakeExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: fakeExec.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeExec)
         _ = Darwin.chmod(fakeExec.path, 0o755)
         // Canonical app bundle MUST launch via LaunchServices (`/usr/bin/open -n -g -j`) so macOS TCC
@@ -932,18 +1125,19 @@ struct StageContractTests {
         #expect(bareSpec.arguments.contains("--state-dir"))
 
         // 5. Legacy v5.1 `StageStatusSnapshot` payload without v5.2 optional keys decodes cleanly.
-        let legacySnapshotJSON = Data(#"""
-        {
-          "daemonRunning": true,
-          "daemonPID": 1234,
-          "virtualDisplayAvailable": true,
-          "activeMode": "virtual_stage",
-          "isHeadless": false,
-          "reusedExternalDisplay": false,
-          "isGeminiParked": true,
-          "onlineDisplayCount": 2
-        }
-        """#.utf8)
+        let legacySnapshotJSON = Data(
+            #"""
+            {
+              "daemonRunning": true,
+              "daemonPID": 1234,
+              "virtualDisplayAvailable": true,
+              "activeMode": "virtual_stage",
+              "isHeadless": false,
+              "reusedExternalDisplay": false,
+              "isGeminiParked": true,
+              "onlineDisplayCount": 2
+            }
+            """#.utf8)
         let decodedLegacy = try JSONDecoder().decode(StageStatusSnapshot.self, from: legacySnapshotJSON)
         #expect(decodedLegacy.daemonRunning == true)
         #expect(decodedLegacy.activeMode == .virtualStage)
@@ -952,25 +1146,54 @@ struct StageContractTests {
         #expect(decodedLegacy.stagePrefs == nil)
     }
 
-    @Test("v5.2.0 StageCLIParser parses all gdd stage subcommands and preserves legacy gdd daemon stage-* compatibility")
+    @Test(
+        "v5.2.0 StageCLIParser parses all gdd stage subcommands and preserves legacy gdd daemon stage-* compatibility"
+    )
     func v520StageCLIParserAndLegacyDaemonStageBackwardCompatibility() {
         #expect(StageCLIParser.parse(args: []) == .options(StageCLIOptions(subcommand: .status)))
-        #expect(StageCLIParser.parse(args: ["status", "--json"]) == .options(StageCLIOptions(subcommand: .status, outputJSON: true)))
-        #expect(StageCLIParser.parse(args: ["doctor", "--json"]) == .options(StageCLIOptions(subcommand: .doctor, outputJSON: true)))
+        #expect(
+            StageCLIParser.parse(args: ["status", "--json"])
+                == .options(StageCLIOptions(subcommand: .status, outputJSON: true)))
+        #expect(
+            StageCLIParser.parse(args: ["doctor", "--json"])
+                == .options(StageCLIOptions(subcommand: .doctor, outputJSON: true)))
         #expect(StageCLIParser.parse(args: ["on"]) == .options(StageCLIOptions(subcommand: .on)))
-        #expect(StageCLIParser.parse(args: ["off", "--json"]) == .options(StageCLIOptions(subcommand: .off, outputJSON: true)))
-        #expect(StageCLIParser.parse(args: ["edge", "auto"]) == .options(StageCLIOptions(subcommand: .edge(.auto))))
-        #expect(StageCLIParser.parse(args: ["edge", "right"]) == .options(StageCLIOptions(subcommand: .edge(.right))))
-        #expect(StageCLIParser.parse(args: ["edge", "left"]) == .options(StageCLIOptions(subcommand: .edge(.left))))
-        #expect(StageCLIParser.parse(args: ["edge", "top"]) == .options(StageCLIOptions(subcommand: .edge(.top))))
-        #expect(StageCLIParser.parse(args: ["edge", "corner"]) == .options(StageCLIOptions(subcommand: .edge(.corner))))
-        #expect(StageCLIParser.parse(args: ["wall", "on"]) == .options(StageCLIOptions(subcommand: .wall(true))))
-        #expect(StageCLIParser.parse(args: ["wall", "off", "--json"]) == .options(StageCLIOptions(subcommand: .wall(false), outputJSON: true)))
-        #expect(StageCLIParser.parse(args: ["hotkey", "ctrl+opt"]) == .options(StageCLIOptions(subcommand: .hotkey(.ctrlOpt))))
-        #expect(StageCLIParser.parse(args: ["hotkey", "opt"]) == .options(StageCLIOptions(subcommand: .hotkey(.opt))))
-        #expect(StageCLIParser.parse(args: ["hotkey", "none"]) == .options(StageCLIOptions(subcommand: .hotkey(StagePassthroughHotkey.none))))
+        #expect(
+            StageCLIParser.parse(args: ["off", "--json"])
+                == .options(StageCLIOptions(subcommand: .off, outputJSON: true)))
+        #expect(
+            StageCLIParser.parse(args: ["edge", "auto"])
+                == .options(StageCLIOptions(subcommand: .edge(.auto))))
+        #expect(
+            StageCLIParser.parse(args: ["edge", "right"])
+                == .options(StageCLIOptions(subcommand: .edge(.right))))
+        #expect(
+            StageCLIParser.parse(args: ["edge", "left"])
+                == .options(StageCLIOptions(subcommand: .edge(.left))))
+        #expect(
+            StageCLIParser.parse(args: ["edge", "top"])
+                == .options(StageCLIOptions(subcommand: .edge(.top))))
+        #expect(
+            StageCLIParser.parse(args: ["edge", "corner"])
+                == .options(StageCLIOptions(subcommand: .edge(.corner))))
+        #expect(
+            StageCLIParser.parse(args: ["wall", "on"])
+                == .options(StageCLIOptions(subcommand: .wall(true))))
+        #expect(
+            StageCLIParser.parse(args: ["wall", "off", "--json"])
+                == .options(StageCLIOptions(subcommand: .wall(false), outputJSON: true)))
+        #expect(
+            StageCLIParser.parse(args: ["hotkey", "ctrl+opt"])
+                == .options(StageCLIOptions(subcommand: .hotkey(.ctrlOpt))))
+        #expect(
+            StageCLIParser.parse(args: ["hotkey", "opt"])
+                == .options(StageCLIOptions(subcommand: .hotkey(.opt))))
+        #expect(
+            StageCLIParser.parse(args: ["hotkey", "none"])
+                == .options(StageCLIOptions(subcommand: .hotkey(StagePassthroughHotkey.none))))
         #expect(StageCLIParser.parse(args: ["park"]) == .options(StageCLIOptions(subcommand: .park)))
-        #expect(StageCLIParser.parse(args: ["recall"]) == .options(StageCLIOptions(subcommand: .recall)))
+        #expect(
+            StageCLIParser.parse(args: ["recall"]) == .options(StageCLIOptions(subcommand: .recall)))
         #expect(StageCLIParser.parse(args: ["--help"]) == .helpRequested)
 
         // Directives & auto-bootstrap flags:
@@ -986,21 +1209,27 @@ struct StageContractTests {
         #expect(StageCLISubcommand.hotkey(.opt).directive.passthroughHotkey == .opt)
 
         // Invalid args produce clean errors:
-        for badArgs in [["edge", "bottom"], ["wall", "maybe"], ["hotkey", "cmd"], ["unknown"], ["--bad-flag"]] {
-            if case .error = StageCLIParser.parse(args: badArgs) {} else {
+        for badArgs in [
+            ["edge", "bottom"], ["wall", "maybe"], ["hotkey", "cmd"], ["unknown"], ["--bad-flag"],
+        ] {
+            if case .error = StageCLIParser.parse(args: badArgs) {
+            } else {
                 Issue.record("Expected .error for args \(badArgs)")
             }
         }
 
         // Unknown `gdd daemon` subcommands are rejected cleanly:
         for legacy in ["stage-status", "stage-on", "stage-off", "park", "recall"] {
-            if case .error = DaemonCLIParser.parse(args: [legacy, "--json"]) {} else {
+            if case .error = DaemonCLIParser.parse(args: [legacy, "--json"]) {
+            } else {
                 Issue.record("Expected unknown daemon subcommand '\(legacy)' to fail parsing")
             }
         }
     }
 
-    @Test("v5.2.0 blind-review F3 regression: 1366x768 ([760, 800)) screen uses Tier 1 single-corner extension instead of nil gap")
+    @Test(
+        "v5.2.0 blind-review F3 regression: 1366x768 ([760, 800)) screen uses Tier 1 single-corner extension instead of nil gap"
+    )
     func v520Height768Tier1SingleCornerExtensionRegression() {
         let host768 = DisplayInfo(
             id: 1, frame: StageRect(x: 0, y: 0, width: 1366, height: 768),
@@ -1011,7 +1240,8 @@ struct StageContractTests {
         // When top-right hot corner is disabled on 1366x768, Tier 1 extends past top-right while preserving bottom-right >= 40pt:
         let brOnly = StagePlacementContext(
             dockOrientation: .bottom,
-            hotCorners: HotCornerConfig(topLeft: true, topRight: false, bottomLeft: true, bottomRight: true),
+            hotCorners: HotCornerConfig(
+                topLeft: true, topRight: false, bottomLeft: true, bottomRight: true),
             edgePreference: .auto
         )
         let resolvedTier1 = StageTopologyPlanner.resolvePlacement(
@@ -1022,7 +1252,8 @@ struct StageContractTests {
         #expect((resolvedTier1.cornerMargins?.bottom ?? 0) >= 40)
 
         // When all 4 corners are enabled on 1366x768, cleanly falls through to Tier 2 top-centered attachment:
-        let allOn = StagePlacementContext(dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
+        let allOn = StagePlacementContext(
+            dockOrientation: .bottom, hotCorners: .allEnabled, edgePreference: .auto)
         let resolvedTier2 = StageTopologyPlanner.resolvePlacement(
             displays: [host768], windowSize: winSize, virtualDisplayAvailable: true, context: allOn
         )
@@ -1030,16 +1261,25 @@ struct StageContractTests {
         #expect(resolvedTier2.stageFrame?.height == 720)
     }
 
-    @Test("v5.4 blind-review regressions: StageUserPrefs snake_case, malformed config.json refusal, CLIParser --, RouteCompiler git review fan-out, and DaemonClient lstat/stateDir")
+    @Test(
+        "v5.4 blind-review regressions: StageUserPrefs snake_case, malformed config.json refusal, CLIParser --, RouteCompiler git review fan-out, and DaemonClient lstat/stateDir"
+    )
     func v54BlindReviewConfigCLIParserRouteCompilerAndDaemonClient() throws {
-        let dir = URL(fileURLWithPath: "/tmp/gdd-v54-br-stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let dir = URL(
+            fileURLWithPath: "/tmp/gdd-v54-br-stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         // 1. R-06: StageUserPrefs decodes & encodes canonical snake_case cleanly.
-        let snakeJSON = Data(#"{"backend":"none","edge":"left","cursor_wall":false,"passthrough_hotkey":"opt","updated_at_ms":42}"#.utf8)
+        let snakeJSON = Data(
+            #"{"backend":"none","edge":"left","cursor_wall":false,"passthrough_hotkey":"opt","updated_at_ms":42}"#
+                .utf8)
         let decodedSnake = try JSONDecoder().decode(StageUserPrefs.self, from: snakeJSON)
-        #expect(decodedSnake == StageUserPrefs(backend: StageBackendPreference.none, edge: .left, cursorWall: false, passthroughHotkey: .opt, updatedAtMs: 42))
+        #expect(
+            decodedSnake
+                == StageUserPrefs(
+                    backend: StageBackendPreference.none, edge: .left, cursorWall: false,
+                    passthroughHotkey: .opt, updatedAtMs: 42))
         let encodedSnake = String(decoding: try JSONEncoder().encode(decodedSnake), as: UTF8.self)
         #expect(encodedSnake.contains("\"cursor_wall\":false"))
         #expect(encodedSnake.contains("\"passthrough_hotkey\":\"opt\""))

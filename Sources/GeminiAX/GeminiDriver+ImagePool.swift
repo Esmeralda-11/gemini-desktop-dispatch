@@ -7,6 +7,21 @@ import GDDCore
 extension GeminiDriver {
     // MARK: - Native Desktop Image Generation & Extraction (Plan E)
 
+    internal static func awaitAspectRatioButtonAfterWakeup<Button>(
+        timeout: TimeInterval = 1.5,
+        pollNanoseconds: UInt64 = 60_000_000,
+        findButton: () -> Button?,
+        writeWakeupPrompt: () -> Void
+    ) async throws -> Button? {
+        if let existing = findButton() { return existing }
+        writeWakeupPrompt()
+        return try await awaitCondition(
+            timeout: timeout, pollNanoseconds: pollNanoseconds, evaluateFirst: true
+        ) {
+            findButton()
+        }
+    }
+
     internal func configureImageGenerationIfNeeded(
         _ options: ImageGenerationOptions,
         promptText: String,
@@ -17,19 +32,128 @@ extension GeminiDriver {
     ) async throws {
         try await ensureGenerateImageToolEnabled(
             expectedConversationId: expectedConversationId, in: window, appEl: appEl, pid: pid)
-        if let rawRatio = options.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRatio.isEmpty {
-            // In blank image-creation gallery mode, Gemini.app hides the Aspect Ratio button until
-            // the composer textarea contains non-empty prompt text.
-            let pane = ax.findRightPaneElement(in: window) ?? window
-            if findComposerToolbarLiveButton(in: pane, matching: GeminiSelectors.isAspectRatioButton) == nil,
-                !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                let composer = findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window)
-            {
-                _ = try? ax.setValue(promptText, on: composer)
-                try await Task.sleep(nanoseconds: 120_000_000)
+        if let rawRatio = options.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawRatio.isEmpty
+        {
+            let trimmedPrompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedPrompt.isEmpty {
+                _ = try await Self.awaitAspectRatioButtonAfterWakeup(
+                    timeout: 1.5,
+                    pollNanoseconds: 60_000_000,
+                    findButton: {
+                        let pane = self.ax.findRightPaneElement(in: window) ?? window
+                        return self.findComposerToolbarLiveButton(
+                            in: pane, matching: GeminiSelectors.isAspectRatioButton)
+                    },
+                    writeWakeupPrompt: {
+                        let pane = self.ax.findRightPaneElement(in: window) ?? window
+                        guard
+                            let composer = self.findComposerLiveElement(in: pane)
+                                ?? self.findComposerLiveElement(in: window)
+                        else { return }
+                        _ = self.ax.setFocused(composer)
+                        _ = try? self.ax.setValue(promptText, on: composer)
+                        _ = self.ax.collapseSelectionToEnd(on: composer)
+                    }
+                )
             }
             try await ensureAspectRatioSelected(rawRatio, in: window, appEl: appEl, pid: pid)
         }
+    }
+
+    /// Drives up to `maxAttempts` (default 3) idempotent popup-menu selections with post-condition
+    /// verification, eliminating `AXError.cannotComplete` pseudo-success and flash-dismissal drop-offs.
+    internal static func driveVerifiedPopupMenuSelection<Button, Item>(
+        initialButton: Button,
+        maxAttempts: Int = 3,
+        pollIntervalsNanoseconds: [UInt64] = folderMenuPollIntervalsNanoseconds,
+        settleNanoseconds: UInt64 = 20_000_000,
+        verifyTimeoutSeconds: TimeInterval = 0.45,
+        finalVerifyTimeoutSeconds: TimeInterval = 1.5,
+        verifyPollNanoseconds: UInt64 = 50_000_000,
+        mouseClickBackoffNanoseconds: UInt64 = 160_000_000,
+        recentMouseClickAgeSeconds: () -> Double = { GeminiDriver.recentGlobalMouseClickSeconds() },
+        clampBeforeAttempt: (Bool) async -> Bool = { _ in false },
+        refreshButton: () -> Button?,
+        openMenu: (Button) -> AXAsyncPressToken,
+        pollMenu: (Button) -> (menuCount: Int, matchedItem: Item?),
+        pressItem: (Item) -> AXError,
+        verifyEffect: (() async -> Bool)?,
+        cleanupAttempt: (Button, AXAsyncPressToken?) -> Void,
+        notFoundError: () -> Error,
+        pressFailedMessage: (AXError) -> String
+    ) async throws -> (finalButton: Button, finalToken: AXAsyncPressToken?) {
+        var activeButton = initialButton
+        if await clampBeforeAttempt(false), let refreshed = refreshButton() {
+            activeButton = refreshed
+        }
+        let budget = max(1, maxAttempts)
+        var lastPressError: AXError?
+        for attempt in 0..<budget {
+            try Task.checkCancellation()
+            let token = openMenu(activeButton)
+            var sawAnyMenu = false
+            var lastMenuCount = 0
+            var matchedItem: Item?
+            for delayNs in pollIntervalsNanoseconds {
+                try Task.checkCancellation()
+                if delayNs > 0 { try await Task.sleep(nanoseconds: delayNs) }
+                let polled = pollMenu(activeButton)
+                lastMenuCount = polled.menuCount
+                if polled.menuCount > 0 { sawAnyMenu = true }
+                if let hit = polled.matchedItem {
+                    matchedItem = hit
+                    break
+                }
+                let tokenFailed = token.resultError.map { !isPressAccepted($0) } ?? false
+                if token.isFinished && polled.menuCount == 0 && (sawAnyMenu || tokenFailed) { break }
+            }
+            guard let item = matchedItem else {
+                let menuStayedOpenWithoutTarget = sawAnyMenu && lastMenuCount > 0
+                if menuStayedOpenWithoutTarget || attempt + 1 >= budget {
+                    cleanupAttempt(activeButton, token)
+                    throw notFoundError()
+                }
+                cleanupAttempt(activeButton, token)
+                if mouseClickBackoffNanoseconds > 0 && recentMouseClickAgeSeconds() < 0.20 {
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: mouseClickBackoffNanoseconds)
+                }
+                _ = await clampBeforeAttempt(true)
+                if let refreshed = refreshButton() { activeButton = refreshed }
+                continue
+            }
+            let pressErr = pressItem(item)
+            lastPressError = pressErr
+            let isAcceptedCode = (pressErr == .success || pressErr == .cannotComplete)
+            if isAcceptedCode {
+                if settleNanoseconds > 0 { try await Task.sleep(nanoseconds: settleNanoseconds) }
+                if let verifyEffect {
+                    let probeWindow =
+                        (attempt + 1 == budget) ? finalVerifyTimeoutSeconds : verifyTimeoutSeconds
+                    let confirmed = try await awaitCondition(
+                        timeout: probeWindow, pollNanoseconds: verifyPollNanoseconds, evaluateFirst: true
+                    ) {
+                        await verifyEffect() ? true : nil
+                    }
+                    if confirmed == true {
+                        return (activeButton, token)
+                    }
+                } else if pressErr == .success {
+                    return (activeButton, token)
+                }
+            }
+            cleanupAttempt(activeButton, token)
+            guard attempt + 1 < budget else { break }
+            if mouseClickBackoffNanoseconds > 0 && recentMouseClickAgeSeconds() < 0.20 {
+                try Task.checkCancellation()
+                try await Task.sleep(nanoseconds: mouseClickBackoffNanoseconds)
+            }
+            _ = await clampBeforeAttempt(true)
+            if let refreshed = refreshButton() { activeButton = refreshed }
+        }
+        let errCode = lastPressError ?? .cannotComplete
+        throw DriverError.submissionFailed(pressFailedMessage(errCode))
     }
 
     internal func openMenuAndPressMatchedItem(
@@ -40,6 +164,7 @@ extension GeminiDriver {
         notFoundError: @autoclosure () -> Error,
         pressFailedMessage: (AXError) -> String,
         settleNanoseconds: UInt64 = 20_000_000,
+        verifyEffect: (() async -> Bool)? = nil,
         in window: AXUIElement,
         appEl: AXUIElement,
         pid: pid_t
@@ -48,55 +173,62 @@ extension GeminiDriver {
         let menuFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         var activeToken: AXAsyncPressToken?
         var menuClosedCleanly = false
-        var didPressMatchedItem = false
+        var completedVerifiedPress = false
         defer {
             if activeToken != nil {
                 let openMenus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn)
                 let needsFallbackDismiss =
                     !openMenus.isEmpty
-                    || (!didPressMatchedItem && (!menuClosedCleanly || !(activeToken?.isFinished ?? true)))
+                    || (!completedVerifiedPress && (!menuClosedCleanly || !(activeToken?.isFinished ?? true)))
                 if needsFallbackDismiss {
                     ax.dismissMenuSafely(
                         appEl: appEl, window: window, anchor: activeBtn, pid: pid,
-                        alwaysSendEscapeFallback: !didPressMatchedItem || !openMenus.isEmpty)
+                        alwaysSendEscapeFallback: !completedVerifiedPress || !openMenus.isEmpty)
                 } else {
                     _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: activeBtn)
                 }
             }
-            FocusGuard.restoreIfStolen(menuFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
+            FocusGuard.restoreIfStolen(
+                menuFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
         }
-        let selection = try await driveFolderPopupSelection(
+        let outcome = try await Self.driveVerifiedPopupMenuSelection(
             initialButton: activeBtn,
+            maxAttempts: 3,
+            settleNanoseconds: settleNanoseconds,
+            clampBeforeAttempt: { force in
+                await self.clampWindowForPopupMenuIfNeeded(
+                    force: force, settleNanoseconds: force ? 60_000_000 : 40_000_000)
+            },
             refreshButton: refreshButton,
             openMenu: { btn in
                 activeBtn = btn
-                let tok = ax.pressAsync(btn, timeout: 2.0)
+                let tok = self.ax.pressAsync(btn, timeout: 2.0)
                 activeToken = tok
                 return tok
             },
             pollMenu: { btn in
-                let menus = ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn)
-                let item = ax.findPopupMenuItems(in: menus, requirePathValue: requirePathValue).first {
+                let menus = self.ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn)
+                let item = self.ax.findPopupMenuItems(in: menus, requirePathValue: requirePathValue).first {
                     itemMatches($0.node)
                 }?.element
                 return (menus.count, item)
             },
-            cleanupFailedAttempt: { btn, _ in
-                ax.dismissMenuSafely(
+            pressItem: { matchedItem in
+                self.ax.setMessagingTimeout(matchedItem, seconds: 1.0)
+                return self.ax.press(matchedItem)
+            },
+            verifyEffect: verifyEffect,
+            cleanupAttempt: { btn, _ in
+                self.ax.dismissMenuSafely(
                     appEl: appEl, window: window, anchor: btn, pid: pid, alwaysSendEscapeFallback: true)
                 activeToken = nil
-            }
+            },
+            notFoundError: { notFoundError() },
+            pressFailedMessage: pressFailedMessage
         )
-        activeBtn = selection.finalButton
-        activeToken = selection.finalToken
-        guard let matchedItem = selection.matchedItem else { throw notFoundError() }
-        ax.setMessagingTimeout(matchedItem, seconds: 1.0)
-        let pressErr = ax.press(matchedItem)
-        guard Self.isPressAccepted(pressErr) else {
-            throw DriverError.submissionFailed(pressFailedMessage(pressErr))
-        }
-        didPressMatchedItem = true
-        if settleNanoseconds > 0 { try await Task.sleep(nanoseconds: settleNanoseconds) }
+        activeBtn = outcome.finalButton
+        activeToken = outcome.finalToken
+        completedVerifiedPress = true
         if ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn).isEmpty {
             menuClosedCleanly = true
         }
@@ -126,7 +258,8 @@ extension GeminiDriver {
         if let expectedId = expectedConversationId {
             if let selected = selectedConversationId, selected != expectedId {
                 throw DriverError.submissionFailed(
-                    "Aborted image-tool activation because sidebar switched from '\(expectedId)' to '\(selected)'.")
+                    "Aborted image-tool activation because sidebar switched from '\(expectedId)' to '\(selected)'."
+                )
             }
         } else if hasActiveMessageRows || selectedConversationId != nil {
             let activeId = selectedConversationId ?? "unknown"
@@ -135,22 +268,38 @@ extension GeminiDriver {
         }
     }
 
+    internal static func driveEnsureGenerateImageToolEnabled(
+        expectedConversationId: String?,
+        isChipAlreadyActive: () async throws -> Bool,
+        hasActiveMessageRows: () -> Bool,
+        tryActivateViaSidebarNav: () async throws -> Bool,
+        activateViaToolsPopupMenu: () async throws -> Void,
+        awaitChipActive: () async throws -> Bool
+    ) async throws {
+        try Task.checkCancellation()
+        if try await isChipAlreadyActive() { return }
+        if expectedConversationId == nil && !hasActiveMessageRows() {
+            if try await tryActivateViaSidebarNav(), try await awaitChipActive() {
+                return
+            }
+        }
+        try await activateViaToolsPopupMenu()
+        guard try await awaitChipActive() else {
+            throw DriverError.submissionFailed(
+                "Generate image tool did not activate after clicking menu item.")
+        }
+    }
+
     internal func ensureGenerateImageToolEnabled(
         expectedConversationId: String? = nil, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws {
-        try Task.checkCancellation()
-        let pane = ax.findRightPaneElement(in: window) ?? window
-        let preSnap: AXNode?
-        do {
-            preSnap = try await ax.snapshotTree(
-                pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            preSnap = nil
-        }
-        if let preSnap, GeminiSelectors.hasActiveGenerateImageChip(in: preSnap) {
-            return
+        let isChipActiveNow: () async -> Bool = {
+            let p = self.ax.findRightPaneElement(in: window) ?? window
+            guard
+                let snap = try? await self.ax.snapshotTree(
+                    p, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+            else { return false }
+            return GeminiSelectors.hasActiveGenerateImageChip(in: snap)
         }
         let findToolsBtn: () -> AXUIElement? = {
             let activePane = self.ax.findRightPaneElement(in: window) ?? window
@@ -158,57 +307,58 @@ extension GeminiDriver {
                 in: activePane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
                 matching: GeminiSelectors.isToolsMenuButton)
         }
-        var menuError: Error?
-        if let activeToolsBtn = findToolsBtn() {
-            do {
-                try await openMenuAndPressMatchedItem(
+        try await Self.driveEnsureGenerateImageToolEnabled(
+            expectedConversationId: expectedConversationId,
+            isChipAlreadyActive: {
+                try Task.checkCancellation()
+                return await isChipActiveNow()
+            },
+            hasActiveMessageRows: {
+                let activePane = self.ax.findRightPaneElement(in: window) ?? window
+                return self.hasActiveMessageRows(in: activePane, window: window)
+            },
+            tryActivateViaSidebarNav: {
+                // Priority 1 on blank new chats: zero-popup static sidebar "图片 / Images" button
+                // (strictly scanning rows before any `sidebar.conversation.*` entry).
+                var sidebarBtn = self.findSafeSidebarImagesNavButton(in: window)
+                if sidebarBtn == nil {
+                    _ = try? await self.ensureSidebarExpandedIfNeeded(in: window)
+                    sidebarBtn = self.findSafeSidebarImagesNavButton(in: window)
+                }
+                guard let btn = sidebarBtn else { return false }
+                self.ax.setMessagingTimeout(btn, seconds: 1.0)
+                guard Self.isPressAccepted(self.ax.press(btn)) else { return false }
+                let mounted = try await Self.awaitCondition(timeout: 1.2, pollNanoseconds: 50_000_000) {
+                    await isChipActiveNow() ? true : nil
+                }
+                return mounted == true
+            },
+            activateViaToolsPopupMenu: {
+                guard let activeToolsBtn = findToolsBtn() else {
+                    throw DriverError.unavailable("Gemini Tools menu button not found for Generate image.")
+                }
+                try await self.openMenuAndPressMatchedItem(
                     initialButton: activeToolsBtn,
                     refreshButton: findToolsBtn,
                     requirePathValue: false,
                     itemMatches: GeminiSelectors.isGenerateImageMenuItem,
-                    notFoundError: DriverError.unavailable("Generate image item not found in Gemini Tools menu."),
+                    notFoundError: DriverError.unavailable(
+                        "Generate image item not found in Gemini Tools menu."),
                     pressFailedMessage: { "Failed to enable Generate image tool (AXError \($0.rawValue))." },
                     settleNanoseconds: 25_000_000,
+                    verifyEffect: isChipActiveNow,
                     in: window, appEl: appEl, pid: pid)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                menuError = error
+            },
+            awaitChipActive: {
+                let activated = try await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) {
+                    await isChipActiveNow() ? true : nil
+                }
+                return activated == true
             }
-        } else {
-            menuError = DriverError.unavailable("Gemini Tools menu button not found for Generate image.")
-        }
-        if menuError != nil && expectedConversationId == nil {
-            // Zero-menu fallback on blank chats ONLY: click native sidebar "图片 / Images" nav row
-            // (strictly scanning rows before any `sidebar.conversation.*` entry so personal chats are untouchable).
-            let activePane = ax.findRightPaneElement(in: window) ?? window
-            if !hasActiveMessageRows(in: activePane, window: window),
-                let sidebarImgBtn = findSafeSidebarImagesNavButton(in: window),
-                Self.isPressAccepted(ax.press(sidebarImgBtn))
-            {
-                menuError = nil
-            }
-        }
-        if let menuError { throw menuError }
-        let activated = try await Self.awaitCondition(timeout: 1.8, pollNanoseconds: 60_000_000) { () -> Bool? in
-            let p = ax.findRightPaneElement(in: window) ?? window
-            let snap: AXNode?
-            do {
-                snap = try await ax.snapshotTree(
-                    p, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                snap = nil
-            }
-            guard let snap else { return nil }
-            return GeminiSelectors.hasActiveGenerateImageChip(in: snap) ? true : nil
-        }
-        guard activated == true else {
-            throw DriverError.submissionFailed("Generate image tool did not activate after clicking menu item.")
-        }
+        )
         let postPane = ax.findRightPaneElement(in: window) ?? window
-        let selectedConvId = readSidebarConversations(in: window, rowLimit: 16).first(where: \.selected)?.id
+        let selectedConvId = readSidebarConversations(in: window, rowLimit: 16).first(
+            where: \.selected)?.id
         try Self.validatePostImageToolActivation(
             expectedConversationId: expectedConversationId,
             hasActiveMessageRows: hasActiveMessageRows(in: postPane, window: window),
@@ -243,7 +393,8 @@ extension GeminiDriver {
         }
         let findRatioBtn: () -> AXUIElement? = {
             let p = self.ax.findRightPaneElement(in: window) ?? window
-            return self.findComposerToolbarLiveButton(in: p, matching: GeminiSelectors.isAspectRatioButton)
+            return self.findComposerToolbarLiveButton(
+                in: p, matching: GeminiSelectors.isAspectRatioButton)
         }
         guard
             let activeRatioBtn = try await Self.awaitCondition(
@@ -254,6 +405,10 @@ extension GeminiDriver {
         if GeminiSelectors.normalizeAspectRatio(buttonLabel(activeRatioBtn)) == targetRatio {
             return
         }
+        let isTargetRatioApplied: () async -> Bool = {
+            guard let btn = findRatioBtn() else { return false }
+            return GeminiSelectors.normalizeAspectRatio(self.buttonLabel(btn)) == targetRatio
+        }
         try await openMenuAndPressMatchedItem(
             initialButton: activeRatioBtn,
             refreshButton: findRatioBtn,
@@ -261,8 +416,11 @@ extension GeminiDriver {
             itemMatches: { GeminiSelectors.matchesAspectRatioOption($0, targetRatio: targetRatio) },
             notFoundError: DriverError.submissionFailed(
                 "Aspect ratio option '\(targetRatio)' not found in Gemini menu."),
-            pressFailedMessage: { "Failed to select aspect ratio '\(targetRatio)' (AXError \($0.rawValue))." },
+            pressFailedMessage: {
+                "Failed to select aspect ratio '\(targetRatio)' (AXError \($0.rawValue))."
+            },
             settleNanoseconds: 20_000_000,
+            verifyEffect: isTargetRatioApplied,
             in: window, appEl: appEl, pid: pid)
     }
 
@@ -275,7 +433,9 @@ extension GeminiDriver {
         return GeminiSelectors.countComposerImageAttachments(in: snap)
     }
 
-    internal func hasComposerUploadingOrNewAttachment(in window: AXUIElement, beforeCount: Int) async -> Bool {
+    internal func hasComposerUploadingOrNewAttachment(in window: AXUIElement, beforeCount: Int) async
+        -> Bool
+    {
         let pane = ax.findRightPaneElement(in: window) ?? window
         guard
             let snap = try? await ax.snapshotTree(
@@ -286,7 +446,6 @@ extension GeminiDriver {
     }
 
     internal static let defaultAttachmentMountTimeoutSeconds: TimeInterval = 6.0
-    internal static let initialAttachmentPasteProbeSeconds: TimeInterval = 1.8
 
     internal static func shouldRetryImageExtractionInCall(_ error: Error, attempt: Int) -> Bool {
         if error is CancellationError { return false }
@@ -307,7 +466,8 @@ extension GeminiDriver {
             guard let card = try await resolveCard(attempt) else {
                 throw lastError
                     ?? DriverError.emptyResponse(
-                        "Generated image card ('tab_stop_rich_image_card_*') not found in latest assistant turn.")
+                        "Generated image card ('tab_stop_rich_image_card_*') not found in latest assistant turn."
+                    )
             }
             do {
                 return try await extractWithCard(card, attempt)
@@ -328,47 +488,18 @@ extension GeminiDriver {
                 }
             }
         }
-        throw lastError ?? DriverError.emptyResponse("Failed to extract full-resolution generated image.")
-    }
-
-    internal static func performReferencePasteWithSingleRetry(
-        beforeCount: Int,
-        initialProbeTimeoutSeconds: TimeInterval = initialAttachmentPasteProbeSeconds,
-        finalMountTimeoutSeconds: TimeInterval = defaultAttachmentMountTimeoutSeconds,
-        pollNanoseconds: UInt64 = 100_000_000,
-        executePasteAttempt: (Int) async throws -> Void,
-        countAttachments: () async -> Int,
-        hasUploadingOrNewAttachment: () async -> Bool
-    ) async throws -> Bool {
-        for attempt in 0..<2 {
-            try Task.checkCancellation()
-            if attempt > 0, await countAttachments() >= beforeCount + 1 {
-                return true
-            }
-            try await executePasteAttempt(attempt)
-            if attempt == 0 {
-                let fastMounted = try await awaitCondition(
-                    timeout: initialProbeTimeoutSeconds, pollNanoseconds: pollNanoseconds
-                ) { () -> Bool? in
-                    await countAttachments() >= beforeCount + 1 ? true : nil
-                }
-                if fastMounted == true { return true }
-                if await hasUploadingOrNewAttachment() { break }
-            }
-        }
-        let finalMounted = try await awaitCondition(
-            timeout: finalMountTimeoutSeconds, pollNanoseconds: pollNanoseconds
-        ) { () -> Bool? in
-            await countAttachments() >= beforeCount + 1 ? true : nil
-        }
-        return finalMounted == true
+        throw lastError
+            ?? DriverError.emptyResponse("Failed to extract full-resolution generated image.")
     }
 
     internal func pasteReferenceImage(
         atPath imagePath: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws -> [URL] {
         let pasteFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-        defer { FocusGuard.restoreIfStolen(pasteFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+        defer {
+            FocusGuard.restoreIfStolen(
+                pasteFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
+        }
         _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
         let beforeCount = await countComposerAttachments(in: window)
         guard
@@ -379,71 +510,70 @@ extension GeminiDriver {
                     return self.findComposerLiveElement(in: pane) ?? self.findComposerLiveElement(in: window)
                 })
         else {
-            throw DriverError.unavailable("Could not find Gemini composer input for reference image paste.")
+            throw DriverError.unavailable(
+                "Could not find Gemini composer input for reference image paste.")
         }
         let axClient = self.ax
         let winHandle = AXElementHandle(window)
         let appHandle = AXElementHandle(appEl)
         let initialCompHandle = AXElementHandle(initialComposer)
+        let resolveActiveComposer: @Sendable (Int) -> AXElementHandle = { attempt in
+            if attempt == 0 { return initialCompHandle }
+            let pane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+            let refreshed =
+                self.findComposerLiveElement(in: pane)
+                ?? self.findComposerLiveElement(in: winHandle.element)
+                ?? initialCompHandle.element
+            return AXElementHandle(refreshed)
+        }
         var stagedURLs: [URL] = []
         let attached: Bool
         do {
-            attached = try await Self.performReferencePasteWithSingleRetry(
-                beforeCount: beforeCount,
-                executePasteAttempt: { attempt in
-                    let activeCompHandle: AXElementHandle
-                    if attempt == 0 {
-                        activeCompHandle = initialCompHandle
-                    } else {
-                        let pane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
-                        let refreshed =
-                            self.findComposerLiveElement(in: pane)
-                            ?? self.findComposerLiveElement(in: winHandle.element)
-                            ?? initialCompHandle.element
-                        activeCompHandle = AXElementHandle(refreshed)
+            let outcome = try await clipboardGuard.executeReferenceImagePasteTransaction(
+                imagePath: imagePath,
+                skipIdleWait: false,
+                triggerPaste: { attempt in
+                    let comp = resolveActiveComposer(attempt)
+                    // Strictly focus only the composer control (`kAXFocusedAttribute`) —
+                    // never set `kAXMainAttribute`, `kAXFrontmostAttribute`, or `kAXRaiseAction`.
+                    _ = axClient.setFocused(comp.element)
+                    _ = axClient.collapseSelectionToEnd(on: comp.element)
+                    if axClient.pressMenuBarPasteItem(appEl: appHandle.element) {
+                        return true
                     }
-                    _ = axClient.setFocused(activeCompHandle.element)
-                    _ = axClient.collapseSelectionToEnd(on: activeCompHandle.element)
-                    let uploadOutcome = try await self.clipboardGuard.withUploadClipboard(
-                        imagePath: imagePath, skipIdleWait: true
-                    ) {
-                        let selection = try await self.selectContextMenuItem(
-                            anchor: activeCompHandle, app: appHandle, window: winHandle, pid: pid,
-                            timeout: 1.2, focusBeforeOpen: true, match: GeminiSelectors.isPasteMenuItem)
-                        if let pasteHandle = selection.matchedItem {
-                            axClient.setMessagingTimeout(pasteHandle.element, seconds: 1.0)
-                            _ = axClient.press(pasteHandle.element)
-                        } else {
-                            await axClient.dismissMenuSafelyAsync(
-                                appEl: appHandle.element, window: winHandle.element,
-                                anchor: activeCompHandle.element, pid: pid,
-                                alwaysSendEscapeFallback: !(selection.finalToken?.isFinished ?? true))
-                            try await Task.sleep(nanoseconds: 60_000_000)
-                            _ = axClient.setFocused(activeCompHandle.element)
-                            await axClient.postPasteShortcutToPidAsync(pid)
-                        }
-                        _ = try await Self.awaitCondition(timeout: 1.2, pollNanoseconds: 60_000_000) {
-                            () -> Bool? in
-                            await self.hasComposerUploadingOrNewAttachment(
-                                in: winHandle.element, beforeCount: beforeCount)
-                                ? true : nil
-                        }
-                    }
-                    stagedURLs.append(uploadOutcome.stagedFileURL)
+                    await axClient.postPasteShortcutToPidAsync(pid)
+                    return false
                 },
-                countAttachments: {
-                    await self.countComposerAttachments(in: winHandle.element)
+                fallbackPaste: { attempt in
+                    let comp = resolveActiveComposer(attempt)
+                    _ = axClient.setFocused(comp.element)
+                    _ = axClient.collapseSelectionToEnd(on: comp.element)
+                    await axClient.postPasteShortcutToPidAsync(pid)
                 },
-                hasUploadingOrNewAttachment: {
-                    await self.hasComposerUploadingOrNewAttachment(in: winHandle.element, beforeCount: beforeCount)
+                hasMountedOrUploading: {
+                    await self.hasComposerUploadingOrNewAttachment(
+                        in: winHandle.element, beforeCount: beforeCount)
                 }
             )
+            stagedURLs.append(outcome.stagedFileURL)
+            if outcome.mountedOrUploading {
+                let chipMounted = try await Self.awaitCondition(
+                    timeout: Self.defaultAttachmentMountTimeoutSeconds,
+                    pollNanoseconds: 80_000_000
+                ) { () -> Bool? in
+                    await self.countComposerAttachments(in: winHandle.element) >= beforeCount + 1 ? true : nil
+                }
+                attached = (chipMounted == true)
+            } else {
+                attached = false
+            }
         } catch is CancellationError {
             ImageTranscoder.cleanupStagedReferenceFiles(stagedURLs)
             throw CancellationError()
         } catch ClipboardGuardError.clipboardProtectedByLargeOrPromisedItem {
             ImageTranscoder.cleanupStagedReferenceFiles(stagedURLs)
-            let limitLabel = ClipboardGuard.formatSnapshotLimitLabel(bytes: clipboardGuard.maxSnapshotBytes)
+            let limitLabel = ClipboardGuard.formatSnapshotLimitLabel(
+                bytes: clipboardGuard.maxSnapshotBytes)
             throw DriverError.transientWindowLost(
                 "User clipboard holds a large or promised item (>\(limitLabel)); "
                     + "deferring reference image paste to protect clipboard."
@@ -471,7 +601,9 @@ extension GeminiDriver {
         }
         return try await withAutomationCriticalSection {
             let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+            defer {
+                FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
+            }
             guard let running = ax.runningApp() else {
                 throw DriverError.unavailable("Gemini.app is not running.")
             }
@@ -495,7 +627,9 @@ extension GeminiDriver {
                 }
                 let trailingCards = GeminiSelectors.countTrailingTurnImageCards(
                     in: trailingSnap, expectedPromptPrefix: meta?.promptPrefix)
-                if trailingCards == 0 && GeminiSelectors.countAllImageCards(in: trailingSnap) <= beforeCardCount {
+                if trailingCards == 0
+                    && GeminiSelectors.countAllImageCards(in: trailingSnap) <= beforeCardCount
+                {
                     throw DriverError.emptyResponse(
                         "No new generated image card appeared after follow-up (before=\(beforeCardCount)).")
                 }
@@ -518,7 +652,8 @@ extension GeminiDriver {
                 maxSnapshotBytes: clipboardGuard.maxSnapshotBytes,
                 resolveCard: { attempt -> AXElementHandle? in
                     if attempt == 0 { return initialCardHandle }
-                    let refreshedPane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+                    let refreshedPane =
+                        axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
                     let refreshedRoot = self.messageRootElement(in: refreshedPane)
                     return await self.findLatestImageCardElement(in: refreshedRoot).map(AXElementHandle.init)
                 },
@@ -529,9 +664,12 @@ extension GeminiDriver {
                     }
                     axClient.setMessagingTimeout(activeCardHandle.element, seconds: 0.8)
                     var postScrollCard = activeCardHandle
-                    if AXUIElementPerformAction(activeCardHandle.element, "AXScrollToVisible" as CFString) == .success {
+                    if AXUIElementPerformAction(activeCardHandle.element, "AXScrollToVisible" as CFString)
+                        == .success
+                    {
                         try await Task.sleep(nanoseconds: 25_000_000)
-                        let refreshedPane = axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
+                        let refreshedPane =
+                            axClient.findRightPaneElement(in: winHandle.element) ?? winHandle.element
                         let refreshedRoot = self.messageRootElement(in: refreshedPane)
                         if let refreshedEl = await self.findLatestImageCardElement(in: refreshedRoot) {
                             postScrollCard = AXElementHandle(refreshedEl)
@@ -605,7 +743,8 @@ extension GeminiDriver {
     internal func findLatestImageCardElementSync(in msgRoot: AXUIElement) -> AXUIElement? {
         let trailingRows = ax.findTrailingMessageRowElements(in: msgRoot, trailingCount: 8)
         let rowSnaps =
-            trailingRows.isEmpty ? [] : ax.snapshotTrailingMessageRows(in: msgRoot, trailingCount: 8, maxDepth: 8)
+            trailingRows.isEmpty
+            ? [] : ax.snapshotTrailingMessageRows(in: msgRoot, trailingCount: 8, maxDepth: 8)
         let roots = Self.selectTrailingImageCardSearchRoots(
             messageRoot: msgRoot, trailingRows: trailingRows, rowSnapshots: rowSnaps)
         return roots.isEmpty ? nil : findLastRichImageCard(in: roots)
@@ -615,7 +754,9 @@ extension GeminiDriver {
         anchor: AXElementHandle, refreshAnchor: (() -> AXElementHandle?)? = nil,
         app: AXElementHandle, window: AXElementHandle, pid: pid_t,
         timeout: Float, focusBeforeOpen: Bool, match: @escaping @Sendable (AXNode) -> Bool
-    ) async throws -> (matchedItem: AXElementHandle?, finalButton: AXElementHandle, finalToken: AXAsyncPressToken?) {
+    ) async throws -> (
+        matchedItem: AXElementHandle?, finalButton: AXElementHandle, finalToken: AXAsyncPressToken?
+    ) {
         let axClient = self.ax
         let sel = try await driveFolderPopupSelection(
             initialButton: anchor,

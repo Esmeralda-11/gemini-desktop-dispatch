@@ -445,20 +445,30 @@ public final class GDDEngine: Sendable {
         state.withLock { $0.atomicWriteInFlight = max(0, $0.atomicWriteInFlight + delta) }
     }
 
-    @discardableResult
-    public func recoverInFlightRunsOnStartup(triggerContinuation: Bool = true) async -> Int {
+    public func seedInFlightStateBeforeServing(now: Double? = nil) {
         let ledger = executor.pipeline.ledger
-        let now = Date().timeIntervalSince1970
+        let workspace = executor.pipeline.workspace
+        let refNow = now ?? workspace.wallNowProvider()
+        _ = workspace.seedStartupLeaseProtection(now: refNow)
         let liveIds = Set(
-            executor.pipeline.workspace.slotStatus().compactMap { s in
-                (s.status != "idle" && !s.isExpired(at: now)
-                    && s.runId.flatMap { ledger.getRun($0)?.status == .running } == true) ? s.runId : nil
+            workspace.slotStatus().compactMap { s in
+                (s.status != "idle" && !workspace.isSlotClaimable(s, at: refNow)
+                    && s.runId.flatMap {
+                        let st = ledger.getRun($0)?.status
+                        return st == .running || st == .needsApproval
+                    } == true) ? s.runId : nil
             })
         for q in ledger.listQueuedRuns(limit: 64) where q.slotId == "claiming" && !liveIds.contains(q.runId) {
             _ = try? ledger.mutateRun(q.runId) {
                 if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
             }
         }
+    }
+
+    @discardableResult
+    public func recoverInFlightRunsOnStartup(triggerContinuation: Bool = true) async -> Int {
+        let ledger = executor.pipeline.ledger
+        seedInFlightStateBeforeServing()
         let counts = ledger.activeRunningAndQueuedCounts()
         let recovered = counts.running + counts.queued
         state.withLock { $0.recoveredInFlightCount = recovered }

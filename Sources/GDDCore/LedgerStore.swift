@@ -299,11 +299,13 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
     public var slotId, path: String, inode: UInt64?, status: String, leaseId, mode, owner, runId, convId, sourceRepo,
         baseRef, baseCommit, branch, workDir: String?, acquiredAt, expiresAt: Double?
     public var quarantinedAt: Double?
+    public var accumulatedActiveSeconds: Double?
     public init(
         slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil, mode: String? = nil,
         owner: String? = nil, runId: String? = nil, convId: String? = nil, sourceRepo: String? = nil,
         baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil, workDir: String? = nil,
-        acquiredAt: Double? = nil, expiresAt: Double? = nil, quarantinedAt: Double? = nil
+        acquiredAt: Double? = nil, expiresAt: Double? = nil, quarantinedAt: Double? = nil,
+        accumulatedActiveSeconds: Double? = nil
     ) {
         self.slotId = slotId
         self.path = path
@@ -322,6 +324,7 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
         self.acquiredAt = acquiredAt
         self.expiresAt = expiresAt
         self.quarantinedAt = quarantinedAt
+        self.accumulatedActiveSeconds = accumulatedActiveSeconds
     }
 
     public func isExpired(at now: Double = Date().timeIntervalSince1970) -> Bool {
@@ -969,14 +972,19 @@ public final class LedgerStore: @unchecked Sendable {
 
     private func activeAndClaimingCountUnlocked(_ handle: OpaquePointer, strategy: RunStrategyKind) -> Int {
         let rows: [RunRecord] = queryJSONUnlocked(
-            handle, "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'queued')",
+            handle,
+            "SELECT payload_json FROM runs WHERE strategy = ? AND status IN ('running', 'needs_approval', 'queued')",
             [strategy.rawValue])
         return rows.reduce(into: 0) { count, r in
-            if r.status == .running || (r.status == .queued && r.slotId == "claiming") { count += 1 }
+            if r.status == .running || r.status == .needsApproval
+                || (r.status == .queued && r.slotId == "claiming")
+            {
+                count += 1
+            }
         }
     }
 
-    /// Counts active runs plus in-flight `claiming` queued runs for a non-slot desktop pool (`ask` / `ask_image`).
+    /// Counts active (`running` / `needs_approval`) runs plus in-flight `claiming` queued runs for a non-slot pool.
     public func activeAndClaimingCount(strategy: RunStrategyKind) -> Int {
         (try? withDB { activeAndClaimingCountUnlocked($0, strategy: strategy) }) ?? 0
     }

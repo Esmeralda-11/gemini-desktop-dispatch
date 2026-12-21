@@ -2,11 +2,12 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import GDDCore
-@testable import GeminiAX
 import ImageIO
-import os
 import Testing
 import UniformTypeIdentifiers
+import os
+
+@testable import GeminiAX
 
 @Suite("Plan E ClipboardGuard & Image Generation Selectors")
 struct PlanEClipboardAndSelectorTests {
@@ -18,6 +19,8 @@ struct PlanEClipboardAndSelectorTests {
             var restoreCalls: Int = 0
             var clearCalls: Int = 0
             var writeCalls: Int = 0
+            var transientWriteCalls: Int = 0
+            var lastTransientTypes: [String] = []
             var writtenFileURLs: [URL] = []
             var lastRestored: PasteboardSnapshot?
             var forceHadSkippedLargeOrPromised: Bool = false
@@ -63,7 +66,8 @@ struct PlanEClipboardAndSelectorTests {
                     }
                 }
                 return PasteboardSnapshot(
-                    items: kept, totalBytes: total, truncated: truncated, hadSkippedLargeOrPromised: hadSkipped)
+                    items: kept, totalBytes: total, truncated: truncated,
+                    hadSkippedLargeOrPromised: hadSkipped)
             }
         }
 
@@ -84,8 +88,34 @@ struct PlanEClipboardAndSelectorTests {
                 s.count += 1
                 s.writeCalls += 1
                 s.writtenFileURLs.append(url)
-                s.items = [PasteboardItemSnapshot(typesAndData: [("public.file-url", url.dataRepresentation)])]
+                s.items = [
+                    PasteboardItemSnapshot(typesAndData: [("public.file-url", url.dataRepresentation)])
+                ]
                 s.imageData = nil
+                return s.count
+            }
+        }
+
+        @discardableResult
+        func writeTransientReferenceImage(data: Data, imageUTI: String, fileURL: URL) -> Int {
+            state.withLock { s in
+                s.count += 1
+                s.writeCalls += 1
+                s.transientWriteCalls += 1
+                s.writtenFileURLs.append(fileURL)
+                var pairs: [(String, Data)] = SystemPasteboardAccess.transientPasteboardTypes.map {
+                    ($0, Data())
+                }
+                if !data.isEmpty && !imageUTI.isEmpty {
+                    pairs.append((imageUTI, data))
+                }
+                let urlData = fileURL.standardizedFileURL.dataRepresentation
+                if !urlData.isEmpty {
+                    pairs.append(("public.file-url", urlData))
+                }
+                s.lastTransientTypes = pairs.map(\.0)
+                s.items = [PasteboardItemSnapshot(typesAndData: pairs)]
+                s.imageData = data
                 return s.count
             }
         }
@@ -161,8 +191,19 @@ struct PlanEClipboardAndSelectorTests {
         #expect(SystemPasteboardAccess.isPromisedType("public.utf8-plain-text") == false)
     }
 
-    @Test("ClipboardGuard upload restores untouched clipboard and aborts restore on user changeCount conflict")
+    @Test(
+        "ClipboardGuard upload restores untouched clipboard and aborts restore on user changeCount conflict"
+    )
     func clipboardUploadRestoreAndConflictGuard() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("gdd-cg-up-\(UUID().uuidString)")
+        let stageDir = root.appendingPathComponent("staging", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let refURL = root.appendingPathComponent("ref.png")
+        try makeSolidPNGData(width: 32, height: 32).write(to: refURL)
+
         let userText = Data("user-copied-note".utf8)
         let bigBlob = Data(repeating: 0xAA, count: 2048)
         let initialItems = [
@@ -179,14 +220,19 @@ struct PlanEClipboardAndSelectorTests {
             idleThresholdSeconds: 0,
             maxIdleBackoffSeconds: 0,
             harvestBreathingGapSeconds: 0,
+            stagingDirectory: stageDir,
             sleepFn: { _ in }
         )
 
         // 1. Mixed clipboard with oversized blob (> maxSnapshotBytes) + plain-text fallback MUST abort without
         //    clearing/overwriting the user's clipboard (P0-1 blind-review protection!).
-        let refURL = URL(fileURLWithPath: "/tmp/ref.png")
         do {
-            _ = try await guardActor.withUploadFileURL(refURL) {}
+            _ = try await guardActor.executeReferenceImagePasteTransaction(
+                imagePath: refURL.path,
+                skipIdleWait: true,
+                triggerPaste: { _ in true },
+                hasMountedOrUploading: { true }
+            )
             Issue.record("Expected clipboardProtectedByLargeOrPromisedItem for mixed oversized clipboard")
         } catch let err as ClipboardGuardError {
             #expect(err == .clipboardProtectedByLargeOrPromisedItem)
@@ -203,20 +249,36 @@ struct PlanEClipboardAndSelectorTests {
             ])
         ]
         mock.state.withLock { $0.items = normalItems }
-        let restored1 = try await guardActor.withUploadFileURL(refURL) {
-            #expect(mock.state.withLock { $0.writtenFileURLs.last } == refURL)
-        }
-        #expect(restored1 == true)
+        let outcome1 = try await guardActor.executeReferenceImagePasteTransaction(
+            imagePath: refURL.path,
+            skipIdleWait: true,
+            triggerPaste: { _ in
+                #expect(mock.state.withLock { $0.writtenFileURLs.isEmpty } == false)
+                return true
+            },
+            hasMountedOrUploading: { true }
+        )
+        #expect(outcome1.clipboardRestored == true)
+        #expect(mock.state.withLock { $0.writtenFileURLs.last } == outcome1.stagedFileURL)
+        ImageTranscoder.cleanupStagedReferenceFiles([outcome1.stagedFileURL])
         let stateAfter1 = mock.state.withLock { $0 }
         #expect(stateAfter1.restoreCalls == 1)
         #expect(stateAfter1.lastRestored?.truncated == false)
-        #expect(stateAfter1.lastRestored?.items.first?.typesAndData.map(\.type) == ["public.utf8-plain-text"])
+        #expect(
+            stateAfter1.lastRestored?.items.first?.typesAndData.map(\.type) == ["public.utf8-plain-text"])
 
-        // 2. User copies new content while paste runs -> changeCount mismatch MUST abort restore!
-        let restored2 = try await guardActor.withUploadFileURL(refURL) {
-            mock.simulateExternalCopy(text: "fresh-user-clipboard")
-        }
-        #expect(restored2 == false)
+        // 2. User copies new content while paste mounts -> changeCount mismatch MUST abort restore!
+        let outcome2 = try await guardActor.executeReferenceImagePasteTransaction(
+            imagePath: refURL.path,
+            skipIdleWait: true,
+            triggerPaste: { _ in
+                mock.simulateExternalCopy(text: "fresh-user-clipboard")
+                return true
+            },
+            hasMountedOrUploading: { true }
+        )
+        #expect(outcome2.clipboardRestored == false)
+        ImageTranscoder.cleanupStagedReferenceFiles([outcome2.stagedFileURL])
         let stateAfter2 = mock.state.withLock { $0 }
         #expect(stateAfter2.restoreCalls == 1)
         #expect(
@@ -224,14 +286,16 @@ struct PlanEClipboardAndSelectorTests {
         )
     }
 
-    private func makePhotographicPNGData(width: Int, height: Int, transparentCenter: Bool = false) throws -> Data {
+    private func makePhotographicPNGData(width: Int, height: Int, transparentCenter: Bool = false)
+        throws -> Data
+    {
         var pixels = [UInt8](repeating: 255, count: width * height * 4)
         var seed: UInt64 = 0x517C_C1B7_2722_0A95
         for y in 0..<height {
             let fy = Double(y) / Double(max(1, height))
             for x in 0..<width {
                 let fx = Double(x) / Double(max(1, width))
-                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
                 let grain = Int((seed >> 33) & 0x0F) - 7
                 let idx = (y * width + x) * 4
                 let r = max(0, min(255, Int(fx * 210.0) + grain))
@@ -271,7 +335,9 @@ struct PlanEClipboardAndSelectorTests {
         return buffer as Data
     }
 
-    @Test("ImageTranscoder prepareReferenceImage compacts opaque PNG to JPEG, keeps alpha, and never upscales")
+    @Test(
+        "ImageTranscoder prepareReferenceImage compacts opaque PNG to JPEG, keeps alpha, and never upscales"
+    )
     func referenceImageDownscaleFormatAndSizeAssertions() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("gdd-cg-ref-\(UUID().uuidString)")
@@ -279,10 +345,12 @@ struct PlanEClipboardAndSelectorTests {
         defer { try? fm.removeItem(at: root) }
 
         // 1. Large opaque 2048x2048 realistic PNG -> downscales to 1536x1536 compact JPEG (dramatically smaller).
-        let rawPhotoPNG = try makePhotographicPNGData(width: 2048, height: 2048, transparentCenter: false)
+        let rawPhotoPNG = try makePhotographicPNGData(
+            width: 2048, height: 2048, transparentCenter: false)
         let largeURL = root.appendingPathComponent("photo_2048.png")
         try rawPhotoPNG.write(to: largeURL)
-        let preparedOpaque = try ImageTranscoder.prepareReferenceImage(atPath: largeURL.path, maxLongEdge: 1536)
+        let preparedOpaque = try ImageTranscoder.prepareReferenceImage(
+            atPath: largeURL.path, maxLongEdge: 1536)
         #expect(preparedOpaque.utType == .jpeg)
         #expect(preparedOpaque.fileExtension == "jpg")
         #expect(preparedOpaque.width == 1536)
@@ -296,22 +364,27 @@ struct PlanEClipboardAndSelectorTests {
         // 2. Small 800x600 opaque PNG -> never upscales, still emits JPEG.
         let smallURL = root.appendingPathComponent("small.png")
         try makeSolidPNGData(width: 800, height: 600).write(to: smallURL)
-        let preparedSmall = try ImageTranscoder.prepareReferenceImage(atPath: smallURL.path, maxLongEdge: 1536)
+        let preparedSmall = try ImageTranscoder.prepareReferenceImage(
+            atPath: smallURL.path, maxLongEdge: 1536)
         #expect(preparedSmall.utType == .jpeg)
         #expect(preparedSmall.fileExtension == "jpg")
         #expect(preparedSmall.width == 800 && preparedSmall.height == 600)
 
         // 3. Truly transparent PNG -> preserves PNG format with alpha channel intact.
         let transURL = root.appendingPathComponent("transparent.png")
-        try makePhotographicPNGData(width: 640, height: 480, transparentCenter: true).write(to: transURL)
-        let preparedTrans = try ImageTranscoder.prepareReferenceImage(atPath: transURL.path, maxLongEdge: 1536)
+        try makePhotographicPNGData(width: 640, height: 480, transparentCenter: true).write(
+            to: transURL)
+        let preparedTrans = try ImageTranscoder.prepareReferenceImage(
+            atPath: transURL.path, maxLongEdge: 1536)
         #expect(preparedTrans.utType == .png)
         #expect(preparedTrans.fileExtension == "png")
         #expect(preparedTrans.data.starts(with: [0x89, 0x50, 0x4E, 0x47]))
         #expect(preparedTrans.width == 640 && preparedTrans.height == 480)
     }
 
-    @Test("ClipboardGuard extractImageToFile rejects <1024px thumbnail, saves atomically, and backs off on HID")
+    @Test(
+        "ClipboardGuard extractImageToFile rejects <1024px thumbnail, saves atomically, and backs off on HID"
+    )
     func extractImageValidationAndIdleBackoff() async throws {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -390,18 +463,28 @@ struct PlanEClipboardAndSelectorTests {
 
     // MARK: - GeminiSelectors Plan E & P4 Tests
 
-    @Test("extractTurnState recognizes image-only completion and isolates P4 multi-turn duplicate card IDs")
+    @Test(
+        "extractTurnState recognizes image-only completion and isolates P4 multi-turn duplicate card IDs"
+    )
     func imageOnlyCompletionAndP4MultiTurnIsolation() {
         let imageOnlyTurn = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Draw a warm watercolor cat")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0", description: "Generated image"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response", enabled: true),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Draw a warm watercolor cat")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXButton", identifier: "tab_stop_rich_image_card_0",
+                            description: "Generated image"),
+                        AXNode(
+                            role: "AXButton", identifier: "copy-button", description: "Copy response",
+                            enabled: true),
+                    ]),
             ]
         )
         let state1 = GeminiSelectors.extractTurnState(
@@ -417,20 +500,28 @@ struct PlanEClipboardAndSelectorTests {
         let turn2TextOnly = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 1 draw cat")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 2 draw blocked subject")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "I cannot generate that image."),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 1 draw cat")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 2 draw blocked subject")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "I cannot generate that image."),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
             ]
         )
         let state2 = GeminiSelectors.extractTurnState(
@@ -438,7 +529,8 @@ struct PlanEClipboardAndSelectorTests {
             expectedPromptPrefix: "Turn 2 draw blocked subject",
             elapsed: 2.0
         )
-        #expect(state2 == .done(markdown: "I cannot generate that image.", steps: [], imageCardCount: 0))
+        #expect(
+            state2 == .done(markdown: "I cannot generate that image.", steps: [], imageCardCount: 0))
         #expect(GeminiSelectors.countAllImageCards(in: turn2TextOnly) == 1)
         #expect(GeminiSelectors.countTrailingTurnImageCards(in: turn2TextOnly) == 0)
 
@@ -446,46 +538,69 @@ struct PlanEClipboardAndSelectorTests {
         let turn2NewImage = AXNode(
             role: "AXGroup",
             children: [
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 1 draw cat")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXHeading", description: "Turn 2 make background warmer")
-                ]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 1 draw cat")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXHeading", description: "Turn 2 make background warmer")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
             ]
         )
         #expect(GeminiSelectors.countAllImageCards(in: turn2NewImage) == 2)
         #expect(GeminiSelectors.countTrailingTurnImageCards(in: turn2NewImage) == 1)
     }
 
-    @Test("Localized EN/ZH image generation controls, aspect ratios, attachment counts, and upload spinner")
+    @Test(
+        "Localized EN/ZH image generation controls, aspect ratios, attachment counts, and upload spinner"
+    )
     func localizedImageControlsAndAttachments() {
-        #expect(GeminiSelectors.isToolsMenuButton(AXNode(role: "AXButton", description: "附加", enabled: true)))
-        #expect(GeminiSelectors.isToolsMenuButton(AXNode(role: "AXButton", description: "Tools", enabled: true)))
-        #expect(GeminiSelectors.isToolsMenuButton(
-            AXNode(role: "AXButton", description: "添加文件和工具，快捷键", enabled: true)))
-        #expect(GeminiSelectors.isToolsMenuButton(
-            AXNode(role: "AXButton", description: "Add files and tools", enabled: true)))
-        #expect(GeminiSelectors.isGenerateImageMenuItem(AXNode(role: "AXMenuItem", title: "生成图片", enabled: true)))
+        #expect(
+            GeminiSelectors.isToolsMenuButton(AXNode(role: "AXButton", description: "附加", enabled: true)))
+        #expect(
+            GeminiSelectors.isToolsMenuButton(
+                AXNode(role: "AXButton", description: "Tools", enabled: true)))
+        #expect(
+            GeminiSelectors.isToolsMenuButton(
+                AXNode(role: "AXButton", description: "添加文件和工具，快捷键", enabled: true)))
+        #expect(
+            GeminiSelectors.isToolsMenuButton(
+                AXNode(role: "AXButton", description: "Add files and tools", enabled: true)))
+        #expect(
+            GeminiSelectors.isGenerateImageMenuItem(
+                AXNode(role: "AXMenuItem", title: "生成图片", enabled: true)))
         let createItem = AXNode(role: "AXMenuItem", title: "Create image", enabled: true)
         #expect(GeminiSelectors.isGenerateImageMenuItem(createItem))
         // Welcome-screen recommendation card MUST NOT be mistaken for an active chip.
-        #expect(!GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "生成图片")))
+        #expect(
+            !GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "生成图片")))
         #expect(!GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXStaticText", value: "生成图片")))
-        #expect(!GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXGroup", description: "Create image")))
-        #expect(GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "取消选择生成图片")))
-        #expect(GeminiSelectors.isGenerateImageActiveChip(
-            AXNode(role: "AXButton", identifier: "image_gen_chip", description: "生成图片")))
-        #expect(GeminiSelectors.isGenerateImageActiveChip(
-            AXNode(role: "AXCheckBox", title: "生成图片", value: "1")))
+        #expect(
+            !GeminiSelectors.isGenerateImageActiveChip(
+                AXNode(role: "AXGroup", description: "Create image")))
+        #expect(
+            GeminiSelectors.isGenerateImageActiveChip(AXNode(role: "AXButton", description: "取消选择生成图片")))
+        #expect(
+            GeminiSelectors.isGenerateImageActiveChip(
+                AXNode(role: "AXButton", identifier: "image_gen_chip", description: "生成图片")))
+        #expect(
+            GeminiSelectors.isGenerateImageActiveChip(
+                AXNode(role: "AXCheckBox", title: "生成图片", value: "1")))
 
         #expect(GeminiSelectors.normalizeAspectRatio("方形 (1:1)") == "1:1")
         #expect(GeminiSelectors.normalizeAspectRatio("16：9") == "16:9")
@@ -500,10 +615,14 @@ struct PlanEClipboardAndSelectorTests {
         #expect(GeminiSelectors.matchesAspectRatioOption(ratioItem, targetRatio: "16:9") == true)
         #expect(GeminiSelectors.matchesAspectRatioOption(ratioItem, targetRatio: "1:1") == false)
 
-        #expect(GeminiSelectors.isCopyImageMenuItem(AXNode(role: "AXMenuItem", title: "复制图片", enabled: true)))
-        #expect(GeminiSelectors.isCopyImageMenuItem(AXNode(role: "AXMenuItem", title: "Copy image", enabled: true)))
+        #expect(
+            GeminiSelectors.isCopyImageMenuItem(AXNode(role: "AXMenuItem", title: "复制图片", enabled: true)))
+        #expect(
+            GeminiSelectors.isCopyImageMenuItem(
+                AXNode(role: "AXMenuItem", title: "Copy image", enabled: true)))
         #expect(GeminiSelectors.isPasteMenuItem(AXNode(role: "AXMenuItem", title: "粘贴", enabled: true)))
-        #expect(GeminiSelectors.isPasteMenuItem(AXNode(role: "AXMenuItem", title: "Paste", enabled: true)))
+        #expect(
+            GeminiSelectors.isPasteMenuItem(AXNode(role: "AXMenuItem", title: "Paste", enabled: true)))
 
         // Composer with 1 attached folder chip ("slot-1") + 2 reference image attachments + upload spinner.
         let composerPane = AXNode(
@@ -511,8 +630,10 @@ struct PlanEClipboardAndSelectorTests {
             children: [
                 AXNode(role: "AXButton", description: "移除", enabled: true),
                 AXNode(role: "AXButton", description: "slot-1", enabled: true),
-                AXNode(role: "AXButton", identifier: "remove_attachment_1", description: "移除附件", enabled: true),
-                AXNode(role: "AXButton", identifier: "remove_attachment_2", description: "Remove", enabled: true),
+                AXNode(
+                    role: "AXButton", identifier: "remove_attachment_1", description: "移除附件", enabled: true),
+                AXNode(
+                    role: "AXButton", identifier: "remove_attachment_2", description: "Remove", enabled: true),
                 AXNode(role: "AXProgressIndicator"),
             ]
         )
@@ -530,13 +651,19 @@ struct PlanEClipboardAndSelectorTests {
         #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: rowOnlySpinner) == false)
     }
 
-    @Test("ClipboardGuard enforces non-reentrant FIFO mutex, rejects webp/symlink, and restores on poll failure")
+    @Test(
+        "ClipboardGuard enforces non-reentrant FIFO mutex, rejects webp/symlink, and restores on poll failure"
+    )
     func clipboardGuardRedTeamMutexWebpSymlinkAndRestore() async throws {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
             .appendingPathComponent("gdd-cg-rt-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
+
+        let refFile = root.appendingPathComponent("ref.png")
+        try makeSolidPNGData(width: 32, height: 32).write(to: refFile)
+        let stageDir = root.appendingPathComponent("staging", isDirectory: true)
 
         let userItem = PasteboardItemSnapshot(
             typesAndData: [("public.utf8-plain-text", Data("orig-clip".utf8))])
@@ -548,23 +675,32 @@ struct PlanEClipboardAndSelectorTests {
             harvestBreathingGapSeconds: 0,
             copyPollTimeoutSeconds: 0.08,
             copyPollIntervalSeconds: 0.01,
+            stagingDirectory: stageDir,
             idleTimeProvider: { 2.0 },
             sleepFn: { sec in try await Task.sleep(nanoseconds: UInt64(max(0, sec) * 1_000_000_000)) }
         )
 
         // 1. Concurrent upload calls MUST serialize strictly (no actor reentrancy).
-        let concurrencyState = OSAllocatedUnfairLock<(active: Int, maxActive: Int)>(initialState: (0, 0))
-        try await withThrowingTaskGroup(of: Bool.self) { group in
+        let concurrencyState = OSAllocatedUnfairLock<(active: Int, maxActive: Int)>(
+            initialState: (0, 0))
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for _ in 0..<4 {
                 group.addTask {
-                    try await guardActor.withUploadFileURL(URL(fileURLWithPath: "/tmp/ref.png")) {
-                        concurrencyState.withLock { s in
-                            s.active += 1
-                            s.maxActive = max(s.maxActive, s.active)
-                        }
-                        try await Task.sleep(nanoseconds: 25_000_000)
-                        concurrencyState.withLock { $0.active -= 1 }
-                    }
+                    let out = try await guardActor.executeReferenceImagePasteTransaction(
+                        imagePath: refFile.path,
+                        skipIdleWait: true,
+                        triggerPaste: { _ in
+                            concurrencyState.withLock { s in
+                                s.active += 1
+                                s.maxActive = max(s.maxActive, s.active)
+                            }
+                            try await Task.sleep(nanoseconds: 25_000_000)
+                            concurrencyState.withLock { $0.active -= 1 }
+                            return true
+                        },
+                        hasMountedOrUploading: { true }
+                    )
+                    ImageTranscoder.cleanupStagedReferenceFiles([out.stagedFileURL])
                 }
             }
             for try await _ in group {}
@@ -619,7 +755,8 @@ struct PlanEClipboardAndSelectorTests {
         #expect(mock.state.withLock { $0.restoreCalls } == beforeRestores + 1)
     }
 
-    @Test("Round-2 Carbon P1-6 & P2-4/P2-5: welcome anti-spoof, send button label, lock waiter cancel")
+    @Test(
+        "Round-2 Carbon P1-6 & P2-4/P2-5: welcome anti-spoof, send button label, lock waiter cancel")
     func round2SelectorAntiSpoofAndWaiterCancel() async throws {
         // 1. Welcome prompt cards containing "16:9" or "比例" MUST NOT trigger hasActiveGenerateImageChip or
         //    isAspectRatioButton, while true composer toolbar controls do.
@@ -658,8 +795,11 @@ struct PlanEClipboardAndSelectorTests {
             ]
         )
         #expect(GeminiSelectors.hasActiveGenerateImageChip(in: activeComposer) == true)
-        #expect(GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "方形 (1:1)")) == true)
-        #expect(GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "生成 16:9 电影感壁纸")) == false)
+        #expect(
+            GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "方形 (1:1)")) == true)
+        #expect(
+            GeminiSelectors.isAspectRatioButton(AXNode(role: "AXButton", title: "生成 16:9 电影感壁纸")) == false
+        )
 
         // 2. Cancelled waiter in ClipboardGuard.acquireLock() throws promptly without leaking lock.
         let root = FileManager.default.temporaryDirectory
@@ -678,13 +818,24 @@ struct PlanEClipboardAndSelectorTests {
         try samplePNG.write(to: imgFile)
 
         let holder = Task {
-            try await guardActor.withUploadClipboard(imagePath: imgFile.path) {
-                try await Task.sleep(nanoseconds: 250_000_000)
-            }
+            try await guardActor.executeReferenceImagePasteTransaction(
+                imagePath: imgFile.path,
+                skipIdleWait: true,
+                triggerPaste: { _ in
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    return true
+                },
+                hasMountedOrUploading: { true }
+            )
         }
         try await Task.sleep(nanoseconds: 40_000_000)
         let waiter = Task {
-            try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
+            try await guardActor.executeReferenceImagePasteTransaction(
+                imagePath: imgFile.path,
+                skipIdleWait: true,
+                triggerPaste: { _ in true },
+                hasMountedOrUploading: { true }
+            )
         }
         try await Task.sleep(nanoseconds: 30_000_000)
         waiter.cancel()
@@ -698,11 +849,18 @@ struct PlanEClipboardAndSelectorTests {
         #expect(FileManager.default.fileExists(atPath: holderOutcome.stagedFileURL.path))
         ImageTranscoder.cleanupStagedReferenceFiles([holderOutcome.stagedFileURL])
         // Lock must remain usable after cancelled waiter
-        let afterOutcome = try await guardActor.withUploadClipboard(imagePath: imgFile.path) { }
+        let afterOutcome = try await guardActor.executeReferenceImagePasteTransaction(
+            imagePath: imgFile.path,
+            skipIdleWait: true,
+            triggerPaste: { _ in true },
+            hasMountedOrUploading: { true }
+        )
         ImageTranscoder.cleanupStagedReferenceFiles([afterOutcome.stagedFileURL])
     }
 
-    @Test("Round-3 P1-R3-1: ClipboardGuard encodes true TIFF magic bytes and blocks non-whitelist formats")
+    @Test(
+        "Round-3 P1-R3-1: ClipboardGuard encodes true TIFF magic bytes and blocks non-whitelist formats"
+    )
     func round3TiffEncodingAndWhitelistGuard() async throws {
         let mock = MockPasteboardAccess()
         let guardActor = ClipboardGuard(pasteboard: mock, idleTimeProvider: { 10.0 }, sleepFn: { _ in })
@@ -880,7 +1038,8 @@ struct PlanEClipboardAndSelectorTests {
         }
         #expect(throws: Error.self) {
             try GeminiDriver.validatePostImageToolActivation(
-                expectedConversationId: nil, hasActiveMessageRows: false, selectedConversationId: "c_personal")
+                expectedConversationId: nil, hasActiveMessageRows: false,
+                selectedConversationId: "c_personal")
         }
         try GeminiDriver.validatePostImageToolActivation(
             expectedConversationId: "c_followup_ok", hasActiveMessageRows: true,
@@ -903,9 +1062,18 @@ struct PlanEClipboardAndSelectorTests {
         #expect(GeminiSelectors.countComposerImageAttachments(in: realPastedComposer) == 2)
     }
 
-    @Test("v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window & 1 resident thread")
+    @Test(
+        "v5.4 Wave C: ClipboardGuard protects oversized/promised items, trailing-8 window & 1 resident thread"
+    )
     func waveCClipboardProtectionTrailingWindowAndResidentTurnObserver() async throws {
-        // 1. Oversized / promised clipboard item aborts before clearContents() or writeFileURL().
+        // 1. Oversized / promised clipboard item aborts before clearContents() or writeTransientReferenceImage().
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gdd-wavec-clip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let refURL = root.appendingPathComponent("ref.png")
+        try makeSolidPNGData(width: 16, height: 16).write(to: refURL)
+
         let promisedMock = MockPasteboardAccess(initialItems: [])
         promisedMock.state.withLock { $0.forceHadSkippedLargeOrPromised = true }
         let idleWaitCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -914,6 +1082,7 @@ struct PlanEClipboardAndSelectorTests {
             idleThresholdSeconds: 0.5,
             maxIdleBackoffSeconds: 1.0,
             harvestBreathingGapSeconds: 0,
+            stagingDirectory: root.appendingPathComponent("staging", isDirectory: true),
             idleTimeProvider: {
                 let n = idleWaitCalls.withLock { v -> Int in
                     v += 1
@@ -926,7 +1095,12 @@ struct PlanEClipboardAndSelectorTests {
         try await guardActor.waitForUserIdleBeforeUI()
         #expect(idleWaitCalls.withLock { $0 } >= 2)
         do {
-            _ = try await guardActor.withUploadFileURL(URL(fileURLWithPath: "/tmp/ref.png"), skipIdleWait: true) {}
+            _ = try await guardActor.executeReferenceImagePasteTransaction(
+                imagePath: refURL.path,
+                skipIdleWait: true,
+                triggerPaste: { _ in true },
+                hasMountedOrUploading: { true }
+            )
             Issue.record("Expected clipboardProtectedByLargeOrPromisedItem")
         } catch let err as ClipboardGuardError {
             #expect(err == .clipboardProtectedByLargeOrPromisedItem)
@@ -941,11 +1115,14 @@ struct PlanEClipboardAndSelectorTests {
             identifier: "gdd.trailingRowsWindow",
             value: "40",
             children: [
-                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "Turn 19 answer"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
+                AXNode(
+                    role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "Turn 19 answer"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
             ]
         )
         let gate = try #require(GeminiSelectors.makeFollowupMountGate(from: beforeWindow))
@@ -957,13 +1134,18 @@ struct PlanEClipboardAndSelectorTests {
             identifier: "gdd.trailingRowsWindow",
             value: "42",
             children: [
-                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "Turn 19 answer"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
-                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 20 follow up")]),
-                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Turn 20 streaming...")]),
+                AXNode(
+                    role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 19 question")]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "Turn 19 answer"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
+                AXNode(
+                    role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 20 follow up")]),
+                AXNode(
+                    role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Turn 20 streaming...")]),
             ]
         )
         #expect(GeminiSelectors.hasFollowupTurnMounted(in: afterWindow, gate: gate) == true)
@@ -985,7 +1167,9 @@ struct PlanEClipboardAndSelectorTests {
         #expect(TurnObserver.sharedThreadSpawnCountForTesting <= 1)
     }
 
-    @Test("v5.4 blind-review R-03 & R-07: repeated heading mounts via lastUserRowIndex & dynamic withBatchFocusScope")
+    @Test(
+        "v5.4 blind-review R-03 & R-07: repeated heading mounts via lastUserRowIndex & dynamic withBatchFocusScope"
+    )
     func v54BlindReviewLastUserRowIndexAndDynamicBatchFocusScope() async throws {
         // 1. R-07: Repeated identical heading ("continue") with unchanged total row count (e.g. disclaimer collapse)
         //    still mounts promptly because `help: "lastUserRowIndex=N"` advances from 7 -> 8!
@@ -996,10 +1180,12 @@ struct PlanEClipboardAndSelectorTests {
             help: "lastUserRowIndex=7",
             children: [
                 AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "continue")]),
-                AXNode(role: "AXRow", children: [
-                    AXNode(role: "AXStaticText", value: "Previous turn output"),
-                    AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
-                ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "Previous turn output"),
+                        AXNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                    ]),
             ]
         )
         let repeatGate = try #require(GeminiSelectors.makeFollowupMountGate(from: beforeRepeat))
@@ -1013,7 +1199,8 @@ struct PlanEClipboardAndSelectorTests {
             help: "lastUserRowIndex=8",
             children: [
                 AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "continue")]),
-                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Next turn streaming...")]),
+                AXNode(
+                    role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Next turn streaming...")]),
             ]
         )
         #expect(GeminiSelectors.hasFollowupTurnMounted(in: afterRepeat, gate: repeatGate) == true)
@@ -1022,7 +1209,8 @@ struct PlanEClipboardAndSelectorTests {
         actor BatchFocusSpyDriver: GeminiDriving {
             var scopeCount = 0
             func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
-                DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true, focusPreserved: true)
+                DoctorReport(
+                    ok: true, appInstalled: true, appRunning: true, axTrusted: true, focusPreserved: true)
             }
             func submit(_ request: SubmitRequest) async throws -> SubmitResult {
                 SubmitResult(
@@ -1032,7 +1220,9 @@ struct PlanEClipboardAndSelectorTests {
             func read(_ conversation: ConversationRef) async throws -> TurnState {
                 .done(markdown: "ok", steps: [])
             }
-            func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+            func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws
+                -> T
+            {
                 scopeCount += 1
                 return try await body()
             }
@@ -1046,7 +1236,9 @@ struct PlanEClipboardAndSelectorTests {
 
     // MARK: - Reference Upload Reliability (Spinner Scope, Send Gate Diagnostics & Staging Lifecycle)
 
-    @Test("hasAttachmentUploadingIndicator ignores non-attachment spinners and detects real composer spinners")
+    @Test(
+        "hasAttachmentUploadingIndicator ignores non-attachment spinners and detects real composer spinners"
+    )
     func attachmentUploadingIndicatorScopesStrictlyToComposerAndAttachments() {
         // 1. Live blank-chat layout: update banner has an AXProgressIndicator while attachment strip is settled.
         let blankChatWithUpdateBannerSpinner = AXNode(
@@ -1083,7 +1275,9 @@ struct PlanEClipboardAndSelectorTests {
                 )
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: blankChatWithUpdateBannerSpinner) == false)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: blankChatWithUpdateBannerSpinner) == false
+        )
 
         // 2. Existing conversation layout: message-list AXScrollArea has a loading AXProgressIndicator
         //    outside AXRow (both empty loading feed and populated feed) -> false!
@@ -1113,20 +1307,23 @@ struct PlanEClipboardAndSelectorTests {
                             role: "AXGroup",
                             children: [
                                 AXNode(role: "AXProgressIndicator"),
-                                AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Prior reply")]),
+                                AXNode(
+                                    role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Prior reply")]),
                             ]
                         )
                     ]
                 ),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: followUpWithMessageListSpinner) == false)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: followUpWithMessageListSpinner) == false)
 
         let emptyLoadingFeedSpinner = AXNode(
             role: "AXGroup",
             children: [
                 AXNode(role: "AXScrollArea", children: [AXNode(role: "AXBusyIndicator")]),
-                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                AXNode(
+                    role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
                 AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
             ]
         )
@@ -1138,7 +1335,8 @@ struct PlanEClipboardAndSelectorTests {
             children: [
                 AXNode(role: "AXProgressIndicator"),
                 AXNode(role: "AXToolbar", children: [AXNode(role: "AXBusyIndicator")]),
-                AXNode(role: "AXGroup", description: "Header", children: [AXNode(role: "AXProgressIndicator")]),
+                AXNode(
+                    role: "AXGroup", description: "Header", children: [AXNode(role: "AXProgressIndicator")]),
                 AXNode(
                     role: "AXGroup",
                     children: [
@@ -1146,12 +1344,14 @@ struct PlanEClipboardAndSelectorTests {
                             role: "AXButton", description: "Preview attachment",
                             enabled: true, help: "gdd-ref-ok.jpg"),
                         AXNode(role: "AXTextArea", description: "Ask Gemini"),
-                        AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
+                        AXNode(
+                            role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
                     ]
                 ),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: nestedComposerWithStraySpinners) == false)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: nestedComposerWithStraySpinners) == false)
 
         // 4. True positive: real live attachment strip AXScrollArea with AXBusyIndicator -> true!
         let liveUploadingAttachmentStrip = AXNode(
@@ -1179,7 +1379,8 @@ struct PlanEClipboardAndSelectorTests {
                 )
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: liveUploadingAttachmentStrip) == true)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: liveUploadingAttachmentStrip) == true)
 
         // 5. True positive: explicitly image-labeled AXBusyIndicator before chip mounts -> true!
         let preChipImageSpinner = AXNode(
@@ -1189,7 +1390,8 @@ struct PlanEClipboardAndSelectorTests {
                     role: "AXScrollArea",
                     children: [AXNode(role: "AXBusyIndicator", help: "gdd-ref-pending.jpg")]
                 ),
-                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                AXNode(
+                    role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
                 AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: false),
             ]
         )
@@ -1206,24 +1408,32 @@ struct PlanEClipboardAndSelectorTests {
                 AXNode(
                     role: "AXGroup",
                     children: [
-                        AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
-                        AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: false),
+                        AXNode(
+                            role: "AXScrollArea",
+                            children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                        AXNode(
+                            role: "AXButton", identifier: "send_button", description: "Submit", enabled: false),
                     ]
                 ),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: nestedComposerWithSiblingPreChipStrip) == true)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: nestedComposerWithSiblingPreChipStrip)
+                == true)
 
         // 7. [Blind-Review P1-A1 Neon] Direct unlabeled sibling spinner at scope root (no attachment chip) -> false!
         let directSiblingPageSpinnerAtScopeRoot = AXNode(
             role: "AXGroup",
             children: [
                 AXNode(role: "AXProgressIndicator"),
-                AXNode(role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
+                AXNode(
+                    role: "AXScrollArea", children: [AXNode(role: "AXTextArea", description: "Ask Gemini")]),
                 AXNode(role: "AXButton", identifier: "send_button", description: "Submit", enabled: true),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: directSiblingPageSpinnerAtScopeRoot) == false)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: directSiblingPageSpinnerAtScopeRoot)
+                == false)
 
         // 8. [Blind-Review P1-A2 Carbon] Plain 'Remove'/'移除' image attachment next to '提交'/'Submit'
         //    must NOT hallucinate a Task folder chip or misclassify Ask mode as Task!
@@ -1242,7 +1452,9 @@ struct PlanEClipboardAndSelectorTests {
         #expect(GeminiSelectors.detectMode(in: plainRemoveBeforeSendButton) != .task)
     }
 
-    @Test("awaitSendButtonReady enforces 28s base timeout, uploading grace, 1x activation nudge, and rich diagnostics")
+    @Test(
+        "awaitSendButtonReady enforces 28s base timeout, uploading grace, 1x activation nudge, and rich diagnostics"
+    )
     func sendGateTimeoutDiagnosticsUploadingGraceAndSingleNudge() async throws {
         #expect(GeminiDriver.defaultAttachmentSendTimeoutSeconds >= 25.0)
         #expect(GeminiDriver.defaultAttachmentSendTimeoutSeconds <= 30.0)
@@ -1357,7 +1569,9 @@ struct PlanEClipboardAndSelectorTests {
         await #expect(throws: CancellationError.self) { _ = try await cancelledTask.value }
     }
 
-    @Test("ClipboardGuard withUploadClipboard stages compact JPEG fileURL, cleans up on error, and prunes stale files")
+    @Test(
+        "ClipboardGuard paste transaction stages compact JPEG fileURL, cleans up on error, and prunes stale files"
+    )
     func uploadClipboardStagesFileURLAndCleansUpProperly() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("gdd-cg-stage-\(UUID().uuidString)")
@@ -1368,12 +1582,16 @@ struct PlanEClipboardAndSelectorTests {
         // Plant a stale staged file (>10m old) that should be automatically pruned on next upload.
         let staleURL = stageDir.appendingPathComponent("gdd-ref-stale.jpg")
         try Data("stale".utf8).write(to: staleURL)
-        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-1200)], ofItemAtPath: staleURL.path)
+        try fm.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-1200)], ofItemAtPath: staleURL.path)
 
         let srcURL = root.appendingPathComponent("input_2048.png")
-        try makePhotographicPNGData(width: 2048, height: 2048, transparentCenter: false).write(to: srcURL)
+        try makePhotographicPNGData(width: 2048, height: 2048, transparentCenter: false).write(
+            to: srcURL)
 
-        let userItem = PasteboardItemSnapshot(typesAndData: [("public.utf8-plain-text", Data("keep-user".utf8))])
+        let userItem = PasteboardItemSnapshot(typesAndData: [
+            ("public.utf8-plain-text", Data("keep-user".utf8))
+        ])
         let mock = MockPasteboardAccess(initialItems: [userItem])
         let guardActor = ClipboardGuard(
             pasteboard: mock,
@@ -1387,12 +1605,18 @@ struct PlanEClipboardAndSelectorTests {
 
         // 1. Successful paste writes fileURL (.jpg), restores clipboard, prunes stale file,
         //    and keeps staged file alive until the caller cleans it up after send.
-        let outcome = try await guardActor.withUploadClipboard(imagePath: srcURL.path, skipIdleWait: true) {
-            let urls = mock.state.withLock { $0.writtenFileURLs }
-            #expect(urls.count == 1)
-            #expect(urls[0].pathExtension == "jpg")
-            #expect(FileManager.default.fileExists(atPath: urls[0].path))
-        }
+        let outcome = try await guardActor.executeReferenceImagePasteTransaction(
+            imagePath: srcURL.path,
+            skipIdleWait: true,
+            triggerPaste: { _ in
+                let urls = mock.state.withLock { $0.writtenFileURLs }
+                #expect(urls.count == 1)
+                #expect(urls[0].pathExtension == "jpg")
+                #expect(FileManager.default.fileExists(atPath: urls[0].path))
+                return true
+            },
+            hasMountedOrUploading: { true }
+        )
         #expect(outcome.clipboardRestored == true)
         #expect(!fm.fileExists(atPath: staleURL.path))
         #expect(fm.fileExists(atPath: outcome.stagedFileURL.path))
@@ -1403,16 +1627,21 @@ struct PlanEClipboardAndSelectorTests {
         // 2. Throwing during paste immediately cleans up staged file and restores user clipboard.
         struct PasteBoom: Error {}
         await #expect(throws: PasteBoom.self) {
-            _ = try await guardActor.withUploadClipboard(imagePath: srcURL.path, skipIdleWait: true) {
-                throw PasteBoom()
-            }
+            _ = try await guardActor.executeReferenceImagePasteTransaction(
+                imagePath: srcURL.path,
+                skipIdleWait: true,
+                triggerPaste: { _ in throw PasteBoom() },
+                hasMountedOrUploading: { true }
+            )
         }
         let leftover = (try? fm.contentsOfDirectory(atPath: stageDir.path)) ?? []
         #expect(leftover.isEmpty)
         #expect(mock.state.withLock { $0.items } == [userItem])
     }
 
-    @Test("ImageTranscoder composites transparent PNG to pure white RGB(255,255,255) JPEG and scans 1px alphaOnly")
+    @Test(
+        "ImageTranscoder composites transparent PNG to pure white RGB(255,255,255) JPEG and scans 1px alphaOnly"
+    )
     func transparentPNGToJPEGWhiteBackgroundAndAlphaOnlyPrecision() async throws {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -1516,7 +1745,9 @@ struct PlanEClipboardAndSelectorTests {
         #expect(ClipboardGuard.formatSnapshotLimitLabel() == "25MB")
         let rowSnaps: [AXNode] = [
             AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 1")]),
-            AXNode(role: "AXRow", children: [AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0")]),
+            AXNode(
+                role: "AXRow",
+                children: [AXNode(role: "AXButton", identifier: "tab_stop_rich_image_card_0")]),
             AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "Turn 2")]),
             AXNode(role: "AXRow", children: [AXNode(role: "AXStaticText", value: "Turn 2 reply")]),
         ]
@@ -1536,7 +1767,9 @@ struct PlanEClipboardAndSelectorTests {
         )
     }
 
-    @Test("v5.6 Fix Slot B: float extendedSRGB transparent image composites to pure white RGB(255,255,255) JPEG")
+    @Test(
+        "v5.6 Fix Slot B: float extendedSRGB transparent image composites to pure white RGB(255,255,255) JPEG"
+    )
     func floatExtendedSRGBTransparentImageCompositesToPureWhiteJPEG() throws {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -1646,7 +1879,9 @@ struct PlanEClipboardAndSelectorTests {
         }
     }
 
-    @Test("v5.6 Fix Slot B: transcodeAndSaveImage bakes EXIF orientation=6 into 1024x1400 portrait pixels")
+    @Test(
+        "v5.6 Fix Slot B: transcodeAndSaveImage bakes EXIF orientation=6 into 1024x1400 portrait pixels"
+    )
     func exifOrientation6RotatesToVisualPortraitAndStripsTagOnSave() throws {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -1707,7 +1942,8 @@ struct PlanEClipboardAndSelectorTests {
 
         let orientedSourceData = NSMutableData()
         let srcDest = try #require(
-            CGImageDestinationCreateWithData(orientedSourceData, UTType.jpeg.identifier as CFString, 1, nil)
+            CGImageDestinationCreateWithData(
+                orientedSourceData, UTType.jpeg.identifier as CFString, 1, nil)
         )
         let srcProps: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: 0.98,
@@ -1717,7 +1953,8 @@ struct PlanEClipboardAndSelectorTests {
         #expect(CGImageDestinationFinalize(srcDest))
 
         let checkSrc = try #require(CGImageSourceCreateWithData(orientedSourceData, nil))
-        let checkProps = try #require(CGImageSourceCopyPropertiesAtIndex(checkSrc, 0, nil) as? [CFString: Any])
+        let checkProps = try #require(
+            CGImageSourceCopyPropertiesAtIndex(checkSrc, 0, nil) as? [CFString: Any])
         #expect((checkProps[kCGImagePropertyOrientation] as? Int) == 6)
 
         for fileName in ["oriented_portrait.jpg", "oriented_portrait.png"] {
@@ -1734,8 +1971,9 @@ struct PlanEClipboardAndSelectorTests {
             let savedProps = CGImageSourceCopyPropertiesAtIndex(savedSrc, 0, nil) as? [CFString: Any]
             let savedOrient = (savedProps?[kCGImagePropertyOrientation] as? Int) ?? 1
             let savedTiffOrient =
-                ((savedProps?[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation]
-                as? Int) ?? 1
+                ((savedProps?[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[
+                    kCGImagePropertyTIFFOrientation]
+                    as? Int) ?? 1
             #expect(savedOrient == 1)
             #expect(savedTiffOrient == 1)
 
@@ -1779,7 +2017,9 @@ struct PlanEClipboardAndSelectorTests {
         }
     }
 
-    @Test("v5.6 Fix Slot B: submitFollowUp and submitNewChat share RouteCompiler connectedApp compatibility")
+    @Test(
+        "v5.6 Fix Slot B: submitFollowUp and submitNewChat share RouteCompiler connectedApp compatibility"
+    )
     func unifiedSubmissionConnectedAppCompatibilityValidation() throws {
         let conflictImageReq = SubmitRequest(
             prompt: "Summarize inbox and draw cover",
@@ -1806,14 +2046,17 @@ struct PlanEClipboardAndSelectorTests {
         try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictTaskReq, mode: nil)
         try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictTaskReq, mode: .ask)
         do {
-            try GeminiDriver.validateSubmissionConnectedAppCompatibility(req: conflictTaskReq, mode: .task)
+            try GeminiDriver.validateSubmissionConnectedAppCompatibility(
+                req: conflictTaskReq, mode: .task)
             Issue.record("Expected submissionFailed for connectedApp on detected Task mode")
         } catch let DriverError.submissionFailed(msg) {
             #expect(msg.contains("only supported in desktop Ask mode"))
         }
     }
 
-    @Test("Carbon P2-2: hasAttachmentUploadingIndicator detects unlabeled remove chip spinner without folder FP")
+    @Test(
+        "Carbon P2-2: hasAttachmentUploadingIndicator detects unlabeled remove chip spinner without folder FP"
+    )
     func unlabeledRemoveButtonUploadingChipAndTaskFolderAntiFalsePositive() {
         // 1. Freshly pasted attachment before 'Preview attachment' mounts: only spinner + localized '移除' button
         //    (no identifier) inside the attachment strip -> must return true!
@@ -1835,7 +2078,8 @@ struct PlanEClipboardAndSelectorTests {
                 AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: false),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: freshPasteLocalizedRemoveStrip) == true)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: freshPasteLocalizedRemoveStrip) == true)
 
         // 2. Task-mode composer WITH directory chip ['移除', 'slot-1'] AND a freshly pasted uploading attachment strip
         //    exposing only spinner + localized '移除' -> still detects uploading attachment!
@@ -1860,7 +2104,8 @@ struct PlanEClipboardAndSelectorTests {
                 AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: false),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: taskModeWithFreshUploadingStrip) == true)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: taskModeWithFreshUploadingStrip) == true)
 
         // 3. Task-mode directory chip ['移除', 'slot-1'] without any attachment (both flat and nested alongside
         //    an unrelated page/banner spinner) MUST NOT false-positive because 'slot-1' sets hasOtherControl!
@@ -1874,7 +2119,9 @@ struct PlanEClipboardAndSelectorTests {
                 AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: true),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: taskFolderFlatWithUnrelatedSpinner) == false)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: taskFolderFlatWithUnrelatedSpinner)
+                == false)
 
         let taskFolderNestedWithSiblingBannerSpinner = AXNode(
             role: "AXGroup",
@@ -1895,6 +2142,502 @@ struct PlanEClipboardAndSelectorTests {
                 AXNode(role: "AXButton", identifier: "send_button", description: "提交", enabled: true),
             ]
         )
-        #expect(GeminiSelectors.hasAttachmentUploadingIndicator(in: taskFolderNestedWithSiblingBannerSpinner) == false)
+        #expect(
+            GeminiSelectors.hasAttachmentUploadingIndicator(in: taskFolderNestedWithSiblingBannerSpinner)
+                == false)
+    }
+
+    // MARK: - v5.7.0 Subsystem B Regressions
+
+    @Test(
+        "v5.7.0 B1: dual-payload transient paste, lock-internal post-mount restore, and UU preemption self-heal"
+    )
+    func v570DualPayloadTransientPastePreemptionSelfHealAndPostMountRestore() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("gdd-v57-paste-\(UUID().uuidString)")
+        let stageDir = root.appendingPathComponent("staging", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let opaqueURL = root.appendingPathComponent("opaque_ref.png")
+        let transURL = root.appendingPathComponent("alpha_ref.png")
+        try makePhotographicPNGData(width: 640, height: 480, transparentCenter: false).write(
+            to: opaqueURL)
+        try makePhotographicPNGData(width: 320, height: 240, transparentCenter: true).write(
+            to: transURL)
+
+        let origUserClip = PasteboardItemSnapshot(
+            typesAndData: [("public.utf8-plain-text", Data("user-secret-note".utf8))])
+        let mock = MockPasteboardAccess(initialItems: [origUserClip])
+        let recordedSleeps = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+        let guardActor = ClipboardGuard(
+            pasteboard: mock,
+            idleThresholdSeconds: 0,
+            maxIdleBackoffSeconds: 0,
+            harvestBreathingGapSeconds: 0,
+            stagingDirectory: stageDir,
+            sleepFn: { sec in
+                recordedSleeps.withLock { $0.append(sec) }
+            }
+        )
+
+        // 1. Opaque PNG writes 3 org.nspasteboard.* transient markers + public.jpeg + public.file-url in 1 item,
+        //    and NEVER restores user clipboard before hasMountedOrUploading returns true!
+        let mountPolls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let outcome1 = try await guardActor.executeReferenceImagePasteTransaction(
+            imagePath: opaqueURL.path,
+            skipIdleWait: true,
+            mountPollTimeoutSeconds: 0.3,
+            mountPollIntervalSeconds: 0.02,
+            triggerPaste: { attempt in
+                #expect(attempt == 0)
+                let snapDuringPaste = mock.state.withLock { $0 }
+                #expect(snapDuringPaste.items.count == 1)
+                #expect(snapDuringPaste.restoreCalls == 0)
+                let expectedTypes = [
+                    "org.nspasteboard.TransientType",
+                    "org.nspasteboard.AutoGeneratedType",
+                    "org.nspasteboard.ConcealedType",
+                    "public.jpeg",
+                    "public.file-url",
+                ]
+                #expect(snapDuringPaste.lastTransientTypes == expectedTypes)
+                for marker in SystemPasteboardAccess.transientPasteboardTypes {
+                    let entry = snapDuringPaste.items[0].typesAndData.first { $0.type == marker }
+                    #expect(entry?.data == Data())
+                }
+                return true
+            },
+            hasMountedOrUploading: {
+                let n = mountPolls.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if n < 3 {
+                    // Before mount confirms, prior user clipboard MUST NOT have been restored yet!
+                    #expect(mock.state.withLock { $0.restoreCalls } == 0)
+                    let liveTypes = mock.state.withLock { $0.items.first?.typesAndData.map(\.type) ?? [] }
+                    #expect(liveTypes.contains("public.jpeg"))
+                    return false
+                }
+                return true
+            }
+        )
+        #expect(outcome1.mountedOrUploading == true)
+        #expect(outcome1.clipboardRestored == true)
+        #expect(outcome1.preemptionRetries == 0)
+        #expect(outcome1.attemptsExecuted == 1)
+        #expect(mock.state.withLock { $0.restoreCalls } == 1)
+        #expect(mock.state.withLock { $0.items } == [origUserClip])
+        ImageTranscoder.cleanupStagedReferenceFiles([outcome1.stagedFileURL])
+
+        // 2. Transparent PNG preserves public.png alongside transient markers + public.file-url,
+        //    and UU Remote changeCount preemption triggers 180ms backoff, re-snapshots latest clipboard, and retries!
+        recordedSleeps.withLock { $0.removeAll() }
+        let attemptPolls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let outcome2 = try await guardActor.executeReferenceImagePasteTransaction(
+            imagePath: transURL.path,
+            skipIdleWait: true,
+            maxPreemptionRetries: 2,
+            preemptionBackoffSeconds: 0.18,
+            mountPollTimeoutSeconds: 0.2,
+            mountPollIntervalSeconds: 0.02,
+            triggerPaste: { attempt in
+                let types = mock.state.withLock { $0.lastTransientTypes }
+                #expect(types.contains("public.png"))
+                #expect(types.contains("public.file-url"))
+                if attempt == 0 {
+                    // Simulate UU Remote `checkForChangesInPasteboard` overwriting clipboard mid-flight!
+                    mock.simulateExternalCopy(text: "uu-remote-synced-clip")
+                }
+                return true
+            },
+            hasMountedOrUploading: {
+                let callNum = attemptPolls.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                // Attempt 0 fails to mount because UU Remote stole clipboard; attempt 1 mounts on second check.
+                return callNum >= 3
+            }
+        )
+        #expect(outcome2.mountedOrUploading == true)
+        #expect(outcome2.preemptionRetries == 1)
+        #expect(outcome2.attemptsExecuted == 2)
+        #expect(outcome2.clipboardRestored == true)
+        let sleeps = recordedSleeps.withLock { $0 }
+        #expect(sleeps.contains { abs($0 - 0.18) < 0.001 })
+        #expect(
+            mock.state.withLock { $0.items.first?.typesAndData.first?.data }
+                == Data("uu-remote-synced-clip".utf8)
+        )
+        ImageTranscoder.cleanupStagedReferenceFiles([outcome2.stagedFileURL])
+
+        // 3. Menu-bar direct Paste matcher & isolated `.privateState` Cmd+V event pair verification.
+        let pasteNode = AXNode(role: "AXMenuItem", title: "粘贴", enabled: true)
+        let disabledPaste = AXNode(role: "AXMenuItem", title: "粘贴", enabled: false)
+        let pasteMatchStyle = AXNode(role: "AXMenuItem", title: "粘贴并匹配样式", enabled: true)
+        #expect(AXClient.matchesMenuBarPasteItem(pasteNode, cmdChar: "V", cmdModifiers: 0) == true)
+        #expect(AXClient.matchesMenuBarPasteItem(disabledPaste, cmdChar: "V", cmdModifiers: 0) == false)
+        #expect(
+            AXClient.matchesMenuBarPasteItem(pasteMatchStyle, cmdChar: "V", cmdModifiers: 1) == false)
+
+        let keyPair = try #require(
+            AXClient.makeIsolatedKeyEventPair(9, flags: [.maskCommand], pid: Darwin.getpid()))
+        #expect(keyPair.down.flags.contains(.maskCommand))
+        #expect(!keyPair.down.flags.contains(.maskShift))
+        #expect(!keyPair.down.flags.contains(.maskAlternate))
+        #expect(!keyPair.down.flags.contains(.maskControl))
+        #expect(
+            keyPair.down.getIntegerValueField(.eventSourceUserData)
+                == StageDisplayConstants.gddAutomationEventMagic
+        )
+    }
+
+    @Test(
+        "v5.7.0 B1c: continuous remote mouseMoved micro-jitter causes 0ms wait while changeCount waits <=2.0s"
+    )
+    func v570KeyboardOnlyIdleIgnoresMouseMovedJitterAndBoundsClipboardBackoff() async throws {
+        #expect(GeminiDriver.clipboardConflictHIDEventTypes == [.keyDown, .keyUp, .flagsChanged])
+        #expect(!GeminiDriver.clipboardConflictHIDEventTypes.contains(.mouseMoved))
+
+        let sampledKeyboardIdle = GeminiDriver.minimumIdleAgeSeconds(
+            for: GeminiDriver.clipboardConflictHIDEventTypes
+        ) { ev in
+            ev == .mouseMoved ? 0.016 : 15.0
+        }
+        #expect(sampledKeyboardIdle == 15.0)
+
+        // 1. Remote mouse moving every 16ms while keyboard & clipboard are quiet -> 0 sleep calls!
+        let mock = MockPasteboardAccess()
+        let sleepCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let simulatedSleeps = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.0)
+        let guardActor = ClipboardGuard(
+            pasteboard: mock,
+            idleThresholdSeconds: 0.6,
+            maxIdleBackoffSeconds: 2.0,
+            harvestBreathingGapSeconds: 0,
+            idleTimeProvider: { sampledKeyboardIdle },
+            sleepFn: { step in
+                sleepCount.withLock { $0 += 1 }
+                simulatedSleeps.withLock { $0 += step }
+            }
+        )
+        try await guardActor.waitForUserIdleBeforeUI()
+        #expect(sleepCount.withLock { $0 } == 0)
+
+        // 2. External clipboard mutation resets pasteboard quietness -> waits ~0.6s (never 6.0s!).
+        mock.simulateExternalCopy(text: "remote-clipboard-pulse")
+        try await guardActor.waitForUserIdleBeforeUI()
+        let waitedForPulse = simulatedSleeps.withLock { $0 }
+        #expect(waitedForPulse >= 0.59 && waitedForPulse <= 0.80)
+
+        // 3. Active keyboard typing caps total wait strictly at maxIdleBackoffSeconds (2.0s).
+        let busyTotal = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.0)
+        let busyGuard = ClipboardGuard(
+            pasteboard: mock,
+            idleThresholdSeconds: 0.6,
+            maxIdleBackoffSeconds: 2.0,
+            harvestBreathingGapSeconds: 0,
+            idleTimeProvider: { 0.05 },
+            sleepFn: { step in busyTotal.withLock { $0 += step } }
+        )
+        try await busyGuard.waitForUserIdleBeforeUI()
+        let cappedWait = busyTotal.withLock { $0 }
+        #expect(cappedWait >= 1.99 && cappedWait <= 2.05)
+    }
+
+    @Test(
+        "v5.7.0 B2a: blank new chat clicks static sidebar Images button with 0 popups & polls aspect-ratio wakeup"
+    )
+    func v570BlankNewChatDirectSidebarImagesZeroPopupAndAspectRatioWakeup() async throws {
+        // 1. Blank new chat (`expectedConversationId == nil`, `!hasActiveMessageRows`) activates via static sidebar
+        //    Images button directly and opens ZERO popup menus!
+        let sidebarClicks = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let toolsPopupOpens = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let chipMounted = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        try await GeminiDriver.driveEnsureGenerateImageToolEnabled(
+            expectedConversationId: nil,
+            isChipAlreadyActive: { chipMounted.withLock { $0 } },
+            hasActiveMessageRows: { false },
+            tryActivateViaSidebarNav: {
+                sidebarClicks.withLock { $0 += 1 }
+                chipMounted.withLock { $0 = true }
+                return true
+            },
+            activateViaToolsPopupMenu: {
+                toolsPopupOpens.withLock { $0 += 1 }
+            },
+            awaitChipActive: { chipMounted.withLock { $0 } }
+        )
+        #expect(sidebarClicks.withLock { $0 } == 1)
+        #expect(toolsPopupOpens.withLock { $0 } == 0)
+
+        // 2. Follow-up conversation (`expectedConversationId != nil`) skips sidebar nav and uses Tools popup menu.
+        let followSidebarClicks = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let followPopupOpens = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let followChipMounted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        try await GeminiDriver.driveEnsureGenerateImageToolEnabled(
+            expectedConversationId: "c_existing_chat",
+            isChipAlreadyActive: { followChipMounted.withLock { $0 } },
+            hasActiveMessageRows: { true },
+            tryActivateViaSidebarNav: {
+                followSidebarClicks.withLock { $0 += 1 }
+                return true
+            },
+            activateViaToolsPopupMenu: {
+                followPopupOpens.withLock { $0 += 1 }
+                followChipMounted.withLock { $0 = true }
+            },
+            awaitChipActive: { followChipMounted.withLock { $0 } }
+        )
+        #expect(followSidebarClicks.withLock { $0 } == 0)
+        #expect(followPopupOpens.withLock { $0 } == 1)
+
+        // 3. Aspect-ratio wakeup polls dynamically after writing prompt text until toolbar button mounts.
+        let wakeupWrites = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let ratioPolls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let mountedBtn = try await GeminiDriver.awaitAspectRatioButtonAfterWakeup(
+            timeout: 1.5,
+            pollNanoseconds: 5_000_000,
+            findButton: { () -> String? in
+                let p = ratioPolls.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                return p >= 4 ? "aspect-ratio-btn" : nil
+            },
+            writeWakeupPrompt: {
+                wakeupWrites.withLock { $0 += 1 }
+            }
+        )
+        #expect(mountedBtn == "aspect-ratio-btn")
+        #expect(wakeupWrites.withLock { $0 } == 1)
+        #expect(ratioPolls.withLock { $0 } >= 4)
+    }
+
+    @Test(
+        "v5.7.0 B2b: flash-killed popup menu and AXError.cannotComplete verify post-condition and retry up to 3x"
+    )
+    func v570PopupMenuFlashDismissalAndCannotCompletePostConditionRetry() async throws {
+        // 1. `driveFolderPopupSelection`: attempt 0 sees `menuCount == 1` then `menuCount == 0` (flash-killed by
+        //    main-screen mouse click); must NOT give up due to `sawAnyPopupMenu == true`, must clean up & retry!
+        let driver = GeminiDriver(folderProvider: { [] })
+        let openAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let pollStep = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cleanups = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let folderSel = try await driver.driveFolderPopupSelection(
+            initialButton: "folder-btn",
+            pollIntervalsNanoseconds: [0, 0, 0],
+            preOpenSettleNanoseconds: 0,
+            retrySettleNanoseconds: 0,
+            mouseClickBackoffNanoseconds: 1_000_000,
+            recentMouseClickAgeSeconds: { 0.05 },
+            refreshButton: { "folder-btn" },
+            openMenu: { _ in
+                openAttempts.withLock { $0 += 1 }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in
+                let attemptNow = openAttempts.withLock { $0 }
+                let step = pollStep.withLock { s -> Int in
+                    s += 1
+                    return s
+                }
+                if attemptNow == 1 {
+                    return step == 1 ? (1, nil as String?) : (0, nil as String?)
+                }
+                return (1, "/Users/tester/gemini-slots/slot-4")
+            },
+            cleanupFailedAttempt: { _, _ in
+                cleanups.withLock { $0 += 1 }
+            }
+        )
+        #expect(folderSel.matchedItem == "/Users/tester/gemini-slots/slot-4")
+        #expect(openAttempts.withLock { $0 } == 2)
+        #expect(cleanups.withLock { $0 } == 1)
+
+        // 2. `driveVerifiedPopupMenuSelection`: attempt 0 returns `.cannotComplete` with `verifyEffect == false`
+        //    (pseudo-success!), attempt 1 flash-closes, attempt 2 succeeds and `verifyEffect` confirms `true`!
+        let verifiedAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let effectActive = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let verifiedCleanups = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let outcome = try await GeminiDriver.driveVerifiedPopupMenuSelection(
+            initialButton: "ratio-btn",
+            maxAttempts: 3,
+            pollIntervalsNanoseconds: [0, 0],
+            settleNanoseconds: 0,
+            verifyTimeoutSeconds: 0.02,
+            finalVerifyTimeoutSeconds: 0.05,
+            verifyPollNanoseconds: 5_000_000,
+            mouseClickBackoffNanoseconds: 1_000_000,
+            recentMouseClickAgeSeconds: { 0.04 },
+            refreshButton: { "ratio-btn" },
+            openMenu: { _ in
+                verifiedAttempts.withLock { $0 += 1 }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in
+                let a = verifiedAttempts.withLock { $0 }
+                if a == 2 { return (0, nil as String?) }
+                return (1, "16:9")
+            },
+            pressItem: { _ in
+                let a = verifiedAttempts.withLock { $0 }
+                if a == 1 {
+                    return .cannotComplete
+                }
+                effectActive.withLock { $0 = true }
+                return .cannotComplete
+            },
+            verifyEffect: { effectActive.withLock { $0 } },
+            cleanupAttempt: { _, _ in verifiedCleanups.withLock { $0 += 1 } },
+            notFoundError: { DriverError.unavailable("missing") },
+            pressFailedMessage: { "failed \($0.rawValue)" }
+        )
+        #expect(outcome.finalButton == "ratio-btn")
+        #expect(verifiedAttempts.withLock { $0 } == 3)
+        #expect(verifiedCleanups.withLock { $0 } == 2)
+        #expect(effectActive.withLock { $0 } == true)
+    }
+
+    @Test(
+        "v5.7.0 B3: late orphan delete modal auto-cancels under Task cancel, tri-state probe, and table prune"
+    )
+    func v570LateOrphanDeleteConfirmationModalAutoCancelsAndInlineApprovalBoundary() async throws {
+        // 1. Interrupted sidebar delete whose confirmation sheet slides in 100ms late MUST still auto-click Cancel
+        //    even when the parent Swift Task is already cancelled!
+        let elapsedNs = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        let modalMounted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let modalCancelled = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let cancelledSweepTask = Task { () -> Int in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await GeminiDriver.sweepLateOrphanDeleteConfirmationModals(
+                captureWindowNanoseconds: 250_000_000,
+                pollStepNanoseconds: 50_000_000,
+                sleepFn: { stepNs in
+                    let total = elapsedNs.withLock { cur -> UInt64 in
+                        cur += stepNs
+                        return cur
+                    }
+                    if total == 100_000_000 {
+                        modalMounted.withLock { $0 = true }
+                    }
+                },
+                dismissOpenDeleteModals: {
+                    let wasOpen = modalMounted.withLock { open -> Bool in
+                        guard open else { return false }
+                        open = false
+                        return true
+                    }
+                    if wasOpen {
+                        modalCancelled.withLock { $0 += 1 }
+                        return 1
+                    }
+                    return 0
+                },
+                hasAnyOpenDeleteModal: { modalMounted.withLock { $0 } }
+            )
+        }
+        let dismissedTotal = await cancelledSweepTask.value
+        #expect(dismissedTotal == 1)
+        #expect(modalCancelled.withLock { $0 } == 1)
+        #expect(modalMounted.withLock { $0 } == false)
+
+        // 2. Sidebar delete confirmation modal vs real Connected App business delete confirmation modal.
+        let orphanDeleteSheet = AXNode(
+            role: "AXSheet",
+            children: [
+                AXNode(role: "AXStaticText", value: "删除此对话？"),
+                AXNode(role: "AXButton", title: "取消", enabled: true),
+                AXNode(role: "AXButton", title: "删除", enabled: true),
+            ]
+        )
+        let businessDriveModal = AXNode(
+            role: "AXSheet",
+            children: [
+                AXNode(role: "AXStaticText", value: "确认删除 Google Drive 中的草稿归档文件？"),
+                AXNode(role: "AXButton", title: "取消", enabled: true),
+                AXNode(role: "AXButton", title: "确认删除", enabled: true),
+            ]
+        )
+        #expect(GeminiSelectors.isSidebarDeleteConfirmationModal(orphanDeleteSheet) == true)
+        #expect(GeminiSelectors.extractModalApprovalInfo(from: [orphanDeleteSheet]) == nil)
+        #expect(GeminiSelectors.isSidebarDeleteConfirmationModal(businessDriveModal) == false)
+        let businessApproval = try #require(
+            GeminiSelectors.extractModalApprovalInfo(from: [businessDriveModal]))
+        #expect(businessApproval.buttons.contains("确认删除"))
+
+        // 3. Inline approval container boundary prunes AXTable & thinking-step controls containing "Run"/"Delete".
+        let rowWithTableButtonsOnly = AXNode(
+            role: "AXRow",
+            children: [
+                AXNode(role: "AXStaticText", value: "Command reference table:"),
+                AXNode(
+                    role: "AXTable",
+                    children: [
+                        AXNode(role: "AXButton", title: "Run", enabled: true),
+                        AXNode(role: "AXButton", title: "Delete", enabled: true),
+                    ]
+                ),
+            ]
+        )
+        #expect(GeminiSelectors.findApprovalInfo(in: [rowWithTableButtonsOnly]) == nil)
+
+        // 4. Tri-state `evaluatePreSelectionGenerationProbe` returns `.indeterminate` on AX/modal/unhydrated faults.
+        let baseCtx = GeminiDriver.GenerationProbeContext(
+            conversationId: "c_live",
+            axTrusted: true,
+            appRunning: true,
+            windowAccessible: true,
+            hasBlockingModal: false,
+            windowHydrated: true,
+            alreadySelectedInMainPane: true,
+            deferredForegroundOrDraft: false
+        )
+        var pendingCtx = baseCtx
+        pendingCtx.conversationId = "pending-abc"
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                pendingCtx, paneHydrated: { true }, hasStopButton: { false }
+            ) == .indeterminate(reason: "pending_conversation_id")
+        )
+        var modalCtx = baseCtx
+        modalCtx.hasBlockingModal = true
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                modalCtx, paneHydrated: { true }, hasStopButton: { false }
+            ) == .indeterminate(reason: "modal_blocking_window")
+        )
+        var unhydratedWinCtx = baseCtx
+        unhydratedWinCtx.windowHydrated = false
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                unhydratedWinCtx, paneHydrated: { true }, hasStopButton: { false }
+            ) == .indeterminate(reason: "window_unhydrated")
+        )
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                baseCtx, paneHydrated: { false }, hasStopButton: { false }
+            ) == .indeterminate(reason: "pane_unhydrated")
+        )
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                baseCtx, paneHydrated: { true }, hasStopButton: { true }
+            ) == .generating
+        )
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                baseCtx, paneHydrated: { true }, hasStopButton: { false }
+            ) == .notGenerating
+        )
     }
 }

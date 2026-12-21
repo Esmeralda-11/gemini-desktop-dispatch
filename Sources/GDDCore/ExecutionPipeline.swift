@@ -132,9 +132,12 @@ public struct ExecutionPipeline: Sendable {
 
     internal func resolvePreferredSlotId(sessionId: String?, authorizedFolders: [AuthorizedFolderEntry]) async -> String?
     {
-        let now = Date().timeIntervalSince1970
+        let now = nowProvider()
         let idleIds = Set(
-            workspace.slotStatus(authorizedFolders: authorizedFolders).filter { $0.isClaimable(at: now) }.map(\.slotId))
+            workspace.slotStatus(authorizedFolders: authorizedFolders)
+                .filter { workspace.isSlotClaimable($0, at: now) }
+                .map(\.slotId)
+        )
         guard !idleIds.isEmpty else { return nil }
         if let hint = await driver.currentAttachedFolderHint(),
             let hot = workspace.slotId(matchingFolderHint: hint, authorizedFolders: authorizedFolders),

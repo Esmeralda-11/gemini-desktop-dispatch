@@ -260,7 +260,12 @@ struct V5M1DaemonFenceAndAntiCrossTalkTests {
                 windowPositioner: harness,
                 cursorLocationProvider: { cursorPos.withLock { $0 } },
                 cursorWarpHandler: { pt in warpedPoints.withLock { $0.append(pt) } },
-                uptimeNanosecondsProvider: { clockNs.withLock { $0 += 20_000_000; return $0 } },
+                uptimeNanosecondsProvider: {
+                    clockNs.withLock { ns -> UInt64 in
+                        ns += 20_000_000
+                        return ns
+                    }
+                },
                 cursorFenceDebounceNanoseconds: 12_000_000
             )
             mon.start()

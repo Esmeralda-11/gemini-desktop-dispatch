@@ -6,12 +6,18 @@ import GDDCore
 import os
 
 public struct FocusSnapshot: Sendable, Equatable {
-    public let previousAppPID: pid_t?, previousBundleIdentifier: String?, previousWindow: AXElementHandle?
-    public let geminiWasHidden: Bool, capturedAtMs: Int64
+    public let previousAppPID: pid_t?
+    public let previousBundleIdentifier: String?
+    public let previousWindow: AXElementHandle?
+    public let geminiWasHidden: Bool
+    public let capturedAtMs: Int64
 
     public init(
-        previousAppPID: pid_t?, previousBundleIdentifier: String?, previousWindow: AXElementHandle?,
-        geminiWasHidden: Bool, capturedAtMs: Int64 = StageAutomationState.currentEpochMs()
+        previousAppPID: pid_t?,
+        previousBundleIdentifier: String?,
+        previousWindow: AXElementHandle?,
+        geminiWasHidden: Bool,
+        capturedAtMs: Int64 = StageAutomationState.currentEpochMs()
     ) {
         self.previousAppPID = previousAppPID
         self.previousBundleIdentifier = previousBundleIdentifier
@@ -21,12 +27,16 @@ public struct FocusSnapshot: Sendable, Equatable {
     }
 }
 
-/// Lean pure-fallback keep-behind Accessibility focus restorer for `gdd daemon`.
+/// Zero-bounce, task-isolated keep-behind Accessibility focus restorer for `gdd daemon`.
+/// - Eliminates global static `batchLock` cross-talk via `@TaskLocal` scoped `FocusBatchLease`.
+/// - Eliminates delayed 80ms `isBounceCheck` timer so switching to a new app is never yanked backward.
+/// - Restores `previousAppPID` ONLY when current frontmost app is still `Gemini.app` and no human summon occurred.
 public enum FocusGuard {
     public static let defaultVerifyDelayNanoseconds: UInt64 = 80_000_000
 
     internal struct AppIdentity: Sendable, Equatable {
-        let pid: pid_t, bundleIdentifier: String?
+        let pid: pid_t
+        let bundleIdentifier: String?
     }
 
     internal struct RuntimeHooks: Sendable {
@@ -39,35 +49,79 @@ public enum FocusGuard {
         var latestHumanSummonMs: (@Sendable () -> Int64?)? = nil
     }
 
+    private final class FocusBatchLease: Sendable {
+        private struct LeaseState: Sendable {
+            var depth: Int
+            let rootSnapshot: FocusSnapshot
+        }
+
+        private let lock: OSAllocatedUnfairLock<LeaseState>
+
+        init(rootSnapshot: FocusSnapshot) {
+            self.lock = OSAllocatedUnfairLock(
+                initialState: LeaseState(depth: 1, rootSnapshot: rootSnapshot)
+            )
+        }
+
+        var isActive: Bool {
+            lock.withLock { $0.depth > 0 }
+        }
+
+        var rootSnapshot: FocusSnapshot {
+            lock.withLock { $0.rootSnapshot }
+        }
+
+        func enterNested() {
+            lock.withLock { $0.depth += 1 }
+        }
+
+        func exitScope() -> FocusSnapshot? {
+            lock.withLock { s in
+                s.depth = max(0, s.depth - 1)
+                return s.depth == 0 ? s.rootSnapshot : nil
+            }
+        }
+    }
+
     @TaskLocal internal static var testHooks: RuntimeHooks?
-    private struct BatchState { var depth = 0, rootSnapshot: FocusSnapshot? }
-    private static let batchLock = OSAllocatedUnfairLock<BatchState>(initialState: BatchState())
+    @TaskLocal private static var activeBatchLease: FocusBatchLease?
 
-    public static var isBatchScopeActive: Bool { batchLock.withLock { $0.depth > 0 } }
+    public static var isBatchScopeActive: Bool {
+        activeBatchLease?.isActive ?? false
+    }
 
-    private static func asAXElement(_ ref: CFTypeRef) -> AXUIElement { ref as! AXUIElement }
+    private static func asAXElement(_ ref: CFTypeRef) -> AXUIElement {
+        ref as! AXUIElement
+    }
 
     internal static func extractWindowFrame(from rawBounds: Any?) -> CGRect? {
         guard let rawBounds else { return nil }
-        if let dict = rawBounds as? [String: Any], let w = (dict["Width"] as? NSNumber)?.doubleValue,
+        if let dict = rawBounds as? [String: Any],
+            let w = (dict["Width"] as? NSNumber)?.doubleValue,
             let h = (dict["Height"] as? NSNumber)?.doubleValue
         {
             return CGRect(
-                x: (dict["X"] as? NSNumber)?.doubleValue ?? 0.0, y: (dict["Y"] as? NSNumber)?.doubleValue ?? 0.0,
-                width: w, height: h)
+                x: (dict["X"] as? NSNumber)?.doubleValue ?? 0.0,
+                y: (dict["Y"] as? NSNumber)?.doubleValue ?? 0.0,
+                width: w,
+                height: h)
         }
         let cfRef = rawBounds as AnyObject
         return CFGetTypeID(cfRef) == CFDictionaryGetTypeID()
-            ? CGRect(dictionaryRepresentation: cfRef as! CFDictionary) : nil
+            ? CGRect(dictionaryRepresentation: cfRef as! CFDictionary)
+            : nil
     }
 
     public static func isAppHidden(_ app: NSRunningApplication?) -> Bool {
-        if let hooks = testHooks { return hooks.isGeminiHidden(app) }
+        if let hooks = testHooks {
+            return hooks.isGeminiHidden(app)
+        }
         guard let app, !app.isTerminated else { return false }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appEl, 0.3)
         var raw: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXHiddenAttribute as CFString, &raw) == .success, let raw,
+        if AXUIElementCopyAttributeValue(appEl, kAXHiddenAttribute as CFString, &raw) == .success,
+            let raw,
             CFGetTypeID(raw) == CFBooleanGetTypeID()
         {
             return CFBooleanGetValue((raw as! CFBoolean))
@@ -79,12 +133,16 @@ public enum FocusGuard {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.4)
         var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute as CFString, &focusedRef) == .success,
-            let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+        if AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute as CFString, &focusedRef)
+            == .success,
+            let focusedRef,
+            CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
         {
             var axPID: pid_t = 0
-            if AXUIElementGetPid(asAXElement(focusedRef), &axPID) == .success, axPID > 0,
-                let app = NSRunningApplication(processIdentifier: axPID), !app.isTerminated
+            if AXUIElementGetPid(asAXElement(focusedRef), &axPID) == .success,
+                axPID > 0,
+                let app = NSRunningApplication(processIdentifier: axPID),
+                !app.isTerminated
             {
                 return app
             }
@@ -93,9 +151,12 @@ public enum FocusGuard {
     }
 
     private static func currentFrontmostIdentity() -> AppIdentity? {
-        testHooks != nil
-            ? testHooks?.frontmostApp()
-            : liveFrontmostApp().map { AppIdentity(pid: $0.processIdentifier, bundleIdentifier: $0.bundleIdentifier) }
+        if let hooks = testHooks {
+            return hooks.frontmostApp()
+        }
+        return liveFrontmostApp().map {
+            AppIdentity(pid: $0.processIdentifier, bundleIdentifier: $0.bundleIdentifier)
+        }
     }
 
     private static func copyFocusedOrMainWindow(for pid: pid_t) -> AXElementHandle? {
@@ -104,7 +165,8 @@ public enum FocusGuard {
         AXUIElementSetMessagingTimeout(appEl, 0.5)
         for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
             var win: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, attr as CFString, &win) == .success, let win,
+            if AXUIElementCopyAttributeValue(appEl, attr as CFString, &win) == .success,
+                let win,
                 CFGetTypeID(win) == AXUIElementGetTypeID()
             {
                 return AXElementHandle(asAXElement(win))
@@ -121,61 +183,75 @@ public enum FocusGuard {
             || (geminiPID != nil && front?.pid == geminiPID)
         let prevPID = isFrontGemini ? nil : front?.pid
         let prevWindow = prevPID.flatMap { pid in
-            testHooks != nil ? testHooks?.captureFocusedWindow(pid) : copyFocusedOrMainWindow(for: pid)
+            if let hooks = testHooks {
+                return hooks.captureFocusedWindow(pid)
+            }
+            return copyFocusedOrMainWindow(for: pid)
         }
         return FocusSnapshot(
-            previousAppPID: prevPID, previousBundleIdentifier: isFrontGemini ? nil : front?.bundleIdentifier,
-            previousWindow: prevWindow, geminiWasHidden: isAppHidden(geminiApp))
+            previousAppPID: prevPID,
+            previousBundleIdentifier: isFrontGemini ? nil : front?.bundleIdentifier,
+            previousWindow: prevWindow,
+            geminiWasHidden: isAppHidden(geminiApp))
     }
 
     private static func liveRunningGeminiApp() -> NSRunningApplication? {
-        testHooks == nil
-            ? NSRunningApplication.runningApplications(withBundleIdentifier: AXClient.geminiBundleIdentifier).first(
-                where: { !$0.isTerminated }) : nil
+        guard testHooks == nil else { return nil }
+        return
+            NSRunningApplication
+            .runningApplications(withBundleIdentifier: AXClient.geminiBundleIdentifier)
+            .first { !$0.isTerminated }
     }
 
     public static func capture(geminiApp: NSRunningApplication?) -> FocusSnapshot {
-        batchLock.withLock({ $0.depth > 0 ? $0.rootSnapshot : nil }) ?? captureFreshSnapshot(geminiApp: geminiApp)
+        if let lease = activeBatchLease, lease.isActive {
+            return lease.rootSnapshot
+        }
+        return captureFreshSnapshot(geminiApp: geminiApp)
     }
 
     public static func withBatchScope<T>(
-        geminiApp: NSRunningApplication? = nil, verifyDelayNanoseconds: UInt64 = defaultVerifyDelayNanoseconds,
+        geminiApp: NSRunningApplication? = nil,
+        verifyDelayNanoseconds: UInt64 = defaultVerifyDelayNanoseconds,
         _ operation: () async throws -> T
     ) async rethrows -> T {
-        let candidate = isBatchScopeActive ? nil : captureFreshSnapshot(geminiApp: geminiApp ?? liveRunningGeminiApp())
-        batchLock.withLock { state in
-            if state.depth == 0 {
-                state.rootSnapshot = candidate ?? captureFreshSnapshot(geminiApp: geminiApp ?? liveRunningGeminiApp())
-            }
-            state.depth += 1
+        _ = verifyDelayNanoseconds
+        if let existingLease = activeBatchLease, existingLease.isActive {
+            existingLease.enterNested()
+            defer { _ = existingLease.exitScope() }
+            return try await operation()
         }
+
+        let rootSnap = captureFreshSnapshot(geminiApp: geminiApp ?? liveRunningGeminiApp())
+        let lease = FocusBatchLease(rootSnapshot: rootSnap)
         do {
-            let value = try await operation()
-            await exitBatchScope(geminiApp: geminiApp, verifyDelayNanoseconds: verifyDelayNanoseconds)
+            let value = try await $activeBatchLease.withValue(lease) {
+                try await operation()
+            }
+            if let finalSnap = lease.exitScope() {
+                performImmediateRestore(
+                    snapshot: finalSnap,
+                    geminiApp: geminiApp ?? liveRunningGeminiApp(),
+                    rehideIfWasHidden: true)
+            }
             return value
         } catch {
-            await exitBatchScope(geminiApp: geminiApp, verifyDelayNanoseconds: verifyDelayNanoseconds)
+            if let finalSnap = lease.exitScope() {
+                performImmediateRestore(
+                    snapshot: finalSnap,
+                    geminiApp: geminiApp ?? liveRunningGeminiApp(),
+                    rehideIfWasHidden: true)
+            }
             throw error
         }
     }
 
-    private static func exitBatchScope(geminiApp: NSRunningApplication?, verifyDelayNanoseconds: UInt64) async {
-        let finalSnapshot = batchLock.withLock { state -> FocusSnapshot? in
-            state.depth = max(0, state.depth - 1)
-            guard state.depth == 0 else { return nil }
-            defer { state.rootSnapshot = nil }
-            return state.rootSnapshot
-        }
-        if let finalSnapshot {
-            await restoreIfStolenAsync(
-                finalSnapshot, geminiApp: geminiApp ?? liveRunningGeminiApp(), rehideIfWasHidden: true,
-                verifyDelayNanoseconds: verifyDelayNanoseconds)
-        }
-    }
-
     internal static func restorationPlan(
-        snapshot: FocusSnapshot, currentFrontmostBundleID: String?, currentFrontmostPID: pid_t? = nil,
-        geminiPID: pid_t? = nil, rehideIfWasHidden: Bool
+        snapshot: FocusSnapshot,
+        currentFrontmostBundleID: String?,
+        currentFrontmostPID: pid_t? = nil,
+        geminiPID: pid_t? = nil,
+        rehideIfWasHidden: Bool
     ) -> (shouldRestoreFrontmost: Bool, shouldRaisePreviousWindow: Bool, shouldHideGemini: Bool) {
         guard snapshot.previousAppPID != nil else { return (false, false, false) }
         let stoleFocus =
@@ -185,62 +261,105 @@ public enum FocusGuard {
     }
 
     public static func restoreIfStolen(
-        _ snapshot: FocusSnapshot, geminiApp: NSRunningApplication?, rehideIfWasHidden: Bool = false
+        _ snapshot: FocusSnapshot,
+        geminiApp: NSRunningApplication?,
+        rehideIfWasHidden: Bool = false
     ) {
-        performRestorePass(
-            snapshot: snapshot, geminiApp: geminiApp, rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive,
-            isBounceCheck: false)
+        performImmediateRestore(
+            snapshot: snapshot,
+            geminiApp: geminiApp,
+            rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive,
+            verifyHiddenUnhideAtZeroMs: false)
     }
 
     public static func restoreIfStolenAsync(
-        _ snapshot: FocusSnapshot, geminiApp: NSRunningApplication?, rehideIfWasHidden: Bool = true,
+        _ snapshot: FocusSnapshot,
+        geminiApp: NSRunningApplication?,
+        rehideIfWasHidden: Bool = true,
         verifyDelayNanoseconds: UInt64 = defaultVerifyDelayNanoseconds
     ) async {
-        performRestorePass(
-            snapshot: snapshot, geminiApp: geminiApp, rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive,
-            isBounceCheck: false)
-        guard !isBatchScopeActive, snapshot.previousAppPID != nil, verifyDelayNanoseconds > 0 else { return }
-        try? await Task.sleep(nanoseconds: verifyDelayNanoseconds)
-        performRestorePass(
-            snapshot: snapshot, geminiApp: geminiApp ?? liveRunningGeminiApp(),
-            rehideIfWasHidden: rehideIfWasHidden && !isBatchScopeActive, isBounceCheck: true)
+        let effectiveRehide = rehideIfWasHidden && !isBatchScopeActive
+        performImmediateRestore(
+            snapshot: snapshot,
+            geminiApp: geminiApp,
+            rehideIfWasHidden: effectiveRehide,
+            verifyHiddenUnhideAtZeroMs: effectiveRehide
+                && snapshot.geminiWasHidden
+                && verifyDelayNanoseconds > 0)
     }
 
-    private static func performRestorePass(
-        snapshot: FocusSnapshot, geminiApp: NSRunningApplication?, rehideIfWasHidden: Bool, isBounceCheck: Bool
+    private static func performImmediateRestore(
+        snapshot: FocusSnapshot,
+        geminiApp: NSRunningApplication?,
+        rehideIfWasHidden: Bool,
+        verifyHiddenUnhideAtZeroMs: Bool = false
     ) {
-        let summonMs =
-            testHooks != nil ? testHooks?.latestHumanSummonMs?() : StageAutomationState.shared.latestHumanSummonMs()
-        if snapshot.capturedAtMs > 0, let summonMs, summonMs >= snapshot.capturedAtMs { return }
-        let front = currentFrontmostIdentity()
-        let geminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
-        let plan = restorationPlan(
-            snapshot: snapshot, currentFrontmostBundleID: front?.bundleIdentifier, currentFrontmostPID: front?.pid,
-            geminiPID: geminiPID, rehideIfWasHidden: rehideIfWasHidden)
-        let needsHide = plan.shouldHideGemini && (!isAppHidden(geminiApp) || plan.shouldRestoreFrontmost)
-        if isBounceCheck && !plan.shouldRestoreFrontmost && !needsHide { return }
-        if needsHide {
-            if let hooks = testHooks {
-                hooks.hideGemini(geminiApp)
-            } else if let geminiApp, !geminiApp.isTerminated {
-                let gemEl = AXUIElementCreateApplication(geminiApp.processIdentifier)
-                AXUIElementSetMessagingTimeout(gemEl, 0.5)
-                _ = AXUIElementSetAttributeValue(gemEl, kAXHiddenAttribute as CFString, kCFBooleanTrue)
-                _ = geminiApp.hide()
+        let maxPasses = verifyHiddenUnhideAtZeroMs ? 2 : 1
+        for pass in 0..<maxPasses {
+            let summonMs =
+                if let hooks = testHooks {
+                    hooks.latestHumanSummonMs?()
+                } else {
+                    StageAutomationState.shared.latestHumanSummonMs()
+                }
+            if snapshot.capturedAtMs > 0, let summonMs, summonMs >= snapshot.capturedAtMs {
+                return
             }
-        }
-        guard let prevPID = snapshot.previousAppPID, plan.shouldRestoreFrontmost else { return }
-        if let hooks = testHooks {
-            return hooks.restorePreviousApp(prevPID, snapshot.previousWindow, true, plan.shouldRaisePreviousWindow)
-        }
-        guard let prevApp = NSRunningApplication(processIdentifier: prevPID), !prevApp.isTerminated else { return }
-        let prevEl = AXUIElementCreateApplication(prevPID)
-        AXUIElementSetMessagingTimeout(prevEl, 0.5)
-        _ = AXUIElementSetAttributeValue(prevEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        _ = prevApp.activate()
-        if let targetWin = snapshot.previousWindow ?? copyFocusedOrMainWindow(for: prevPID) {
-            AXUIElementSetMessagingTimeout(targetWin.element, 0.5)
-            _ = AXUIElementPerformAction(targetWin.element, kAXRaiseAction as CFString)
+            let front = currentFrontmostIdentity()
+            let geminiPID = geminiApp?.processIdentifier ?? testHooks?.geminiPIDOverride?()
+            let plan = restorationPlan(
+                snapshot: snapshot,
+                currentFrontmostBundleID: front?.bundleIdentifier,
+                currentFrontmostPID: front?.pid,
+                geminiPID: geminiPID,
+                rehideIfWasHidden: rehideIfWasHidden)
+
+            if pass > 0 && (!plan.shouldRestoreFrontmost || isAppHidden(geminiApp)) {
+                return
+            }
+
+            let needsHide =
+                plan.shouldHideGemini && (!isAppHidden(geminiApp) || plan.shouldRestoreFrontmost)
+            if needsHide {
+                if let hooks = testHooks {
+                    hooks.hideGemini(geminiApp)
+                } else if let geminiApp, !geminiApp.isTerminated {
+                    let gemEl = AXUIElementCreateApplication(geminiApp.processIdentifier)
+                    AXUIElementSetMessagingTimeout(gemEl, 0.5)
+                    _ = AXUIElementSetAttributeValue(gemEl, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+                    _ = geminiApp.hide()
+                }
+            }
+
+            // If current frontmost app is already another third-party app (`!plan.shouldRestoreFrontmost`),
+            // NEVER activate or pull focus back to `previousAppPID`.
+            guard let prevPID = snapshot.previousAppPID, plan.shouldRestoreFrontmost else {
+                return
+            }
+
+            if let hooks = testHooks {
+                hooks.restorePreviousApp(
+                    prevPID, snapshot.previousWindow, true, plan.shouldRaisePreviousWindow)
+            } else if let prevApp = NSRunningApplication(processIdentifier: prevPID),
+                !prevApp.isTerminated
+            {
+                let prevEl = AXUIElementCreateApplication(prevPID)
+                AXUIElementSetMessagingTimeout(prevEl, 0.5)
+                _ = AXUIElementSetAttributeValue(prevEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                _ = prevApp.activate()
+                if let targetWin = snapshot.previousWindow ?? copyFocusedOrMainWindow(for: prevPID) {
+                    AXUIElementSetMessagingTimeout(targetWin.element, 0.5)
+                    _ = AXUIElementPerformAction(targetWin.element, kAXRaiseAction as CFString)
+                }
+            }
+
+            let postFront = currentFrontmostIdentity()
+            let stillGemini =
+                (postFront?.bundleIdentifier == AXClient.geminiBundleIdentifier)
+                || (geminiPID != nil && postFront?.pid == geminiPID)
+            if !stillGemini || isAppHidden(geminiApp) {
+                return
+            }
         }
     }
 }

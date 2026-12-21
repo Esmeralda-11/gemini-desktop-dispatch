@@ -57,7 +57,6 @@ public struct ExtractedImageResult: Codable, Sendable, Equatable {
     }
 }
 
-
 public struct SidebarSweepOutcome: Codable, Sendable, Equatable {
     public var deletedIds: [String]
     public var alreadyMissingIds: [String]
@@ -177,7 +176,8 @@ public struct DoctorReport: Codable, Sendable, Equatable {
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
         ok: Bool, version: String = "5.7.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
-        focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
+        focusPreserved: Bool = true, availableModels: [String] = [],
+        availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {
         self.ok = ok
@@ -206,7 +206,9 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
     case conversationNotFound(String)
     case emptyResponse(String)
     case connectedAppUnavailable(String)
-    public var isRecoverableTransient: Bool { if case .transientWindowLost = self { true } else { false } }
+    public var isRecoverableTransient: Bool {
+        if case .transientWindowLost = self { true } else { false }
+    }
     public var isRetryableImageExtract: Bool {
         guard case .submissionFailed(let message) = self else { return false }
         let lower = message.lowercased()
@@ -228,7 +230,8 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
     }
     public var errorDescription: String? {
         switch self {
-        case .notImplemented(let m), .unavailable(let m), .submissionFailed(let m), .transientWindowLost(let m),
+        case .notImplemented(let m), .unavailable(let m), .submissionFailed(let m),
+            .transientWindowLost(let m),
             .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m),
             .connectedAppUnavailable(let m):
             m
@@ -240,7 +243,8 @@ public enum UnreadSidebarInspector {
     private static let trailingReadyRegex = try? NSRegularExpression(
         pattern: #"(?:^|[,，]\s*)(?:准备就绪|ready)$"#, options: [.caseInsensitive])
     public static func stripTrailingShortcutSuffix(_ raw: String) -> String {
-        var cleaned = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(
+            in: .whitespacesAndNewlines)
         for marker in ["，键盘快捷键为", ", 键盘快捷键为", ", keyboard shortcut", "，keyboard shortcut"] {
             if let r = cleaned.range(of: marker, options: [.caseInsensitive, .backwards]) {
                 cleaned = String(cleaned[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -262,7 +266,9 @@ public protocol GeminiDriving: Sendable {
     func readAuthorizedFolders() async -> [AuthorizedFolderEntry]
     func submit(_ req: SubmitRequest) async throws -> SubmitResult
     func read(_ conv: ConversationRef) async throws -> TurnState
-    func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws
+    func resolvePendingConversation(
+        _ conv: ConversationRef, knownExistingConversationIds: Set<String>
+    ) async throws
         -> ConversationRef?
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
     func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T
@@ -270,6 +276,8 @@ public protocol GeminiDriving: Sendable {
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
     func hasRecallHold() async -> Bool
+    func hasOpenBlockingWindowModal() async -> Bool
+    func hasBlockingWindowModalOrRecallHold() async -> Bool
     func isGeminiParkedOnVirtualStage() async -> Bool
     func isWindowUnparkedOnMainWithStageEnabled() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
@@ -296,12 +304,14 @@ public protocol GeminiDriving: Sendable {
     func stopTurn(_ conversationId: String, allowUnminimize: Bool) async -> Bool
     func isConversationGenerating(_ conversationId: String) async -> Bool
     func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe
+    func dismissOrphanSidebarDeleteModals() async -> Int
 }
 
 public enum ConversationGenerationProbe: Sendable, Equatable {
     case generating
     case notGenerating
     case deferredForeground
+    case indeterminate(reason: String)
 }
 
 extension GeminiDriving {
@@ -313,7 +323,9 @@ extension GeminiDriving {
         await doctor(includeModels: false, includeFolders: true).authorizedFolders
     }
 
-    public func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>)
+    public func resolvePendingConversation(
+        _ conv: ConversationRef, knownExistingConversationIds: Set<String>
+    )
         async throws
         -> ConversationRef?
     { nil }
@@ -322,7 +334,9 @@ extension GeminiDriving {
         try? await Task.sleep(nanoseconds: UInt64(max(0.01, maxWait) * 1_000_000_000))
     }
 
-    public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+    public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws
+        -> T
+    {
         try await body()
     }
 
@@ -330,9 +344,18 @@ extension GeminiDriving {
 
     public func isUserActivelyUsingGeminiForeground() async -> Bool { false }
 
-    public func isGeminiWindowFrontmost() async -> Bool { await isUserActivelyUsingGeminiForeground() }
+    public func isGeminiWindowFrontmost() async -> Bool {
+        await isUserActivelyUsingGeminiForeground()
+    }
 
     public func hasRecallHold() async -> Bool { false }
+
+    public func hasOpenBlockingWindowModal() async -> Bool { false }
+
+    public func hasBlockingWindowModalOrRecallHold() async -> Bool {
+        if await hasRecallHold() { return true }
+        return await hasOpenBlockingWindowModal()
+    }
 
     public func isGeminiParkedOnVirtualStage() async -> Bool { false }
 
@@ -384,22 +407,31 @@ extension GeminiDriving {
 
     public func isConversationGenerating(_ conversationId: String) async -> Bool { false }
 
-    public func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe {
+    public func probeConversationGeneration(_ conversationId: String) async
+        -> ConversationGenerationProbe
+    {
         await isConversationGenerating(conversationId) ? .generating : .notGenerating
     }
+
+    public func dismissOrphanSidebarDeleteModals() async -> Int { 0 }
 }
 
 public enum FailureReasonSanitizer {
     private static let vagueOrIconTokens: Set<String> = [
-        "warning", "warnings", "warn", "error", "errors", "err", "alert", "info", "caution", "failed", "failure",
-        "fail", "unknown", "none", "null", "nil", "n/a", "warning icon", "error icon", "alert icon", "info icon",
-        "retry", "try again", "regenerate", "警告", "错误", "信息", "提示", "注意", "失败", "异常", "未知", "警告图标", "错误图标", "提示图标",
+        "warning", "warnings", "warn", "error", "errors", "err", "alert", "info", "caution", "failed",
+        "failure",
+        "fail", "unknown", "none", "null", "nil", "n/a", "warning icon", "error icon", "alert icon",
+        "info icon",
+        "retry", "try again", "regenerate", "警告", "错误", "信息", "提示", "注意", "失败", "异常", "未知", "警告图标",
+        "错误图标", "提示图标",
         "重试", "再试一次", "请重试", "重新生成",
     ]
     private static let sfSymbolPrefixes = [
         "exclamationmark.", "xmark.", "info.circle", "bolt.slash", "wifi.exclamationmark", "nosign",
     ]
-    private static let vagueStripSet: CharacterSet = .whitespacesAndNewlines.union(.punctuationCharacters).union(
+    private static let vagueStripSet: CharacterSet = .whitespacesAndNewlines.union(
+        .punctuationCharacters
+    ).union(
         .symbols
     ).union(.controlCharacters).union(.nonBaseCharacters)
     public static func isVagueOrIconOnly(_ raw: String) -> Bool {
@@ -423,7 +455,8 @@ public enum FailureReasonSanitizer {
         conversationId: String? = nil, extraContext: String? = nil
     ) -> String {
         let cleaned =
-            raw?.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            raw?.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(
+                in: .whitespacesAndNewlines) ?? ""
         if !cleaned.isEmpty && !isVagueOrIconOnly(cleaned) { return cleaned }
         let st = stage.trimmingCharacters(in: .whitespacesAndNewlines)
         let ex = extraContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

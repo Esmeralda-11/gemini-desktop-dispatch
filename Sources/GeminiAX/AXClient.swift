@@ -62,7 +62,9 @@ public struct AXElementHandle: @unchecked Sendable, Equatable {
     public let element: AXUIElement
     public init(_ element: AXUIElement) { self.element = element }
 
-    public static func == (lhs: AXElementHandle, rhs: AXElementHandle) -> Bool { CFEqual(lhs.element, rhs.element) }
+    public static func == (lhs: AXElementHandle, rhs: AXElementHandle) -> Bool {
+        CFEqual(lhs.element, rhs.element)
+    }
 }
 
 public enum AXWriteDisposition: Sendable, Equatable {
@@ -71,7 +73,8 @@ public enum AXWriteDisposition: Sendable, Equatable {
 }
 
 public final class AXAsyncPressToken: Sendable {
-    private let state = OSAllocatedUnfairLock<(finished: Bool, error: AXError?)>(initialState: (false, nil))
+    private let state = OSAllocatedUnfairLock<(finished: Bool, error: AXError?)>(
+        initialState: (false, nil))
     public init() {}
     public var isFinished: Bool { state.withLock { $0.finished } }
     public var resultError: AXError? { state.withLock { $0.error } }
@@ -86,12 +89,15 @@ private func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIEle
 /// Low-level macOS Accessibility (`AXUIElement`) client for `Gemini.app`.
 public struct AXClient: Sendable {
     public static let geminiBundleIdentifier = "com.google.GeminiMacOS"
-    private static let notInstalledMessage = "Gemini.app is not installed in /Applications or ~/Applications."
+    private static let notInstalledMessage =
+        "Gemini.app is not installed in /Applications or ~/Applications."
     private static let asyncPressQueue = DispatchQueue(
         label: "com.gdd.ax-async-press", qos: .userInitiated, attributes: .concurrent)
     private static let nodeAttributes: [String] = [
-        kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-        kAXValueAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXHelpAttribute, kAXChildrenAttribute,
+        kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXValueAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXHelpAttribute,
+        kAXChildrenAttribute,
     ]
     private static let shallowNodeAttributes = Array(nodeAttributes.dropLast())
     private static let menuBarRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem"]
@@ -124,17 +130,21 @@ public struct AXClient: Sendable {
     public init() {}
 
     public func installedAppURL() -> URL? {
-        ["/Applications/Gemini.app", NSString(string: "~/Applications/Gemini.app").expandingTildeInPath]
-            .first { FileManager.default.fileExists(atPath: $0) }
-            .map { URL(fileURLWithPath: $0) }
+        [
+            "/Applications/Gemini.app",
+            NSString(string: "~/Applications/Gemini.app").expandingTildeInPath,
+        ]
+        .first { FileManager.default.fileExists(atPath: $0) }
+        .map { URL(fileURLWithPath: $0) }
     }
 
     public func isAppInstalled() -> Bool { installedAppURL() != nil }
 
     public func runningApp() -> NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: Self.geminiBundleIdentifier).first {
-            !$0.isTerminated
-        }
+        NSRunningApplication.runningApplications(withBundleIdentifier: Self.geminiBundleIdentifier)
+            .first {
+                !$0.isTerminated
+            }
     }
 
     public func isAXTrusted() -> Bool {
@@ -146,8 +156,12 @@ public struct AXClient: Sendable {
         try Task.checkCancellation()
         if let existing = runningApp() { return try await wakeExistingInBackground(existing) }
         let focusSnap = FocusGuard.capture(geminiApp: nil)
-        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false) }
-        guard let url = installedAppURL() else { throw DriverError.unavailable(Self.notInstalledMessage) }
+        defer {
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false)
+        }
+        guard let url = installedAppURL() else {
+            throw DriverError.unavailable(Self.notInstalledMessage)
+        }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         config.hides = false
@@ -164,7 +178,9 @@ public struct AXClient: Sendable {
         let appEl = appElement(for: pid)
         if hasUsableWindow(appEl) { return pid }
         let focusSnap = FocusGuard.capture(geminiApp: existing)
-        defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false) }
+        defer {
+            FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false)
+        }
         var didMutate = false
         if FocusGuard.isAppHidden(existing) {
             didMutate = true
@@ -173,7 +189,8 @@ public struct AXClient: Sendable {
             FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
             if hasUsableWindow(appEl) { return pid }
         }
-        let unmin = try await tryUnminimizeAndWait(existing, appEl: appEl, focusSnap: focusSnap, timeout: 2.0)
+        let unmin = try await tryUnminimizeAndWait(
+            existing, appEl: appEl, focusSnap: focusSnap, timeout: 2.0)
         if unmin.ready { return pid }
         didMutate = didMutate || unmin.mutated
         if hasUsableWindow(appEl) { return pid }
@@ -188,7 +205,11 @@ public struct AXClient: Sendable {
         if hasUsableWindow(appEl) { return }
         let focusSnap = FocusGuard.capture(geminiApp: running)
         defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false) }
-        if try await tryUnminimizeAndWait(running, appEl: appEl, focusSnap: focusSnap, timeout: 0.6).ready { return }
+        if try await tryUnminimizeAndWait(running, appEl: appEl, focusSnap: focusSnap, timeout: 0.6)
+            .ready
+        {
+            return
+        }
         if FocusGuard.isAppHidden(running) {
             unhideInBackground(running, appEl: appEl, focusSnap: focusSnap)
             if try await waitForAccessibleWindow(appEl, timeout: 0.6) { return }
@@ -206,17 +227,23 @@ public struct AXClient: Sendable {
         return (true, try await waitForAccessibleWindow(appEl, timeout: timeout))
     }
 
-    private func unhideInBackground(_ app: NSRunningApplication, appEl: AXUIElement, focusSnap: FocusSnapshot) {
+    private func unhideInBackground(
+        _ app: NSRunningApplication, appEl: AXUIElement, focusSnap: FocusSnapshot
+    ) {
         setAttribute(appEl, kAXHiddenAttribute, kCFBooleanFalse)
         _ = app.unhide()
         FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
     }
 
     private func reopenAndAwaitWindow(
-        for app: NSRunningApplication, appEl: AXUIElement, focusSnap: FocusSnapshot, timeout: TimeInterval
+        for app: NSRunningApplication, appEl: AXUIElement, focusSnap: FocusSnapshot,
+        timeout: TimeInterval
     ) async throws {
-        guard let url = installedAppURL() else { throw DriverError.unavailable(Self.notInstalledMessage) }
-        try await Self.runProcessAsync(executablePath: "/usr/bin/open", arguments: ["-g", "-a", url.path])
+        guard let url = installedAppURL() else {
+            throw DriverError.unavailable(Self.notInstalledMessage)
+        }
+        try await Self.runProcessAsync(
+            executablePath: "/usr/bin/open", arguments: ["-g", "-a", url.path])
         FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
         _ = try await waitForAccessibleWindow(appEl, timeout: timeout)
     }
@@ -259,14 +286,18 @@ public struct AXClient: Sendable {
         return windows[fallbackIdx]
     }
 
-    private func windowCandidates(for appEl: AXUIElement) -> (windows: [AXUIElement], candidates: [WindowCandidate]) {
+    private func windowCandidates(for appEl: AXUIElement) -> (
+        windows: [AXUIElement], candidates: [WindowCandidate]
+    ) {
         let windows = copyElementArrayAttribute(appEl, attribute: kAXWindowsAttribute)
         return windows.isEmpty ? ([], []) : (windows, makeCandidates(for: windows))
     }
 
     internal static func selectBestWindowIndex(from candidates: [WindowCandidate]) -> Int? {
         let nonMin = candidates.filter { !$0.isMinimized }
-        let isLarge: (WindowCandidate) -> Bool = { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false }
+        let isLarge: (WindowCandidate) -> Bool = {
+            $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false
+        }
         let isRealStandard: (WindowCandidate) -> Bool = {
             isLarge($0) && $0.subrole != "AXUnknown" && $0.childCount > 0
         }
@@ -285,12 +316,17 @@ public struct AXClient: Sendable {
 
     @discardableResult private func unminimizePrimaryWindowIfNeeded(_ appEl: AXUIElement) -> Bool {
         let (windows, candidates) = windowCandidates(for: appEl)
-        guard !windows.isEmpty, Self.selectBestWindowIndex(from: candidates) == nil else { return false }
-        let idx = candidates.first { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false }?.index ?? 0
+        guard !windows.isEmpty, Self.selectBestWindowIndex(from: candidates) == nil else {
+            return false
+        }
+        let idx =
+            candidates.first { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false }?.index ?? 0
         return setAttribute(windows[idx], kAXMinimizedAttribute, kCFBooleanFalse) == .success
     }
 
-    private func waitForAccessibleWindow(_ appEl: AXUIElement, timeout: TimeInterval) async throws -> Bool {
+    private func waitForAccessibleWindow(_ appEl: AXUIElement, timeout: TimeInterval) async throws
+        -> Bool
+    {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try Task.checkCancellation()
@@ -341,12 +377,15 @@ public struct AXClient: Sendable {
         for attempt in 0..<attempts {
             try Task.checkCancellation()
             if let value = try await operation() { return value }
-            if attempt + 1 < attempts { try await Task.sleep(nanoseconds: UInt64(Double(attempt + 1) * 350_000_000)) }
+            if attempt + 1 < attempts {
+                try await Task.sleep(nanoseconds: UInt64(Double(attempt + 1) * 350_000_000))
+            }
         }
         return nil
     }
 
-    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3, allowUnminimize: Bool = true) async throws
+    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3, allowUnminimize: Bool = true)
+        async throws
         -> AXUIElement
     {
         var lastError: AXError = .failure
@@ -354,8 +393,12 @@ public struct AXClient: Sendable {
         let found: AXUIElement? = try await retryAX(maxAttempts: maxAttempts) {
             let (raw, err) = copyAttributeWithError(appEl, kAXWindowsAttribute)
             lastError = err
-            guard err == .success, let windows = raw as? [AXUIElement], !windows.isEmpty else { return nil }
-            if let bestIdx = Self.selectBestWindowIndex(from: makeCandidates(for: windows)) { return windows[bestIdx] }
+            guard err == .success, let windows = raw as? [AXUIElement], !windows.isEmpty else {
+                return nil
+            }
+            if let bestIdx = Self.selectBestWindowIndex(from: makeCandidates(for: windows)) {
+                return windows[bestIdx]
+            }
             if allowUnminimize && !triedUnminimize {
                 triedUnminimize = true
                 unminimizePrimaryWindowIfNeeded(appEl)
@@ -369,11 +412,13 @@ public struct AXClient: Sendable {
             return nil
         }
         if let found { return found }
-        throw DriverError.unavailable("Gemini.app window is not accessible (AXError \(lastError.rawValue)).")
+        throw DriverError.unavailable(
+            "Gemini.app window is not accessible (AXError \(lastError.rawValue)).")
     }
 
     public func snapshotTree(
-        _ root: AXUIElement, maxDepth: Int, outlineRowLimit: Int = 16, skipMessageListRows: Bool = false,
+        _ root: AXUIElement, maxDepth: Int, outlineRowLimit: Int = 16,
+        skipMessageListRows: Bool = false,
         maxAttempts: Int = 3
     ) async throws -> AXNode {
         if let node = try await retryAX(
@@ -392,7 +437,9 @@ public struct AXClient: Sendable {
     public func findRightPaneElement(in window: AXUIElement) -> AXUIElement? {
         guard let splitGroup = findSplitGroupElement(in: window) else { return nil }
         let children = copyChildren(splitGroup)
-        guard let idx = children.firstIndex(where: { readRole($0) == "AXSplitter" }), idx + 1 < children.count else {
+        guard let idx = children.firstIndex(where: { readRole($0) == "AXSplitter" }),
+            idx + 1 < children.count
+        else {
             return nil
         }
         return children[idx + 1]
@@ -405,7 +452,8 @@ public struct AXClient: Sendable {
     }
 
     public func findFirstElement(
-        in root: AXUIElement, maxDepth: Int = 10, outlineRowLimit: Int = 16, skipMessageListRows: Bool = false,
+        in root: AXUIElement, maxDepth: Int = 10, outlineRowLimit: Int = 16,
+        skipMessageListRows: Bool = false,
         skipRoles: Set<String> = [], matching predicate: (AXNode) -> Bool
     ) -> AXUIElement? {
         var found: AXUIElement?
@@ -421,7 +469,8 @@ public struct AXClient: Sendable {
     }
 
     public func findAllElements(
-        in root: AXUIElement, maxDepth: Int = 10, outlineRowLimit: Int = 16, skipMessageListRows: Bool = false,
+        in root: AXUIElement, maxDepth: Int = 10, outlineRowLimit: Int = 16,
+        skipMessageListRows: Bool = false,
         skipRoles: Set<String> = [], matching predicate: (AXNode) -> Bool
     ) -> [AXUIElement] {
         var matches: [AXUIElement] = []
@@ -436,14 +485,17 @@ public struct AXClient: Sendable {
     }
 
     public func readShallowNode(_ element: AXUIElement) -> AXNode {
-        makeNode(from: copyMultipleWithError(element, attributes: Self.shallowNodeAttributes).0, children: nil)
+        makeNode(
+            from: copyMultipleWithError(element, attributes: Self.shallowNodeAttributes).0, children: nil)
     }
 
     public func copyElementArrayAttribute(_ element: AXUIElement, attribute: String) -> [AXUIElement] {
         copyAttr(element, attribute) ?? []
     }
 
-    public func isWindowElementAlive(_ element: AXUIElement) -> Bool { readRole(element) == "AXWindow" }
+    public func isWindowElementAlive(_ element: AXUIElement) -> Bool {
+        readRole(element) == "AXWindow"
+    }
 
     public func isWindowMinimized(_ element: AXUIElement) -> Bool {
         boolValue(copyAttributeWithError(element, kAXMinimizedAttribute).0) == true
@@ -463,7 +515,9 @@ public struct AXClient: Sendable {
         return (fallback, false)
     }
 
-    public func visibleRowElements(of outline: AXUIElement, fallbackRowLimit: Int = 50) -> [AXUIElement] {
+    public func visibleRowElements(of outline: AXUIElement, fallbackRowLimit: Int = 50)
+        -> [AXUIElement]
+    {
         visibleRowSnapshot(of: outline, fallbackRowLimit: fallbackRowLimit).rows
     }
 
@@ -481,7 +535,8 @@ public struct AXClient: Sendable {
             }
             return copyChildren(el).first {
                 readRole($0) == "AXScrollBar"
-                    && ((copyAttr($0, kAXOrientationAttribute) as String?) ?? (kAXVerticalOrientationValue as String))
+                    && ((copyAttr($0, kAXOrientationAttribute) as String?)
+                        ?? (kAXVerticalOrientationValue as String))
                         == (kAXVerticalOrientationValue as String)
             }
         }
@@ -502,7 +557,8 @@ public struct AXClient: Sendable {
 
     @discardableResult
     public func setScrollBarValue(_ value: Double, on scrollBar: AXUIElement) -> Bool {
-        setAttribute(scrollBar, kAXValueAttribute, NSNumber(value: min(1.0, max(0.0, value)))) == .success
+        setAttribute(scrollBar, kAXValueAttribute, NSNumber(value: min(1.0, max(0.0, value))))
+            == .success
     }
 
     public struct TrailingMessageRowsSnapshot: Sendable {
@@ -534,7 +590,8 @@ public struct AXClient: Sendable {
         in messageRoot: AXUIElement, trailingCount: Int = 8, maxExpandedCount: Int = 48
     ) -> (totalRowCount: Int, elements: [AXUIElement], lastUserRowIndex: Int?) {
         guard trailingCount > 0,
-            let rawChildren = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
+            let rawChildren = findMessageRowContainerChildren(
+                in: messageRoot, depth: 0, maxSearchDepth: 3)
         else { return (0, [], nil) }
         let allRows = rawChildren.filter { readRole($0) == "AXRow" }
         guard !allRows.isEmpty else { return (0, [], nil) }
@@ -552,11 +609,15 @@ public struct AXClient: Sendable {
         return (allRows.count, Array(allRows[sliceStart..<allRows.count]), lastUserIdx)
     }
 
-    public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
+    public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8)
+        -> [AXUIElement]
+    {
         countAndFindTrailingMessageRowElements(in: messageRoot, trailingCount: trailingCount).elements
     }
 
-    public func snapshotTrailingMessageRows(in messageRoot: AXUIElement, trailingCount: Int = 4, maxDepth: Int = 8)
+    public func snapshotTrailingMessageRows(
+        in messageRoot: AXUIElement, trailingCount: Int = 4, maxDepth: Int = 8
+    )
         -> [AXNode]
     {
         snapshotTrailingMessageRowsWithTotalCount(
@@ -579,7 +640,9 @@ public struct AXClient: Sendable {
             totalRowCount: total, trailingRows: nodes, lastUserRowIndex: lastUserIdx)
     }
 
-    private func findMessageRowContainerChildren(in element: AXUIElement, depth: Int, maxSearchDepth: Int)
+    private func findMessageRowContainerChildren(
+        in element: AXUIElement, depth: Int, maxSearchDepth: Int
+    )
         -> [AXUIElement]?
     {
         let role = readRole(element)
@@ -605,7 +668,9 @@ public struct AXClient: Sendable {
         performAction(element, kAXCancelAction as String)
     }
 
-    @discardableResult public func performActionAsync(_ element: AXUIElement, action: String, timeout: Float = 2.0)
+    @discardableResult public func performActionAsync(
+        _ element: AXUIElement, action: String, timeout: Float = 2.0
+    )
         -> AXAsyncPressToken
     {
         let token = AXAsyncPressToken()
@@ -617,11 +682,15 @@ public struct AXClient: Sendable {
         return token
     }
 
-    @discardableResult public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
+    @discardableResult public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0)
+        -> AXAsyncPressToken
+    {
         performActionAsync(element, action: kAXPressAction as String, timeout: timeout)
     }
 
-    @discardableResult public func showMenuAsync(_ element: AXUIElement, timeout: Float = 1.5) -> AXAsyncPressToken {
+    @discardableResult public func showMenuAsync(_ element: AXUIElement, timeout: Float = 1.5)
+        -> AXAsyncPressToken
+    {
         performActionAsync(element, action: kAXShowMenuAction as String, timeout: timeout)
     }
 
@@ -629,14 +698,16 @@ public struct AXClient: Sendable {
         for el in source { appendUniqueElement(el, to: &target) }
     }
 
-    public func findOpenPopupMenus(appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil) -> [AXUIElement]
-    {
+    public func findOpenPopupMenus(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil
+    ) -> [AXUIElement] {
         var found: [AXUIElement] = []
         let skipInAnchor = Self.menuBarRoles.union(["AXScrollBar"])
         if let anchor {
             collectUnique(
                 findAllElements(
-                    in: anchor, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipInAnchor
+                    in: anchor, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true,
+                    skipRoles: skipInAnchor
                 ) { $0.role == "AXMenu" }, into: &found)
             // Sidebar conversation buttons (`AXOutline/.../AXCell/AXButton`) mount context menus
             // on an ancestor container (`AXCell` / `AXRow`) inside `AXOutline`, which the window scan skips.
@@ -655,7 +726,8 @@ public struct AXClient: Sendable {
         {
             collectUnique(
                 findAllElements(
-                    in: outline, maxDepth: 5, outlineRowLimit: 50, skipMessageListRows: true, skipRoles: skipInAnchor
+                    in: outline, maxDepth: 5, outlineRowLimit: 50, skipMessageListRows: true,
+                    skipRoles: skipInAnchor
                 ) { $0.role == "AXMenu" }, into: &found)
         }
         collectUnique(
@@ -682,7 +754,8 @@ public struct AXClient: Sendable {
         let skipRoles = Self.menuBarRoles.union(["AXScrollBar"])
         for menu in menus {
             walkElements(
-                menu, depth: 0, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipRoles
+                menu, depth: 0, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true,
+                skipRoles: skipRoles
             ) { el, node in
                 guard node.role == "AXMenuItem" else { return true }
                 if requirePathValue {
@@ -726,20 +799,26 @@ public struct AXClient: Sendable {
     public func findOpenModalContainers(appEl: AXUIElement, window: AXUIElement) -> [AXUIElement] {
         var found: [AXUIElement] = []
         let isModal: (AXNode) -> Bool = {
-            $0.role == "AXSheet" || $0.role == "AXDialog" || $0.subrole == "AXDialog" || $0.subrole == "AXSystemDialog"
+            $0.role == "AXSheet" || $0.role == "AXDialog" || $0.subrole == "AXDialog"
+                || $0.subrole == "AXSystemDialog"
         }
         collectUnique(copyChildren(window).filter { isModal(readShallowNode($0)) }, into: &found)
-        collectUnique(copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) }, into: &found)
+        collectUnique(
+            copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) },
+            into: &found)
         if !found.isEmpty { return found }
         let skipRoles = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar", "AXScrollArea"])
         collectUnique(
             findAllElements(
-                in: window, maxDepth: 3, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipRoles,
+                in: window, maxDepth: 3, outlineRowLimit: 1, skipMessageListRows: true,
+                skipRoles: skipRoles,
                 matching: isModal), into: &found)
         return found
     }
 
-    @discardableResult public func cancelOpenMenus(appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil)
+    @discardableResult public func cancelOpenMenus(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil
+    )
         -> Bool
     {
         findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).reduce(false) { acc, menu in
@@ -748,24 +827,89 @@ public struct AXClient: Sendable {
         }
     }
 
+    public static func matchesMenuBarPasteItem(
+        _ node: AXNode, cmdChar: String?, cmdModifiers: Int?
+    ) -> Bool {
+        guard node.role == "AXMenuItem", node.enabled == true else { return false }
+        if let mods = cmdModifiers, mods != 0 { return false }
+        let normalizedChar = cmdChar?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if normalizedChar == "V" && (cmdModifiers ?? 0) == 0 {
+            return true
+        }
+        return GeminiSelectors.isPasteMenuItem(node)
+    }
+
+    private static let editMenuBarTitles: Set<String> = ["edit", "编辑", "編輯"]
+
+    /// Directly invokes `AXPress` on `Gemini.app`'s menu-bar `Edit -> Paste` item via IPC
+    /// without pressing `AXMenuBarItem`, producing zero visual popup and zero focus change.
+    @discardableResult
+    public func pressMenuBarPasteItem(appEl: AXUIElement) -> Bool {
+        guard let rawBar = copyAttributeWithError(appEl, kAXMenuBarAttribute).0,
+            CFGetTypeID(rawBar) == AXUIElementGetTypeID()
+        else { return false }
+        let menuBar = rawBar as! AXUIElement
+        let barItems = copyChildren(menuBar).filter { readRole($0) == "AXMenuBarItem" }
+        guard !barItems.isEmpty else { return false }
+        let prioritized = barItems.sorted { lhs, rhs in
+            let lMatch = Self.editMenuBarTitles.contains(
+                (readShallowNode(lhs).primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased())
+            let rMatch = Self.editMenuBarTitles.contains(
+                (readShallowNode(rhs).primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased())
+            return lMatch && !rMatch
+        }
+        for barItem in prioritized {
+            for menu in copyChildren(barItem) where readRole(menu) == "AXMenu" {
+                for item in copyChildren(menu) where readRole(item) == "AXMenuItem" {
+                    let node = readShallowNode(item)
+                    let cmdChar: String? = copyAttr(item, kAXMenuItemCmdCharAttribute)
+                    let cmdModsNum: NSNumber? = copyAttr(item, kAXMenuItemCmdModifiersAttribute)
+                    if Self.matchesMenuBarPasteItem(
+                        node, cmdChar: cmdChar, cmdModifiers: cmdModsNum?.intValue)
+                    {
+                        setMessagingTimeout(item, seconds: 0.8)
+                        return press(item) == .success
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private struct SendableCGEvent: @unchecked Sendable {
         let event: CGEvent
     }
 
-    private static let keyPostQueue = DispatchQueue(label: "com.gdd.ax.keypost", qos: .userInteractive)
+    private static let keyPostQueue = DispatchQueue(
+        label: "com.gdd.ax.keypost", qos: .userInteractive)
+
+    internal static func makeIsolatedKeyEventPair(
+        _ keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t
+    ) -> (down: CGEvent, up: CGEvent)? {
+        guard pid > 0 else { return nil }
+        let privateSource = CGEventSource(stateID: .privateState)
+        guard
+            let keyDown = CGEvent(keyboardEventSource: privateSource, virtualKey: keyCode, keyDown: true),
+            let keyUp = CGEvent(keyboardEventSource: privateSource, virtualKey: keyCode, keyDown: false)
+        else { return nil }
+        keyDown.flags = flags
+        keyUp.flags = flags
+        keyDown.setIntegerValueField(
+            .eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
+        keyUp.setIntegerValueField(
+            .eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
+        return (keyDown, keyUp)
+    }
 
     private func makeKeyEvents(_ keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t) -> (
         down: SendableCGEvent, up: SendableCGEvent
     )? {
-        guard pid > 0,
-            let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-            let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
-        else { return nil }
-        keyDown.flags = flags
-        keyUp.flags = flags
-        keyDown.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
-        keyUp.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
-        return (SendableCGEvent(event: keyDown), SendableCGEvent(event: keyUp))
+        guard let pair = Self.makeIsolatedKeyEventPair(keyCode, flags: flags, pid: pid) else {
+            return nil
+        }
+        return (SendableCGEvent(event: pair.down), SendableCGEvent(event: pair.up))
     }
 
     private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) {
@@ -793,7 +937,9 @@ public struct AXClient: Sendable {
 
     public func postEscapeToPidAsync(_ pid: pid_t) async { await postKeyAsync(53, to: pid) }
 
-    public func postNewChatShortcutToPid(_ pid: pid_t) { postKey(31, flags: [.maskCommand, .maskShift], to: pid) }
+    public func postNewChatShortcutToPid(_ pid: pid_t) {
+        postKey(31, flags: [.maskCommand, .maskShift], to: pid)
+    }
 
     public func postPasteShortcutToPidAsync(_ pid: pid_t) async {
         await postKeyAsync(9, flags: [.maskCommand], to: pid)
@@ -842,7 +988,8 @@ public struct AXClient: Sendable {
         let err = setAttribute(element, kAXValueAttribute, text as CFString)
         if err == .success { return .ok }
         if err == .cannotComplete { return .deliveredUnverified(err) }
-        throw DriverError.submissionFailed("Failed to set AXValue on Gemini input field (AXError \(err.rawValue)).")
+        throw DriverError.submissionFailed(
+            "Failed to set AXValue on Gemini input field (AXError \(err.rawValue)).")
     }
 
     /// Collapses the text selection to the end of `element` (`length = 0`) so subsequent
@@ -862,7 +1009,9 @@ public struct AXClient: Sendable {
 
     /// Inserts text at the active caret/selection via `AXSelectedText` without overwriting existing
     /// rich attributes such as `ToolMentionSpan` prefixes.
-    public func insertSelectedText(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
+    public func insertSelectedText(_ text: String, on element: AXUIElement) throws
+        -> AXWriteDisposition
+    {
         let err = setAttribute(element, kAXSelectedTextAttribute, text as CFString)
         if err == .success { return .ok }
         if err == .cannotComplete { return .deliveredUnverified(err) }
@@ -870,7 +1019,9 @@ public struct AXClient: Sendable {
             "Failed to insert AXSelectedText on Gemini input field (AXError \(err.rawValue)).")
     }
 
-    internal static func cappedChildCount(forRole role: String, totalChildren: Int, outlineRowLimit: Int) -> Int {
+    internal static func cappedChildCount(
+        forRole role: String, totalChildren: Int, outlineRowLimit: Int
+    ) -> Int {
         role == kAXOutlineRole ? min(totalChildren, max(0, outlineRowLimit)) : totalChildren
     }
 
@@ -886,11 +1037,13 @@ public struct AXClient: Sendable {
             !(skipMessageListRows && role == "AXGroup" && firstChildIsAXRow(raw))
         else { return [] }
         return raw.prefix(
-            Self.cappedChildCount(forRole: role, totalChildren: raw.count, outlineRowLimit: outlineRowLimit))
+            Self.cappedChildCount(
+                forRole: role, totalChildren: raw.count, outlineRowLimit: outlineRowLimit))
     }
 
     private func buildNode(
-        _ element: AXUIElement, depth: Int, maxDepth: Int, outlineRowLimit: Int, skipMessageListRows: Bool
+        _ element: AXUIElement, depth: Int, maxDepth: Int, outlineRowLimit: Int,
+        skipMessageListRows: Bool
     ) -> AXNode? {
         let (attrs, err) = copyMultipleWithError(
             element, attributes: depth < maxDepth ? Self.nodeAttributes : Self.shallowNodeAttributes)
@@ -909,7 +1062,8 @@ public struct AXClient: Sendable {
     }
 
     private func walkElements(
-        _ element: AXUIElement, depth: Int, maxDepth: Int, outlineRowLimit: Int, skipMessageListRows: Bool,
+        _ element: AXUIElement, depth: Int, maxDepth: Int, outlineRowLimit: Int,
+        skipMessageListRows: Bool,
         skipRoles: Set<String> = [], visitor: (AXUIElement, AXNode) -> Bool
     ) {
         let attrs = copyMultipleWithError(
@@ -918,7 +1072,8 @@ public struct AXClient: Sendable {
         let node = makeNode(from: attrs, children: nil)
         guard !skipRoles.contains(node.role), visitor(element, node) else { return }
         for child in traversableChildren(
-            from: attrs, role: node.role, depth: depth, maxDepth: maxDepth, outlineRowLimit: outlineRowLimit,
+            from: attrs, role: node.role, depth: depth, maxDepth: maxDepth,
+            outlineRowLimit: outlineRowLimit,
             skipMessageListRows: skipMessageListRows)
         {
             walkElements(
@@ -927,7 +1082,9 @@ public struct AXClient: Sendable {
         }
     }
 
-    private func copyMultipleWithError(_ element: AXUIElement, attributes: [String]) -> ([String: AnyObject], AXError) {
+    private func copyMultipleWithError(_ element: AXUIElement, attributes: [String]) -> (
+        [String: AnyObject], AXError
+    ) {
         var rawValues: CFArray?
         let err = AXUIElementCopyMultipleAttributeValues(
             element, attributes as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues)
@@ -944,7 +1101,9 @@ public struct AXClient: Sendable {
         return (out, err)
     }
 
-    private func copyAttributeWithError(_ element: AXUIElement, _ attribute: String) -> (AnyObject?, AXError) {
+    private func copyAttributeWithError(_ element: AXUIElement, _ attribute: String) -> (
+        AnyObject?, AXError
+    ) {
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &raw)
         return (err == .success ? raw : nil, err)
@@ -954,8 +1113,12 @@ public struct AXClient: Sendable {
         copyAttributeWithError(element, attribute).0 as? T
     }
 
-    private func copyAXValue<T>(_ element: AXUIElement, _ attribute: String, type: AXValueType, initial: T) -> T? {
-        guard let raw = copyAttributeWithError(element, attribute).0, CFGetTypeID(raw) == AXValueGetTypeID() else {
+    private func copyAXValue<T>(
+        _ element: AXUIElement, _ attribute: String, type: AXValueType, initial: T
+    ) -> T? {
+        guard let raw = copyAttributeWithError(element, attribute).0,
+            CFGetTypeID(raw) == AXValueGetTypeID()
+        else {
             return nil
         }
         let axVal = raw as! AXValue
@@ -964,7 +1127,9 @@ public struct AXClient: Sendable {
         return withUnsafeMutablePointer(to: &out) { AXValueGetValue(axVal, type, $0) } ? out : nil
     }
 
-    @discardableResult private func setAttribute(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef)
+    @discardableResult private func setAttribute(
+        _ element: AXUIElement, _ attribute: String, _ value: CFTypeRef
+    )
         -> AXError
     {
         AXUIElementSetAttributeValue(element, attribute as CFString, value)
@@ -989,9 +1154,13 @@ public struct AXClient: Sendable {
         return (raw as! AXUIElement)
     }
 
-    private func readRole(_ element: AXUIElement) -> String { copyAttr(element, kAXRoleAttribute) ?? "" }
+    private func readRole(_ element: AXUIElement) -> String {
+        copyAttr(element, kAXRoleAttribute) ?? ""
+    }
 
-    private func nonEmptyString(_ raw: AnyObject?) -> String? { (raw as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    private func nonEmptyString(_ raw: AnyObject?) -> String? {
+        (raw as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
 
     private func boolValue(_ raw: AnyObject?) -> Bool? {
         (raw as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
@@ -999,11 +1168,14 @@ public struct AXClient: Sendable {
 
     private func makeNode(from attrs: [String: AnyObject], children: [AXNode]?) -> AXNode {
         AXNode(
-            role: attrs[kAXRoleAttribute] as? String ?? "", subrole: nonEmptyString(attrs[kAXSubroleAttribute]),
-            identifier: nonEmptyString(attrs[kAXIdentifierAttribute]), title: nonEmptyString(attrs[kAXTitleAttribute]),
+            role: attrs[kAXRoleAttribute] as? String ?? "",
+            subrole: nonEmptyString(attrs[kAXSubroleAttribute]),
+            identifier: nonEmptyString(attrs[kAXIdentifierAttribute]),
+            title: nonEmptyString(attrs[kAXTitleAttribute]),
             description: nonEmptyString(attrs[kAXDescriptionAttribute]),
             value: nonEmptyString(attrs[kAXValueAttribute]),
-            enabled: boolValue(attrs[kAXEnabledAttribute]), selected: boolValue(attrs[kAXSelectedAttribute]),
+            enabled: boolValue(attrs[kAXEnabledAttribute]),
+            selected: boolValue(attrs[kAXSelectedAttribute]),
             help: nonEmptyString(attrs[kAXHelpAttribute]), children: children
         )
     }
@@ -1027,7 +1199,8 @@ public enum TurnObserver {
             let thread = Thread {
                 let current = CFRunLoopGetCurrent()
                 var ctx = CFRunLoopSourceContext(
-                    version: 0, info: nil, retain: nil, release: nil, copyDescription: nil, equal: nil, hash: nil,
+                    version: 0, info: nil, retain: nil, release: nil, copyDescription: nil, equal: nil,
+                    hash: nil,
                     schedule: nil, cancel: nil, perform: nil)
                 if let keepAlive = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx) {
                     CFRunLoopAddSource(current, keepAlive, .defaultMode)
@@ -1049,7 +1222,9 @@ public enum TurnObserver {
         }
     }
 
-    internal static var sharedThreadSpawnCountForTesting: Int { SharedObserverThread.spawnedThreadCount }
+    internal static var sharedThreadSpawnCountForTesting: Int {
+        SharedObserverThread.spawnedThreadCount
+    }
 
     internal final class WaitGate: Sendable {
         private let lock = OSAllocatedUnfairLock<
@@ -1134,7 +1309,8 @@ public enum TurnObserver {
                 return
             }
             let fireTime = CFAbsoluteTimeGetCurrent() + timeout
-            let tmr = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, fireTime, 0, 0, 0) { [weak self] _ in
+            let tmr = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, fireTime, 0, 0, 0) {
+                [weak self] _ in
                 self?.teardownOnRunLoop(changed: false)
             }
             if let tmr {
@@ -1179,13 +1355,16 @@ public enum TurnObserver {
         kAXUIElementDestroyedNotification, kAXCreatedNotification,
     ]
     public static func waitForChange(
-        pid: pid_t, element: AXUIElement, notifications: [String] = defaultNotifications, timeout: TimeInterval
+        pid: pid_t, element: AXUIElement, notifications: [String] = defaultNotifications,
+        timeout: TimeInterval
     ) async -> Bool {
-        await waitForChange(pid: pid, elements: [element], notifications: notifications, timeout: timeout)
+        await waitForChange(
+            pid: pid, elements: [element], notifications: notifications, timeout: timeout)
     }
 
     public static func waitForChange(
-        pid: pid_t, elements: [AXUIElement], notifications: [String] = defaultNotifications, timeout: TimeInterval
+        pid: pid_t, elements: [AXUIElement], notifications: [String] = defaultNotifications,
+        timeout: TimeInterval
     ) async -> Bool {
         if Task.isCancelled || elements.isEmpty || notifications.isEmpty { return false }
         let uniqueElements = elements.reduce(into: [AXUIElement]()) { appendUniqueElement($1, to: &$0) }
