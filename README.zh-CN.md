@@ -1,4 +1,4 @@
-# Gemini Desktop Dispatch（`gdd` v5.7.0）
+# Gemini Desktop Dispatch（`gdd` v5.8.0）
 
 [English](./README.md) | **简体中文**
 

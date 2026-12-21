@@ -1,9 +1,9 @@
 ---
 name: gemini-desktop-dispatch
-description: 调度本机 Mac Gemini.app（gdd v5.7.0）并发执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离代码改写与全仓盲审。提供 dispatch、continue、inspect 三个 MCP 工具，以及 gdd wait、gdd stage、gdd gc、gdd update 命令规范。
+description: 调度本机 Mac Gemini.app（gdd v5.8.0）并发执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离代码改写与全仓盲审。提供 dispatch、continue、inspect 三个 MCP 工具，以及 gdd wait、gdd stage、gdd gc、gdd update 命令规范。
 ---
 
-# `gemini-desktop-dispatch`（`gdd` v5.7.0）调度手册
+# `gemini-desktop-dispatch`（`gdd` v5.8.0）调度手册
 
 `gdd` 是运行在 **Apple Silicon `macOS 15+`** 上的原生后台守护程序（宿主包 `~/Applications/gdd.app`，命令软链 `./bin/gdd`，监听本地套接字 `gdd.sock`，纯本机驱动、无云端付费 API 分支）：
 

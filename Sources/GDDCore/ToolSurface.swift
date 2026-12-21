@@ -39,7 +39,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
 }
 
 public enum Tools {
-    public static let version = "5.7.0"
+    public static let version = "5.8.0"
     private static let strOrObjItems: JSONValue = .object([
         "anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])
     ])

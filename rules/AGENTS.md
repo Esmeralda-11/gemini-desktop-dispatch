@@ -1,4 +1,4 @@
-# 桌面端自动派单规则（`gdd` v5.7.0）
+# 桌面端自动派单规则（`gdd` v5.8.0）
 
 在 Apple Silicon `macOS 15+` 环境启用 `gdd`（命令入口 `./bin/gdd` + 生命周期钩子 `hooks.json`）时，统一走**纯本机桌面驱动**（无云端付费 API 依赖），把耗时重活整包交给本机 `Gemini.app` 并发执行（6 个隔离槽位 `slot-1..6` + 本地 SQLite WAL 队列 `1..12` 路 FIFO 排队 + 隐形虚拟副屏与光标空气墙防抢焦，可通过 `gdd stage [status|doctor|on|off|edge|wall|hotkey|park|recall]` 查看或调节）：
 
