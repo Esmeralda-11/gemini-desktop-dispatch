@@ -85,6 +85,10 @@ extension ExecutionPipeline {
             return try await failNonSlotRun(
                 current, reason: normalizedReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
         }
+        if await driver.sessionInteractiveState() != .active {
+            workspace.renewSlotLease(slotId: slotId, expectedLeaseId: current.leaseId, now: nowProvider())
+            return current
+        }
         return try await withClaimedHarvest(current) {
             try Task.checkCancellation()
             if let latest = ledger.getRun(current.runId), !Self.isSameActiveSlotGeneration(latest, as: current) {
@@ -372,6 +376,11 @@ extension ExecutionPipeline {
         let harvestStr = harvest.toJSON().prettyPrintedJSONString()
         let verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
         if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
+            if await driver.sessionInteractiveState() != .active {
+                workspace.renewSlotLease(
+                    slotId: slotId, expectedLeaseId: current.leaseId, now: nowProvider())
+                return current
+            }
             let nextRound = current.reworkCount + 1
             let newNonce = UUID().uuidString.lowercased()
             let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true)
@@ -518,28 +527,55 @@ extension ExecutionPipeline {
                 + "### 宿主机验证结果\n\(verifyOut.summary)\n\n"
                 + "### 代码变更补丁\n```diff\n\(diffBody)\n```"
             let reviewSummaryJSON: String
+            let reviewTitle = "Independent Blind Review (\(current.runId))"
             do {
-                let sub = try await uiActor.withSerialUI {
-                    try await driver.submit(
-                        SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
+                if await driver.sessionInteractiveState() != .active {
+                    let specJSON = try Self.encodeSpec(
+                        QueuedTaskSpec(
+                            prompt: Security.scrubSecrets(reviewPrompt), slotMode: "none",
+                            roleLabel: reviewTitle, model: reviewModel, mode: .ask, strategy: .ask,
+                            note: "queued_blind_review_waiting_for_session_active", level: "high"))
+                    let revRec = try upsertAndReturn(
+                        RunRecord(
+                            conversationId: "", sessionId: current.sessionId, title: reviewTitle,
+                            mode: .ask, strategy: .ask, model: reviewModel, level: "high",
+                            status: .queued, deliveryState: .running, stage: "blind_review",
+                            detach: true, note: "queued_blind_review_waiting_for_session_active",
+                            queuedSpecJSON: specJSON, ownerClientKind: current.ownerClientKind,
+                            ownerClientPID: current.ownerClientPID))
+                    notifyQueueEnqueued()
+                    reviewSummaryJSON = JSONValue.object([
+                        "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
+                        "status": .string("queued"),
+                        "next_action": .string(
+                            "Call continue(wait, job_id: \"\(revRec.runId)\") or "
+                                + "gdd wait --job-id \(revRec.runId) to collect blind review verdict."
+                        ),
+                    ]).prettyPrintedJSONString()
+                } else {
+                    let sub = try await uiActor.withSerialUI {
+                        try await driver.submit(
+                            SubmitRequest(
+                                prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
+                    }
+                    let revRec = try upsertAndReturn(
+                        RunRecord(
+                            conversationId: sub.conversation.id, sessionId: current.sessionId,
+                            title: reviewTitle, mode: .ask,
+                            strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
+                            status: .running, deliveryState: .running, stage: "blind_review",
+                            detach: true,
+                            ownerClientKind: current.ownerClientKind,
+                            ownerClientPID: current.ownerClientPID))
+                    reviewSummaryJSON = JSONValue.object([
+                        "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
+                        "status": .string("dispatched"),
+                        "next_action": .string(
+                            "Call continue(wait, job_id: \"\(revRec.runId)\") or "
+                                + "gdd wait --job-id \(revRec.runId) to collect blind review verdict."
+                        ),
+                    ]).prettyPrintedJSONString()
                 }
-                let revRec = try upsertAndReturn(
-                    RunRecord(
-                        conversationId: sub.conversation.id, sessionId: current.sessionId,
-                        title: "Independent Blind Review (\(current.runId))", mode: .ask,
-                        strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
-                        status: .running, deliveryState: .running, stage: "blind_review",
-                        detach: true,
-                        ownerClientKind: current.ownerClientKind,
-                        ownerClientPID: current.ownerClientPID))
-                reviewSummaryJSON = JSONValue.object([
-                    "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
-                    "status": .string("dispatched"),
-                    "next_action": .string(
-                        "Call continue(wait, job_id: \"\(revRec.runId)\") or "
-                            + "gdd wait --job-id \(revRec.runId) to collect blind review verdict."
-                    ),
-                ]).prettyPrintedJSONString()
             } catch {
                 reviewSummaryJSON = JSONValue.object([
                     "review_model": .string(reviewModel), "status": .string("dispatch_failed"),

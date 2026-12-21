@@ -102,11 +102,7 @@ public final class GDDDaemon: Sendable {
                 automationState: automationState,
                 daemonPID: Darwin.getpid())
         self.manager = mgr
-        self.powerController =
-            powerController
-            ?? PowerAssertionController(
-                automationState: automationState,
-                displayController: mgr.displayController)
+        self.powerController = powerController ?? PowerAssertionController()
         let resolvedEngine: GDDEngine
         if let engine {
             resolvedEngine = engine
@@ -346,6 +342,7 @@ public final class GDDDaemon: Sendable {
                     for attempt in 0..<5
                     where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
                         if await self.manager.isBackendDisabledByPrefs() { break }
+                        if await self.manager.sessionInteractiveState() != .active { break }
                         let displays = self.manager.displayController.onlineDisplays()
                         let isHeadless = StageTopologyPlanner.isHeadlessEnvironment(
                             displays: displays,
@@ -412,7 +409,13 @@ public final class GDDDaemon: Sendable {
             _ = app.setActivationPolicy(.accessory)
             LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
             LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
-            let monitor = StageEventMonitor(manager: mgr, automationState: autoState)
+            let monitor = StageEventMonitor(
+                manager: mgr,
+                automationState: autoState,
+                onSessionWakeOrUnlock: { [weak self] _ in
+                    self?.wakeKeeperImmediately()
+                }
+            )
             monitor.start()
             DispatchQueue.main.async { [self] in
                 if self.state.withLock({ $0.stopRequested }) { self.requestStop() }

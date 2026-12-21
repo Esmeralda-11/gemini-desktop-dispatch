@@ -63,6 +63,10 @@ private let cgDisplayReconfigCallback: CGDisplayReconfigurationCallBack = { _, f
 
 @MainActor
 public final class StageEventMonitor {
+    public nonisolated static let screenIsLockedNotification = Notification.Name(
+        "com.apple.screenIsLocked")
+    public nonisolated static let screenIsUnlockedNotification = Notification.Name(
+        "com.apple.screenIsUnlocked")
     public nonisolated static let defaultCursorFenceDebounceNanoseconds: UInt64 = 12_000_000
     public nonisolated static let defaultTopologyDebounceNanoseconds: UInt64 = 80_000_000
     public nonisolated static let defaultDockReclickSettleNanoseconds: UInt64 = 80_000_000
@@ -92,6 +96,7 @@ public final class StageEventMonitor {
         var isStarted = false
         var workspaceTokens: [NSObjectProtocol] = []
         var appCenterTokens: [NSObjectProtocol] = []
+        var distributedTokens: [NSObjectProtocol] = []
         var fenceSubscriberID: UUID?
         var cursorWallController: CursorWallController?
         var leftClickMonitorToken: Any?
@@ -130,6 +135,7 @@ public final class StageEventMonitor {
     private nonisolated let idleFallbackDelayNanoseconds: UInt64
     private nonisolated let systemSummonSurfaceResolver: @Sendable (StagePoint) -> Bool
     private nonisolated let dockReclickTargetResolver: @Sendable (StagePoint) -> Bool
+    private nonisolated let onSessionWakeOrUnlock: (@Sendable (String) -> Void)?
     private nonisolated let allowLiveSessionEventTap: Bool
     private nonisolated let cleanupState = OSAllocatedUnfairLock<CleanupState>(
         initialState: CleanupState())
@@ -158,6 +164,7 @@ public final class StageEventMonitor {
         idleFallbackDelayNanoseconds: UInt64 = StageEventMonitor.defaultIdleFallbackDelayNanoseconds,
         systemSummonSurfaceResolver: (@Sendable (StagePoint) -> Bool)? = nil,
         dockReclickTargetResolver: (@Sendable (StagePoint) -> Bool)? = nil,
+        onSessionWakeOrUnlock: (@Sendable (String) -> Void)? = nil,
         allowLiveSessionEventTap: Bool? = nil
     ) {
         self.manager = manager
@@ -180,6 +187,7 @@ public final class StageEventMonitor {
             dockReclickTargetResolver
             ?? systemSummonSurfaceResolver
             ?? { Self.isCursorOverGeminiDockItem(at: $0) }
+        self.onSessionWakeOrUnlock = onSessionWakeOrUnlock
         self.allowLiveSessionEventTap =
             allowLiveSessionEventTap ?? (displayController is LiveSystemDisplayController)
     }
@@ -192,11 +200,6 @@ public final class StageEventMonitor {
         mon.handleDisplayReconfiguration(flags: flags)
     }
 
-    /// 0ms atomic topology reconfiguration handler:
-    /// - `.beginConfigurationFlag`: synchronously freezes cursor air-wall for external OS display changes
-    ///   (ignoring self-triggered mutations while `manager.isPerformingInternalTopologyMutation` is active)
-    ///   and cancels pending `.frame` tasks.
-    /// - Completion callback: refreshes caches and schedules fast 80ms topology reconciliation.
     internal nonisolated func handleDisplayReconfiguration(flags: CGDisplayChangeSummaryFlags) {
         if flags.contains(.beginConfigurationFlag) {
             cancelTaskNonisolated(.frame)
@@ -218,9 +221,7 @@ public final class StageEventMonitor {
 
     private nonisolated func cancelTaskNonisolated(_ key: TaskKey) {
         var old: Task<Void, Never>?
-        cleanupState.withLockUnchecked {
-            old = $0.tasks.removeValue(forKey: key)
-        }
+        cleanupState.withLockUnchecked { old = $0.tasks.removeValue(forKey: key) }
         old?.cancel()
     }
 
@@ -231,6 +232,7 @@ public final class StageEventMonitor {
         callbackRegistry.unregister(s.cgDisplayCallbackTokenPtr)
         s.workspaceTokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         s.appCenterTokens.forEach { NotificationCenter.default.removeObserver($0) }
+        s.distributedTokens.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         if let tok = s.leftClickMonitorToken { NSEvent.removeMonitor(tok) }
         if let observer = s.axObserver {
             if let appHandle = s.axObservedAppHandle {
@@ -264,6 +266,7 @@ public final class StageEventMonitor {
         Self.callbackRegistry.unregister(ex.axCallbackTokenPtr)
         guard
             !ex.workspaceTokens.isEmpty || !ex.appCenterTokens.isEmpty
+                || !ex.distributedTokens.isEmpty
                 || ex.leftClickMonitorToken != nil
                 || ex.cgDisplayCallbackTokenPtr != nil || ex.axObserver != nil
                 || ex.axCallbackTokenPtr != nil
@@ -281,6 +284,37 @@ public final class StageEventMonitor {
         detachAndTeardown(requireStarted: false)
     }
 
+    internal var registeredDistributedObserverCountForTesting: Int {
+        cleanupState.withLock { $0.distributedTokens.count }
+    }
+
+    internal var registeredWorkspaceObserverCountForTesting: Int {
+        cleanupState.withLock { $0.workspaceTokens.count }
+    }
+
+    internal func handleSessionSleepOrLockEvent(reason: String) {
+        setTask(.frame)
+        setTask(.recheck)
+        setTask(.dockReclick)
+        setTask(.idleFallback)
+        switch reason {
+        case "screens_sleep":
+            manager.setDisplaySleepLatched(true)
+        case "screen_locked", "session_resigned":
+            manager.setScreenLockLatched(true)
+        default:
+            manager.setSleepPaused(true)
+        }
+    }
+
+    internal func handleSessionWakeOrUnlockEvent(reason: String) {
+        LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
+        LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
+        manager.armPendingWakeHealWindow()
+        onSessionWakeOrUnlock?(reason)
+        scheduleWakeOrUnlockHeal(reason: reason)
+    }
+
     fileprivate func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
         LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
         LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
@@ -288,7 +322,12 @@ public final class StageEventMonitor {
             manager.refreshCursorFenceGeometry(adding: fenceID)
         }
         if let reconcileReason {
-            scheduleTopologyReconcile(reason: reconcileReason)
+            if manager.hasPendingWakeHealWindow {
+                onSessionWakeOrUnlock?(reconcileReason)
+                scheduleWakeOrUnlockHeal(reason: reconcileReason)
+            } else {
+                scheduleTopologyReconcile(reason: reconcileReason)
+            }
         }
     }
 
@@ -316,9 +355,7 @@ public final class StageEventMonitor {
                 sink: { fastSnap, resetTrip in
                     ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip)
                 },
-                upgradeIfNeeded: {
-                    _ = ctrl.tryUpgradeToEventTapIfNeeded()
-                }
+                upgradeIfNeeded: { _ = ctrl.tryUpgradeToEventTapIfNeeded() }
             )
             ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
             wallCtrl = ctrl
@@ -366,23 +403,41 @@ public final class StageEventMonitor {
                 guard app?.bundleIdentifier != AXClient.geminiBundleIdentifier else { return }
                 MainActor.assumeIsolated { self?.setTask(.dockReclick) }
             })
-        wsTokens.append(
-            ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
-                [weak self] _ in
-                MainActor.assumeIsolated { self?.manager.setSleepPaused(true) }
-            })
+        wsTokens += [
+            (NSWorkspace.willSleepNotification, "system_sleep"),
+            (NSWorkspace.screensDidSleepNotification, "screens_sleep"),
+            (NSWorkspace.sessionDidResignActiveNotification, "session_resigned"),
+        ].map { name, reason in
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleSessionSleepOrLockEvent(reason: reason) }
+            }
+        }
         wsTokens += [
             (NSWorkspace.didWakeNotification, "system_wake"),
             (NSWorkspace.screensDidWakeNotification, "screens_wake"),
             (NSWorkspace.sessionDidBecomeActiveNotification, "session_active"),
         ].map { name, reason in
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.manager.setSleepPaused(false)
-                    self?.syncCachesAndFence(reconcileReason: reason)
-                }
+                MainActor.assumeIsolated { self?.handleSessionWakeOrUnlockEvent(reason: reason) }
             }
         }
+        let dist = DistributedNotificationCenter.default()
+        let distTokens: [NSObjectProtocol] = [
+            dist.addObserver(
+                forName: Self.screenIsLockedNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSessionSleepOrLockEvent(reason: "screen_locked")
+                }
+            },
+            dist.addObserver(
+                forName: Self.screenIsUnlockedNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSessionWakeOrUnlockEvent(reason: "screen_unlocked")
+                }
+            },
+        ]
         let appToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -408,6 +463,7 @@ public final class StageEventMonitor {
         cleanupState.withLockUnchecked {
             $0.workspaceTokens = wsTokens
             $0.appCenterTokens = [appToken]
+            $0.distributedTokens = distTokens
             $0.fenceSubscriberID = fenceID
             $0.cursorWallController = wallCtrl
             $0.leftClickMonitorToken = leftClickToken
@@ -457,9 +513,7 @@ public final class StageEventMonitor {
             setTask(.recheck, Task { [manager] in await manager.noteGeminiDeactivated() })
             return
         }
-        if pid > 0 {
-            attachAXObserverIfNeeded(pid: pid)
-        }
+        if pid > 0 { attachAXObserverIfNeeded(pid: pid) }
         if name == NSWorkspace.didActivateApplicationNotification
             || (name == NSWorkspace.didUnhideApplicationNotification
                 && windowPositioner.isGeminiFrontmost())
@@ -821,6 +875,12 @@ public final class StageEventMonitor {
     private func scheduleTopologyReconcile(reason: String) {
         scheduleDelayed(.topology, ns: topologyDebounceNanoseconds) { [manager] in
             _ = await manager.reconcileTopologyAfterSystemEvent(reason: reason)
+        }
+    }
+
+    private func scheduleWakeOrUnlockHeal(reason: String) {
+        scheduleDelayed(.topology, ns: topologyDebounceNanoseconds) { [manager] in
+            _ = await manager.healStageAfterWakeOrUnlock(reason: reason)
         }
     }
 

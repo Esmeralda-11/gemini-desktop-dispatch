@@ -539,6 +539,14 @@ extension GeminiDriver {
     internal func pasteReferenceImage(
         atPath imagePath: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws -> [URL] {
+        try await pasteReferenceImageWithOutcome(
+            atPath: imagePath, in: window, appEl: appEl, pid: pid
+        ).stagedURLs
+    }
+
+    internal func pasteReferenceImageWithOutcome(
+        atPath imagePath: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
+    ) async throws -> (stagedURLs: [URL], clipboardRestored: Bool) {
         let pasteFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         defer {
             FocusGuard.restoreIfStolen(
@@ -572,6 +580,7 @@ extension GeminiDriver {
         }
         var stagedURLs: [URL] = []
         let attached: Bool
+        var clipboardRestored = false
         do {
             let outcome = try await clipboardGuard.executeReferenceImagePasteTransaction(
                 imagePath: imagePath,
@@ -616,6 +625,7 @@ extension GeminiDriver {
                 }
             )
             stagedURLs.append(outcome.stagedFileURL)
+            clipboardRestored = outcome.clipboardRestored
             if outcome.mountedOrUploading {
                 let chipMounted = try await Self.awaitCondition(
                     timeout: Self.defaultAttachmentMountTimeoutSeconds,
@@ -647,7 +657,7 @@ extension GeminiDriver {
             throw DriverError.submissionFailed(
                 "Reference image paste did not mount an attachment chip for '\(imagePath)'.")
         }
-        return stagedURLs
+        return (stagedURLs, clipboardRestored)
     }
 
     public func extractLatestImage(

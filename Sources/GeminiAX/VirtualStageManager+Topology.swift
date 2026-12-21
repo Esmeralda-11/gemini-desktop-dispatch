@@ -7,6 +7,19 @@ import GDDCore
 import os
 
 extension VirtualStageManager {
+    internal static let explicitWakeReasons: Set<String> = [
+        "system_wake",
+        "screens_wake",
+    ]
+    internal static let explicitUnlockReasons: Set<String> = [
+        "screen_unlocked",
+        "session_active",
+    ]
+
+    internal nonisolated static func isExplicitWakeOrUnlockReason(_ reason: String) -> Bool {
+        explicitWakeReasons.contains(reason) || explicitUnlockReasons.contains(reason)
+    }
+
     internal func maybeHotUpgradeCursorWallIfTrusted(displays: [DisplayInfo]) {
         guard stagePrefs.cursorWall else { return }
         let (diag, upgrader) = cursorFenceSync.withLock {
@@ -18,12 +31,7 @@ extension VirtualStageManager {
     }
 
     nonisolated public var currentOwnedStageDisplayIDs: Set<UInt32> {
-        cursorFenceSync.withLock { s in
-            if let id = s.stageDisplayID {
-                return [id]
-            }
-            return []
-        }
+        cursorFenceSync.withLock { $0.stageDisplayID.map { [$0] } ?? [] }
     }
 
     nonisolated public func setObservedWorkloadCount(_ count: Int) {
@@ -35,16 +43,11 @@ extension VirtualStageManager {
     }
 
     nonisolated public func isLiveRenderDemandActive() -> Bool {
-        if automationState.probeState() != .idle {
-            return true
-        }
+        if automationState.probeState() != .idle { return true }
         let (count, provider) = cursorFenceSync.withLock {
             ($0.observedWorkloadCount, $0.activeRenderDemandProvider)
         }
-        if count > 0 {
-            return true
-        }
-        return provider?() ?? false
+        return count > 0 || (provider?() ?? false)
     }
 
     nonisolated public var isPerformingInternalTopologyMutation: Bool {
@@ -80,8 +83,6 @@ extension VirtualStageManager {
 
     /// 0ms atomic freeze invoked synchronously upon external
     /// `CGDisplayReconfigurationCallBack(.beginConfigurationFlag)`.
-    /// Self-triggered callbacks fired while `internalTopologyMutationDepth > 0` are ignored atomically so
-    /// `reconcileTopologyAfterSystemEvent` never loses its `entryFreezeGeneration` unfreeze match.
     @discardableResult
     nonisolated public func beginTopologyReconfigurationFreeze(
         reason: String = "cg_display_begin_configuration"
@@ -102,17 +103,13 @@ extension VirtualStageManager {
             let oldTask = s.reconfigFreezeTimeoutTask
             s.reconfigFreezeTimeoutTask = nil
             s.reconfigFreezeSequence &+= 1
-            if s.reconfigFreezeSequence == 0 {
-                s.reconfigFreezeSequence = 1
-            }
+            if s.reconfigFreezeSequence == 0 { s.reconfigFreezeSequence = 1 }
             let nextGen = s.reconfigFreezeSequence
             s.reconfigFreezeGeneration = nextGen
             s.reconfigFreezeExpiresAtNs = nowNs &+ timeoutNs
             return (nextGen, false, s.fastSnapshotSink, oldTask)
         }
-        if skippedSelfMutation {
-            return gen
-        }
+        if skippedSelfMutation { return gen }
         prevTask?.cancel()
         sink?(CursorWallFastSnapshot(), false)
         if timeoutNs > 0 {
@@ -126,9 +123,7 @@ extension VirtualStageManager {
                 s.reconfigFreezeTimeoutTask = fallbackTask
                 return false
             }
-            if superseded {
-                fallbackTask.cancel()
-            }
+            if superseded { fallbackTask.cancel() }
         }
         return gen
     }
@@ -147,19 +142,15 @@ extension VirtualStageManager {
             return (true, t)
         }
         taskToCancel?.cancel()
-        if wasFrozen {
-            refreshCursorFenceGeometry()
-        }
+        if wasFrozen { refreshCursorFenceGeometry() }
     }
 
     nonisolated public var isTopologyReconfigurationFrozen: Bool {
         let nowNs = uptimeNanosecondsProvider()
         let check = cursorFenceSync.withLock { s -> (frozen: Bool, expiredGen: UInt64) in
             guard s.reconfigFreezeGeneration != 0 else { return (false, 0) }
-            if nowNs >= s.reconfigFreezeExpiresAtNs {
-                return (false, s.reconfigFreezeGeneration)
-            }
-            return (true, 0)
+            return (nowNs >= s.reconfigFreezeExpiresAtNs)
+                ? (false, s.reconfigFreezeGeneration) : (true, 0)
         }
         if check.expiredGen != 0 {
             endTopologyReconfigurationFreeze(generation: check.expiredGen)
@@ -203,9 +194,71 @@ extension VirtualStageManager {
         cursorFenceSync.withLock { $0.wallDiagnostics = diag }
     }
 
-    nonisolated internal func setSleepPaused(_ paused: Bool) {
+    nonisolated public func setSleepPaused(_ paused: Bool) {
         cursorFenceSync.withLock { $0.sleepPaused = paused }
         refreshCursorFenceGeometry()
+    }
+
+    nonisolated public func setDisplaySleepLatched(_ latched: Bool) {
+        cursorFenceSync.withLock { $0.displaySleepLatched = latched }
+        refreshCursorFenceGeometry()
+    }
+
+    nonisolated public func setScreenLockLatched(_ latched: Bool) {
+        cursorFenceSync.withLock { $0.screenLockLatched = latched }
+        refreshCursorFenceGeometry()
+    }
+
+    nonisolated public var hasPendingWakeHealWindow: Bool {
+        let nowNs = uptimeNanosecondsProvider()
+        return cursorFenceSync.withLock { s in
+            guard s.pendingWakeHealUntilNs != 0 else { return false }
+            if nowNs >= s.pendingWakeHealUntilNs {
+                s.pendingWakeHealUntilNs = 0
+                return false
+            }
+            return true
+        }
+    }
+
+    nonisolated internal func armPendingWakeHealWindow() {
+        let expires =
+            uptimeNanosecondsProvider() &+ Self.wakeHealLateDisplayWindowNanoseconds
+        cursorFenceSync.withLock { $0.pendingWakeHealUntilNs = expires }
+    }
+
+    nonisolated internal func clearPendingWakeHealWindow() {
+        cursorFenceSync.withLock { $0.pendingWakeHealUntilNs = 0 }
+    }
+
+    /// Clears sleep/lock latches ONLY on explicit wake or unlock reasons, preserving screen-lock
+    /// freeze when screens wake onto the macOS Lock Screen and preserving DP HPD sleep latch
+    /// across arbitrary `cg_display_reconfigured` / `screen_parameters_changed` events.
+    internal func clearWakeOrUnlockLatchesIfEligible(
+        reason: String,
+        displays: [DisplayInfo]
+    ) {
+        let isWake = Self.explicitWakeReasons.contains(reason)
+        let isUnlock = Self.explicitUnlockReasons.contains(reason)
+        guard isWake || isUnlock else { return }
+        let liveLocked = screenLockReader()
+        let allHumanAsleep = SystemSessionProbe.areAllOnlineHumanViewersAsleep(
+            displays: displays, ownedStageIDs: ownedDisplayIDSet())
+        cursorFenceSync.withLock { s in
+            if isWake {
+                s.sleepPaused = false
+                if !allHumanAsleep {
+                    s.displaySleepLatched = false
+                }
+            }
+            if isUnlock && !liveLocked {
+                s.screenLockLatched = false
+                s.sleepPaused = false
+                if !allHumanAsleep {
+                    s.displaySleepLatched = false
+                }
+            }
+        }
     }
 
     nonisolated internal var currentFenceGeometry: CursorFenceGeometry? {
@@ -221,7 +274,8 @@ extension VirtualStageManager {
                 expiredGen = state.reconfigFreezeGeneration
             }
             let paused =
-                state.sleepPaused || (state.reconfigFreezeGeneration != 0 && expiredGen == 0)
+                state.isSessionPausedForWall
+                || (state.reconfigFreezeGeneration != 0 && expiredGen == 0)
             return (state.geometry, state.stagePrefs, paused, expiredGen)
         }
         if s.3 != 0 {
@@ -261,14 +315,8 @@ extension VirtualStageManager {
                 s.reconfigFreezeExpiresAtNs = 0
             }
             return (
-                s.activeMode,
-                s.leaseMode,
-                s.stageDisplayID,
-                s.expectedMainDisplayID,
-                s.attachedEdge,
-                s.hostDisplayID,
-                s.generation,
-                expiredTask
+                s.activeMode, s.leaseMode, s.stageDisplayID, s.expectedMainDisplayID,
+                s.attachedEdge, s.hostDisplayID, s.generation, expiredTask
             )
         }
         snap.7?.cancel()
@@ -278,13 +326,12 @@ extension VirtualStageManager {
             stageID: snap.2,
             expectedMainID: snap.3,
             attachedEdgeHint: snap.4,
-            hostIDHint: snap.5
-        )
+            hostIDHint: snap.5)
         let sinkAndFast = cursorFenceSync.withLock {
             s -> ((@Sendable (CursorWallFastSnapshot, Bool) -> Void)?, CursorWallFastSnapshot) in
             if let adding { s.subscribers.insert(adding) }
             if s.generation == snap.6 { s.geometry = fresh }
-            let paused = s.sleepPaused || (s.reconfigFreezeGeneration != 0)
+            let paused = s.isSessionPausedForWall || (s.reconfigFreezeGeneration != 0)
             let fast = CursorWallFastSnapshot(
                 geometry: paused ? nil : s.geometry,
                 cursorWallEnabled: s.stagePrefs.cursorWall && !paused,
@@ -334,8 +381,7 @@ extension VirtualStageManager {
             return nil
         }
         let inferred = StageTopologyPlanner.inferAttachedEdge(
-            stageFrame: stageDisp.frame,
-            hostFrames: allViewerFrames)
+            stageFrame: stageDisp.frame, hostFrames: allViewerFrames)
         let hostFrame =
             inferred?.hostFrame
             ?? hostIDHint.flatMap({ hid in viewers.first(where: { $0.id == hid })?.frame })
@@ -361,12 +407,7 @@ extension VirtualStageManager {
     }
 
     internal func isolatedStage(in displays: [DisplayInfo]) -> DisplayInfo? {
-        guard
-            leaseMode == .isolatedStage
-                || (ownedStageAllocation == nil && activeStageDisplayID != nil)
-        else {
-            return nil
-        }
+        guard leaseMode == .isolatedStage else { return nil }
         let viewers = viewerDisplays(in: displays)
         guard !viewers.isEmpty,
             displays.count >= 2,
@@ -387,8 +428,7 @@ extension VirtualStageManager {
 
     internal func effectiveStageDisplay(in displays: [DisplayInfo]) -> DisplayInfo? {
         if leaseMode == .headlessCanvas {
-            guard viewerDisplays(in: displays).isEmpty else { return nil }
-            return activeStage(in: displays)
+            return viewerDisplays(in: displays).isEmpty ? activeStage(in: displays) : nil
         }
         return isolatedStage(in: displays)
     }
@@ -400,16 +440,12 @@ extension VirtualStageManager {
     internal static func isParked(_ win: StageRect?, on stage: DisplayInfo?) -> Bool {
         guard let win, let stage else { return false }
         return StageTopologyPlanner.isWindowFullyContained(
-            win,
-            within: stage.frame,
-            inset: StageTopologyPlanner.safeWindowInset)
+            win, within: stage.frame, inset: StageTopologyPlanner.safeWindowInset)
     }
 
     internal static func isWindowOnDisplay(_ win: StageRect, _ disp: DisplayInfo) -> Bool {
         StageTopologyPlanner.isWindowFullyContained(
-            win,
-            within: disp.frame,
-            inset: StageTopologyPlanner.safeWindowInset
+            win, within: disp.frame, inset: StageTopologyPlanner.safeWindowInset
         ) || disp.frame.intersects(win)
     }
 
@@ -445,31 +481,21 @@ extension VirtualStageManager {
         clearHold: Bool = false,
         msg: String? = nil
     ) -> StageOutcome {
+        let curLease = leaseMode
         let resolvedLease: OwnedStageLeaseMode =
             if id != nil {
-                (lease == .none) ? ((leaseMode == .none) ? .isolatedStage : leaseMode) : lease
+                (lease == .none) ? ((curLease == .none) ? .isolatedStage : curLease) : lease
             } else {
                 .none
             }
         let mode: StageMode = (id != nil) ? .virtualStage : .keepBehind
-        leaseMode = resolvedLease
-        activeStageDisplayID = id
-        expectedMainDisplayID = mainID
-        activeMode = mode
+        let clearPlacement = (id == nil || resolvedLease == .headlessCanvas)
         if id != nil {
             degradedReason = nil
             if windowState == .degradedKeepBehind {
                 windowState = .backgroundMain
             }
-            if resolvedLease == .headlessCanvas {
-                lastAttachedEdge = nil
-                lastHostDisplayID = nil
-                lastCornerMargins = nil
-            }
         } else {
-            lastAttachedEdge = nil
-            lastHostDisplayID = nil
-            lastCornerMargins = nil
             if let degraded {
                 recallHoldReason = clearHold ? nil : recallHoldReason
                 degradedReason = degraded.rawValue
@@ -482,20 +508,17 @@ extension VirtualStageManager {
                 windowState = (degraded != nil) ? .degradedKeepBehind : resolvedUnparkedState()
             }
         }
-        let edgeHint = lastAttachedEdge
-        let hostHint = lastHostDisplayID
-        let marginsHint = lastCornerMargins
-        let curPrefs = stagePrefs
         cursorFenceSync.withLock {
-            $0.generation = $0.generation &+ 1
+            $0.generation &+= 1
             $0.activeMode = mode
             $0.leaseMode = resolvedLease
             $0.stageDisplayID = id
             $0.expectedMainDisplayID = mainID
-            $0.attachedEdge = edgeHint
-            $0.hostDisplayID = hostHint
-            $0.cornerMargins = marginsHint
-            $0.stagePrefs = curPrefs
+            if clearPlacement {
+                $0.attachedEdge = nil
+                $0.hostDisplayID = nil
+                $0.cornerMargins = nil
+            }
         }
         refreshCursorFenceGeometry()
         return (msg != nil)
@@ -525,10 +548,7 @@ extension VirtualStageManager {
         let overlapped =
             liveStage.isMain
             || allHuman.contains(where: { liveStage.frame.intersects($0.frame) })
-        if mirrored || overlapped {
-            return (false, false, true)
-        }
-        return (true, false, false)
+        return (mirrored || overlapped) ? (false, false, true) : (true, false, false)
     }
 
     internal func configureAndProtectMain(
@@ -539,15 +559,11 @@ extension VirtualStageManager {
         stageOrigin: StagePoint
     ) async -> (StageFallbackReason, String)? {
         _ = stageOrigin
-        // Only unmirror our owned virtual stage (LiveSystemDisplayController also unmirrors any peer
-        // mirroring stageID), preserving user-configured human-to-human mirror sets (e.g. projector).
         let unmirrorIDs = [stageID]
         do {
             try await withInternalTopologyMutationAsync(refreshFence: true) {
                 try displayController.configureDisplayTopology(
-                    origins: origins,
-                    unmirrorDisplayIDs: unmirrorIDs
-                )
+                    origins: origins, unmirrorDisplayIDs: unmirrorIDs)
                 await sleepIfNeeded(topologySettleDelayNanoseconds)
             }
         } catch {
@@ -558,7 +574,7 @@ extension VirtualStageManager {
         }
 
         var check = isStageIsolatedFromViewer(mainID: mainID, stageID: stageID)
-        let normalizedOrigins: [(displayID: UInt32, origin: StagePoint)] = origins.map { item in
+        let normalizedOrigins = origins.map { item in
             (
                 item.displayID,
                 StagePoint(x: item.origin.x - mainOrigin.x, y: item.origin.y - mainOrigin.y)
@@ -567,16 +583,12 @@ extension VirtualStageManager {
         for _ in 0..<maxMainDisplayCorrections where !check.ok {
             await withInternalTopologyMutationAsync(refreshFence: true) {
                 try? displayController.configureDisplayTopology(
-                    origins: normalizedOrigins,
-                    unmirrorDisplayIDs: unmirrorIDs
-                )
+                    origins: normalizedOrigins, unmirrorDisplayIDs: unmirrorIDs)
                 await sleepIfNeeded(topologySettleDelayNanoseconds)
             }
             check = isStageIsolatedFromViewer(mainID: mainID, stageID: stageID)
         }
-        if check.ok {
-            return nil
-        }
+        if check.ok { return nil }
         if check.mainUsurped {
             return (
                 .usurpedMainDisplayRollback,
@@ -614,12 +626,9 @@ extension VirtualStageManager {
                 }
                 if !restoreOrigins.isEmpty {
                     try? displayController.configureDisplayOrigins(
-                        restoreOrigins.map { ($0.id, $0.frame.origin) }
-                    )
+                        restoreOrigins.map { ($0.id, $0.frame.origin) })
                 }
-                if settle {
-                    await sleepIfNeeded(topologySettleDelayNanoseconds)
-                }
+                if settle { await sleepIfNeeded(topologySettleDelayNanoseconds) }
             }
         }
         return setStage(

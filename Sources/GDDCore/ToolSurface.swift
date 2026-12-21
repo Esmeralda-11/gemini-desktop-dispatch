@@ -153,6 +153,9 @@ public enum Tools {
                 "scope": p("string", "Inspection scope.", values: ["summary", "doctor", "slots", "profile"]),
                 "include_models": p("boolean", "Include discovered models/levels."),
                 "list_folders": p("boolean", "Read authorized folders zero-UI."),
+                "live_smoke": p(
+                    "boolean",
+                    "Run non-destructive 4-step live UI smoke check (zero send, zero focus steal)."),
                 "set_profile": p("string", "Update routing profile.", values: ["balanced", "power", "fast"]),
                 "slot_action": p("string", "Slot pool action.", values: ["init", "status", "release"]),
                 "slot": p("string", "Slot ID or lease_id."),
@@ -760,7 +763,15 @@ public struct ToolExecutor: Sendable {
             }
             return ToolCallOutcome(payload: .object(obj))
         case "doctor":
-            _ = pipeline.reapStaleRuns()
+            if args["live_smoke"]?.boolValue == true {
+                let smoke = await pipeline.runDoctorLiveSmoke()
+                return ToolCallOutcome(
+                    payload: smoke.toJSON(version: Tools.version, executionMode: "daemon"),
+                    isError: !smoke.ok && !smoke.skipped)
+            }
+            if await pipeline.driver.sessionInteractiveState() == .active {
+                _ = pipeline.reapStaleRuns()
+            }
             let incM = args["include_models"]?.boolValue ?? false
             let listF = args["list_folders"]?.boolValue ?? false
             let doc: DoctorReport

@@ -14,9 +14,15 @@ public struct ExecutionPipeline: Sendable {
     public let nowProvider: @Sendable () -> Double
     public static let maxConcurrentDesktopImageRuns = 6
     public static let maxConcurrentDesktopAskRuns = 6
+    internal struct PendingBindPauseEntry: Sendable {
+        var lastActiveAt: Double?
+        var inactiveSince: Double?
+        var accumulatedPausedSeconds: Double = 0
+    }
     internal struct AutoDrainGateState: Sendable {
         var provider: @Sendable () -> Bool
         var onQueueEnqueued: (@Sendable () -> Void)? = nil
+        var pendingBindPauses: [String: PendingBindPauseEntry] = [:]
     }
     internal let autoDrainGate: OSAllocatedUnfairLock<AutoDrainGateState>
     internal static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
@@ -36,6 +42,34 @@ public struct ExecutionPipeline: Sendable {
 
     internal func notifyQueueEnqueued() {
         autoDrainGate.withLock { $0.onQueueEnqueued }?()
+    }
+
+    @discardableResult
+    internal func observePendingBindElapsed(
+        runId: String, createdAt: Double, now: Double, isActive: Bool
+    ) -> Double {
+        autoDrainGate.withLock { state in
+            if state.pendingBindPauses.count > 256, state.pendingBindPauses[runId] == nil {
+                state.pendingBindPauses.removeAll(keepingCapacity: true)
+            }
+            var entry = state.pendingBindPauses[runId] ?? PendingBindPauseEntry()
+            if isActive {
+                if let since = entry.inactiveSince {
+                    entry.accumulatedPausedSeconds += max(0, now - since)
+                    entry.inactiveSince = nil
+                }
+                entry.lastActiveAt = now
+            } else if entry.inactiveSince == nil {
+                entry.inactiveSince = entry.lastActiveAt ?? min(now, createdAt)
+            }
+            state.pendingBindPauses[runId] = entry
+            let extraPaused = entry.inactiveSince.map { max(0, now - $0) } ?? 0
+            return max(0, (now - createdAt) - entry.accumulatedPausedSeconds - extraPaused)
+        }
+    }
+
+    internal func clearPendingBindTracking(runId: String) {
+        autoDrainGate.withLock { _ = $0.pendingBindPauses.removeValue(forKey: runId) }
     }
 
     public init(
@@ -172,11 +206,56 @@ public struct ExecutionPipeline: Sendable {
             return
         }
         await driver.releaseRecallHold(reason: "needs_approval")
-        await driver.parkWindowOnStageIfEnabled()
+        if await driver.sessionInteractiveState() == .active {
+            await driver.parkWindowOnStageIfEnabled()
+        }
     }
 
     internal func parkStageUnlessApprovalPending() async {
-        if !hasPendingApprovalRuns() { await driver.parkWindowOnStageIfEnabled() }
+        guard !hasPendingApprovalRuns(), await driver.sessionInteractiveState() == .active else {
+            return
+        }
+        await driver.parkWindowOnStageIfEnabled()
+    }
+
+    private func evaluateLiveSmokeGateNow() async -> LiveSmokeReport? {
+        let now = nowProvider()
+        let sum = ledger.summary(limit: 10, sessionId: nil)
+        let leasedBusy = workspace.slotStatus().filter { !workspace.isSlotClaimable($0, at: now) }.count
+        let busySlots = leasedBusy + uiActor.inFlightHarvestRunIds().count
+        let sessionState = await driver.sessionInteractiveState()
+        let isWinFront = await driver.isGeminiWindowFrontmost()
+        let frontmost =
+            isWinFront ? true : await driver.isUserActivelyUsingGeminiForeground()
+        return LiveSmokeReport.evaluatePreflightGate(
+            runningRuns: sum.runningRuns,
+            queuedRuns: sum.queuedRuns,
+            needsApprovalRuns: sum.needsApprovalRuns,
+            busySlots: busySlots,
+            isGeminiFrontmost: frontmost,
+            sessionState: sessionState)
+    }
+
+    public func runDoctorLiveSmoke() async -> LiveSmokeReport {
+        if let gated = await evaluateLiveSmokeGateNow() { return gated }
+        if await uiActor.hasPendingSerialWaiters() {
+            let state = await driver.sessionInteractiveState()
+            return LiveSmokeReport(
+                ok: false, skipped: true, skipReason: .skippedBusySlots,
+                exitCode: LiveSmokeReport.skippedExitCode, sessionState: state,
+                notes: ["Skipped live-smoke due to pending serial UI waiters."])
+        }
+        do {
+            return try await uiActor.withSerialUI {
+                if let gated = await self.evaluateLiveSmokeGateNow() { return gated }
+                return await self.driver.runLiveSmoke()
+            }
+        } catch {
+            let state = await driver.sessionInteractiveState()
+            return LiveSmokeReport(
+                ok: false, exitCode: 1, sessionState: state,
+                notes: ["Live smoke aborted: \(Security.scrubSecrets(error.localizedDescription))"])
+        }
     }
 
     public static func isQuotaOrRateLimitError(_ message: String) -> Bool {

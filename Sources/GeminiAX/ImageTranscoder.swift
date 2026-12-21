@@ -316,4 +316,25 @@ public enum ImageTranscoder {
         }
         return buffer as Data
     }
+
+    /// Generates an in-memory `64x64` transparent-corner PNG payload for `gdd doctor --live-smoke`.
+    public static func makeSmokeTestPNGData(width: Int = 64, height: Int = 64) throws -> Data {
+        let w = max(8, width)
+        let h = max(8, height)
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard
+            let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else {
+            throw ClipboardGuardError.encodingFailed("Failed to allocate smoke-test PNG context.")
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(red: 0.24, green: 0.38, blue: 0.09, alpha: 1.0))
+        ctx.fill(CGRect(x: 4, y: 4, width: max(1, w - 8), height: max(1, h - 8)))
+        guard let cgImg = ctx.makeImage() else {
+            throw ClipboardGuardError.encodingFailed("Failed to render smoke-test CGImage.")
+        }
+        return try encodeImage(cgImg, utType: .png, quality: nil)
+    }
 }

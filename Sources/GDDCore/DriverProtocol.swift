@@ -170,6 +170,144 @@ public enum TurnState: Codable, Sendable, Equatable {
     case failed(reason: String)
 }
 
+public enum SessionInteractiveState: String, Codable, Sendable, Equatable {
+    case active
+    case displayAsleepUnlocked = "display_asleep_unlocked"
+    case screenLocked = "screen_locked"
+}
+
+public enum LiveSmokeSkipReason: String, Codable, Sendable, Equatable {
+    case skippedBusySlots = "skipped_busy_slots"
+    case skippedUserFrontmost = "skipped_user_frontmost"
+    case skippedSessionInactive = "skipped_session_inactive"
+}
+
+public struct LiveSmokeStepResult: Codable, Sendable, Equatable {
+    public var name: String
+    public var ok: Bool
+    public var detail: String?
+
+    public init(name: String, ok: Bool, detail: String? = nil) {
+        self.name = name
+        self.ok = ok
+        self.detail = detail
+    }
+}
+
+public struct LiveSmokeReport: Codable, Sendable, Equatable {
+    public static let skippedExitCode: Int32 = 2
+    public var ok: Bool
+    public var skipped: Bool
+    public var skipReason: LiveSmokeSkipReason?
+    public var exitCode: Int32
+    public var sessionState: SessionInteractiveState
+    public var initialFrontmostPID: Int32?
+    public var finalFrontmostPID: Int32?
+    public var focusStolen: Bool
+    public var clipboardRestored: Bool
+    public var sendClicked: Bool
+    public var steps: [LiveSmokeStepResult]
+    public var stageStatus: StageStatusSnapshot?
+    public var notes: [String]
+
+    public init(
+        ok: Bool,
+        skipped: Bool = false,
+        skipReason: LiveSmokeSkipReason? = nil,
+        exitCode: Int32? = nil,
+        sessionState: SessionInteractiveState = .active,
+        initialFrontmostPID: Int32? = nil,
+        finalFrontmostPID: Int32? = nil,
+        focusStolen: Bool = false,
+        clipboardRestored: Bool = false,
+        sendClicked: Bool = false,
+        steps: [LiveSmokeStepResult] = [],
+        stageStatus: StageStatusSnapshot? = nil,
+        notes: [String] = []
+    ) {
+        self.ok = ok
+        self.skipped = skipped
+        self.skipReason = skipReason
+        self.exitCode = exitCode ?? (skipped ? Self.skippedExitCode : (ok ? 0 : 1))
+        self.sessionState = sessionState
+        self.initialFrontmostPID = initialFrontmostPID
+        self.finalFrontmostPID = finalFrontmostPID
+        self.focusStolen = focusStolen
+        self.clipboardRestored = clipboardRestored
+        self.sendClicked = sendClicked
+        self.steps = steps
+        self.stageStatus = stageStatus
+        self.notes = notes
+    }
+
+    public static func evaluatePreflightGate(
+        runningRuns: Int,
+        queuedRuns: Int,
+        needsApprovalRuns: Int,
+        busySlots: Int,
+        isGeminiFrontmost: Bool,
+        sessionState: SessionInteractiveState
+    ) -> LiveSmokeReport? {
+        if sessionState != .active {
+            return LiveSmokeReport(
+                ok: false, skipped: true, skipReason: .skippedSessionInactive,
+                exitCode: skippedExitCode, sessionState: sessionState,
+                notes: ["Skipped live-smoke: session state is '\(sessionState.rawValue)'."])
+        }
+        if runningRuns > 0 || queuedRuns > 0 || needsApprovalRuns > 0 || busySlots > 0 {
+            let counts =
+                "running=\(runningRuns), queued=\(queuedRuns), "
+                + "needs_approval=\(needsApprovalRuns), busy_slots=\(busySlots)"
+            return LiveSmokeReport(
+                ok: false, skipped: true, skipReason: .skippedBusySlots,
+                exitCode: skippedExitCode, sessionState: sessionState,
+                notes: ["Skipped live-smoke due to active workload or busy slots (\(counts))."])
+        }
+        if isGeminiFrontmost {
+            return LiveSmokeReport(
+                ok: false, skipped: true, skipReason: .skippedUserFrontmost,
+                exitCode: skippedExitCode, sessionState: sessionState,
+                notes: ["Skipped live-smoke because Gemini.app is frontmost."])
+        }
+        return nil
+    }
+
+    public func toJSON(version: String, executionMode: String) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "ok": .bool(ok),
+            "skipped": .bool(skipped),
+            "skip_reason": skipReason.map { .string($0.rawValue) } ?? .null,
+            "exit_code": .int(Int(exitCode)),
+            "version": .string(version),
+            "scope": .string("doctor"),
+            "live_smoke": .bool(true),
+            "execution_mode": .string(executionMode),
+            "session_state": .string(sessionState.rawValue),
+            "initial_frontmost_pid": initialFrontmostPID.map { .int(Int($0)) } ?? .null,
+            "final_frontmost_pid": finalFrontmostPID.map { .int(Int($0)) } ?? .null,
+            "focus_stolen": .bool(focusStolen),
+            "clipboard_restored": .bool(clipboardRestored),
+            "send_clicked": .bool(sendClicked),
+            "steps": .array(
+                steps.map { step in
+                    .object([
+                        "name": .string(step.name),
+                        "ok": .bool(step.ok),
+                        "detail": step.detail.map(JSONValue.string) ?? .null,
+                    ])
+                }),
+            "notes": .array(notes.map { .string(Security.scrubSecrets($0)) }),
+        ]
+        if let stageStatus,
+            let raw = try? JSONEncoder().encode(stageStatus),
+            let stageJSON = try? JSONDecoder().decode(JSONValue.self, from: raw)
+        {
+            obj["stage_status"] = stageJSON
+        }
+        return .object(obj)
+    }
+}
+
 public struct DoctorReport: Codable, Sendable, Equatable {
     public var ok: Bool, version: String, appInstalled, appRunning, axTrusted, focusPreserved: Bool
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
@@ -310,6 +448,8 @@ public protocol GeminiDriving: Sendable {
     func isConversationGenerating(_ conversationId: String) async -> Bool
     func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe
     func dismissOrphanSidebarDeleteModals() async -> Int
+    func sessionInteractiveState() async -> SessionInteractiveState
+    func runLiveSmoke() async -> LiveSmokeReport
 }
 
 public enum ConversationGenerationProbe: Sendable, Equatable {
@@ -419,6 +559,14 @@ extension GeminiDriving {
     }
 
     public func dismissOrphanSidebarDeleteModals() async -> Int { 0 }
+
+    public func sessionInteractiveState() async -> SessionInteractiveState { .active }
+
+    public func runLiveSmoke() async -> LiveSmokeReport {
+        LiveSmokeReport(
+            ok: false, exitCode: 1,
+            notes: ["Live smoke is not implemented by this driver."])
+    }
 }
 
 public enum FailureReasonSanitizer {

@@ -310,8 +310,11 @@ extension ExecutionPipeline {
     {
         let counts = Task.isCancelled ? (running: 0, queued: 0) : ledger.activeRunningAndQueuedCounts()
         if Task.isCancelled { return BackgroundKeeperTickReport(shortCircuited: true) }
+        let sessionState = await driver.sessionInteractiveState()
+        let isSessionActive = (sessionState == .active)
         let cfg = loadConfig()
-        let reconciledQuarantine = await reconcileExpiredQuarantinedSlots(now: now)
+        let reconciledQuarantine =
+            isSessionActive ? await reconcileExpiredQuarantinedSlots(now: now) : false
         var diskDeletedCount = 0
         var diskReclaimedBytes: UInt64 = 0
         if cfg.snapshotGC.enabled,
@@ -325,7 +328,10 @@ extension ExecutionPipeline {
             }
         }
         let hasPendingApprovals = hasPendingApprovalRuns()
-        if counts.running == 0 && counts.queued == 0 && !hasPendingApprovals
+        let hasLeasedSlots =
+            !isSessionActive
+            && ledger.loadAllSlots().contains { $0.status == "leased" || $0.status == "acquiring" }
+        if counts.running == 0 && counts.queued == 0 && !hasPendingApprovals && !hasLeasedSlots
             && (!reconciledQuarantine || ledger.queuedRunCount() == 0)
         {
             let didWork = reconciledQuarantine || diskDeletedCount > 0
@@ -365,6 +371,57 @@ extension ExecutionPipeline {
             else { return false }
             report.reapedOrphanIds.append(run.runId)
             return true
+        }
+        if !isSessionActive {
+            if hasPendingApprovals {
+                for approvalRun in ledger.listPendingApprovalRuns(limit: 16) {
+                    if Task.isCancelled { break }
+                    guard approvalRun.status == .needsApproval,
+                        !(await uiActor.isHarvestInFlight(approvalRun.runId)),
+                        approvalRun.strategy.usesSlot, let slotPath = approvalRun.folder,
+                        let st = workspace.readValidBeacon(
+                            slotPath: slotPath, expectedNonce: approvalRun.runNonce)?
+                            .status?.lowercased(),
+                        ["done", "failed"].contains(st)
+                    else { continue }
+                    if let u = try? await pollSingleRunOnce(
+                        approvalRun, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+                    {
+                        recordPollOutcome(u)
+                    }
+                }
+            }
+            for run in ledger.listActiveSlotRuns(limit: 24) {
+                if Task.isCancelled { break }
+                guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)) else {
+                    continue
+                }
+                if let slotPath = run.folder,
+                    let st = workspace.readValidBeacon(
+                        slotPath: slotPath, expectedNonce: run.runNonce)?.status?.lowercased(),
+                    ["done", "failed", "needs_approval", "blocked"].contains(st)
+                {
+                    if let u = try? await pollSingleRunOnce(
+                        run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+                    {
+                        recordPollOutcome(u)
+                    }
+                }
+            }
+            for slot in ledger.loadAllSlots()
+            where slot.status == "leased" || slot.status == "acquiring" {
+                guard let rid = slot.runId, let liveRun = ledger.getRun(rid),
+                    liveRun.status == .running || liveRun.status == .needsApproval,
+                    Self.slotOwnsRun(slot, liveRun)
+                else { continue }
+                workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now)
+            }
+            for activeRun in ledger.listRuns(limit: 64, activeOnly: true)
+            where activeRun.status == .running && activeRun.conversationId.hasPrefix("pending-") {
+                _ = observePendingBindElapsed(
+                    runId: activeRun.runId, createdAt: activeRun.createdAt, now: now, isActive: false)
+            }
+            return report
         }
         if hasPendingApprovals {
             let frontmostForApproval = await driver.isGeminiWindowFrontmost()

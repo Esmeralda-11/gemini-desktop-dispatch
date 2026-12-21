@@ -44,8 +44,9 @@ extension ExecutionPipeline {
             try Task.checkCancellation()
             await autoDrainIfAllowed()
             try Task.checkCancellation()
+            let sessionActive = (await driver.sessionInteractiveState() == .active)
             let multiAsk =
-                runIds.count > 1
+                sessionActive && runIds.count > 1
                 && runIds.contains {
                     guard let r = states[$0] else { return false }
                     return (r.strategy == .ask || r.strategy == .askImage) && !r.status.isTerminal
@@ -444,15 +445,22 @@ extension ExecutionPipeline {
                 active.conversationId = resolved.id
             }
         }
-        guard active.conversationId.hasPrefix("pending-") else { return (active, nil) }
+        guard active.conversationId.hasPrefix("pending-") else {
+            clearPendingBindTracking(runId: active.runId)
+            return (active, nil)
+        }
         try Task.checkCancellation()
-        guard ctx.wallElapsed < pendingConversationTimeoutSeconds else {
+        let activePendingElapsed = observePendingBindElapsed(
+            runId: active.runId, createdAt: active.createdAt, now: ctx.now, isActive: true)
+        guard activePendingElapsed < pendingConversationTimeoutSeconds else {
             try Task.checkCancellation()
+            clearPendingBindTracking(runId: active.runId)
             let timeoutSec = Int(pendingConversationTimeoutSeconds.rounded())
             let timeoutReason =
                 "pending_conversation_bind_timeout: sidebar conversation ID ('\(active.conversationId)') "
                 + "could not be resolved within \(timeoutSec)s."
-            let failed = try await failActiveRun(active, reason: timeoutReason, forceNewConversation: true, ctx: ctx)
+            let failed = try await failActiveRun(
+                active, reason: timeoutReason, forceNewConversation: true, ctx: ctx)
             return (active, failed)
         }
         return (active, Self.withElapsed(active, ctx.wallElapsed))
@@ -694,12 +702,26 @@ extension ExecutionPipeline {
     private func pollSingleRunBody(
         _ current: RunRecord, verifyProfile: VerifyProfile, checkAXNow: Bool, autoDrain: Bool
     ) async throws -> RunRecord {
-        let now = Date().timeIntervalSince1970
+        let now = nowProvider()
         let ctx = RunPollContext(
-            verifyProfile: verifyProfile, wallElapsed: max(0, now - current.createdAt), now: now, autoDrain: autoDrain)
+            verifyProfile: verifyProfile, wallElapsed: max(0, now - current.createdAt), now: now,
+            autoDrain: autoDrain)
         let initialProbe = probeSlotBeacon(for: current)
-        if let settled = try await settleSlotRunFromBeacon(current, beacon: initialProbe.validBeacon, ctx: ctx) {
+        if let settled = try await settleSlotRunFromBeacon(
+            current, beacon: initialProbe.validBeacon, ctx: ctx)
+        {
+            clearPendingBindTracking(runId: current.runId)
             return settled
+        }
+        if await driver.sessionInteractiveState() != .active {
+            if current.conversationId.hasPrefix("pending-") {
+                _ = observePendingBindElapsed(
+                    runId: current.runId, createdAt: current.createdAt, now: now, isActive: false)
+            }
+            if current.strategy.usesSlot, let sid = current.slotId {
+                workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId, now: now)
+            }
+            return Self.withElapsed(current, ctx.wallElapsed)
         }
         let (active, pendingOutcome) = try await resolvePendingRunIfNeeded(current, ctx: ctx)
         if let pendingOutcome { return pendingOutcome }

@@ -787,18 +787,12 @@ struct HeadlessAndUURemoteLifecycleTests {
     }
 
     @Test(
-        "PowerAssertionController holds ref-counted sleep assertion, bounded display wake, and 0 idle footprint"
+        "PowerAssertionController holds ref-counted sleep assertion, 0 display pulse & 0 idle footprint"
     )
     func powerAssertionControllerRefCountTimeoutAndDaemonIdleBoot() async throws {
         let driver = MockPowerDriver()
         let gate = StageAutomationState()
-        let headlessFlag = OSAllocatedUnfairLock<Bool>(initialState: true)
-        let power = PowerAssertionController(
-            driver: driver,
-            automationState: gate,
-            isHeadlessOrDisplayAsleepProvider: { headlessFlag.withLock { $0 } },
-            displayAssertionMaxNanoseconds: 60_000_000
-        )
+        let power = PowerAssertionController(driver: driver)
 
         // 1. Completely idle -> 0 assertions, 0 process activities.
         #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
@@ -809,10 +803,15 @@ struct HeadlessAndUURemoteLifecycleTests {
         power.syncInFlightWorkloadCount(2)
         #expect(power.snapshot.holdingSystemSleepAssertion == true)
         #expect(power.snapshot.holdingProcessActivity == true)
+        #expect(power.snapshot.holdingDisplaySleepAssertion == false)
         let sysCount = driver.state.withLock {
             $0.activeAssertions.values.filter { $0 == .preventUserIdleSystemSleep }.count
         }
+        let dispCount = driver.state.withLock {
+            $0.activeAssertions.values.filter { $0 == .preventUserIdleDisplaySleep }.count
+        }
         #expect(sysCount == 1)
+        #expect(dispCount == 0)
 
         power.releaseExecutionLease(lease1)
         #expect(power.snapshot.holdingSystemSleepAssertion == true)
@@ -821,19 +820,12 @@ struct HeadlessAndUURemoteLifecycleTests {
         power.syncInFlightWorkloadCount(0)
         #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
 
-        // 3. Headless UI automation pulses `PreventUserIdleDisplaySleep` and auto-releases on timeout or `gate.end()`:
+        // 3. Automation gate transitions NEVER pulse `PreventUserIdleDisplaySleep`:
         gate.begin(nowMs: 10_000)
-        #expect(power.snapshot.holdingDisplaySleepAssertion == true)
-        try await Task.sleep(nanoseconds: 110_000_000)
         #expect(power.snapshot.holdingDisplaySleepAssertion == false)
+        #expect(driver.state.withLock { $0.activeAssertions.isEmpty } == true)
         gate.end(nowMs: 10_200)
         #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
-
-        // When an awake human display is present (`headlessFlag == false`), no display assertion is created:
-        headlessFlag.withLock { $0 = false }
-        gate.begin(nowMs: 20_000)
-        #expect(power.snapshot.holdingDisplaySleepAssertion == false)
-        gate.end(nowMs: 20_100)
 
         // 4. `GDDDaemon(autoEnsureOnStart: true)` on pure headless idle keeps 0 virtual displays & 0 power assertions:
         let tempDir = URL(
@@ -1167,17 +1159,15 @@ struct HeadlessAndUURemoteLifecycleTests {
     }
 
     @Test(
-        "v5.8 PowerAssertionController 45s cap, shutdown observer detach, display TOCTOU & independent sleep handles"
+        "v5.8.2 PowerAssertionController independent system sleep handles, zero display pulse & shutdown freeze"
     )
     func v58PowerAssertionShutdownDisplayTOCTOUAndIndependentHandles() async {
-        #expect(PowerAssertionController.defaultDisplayAssertionMaxNanoseconds == 45_000_000_000)
-
         final class ScriptedPowerDriver: PowerAssertionDriving, @unchecked Sendable {
             var nextID: UInt32 = 1
             var failNextSystemSleepCreate = false
             var failNextProcessActivity = false
-            var onCreateDisplayAssertion: (() -> Void)?
             var systemCreateCalls = 0
+            var displayCreateCalls = 0
             var activityBeginCalls = 0
             var activeAssertions: [UInt32: PowerAssertionKind] = [:]
             var activeActivities: Set<UUID> = []
@@ -1191,7 +1181,7 @@ struct HeadlessAndUURemoteLifecycleTests {
                         return nil
                     }
                 } else if kind == .preventUserIdleDisplaySleep {
-                    onCreateDisplayAssertion?()
+                    displayCreateCalls += 1
                 }
                 let id = nextID
                 nextID += 1
@@ -1227,15 +1217,13 @@ struct HeadlessAndUURemoteLifecycleTests {
 
         // 1. Independent creation of systemAssertionID and processActivityToken:
         driver.failNextSystemSleepCreate = true
-        let power = PowerAssertionController(
-            driver: driver,
-            automationState: gate,
-            isHeadlessOrDisplayAsleepProvider: { true }
-        )
+        let power = PowerAssertionController(driver: driver)
         let lease = power.acquireExecutionLease()
         #expect(power.snapshot.holdingSystemSleepAssertion == false)
         #expect(power.snapshot.holdingProcessActivity == true)
+        #expect(power.snapshot.holdingDisplaySleepAssertion == false)
         #expect(driver.systemCreateCalls == 1)
+        #expect(driver.displayCreateCalls == 0)
         #expect(driver.activityBeginCalls == 1)
 
         // Next reconcile creates ONLY the missing systemAssertionID without re-creating processActivityToken!
@@ -1249,20 +1237,12 @@ struct HeadlessAndUURemoteLifecycleTests {
         power.syncInFlightWorkloadCount(0)
         #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
 
-        // 2. Display assertion TOCTOU: automation ends mid-createAssertion -> immediately releases new assertion!
-        driver.onCreateDisplayAssertion = {
-            gate.end(nowMs: 50_000)
-        }
-        gate.begin(nowMs: 49_900)
-        #expect(power.snapshot.holdingDisplaySleepAssertion == false)
-        #expect(driver.activeAssertions.isEmpty == true)
-        driver.onCreateDisplayAssertion = nil
-
-        // 3. Explicit shutdown() sets isShutdown, unregisters automation observers, and blocks late re-acquisition:
+        // 2. Explicit shutdown() sets isShutdown, creates 0 display assertions, and blocks re-acquisition:
         let activeLease = power.acquireExecutionLease()
         gate.begin(nowMs: 60_000)
         #expect(power.snapshot.holdingSystemSleepAssertion == true)
-        #expect(power.snapshot.holdingDisplaySleepAssertion == true)
+        #expect(power.snapshot.holdingDisplaySleepAssertion == false)
+        #expect(driver.displayCreateCalls == 0)
 
         power.shutdown()
         #expect(power.isShutdown == true)
@@ -1277,6 +1257,7 @@ struct HeadlessAndUURemoteLifecycleTests {
         power.releaseExecutionLease(activeLease)
         #expect(power.snapshot.isCompletelyIdleZeroFootprint == true)
         #expect(driver.activeAssertions.isEmpty == true)
+        #expect(driver.displayCreateCalls == 0)
     }
 
     @Test(

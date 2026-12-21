@@ -240,6 +240,7 @@ extension GeminiDriver {
     }
 
     public func parkWindowOnStageIfEnabled() async {
+        guard await sessionInteractiveState() == .active else { return }
         if await isUserActivelyUsingGeminiForeground() { return }
         if stagePrefsStore?.loadSavedPrefs()?.backend == StageBackendPreference.none { return }
         guard let snap = (await stageController?.handle(.status))?.status, snap.daemonRunning,
@@ -248,7 +249,7 @@ extension GeminiDriver {
         else { return }
         let stageEligible =
             (snap.activeMode == .virtualStage)
-            || (snap.virtualDisplayAvailable && snap.degradedReason == nil)
+            || (snap.virtualDisplayAvailable && snap.degradedReason != "manual_stage_off")
         if stageEligible { _ = await stageController?.handle(.park(respectRecallHold: true)) }
     }
 

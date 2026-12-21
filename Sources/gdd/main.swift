@@ -22,8 +22,10 @@ func printUsage() {
           gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--json]
           gdd setup [--non-interactive] [--profile balanced|power|fast] [--slots-root PATH] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
           gdd dispatch --stdin-json [--detach] | gdd continue --stdin-json [--detach]
-          gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--json]
-          gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--intent I] [--folder P] [--repo P] [--diff D] [--output-file P] [--wait-seconds <15..1800>] [--detach] [--review-gate]
+          gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--live-smoke] [--json]
+          gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--live-smoke] [--json]
+          gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--intent I] [--folder P]
+                  [--repo P] [--diff D] [--output-file P] [--wait-seconds <15..1800>] [--detach] [--review-gate]
           gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <15..1800>] [--output-file <path>] | gdd slot [status|init|release] [<slot|lease_id>]
           gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--state-dir <path>] [--socket <path>] [--json]
           gdd update [--check | --set-source <dir> [--if-unset]] [--state-dir <path>] [--json]
@@ -135,13 +137,16 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
             let p = try CLIParser.parse(
                 args,
                 valued: ["--set-profile", "--slot-action", "--slot"],
-                allowedFlags: ["--json", "--models", "--include-models", "--list-folders"],
+                allowedFlags: [
+                    "--json", "--models", "--include-models", "--list-folders", "--live-smoke",
+                ],
                 commandLabel: "`gdd inspect`"
             )
             if p.flags.contains("--models") || p.flags.contains("--include-models") {
                 payload["include_models"] = .bool(true)
             }
             if p.flags.contains("--list-folders") { payload["list_folders"] = .bool(true) }
+            if p.flags.contains("--live-smoke") { payload["live_smoke"] = .bool(true) }
             for k in ["--set-profile", "--slot-action", "--slot"] {
                 if let v = p.last(k) {
                     payload[String(k.dropFirst(2)).replacingOccurrences(of: "-", with: "_")] = .string(v)
@@ -214,7 +219,7 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
             valued: ["--state-dir", "--socket"],
             allowedFlags: [
                 "--models", "--include-models", "--list-folders", "--include-private-folders",
-                "--self-test", "--json",
+                "--self-test", "--live-smoke", "--json",
             ],
             helpTokens: ["-h", "--help"],
             commandLabel: "`gdd doctor`"
@@ -241,6 +246,64 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         ? DaemonClient(stateDir: customStateDir, socketPath: customSocket, identity: client.identity)
         : client
     let driver = DaemonBackedDoctorDriver(client: effectiveClient)
+    if parsed.has("--live-smoke") {
+        let out = await effectiveClient.executeTool(
+            name: "inspect",
+            arguments: .object(["scope": .string("doctor"), "live_smoke": .bool(true)]))
+        let rpcCode = out.payload["error_code"]?.stringValue ?? ""
+        let payload: JSONValue
+        if rpcCode != "daemon_unavailable", rpcCode != "daemon_timeout",
+            out.payload["live_smoke"]?.boolValue == true
+        {
+            payload = out.payload
+        } else {
+            let localDriver = GeminiDriver(
+                stagePrefsStore: StageUserPrefsStore(stateDir: customStateDir))
+            let localReport: LiveSmokeReport
+            if let exec = try? ToolExecutor(driver: localDriver, profileStateDir: customStateDir) {
+                localReport = await exec.pipeline.runDoctorLiveSmoke()
+            } else {
+                localReport = await localDriver.runLiveSmoke()
+            }
+            payload = localReport.toJSON(version: Tools.version, executionMode: "local_fallback")
+        }
+        let skipped = payload["skipped"]?.boolValue ?? false
+        let ok = payload["ok"]?.boolValue ?? false
+        let exitCode = Int32(
+            payload["exit_code"]?.intValue
+                ?? (skipped ? Int(LiveSmokeReport.skippedExitCode) : (ok ? 0 : 1)))
+        if json {
+            print(payload.prettyPrintedJSONString())
+        } else if skipped {
+            let reason = payload["skip_reason"]?.stringValue ?? "skipped"
+            let session = payload["session_state"]?.stringValue ?? "unknown"
+            print(
+                "Gemini Desktop Dispatch Live Smoke (v\(Tools.version)): SKIPPED (\(reason), "
+                    + "session=\(session), exit=\(exitCode))")
+            for n in payload["notes"]?.arrayValue?.compactMap(\.stringValue) ?? [] {
+                print("  note: \(n)")
+            }
+        } else {
+            let focusStolen = payload["focus_stolen"]?.boolValue ?? false
+            let clipOK = payload["clipboard_restored"]?.boolValue ?? false
+            let session = payload["session_state"]?.stringValue ?? "active"
+            print(
+                "Gemini Desktop Dispatch Live Smoke (v\(Tools.version)): "
+                    + "\(ok ? "PASS" : "FAIL") | session=\(session) "
+                    + "| focus_stolen=\(focusStolen) | clipboard_restored=\(clipOK) "
+                    + "| send_clicked=false")
+            for step in payload["steps"]?.arrayValue ?? [] {
+                let name = step["name"]?.stringValue ?? "step"
+                let stepOK = step["ok"]?.boolValue ?? false
+                let detail = step["detail"]?.stringValue ?? ""
+                print("  \(stepOK ? "✓" : "✗") \(name)" + (detail.isEmpty ? "" : ": \(detail)"))
+            }
+            for n in payload["notes"]?.arrayValue?.compactMap(\.stringValue) ?? [] {
+                print("  note: \(n)")
+            }
+        }
+        return exitCode
+    }
     if parsed.has("--self-test") {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(
             "gdd-selftest-\(UUID().uuidString)", isDirectory: true)

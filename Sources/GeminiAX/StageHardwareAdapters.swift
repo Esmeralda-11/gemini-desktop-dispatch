@@ -209,6 +209,65 @@ public enum StageSystemEnvironmentResolver {
     }
 }
 
+public enum SystemSessionProbe {
+    public static let screenIsLockedKey = "CGSSessionScreenIsLocked"
+    public static let onConsoleKey = kCGSessionOnConsoleKey
+
+    public static func isScreenLocked(in sessionDict: [String: Any]?) -> Bool {
+        guard let sessionDict else { return false }
+        if (sessionDict[screenIsLockedKey] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        if let onConsole = (sessionDict[onConsoleKey] as? NSNumber)?.boolValue, !onConsole {
+            return true
+        }
+        return false
+    }
+
+    public static func liveIsScreenLocked() -> Bool {
+        isScreenLocked(in: CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
+    public static func defaultScreenLockReader(forLiveDisplay: Bool) -> (@Sendable () -> Bool) {
+        if forLiveDisplay {
+            return { SystemSessionProbe.liveIsScreenLocked() }
+        }
+        return { false }
+    }
+
+    public static func areAllOnlineHumanViewersAsleep(
+        displays: [DisplayInfo],
+        ownedStageIDs: Set<UInt32> = []
+    ) -> Bool {
+        let humanViewers = displays.filter {
+            !ownedStageIDs.contains($0.id)
+                && $0.frame.isValidPositive
+                && $0.reclassified(ownedStageIDs: ownedStageIDs).role.isHumanViewer
+        }
+        return !humanViewers.isEmpty && humanViewers.allSatisfy(\.isAsleep)
+    }
+
+    public static func resolveInteractiveState(
+        isScreenLocked: Bool,
+        screenLockLatched: Bool = false,
+        displaySleepLatched: Bool = false,
+        sleepPaused: Bool = false,
+        displays: [DisplayInfo],
+        ownedStageIDs: Set<UInt32> = []
+    ) -> SessionInteractiveState {
+        if isScreenLocked || screenLockLatched {
+            return .screenLocked
+        }
+        if displaySleepLatched
+            || sleepPaused
+            || areAllOnlineHumanViewersAsleep(displays: displays, ownedStageIDs: ownedStageIDs)
+        {
+            return .displayAsleepUnlocked
+        }
+        return .active
+    }
+}
+
 public protocol SystemDisplayControlling: Sendable {
     var isVirtualDisplayAvailable: Bool { get }
 

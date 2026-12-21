@@ -26,17 +26,43 @@ struct StageContractTests {
         #expect(StageTopologyPlanner.isInactiveOrDummyDisplay(unknUndersizedDummy) == true)
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [unknUndersizedDummy]) == true)
 
-        let asleepOrInactive = DisplayInfo(
+        let asleepPhysicalExternal = DisplayInfo(
             id: 11,
             frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
             isMain: true,
             isBuiltin: false,
             vendorNumber: 0x10AC,
-            isActive: true,
+            isActive: false,
             isAsleep: true
         )
-        #expect(asleepOrInactive.role == .inactiveOrDummy)
-        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [asleepOrInactive]) == true)
+        #expect(asleepPhysicalExternal.role == .physicalViewer)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [asleepPhysicalExternal]) == false)
+
+        let asleepRemoteVirtualViewer = DisplayInfo(
+            id: 13,
+            frame: StageRect(x: 0, y: 0, width: 1280, height: 720),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0,
+            isActive: false,
+            isAsleep: true,
+            hasPhysicalFramebuffer: false
+        )
+        #expect(asleepRemoteVirtualViewer.role == .externalVirtualViewer)
+        #expect(
+            StageTopologyPlanner.isHeadlessEnvironment(displays: [asleepRemoteVirtualViewer]) == false)
+
+        let offlineDummyNotAsleep = DisplayInfo(
+            id: 14,
+            frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+            isMain: true,
+            isBuiltin: false,
+            vendorNumber: 0x10AC,
+            isActive: false,
+            isAsleep: false
+        )
+        #expect(offlineDummyNotAsleep.role == .inactiveOrDummy)
+        #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [offlineDummyNotAsleep]) == true)
 
         let closedClamshellBuiltin = DisplayInfo(
             id: 12,
@@ -44,6 +70,8 @@ struct StageContractTests {
             isMain: true,
             isBuiltin: true,
             vendorNumber: 0x0610,
+            isActive: false,
+            isAsleep: true,
             isClamshellClosed: true
         )
         #expect(closedClamshellBuiltin.role == .inactiveOrDummy)

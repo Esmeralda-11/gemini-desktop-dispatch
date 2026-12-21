@@ -22,6 +22,7 @@ public enum OwnedStageLeaseMode: String, Codable, Sendable, Equatable {
 public actor VirtualStageManager: StageControlling {
     public nonisolated static let defaultHeadlessIdleGraceNanoseconds: UInt64 = 15_000_000_000
     public nonisolated static let reconfigFreezeSafetyTimeoutNanoseconds: UInt64 = 5_000_000_000
+    public nonisolated static let wakeHealLateDisplayWindowNanoseconds: UInt64 = 15_000_000_000
 
     internal struct CursorFenceSyncState: Sendable {
         var activeMode: StageMode = .keepBehind
@@ -36,6 +37,9 @@ public actor VirtualStageManager: StageControlling {
         var cornerMargins: StageCornerMargins?
         var stagePrefs = StageUserPrefs(updatedAtMs: 0)
         var sleepPaused = false
+        var displaySleepLatched = false
+        var screenLockLatched = false
+        var pendingWakeHealUntilNs: UInt64 = 0
         var internalTopologyMutationDepth: Int = 0
         var reconfigFreezeSequence: UInt64 = 0
         var reconfigFreezeGeneration: UInt64 = 0
@@ -46,6 +50,10 @@ public actor VirtualStageManager: StageControlling {
         var wallDiagnostics = CursorWallDiagnosticState()
         var fastSnapshotSink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?
         var upgradeWallIfNeeded: (@Sendable () -> Void)?
+
+        var isSessionPausedForWall: Bool {
+            sleepPaused || displaySleepLatched || screenLockLatched
+        }
     }
 
     internal nonisolated let displayController: any SystemDisplayControlling
@@ -53,6 +61,7 @@ public actor VirtualStageManager: StageControlling {
     internal nonisolated let prefsStore: StageWindowPrefsStore?
     internal nonisolated let stagePrefsStore: StageUserPrefsStore?
     internal nonisolated let systemEnvironmentReader: StageSystemEnvironmentReader
+    internal nonisolated let screenLockReader: @Sendable () -> Bool
     internal nonisolated let automationState: StageAutomationState
     internal nonisolated let daemonPID: Int32?
     internal nonisolated let moveVerifyDelayNanoseconds: UInt64
@@ -70,22 +79,31 @@ public actor VirtualStageManager: StageControlling {
     private var stageTransactionWaiters: [CheckedContinuation<Void, Never>] = []
 
     internal var ownedStageAllocation: VirtualDisplayAllocation?
-    internal var leaseMode: OwnedStageLeaseMode = .none
     internal var lastHeadlessActivityUptimeNs: UInt64 = 0
-    internal var activeStageDisplayID: UInt32?
-    internal var expectedMainDisplayID: UInt32?
     internal var isWindowTransactionInFlight = false
-    internal var activeMode: StageMode = .keepBehind
     internal var windowState: StageWindowState = .backgroundMain
     internal var lastMainScreenFrame: StageRect?
     internal var transientClampedMainFrame: StageRect?
     internal var lastWindowTransactionEndedAtUptimeNs: UInt64?
     internal var recallHoldReason: String?
     internal var degradedReason: String?
-    internal var stagePrefs: StageUserPrefs
-    internal var lastAttachedEdge: StageAttachedEdge?
-    internal var lastHostDisplayID: UInt32?
-    internal var lastCornerMargins: StageCornerMargins?
+
+    internal var leaseMode: OwnedStageLeaseMode {
+        cursorFenceSync.withLock { $0.leaseMode }
+    }
+    internal var activeStageDisplayID: UInt32? {
+        cursorFenceSync.withLock { $0.stageDisplayID }
+    }
+    internal var expectedMainDisplayID: UInt32? {
+        cursorFenceSync.withLock { $0.expectedMainDisplayID }
+    }
+    internal var activeMode: StageMode {
+        cursorFenceSync.withLock { $0.activeMode }
+    }
+    internal var stagePrefs: StageUserPrefs {
+        get { cursorFenceSync.withLock { $0.stagePrefs } }
+        set { cursorFenceSync.withLock { $0.stagePrefs = newValue } }
+    }
 
     public init(
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
@@ -93,6 +111,7 @@ public actor VirtualStageManager: StageControlling {
         prefsStore: StageWindowPrefsStore? = nil,
         stagePrefsStore: StageUserPrefsStore? = nil,
         systemEnvironmentReader: StageSystemEnvironmentReader? = nil,
+        screenLockReader: (@Sendable () -> Bool)? = nil,
         automationState: StageAutomationState = .shared,
         moveVerifyDelayNanoseconds: UInt64 = 30_000_000,
         topologySettleDelayNanoseconds: UInt64 = 30_000_000,
@@ -106,18 +125,21 @@ public actor VirtualStageManager: StageControlling {
         maxWindowMoveAttempts: Int = 3,
         daemonPID: Int32? = nil
     ) {
+        let isLiveDisplay = (displayController is LiveSystemDisplayController)
         self.displayController = displayController
         self.windowPositioner = windowPositioner
         self.prefsStore = prefsStore
         self.stagePrefsStore = stagePrefsStore
         self.automationState = automationState
         let loadedPrefs = stagePrefsStore?.loadPrefs() ?? StageUserPrefs(updatedAtMs: 0)
-        self.stagePrefs = loadedPrefs
         self.systemEnvironmentReader =
             systemEnvironmentReader
-            ?? ((displayController is LiveSystemDisplayController)
+            ?? (isLiveDisplay
                 ? StageSystemEnvironmentResolver.liveRead
                 : StageSystemEnvironmentResolver.deterministicDefault)
+        self.screenLockReader =
+            screenLockReader
+            ?? SystemSessionProbe.defaultScreenLockReader(forLiveDisplay: isLiveDisplay)
         self.lastMainScreenFrame = prefsStore?.loadLastMainScreenFrame()
         self.moveVerifyDelayNanoseconds = moveVerifyDelayNanoseconds
         self.topologySettleDelayNanoseconds = topologySettleDelayNanoseconds
@@ -156,15 +178,36 @@ public actor VirtualStageManager: StageControlling {
             if stageTransactionWaiters.isEmpty {
                 isStageTransactionActive = false
             } else {
-                let next = stageTransactionWaiters.removeFirst()
-                next.resume()
+                stageTransactionWaiters.removeFirst().resume()
             }
         }
         return try await operation()
     }
 
-    public var currentLeaseMode: OwnedStageLeaseMode {
-        leaseMode
+    public var currentLeaseMode: OwnedStageLeaseMode { leaseMode }
+
+    public func sessionInteractiveState() async -> SessionInteractiveState {
+        sessionInteractiveState(for: displayController.onlineDisplays())
+    }
+
+    internal nonisolated func resolveSessionInteractiveState(
+        displays: [DisplayInfo],
+        ownedIDs: Set<UInt32>
+    ) -> SessionInteractiveState {
+        let latches = cursorFenceSync.withLock {
+            ($0.screenLockLatched, $0.displaySleepLatched, $0.sleepPaused)
+        }
+        return SystemSessionProbe.resolveInteractiveState(
+            isScreenLocked: screenLockReader(),
+            screenLockLatched: latches.0,
+            displaySleepLatched: latches.1,
+            sleepPaused: latches.2,
+            displays: displays,
+            ownedStageIDs: ownedIDs)
+    }
+
+    internal func sessionInteractiveState(for displays: [DisplayInfo]) -> SessionInteractiveState {
+        resolveSessionInteractiveState(displays: displays, ownedIDs: ownedDisplayIDSet())
     }
 
     public func isBackendDisabledByPrefs() -> Bool {
@@ -175,15 +218,12 @@ public actor VirtualStageManager: StageControlling {
     internal func reloadStagePrefsIfStored() -> StageUserPrefs {
         if let saved = stagePrefsStore?.loadSavedPrefs() {
             stagePrefs = saved
-            cursorFenceSync.withLock { $0.stagePrefs = saved }
         }
         return stagePrefs
     }
 
     internal func persistStagePrefs() {
-        let cur = stagePrefs
-        cursorFenceSync.withLock { $0.stagePrefs = cur }
-        _ = stagePrefsStore?.savePrefs(cur)
+        _ = stagePrefsStore?.savePrefs(stagePrefs)
     }
 
     internal func ownedDisplayIDSet() -> Set<UInt32> {
@@ -199,9 +239,7 @@ public actor VirtualStageManager: StageControlling {
         excludingStageID: UInt32? = nil
     ) -> [DisplayInfo] {
         var excluded = ownedDisplayIDSet()
-        if let excludingStageID {
-            excluded.insert(excludingStageID)
-        }
+        if let excludingStageID { excluded.insert(excludingStageID) }
         return displays.filter {
             !excluded.contains($0.id)
                 && $0.frame.isValidPositive
@@ -224,7 +262,11 @@ public actor VirtualStageManager: StageControlling {
     internal func reclaimHeadlessCanvasIfIdleLocked(force: Bool) async -> Bool {
         guard ownedStageAllocation != nil else { return false }
         let displays = displayController.onlineDisplays()
+        guard sessionInteractiveState(for: displays) == .active else { return false }
         guard leaseMode == .headlessCanvas || viewerDisplays(in: displays).isEmpty else {
+            return false
+        }
+        if leaseMode == .isolatedStage && hasPendingWakeHealWindow {
             return false
         }
         if isLiveRenderDemandActive() {
@@ -301,8 +343,10 @@ public actor VirtualStageManager: StageControlling {
                     || reason == "draining_for_upgrade"
                     || reason.hasPrefix("signal_")
                 if !isDaemonShutdown {
-                    stagePrefs.backend = .none
-                    stagePrefs.updatedAtMs = StageAutomationState.currentEpochMs()
+                    var prefs = stagePrefs
+                    prefs.backend = .none
+                    prefs.updatedAtMs = StageAutomationState.currentEpochMs()
+                    stagePrefs = prefs
                     persistStagePrefs()
                 }
                 return await shutdownLocked(reason: reason, manualStageOff: !isDaemonShutdown)
@@ -311,41 +355,35 @@ public actor VirtualStageManager: StageControlling {
     }
 
     internal func configureStage(_ directive: StageDirective) async -> StageOutcome {
-        await withStageTransaction {
-            await configureStageLocked(directive)
-        }
+        await withStageTransaction { await configureStageLocked(directive) }
     }
 
     private func configureStageLocked(_ directive: StageDirective) async -> StageOutcome {
-        _ = reloadStagePrefsIfStored()
+        var prefs = reloadStagePrefsIfStored()
         var resetCircuit = false
         if let backend = directive.backendPreference {
-            stagePrefs.backend = backend
+            prefs.backend = backend
             if backend == .auto { resetCircuit = true }
         }
-        if let edge = directive.edgePreference {
-            stagePrefs.edge = edge
-        }
+        if let edge = directive.edgePreference { prefs.edge = edge }
         if let wall = directive.cursorWallEnabled {
-            stagePrefs.cursorWall = wall
+            prefs.cursorWall = wall
             if wall { resetCircuit = true }
         }
-        if let hk = directive.passthroughHotkey {
-            stagePrefs.passthroughHotkey = hk
-        }
-        stagePrefs.updatedAtMs = StageAutomationState.currentEpochMs()
+        if let hk = directive.passthroughHotkey { prefs.passthroughHotkey = hk }
+        prefs.updatedAtMs = StageAutomationState.currentEpochMs()
+        stagePrefs = prefs
         persistStagePrefs()
 
         if directive.backendPreference == StageBackendPreference.none {
             return await shutdownLocked(
                 reason: directive.reason ?? "configure_backend_none", manualStageOff: true)
         }
-
+        defer { refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit) }
+        let displays = displayController.onlineDisplays()
         if directive.backendPreference == .auto {
             if degradedReason == "manual_stage_off" { degradedReason = nil }
-            let displays = displayController.onlineDisplays()
             if viewerDisplays(in: displays).isEmpty && !isLiveRenderDemandActive() {
-                refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
                 return outcome("Enabled virtual stage (backend=auto, pure headless idle 0 displays).")
             }
             let ensured = await ensureStageLocked(requestedWindowSize: directive.windowSize)
@@ -356,42 +394,28 @@ public actor VirtualStageManager: StageControlling {
                 _ = await reconcileTopologyAfterSystemEventLocked(
                     reason: directive.reason ?? "configure_edge")
             }
-            refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
             return outcome(ensured.message ?? "Enabled virtual stage (backend=auto).")
         }
-
         if directive.edgePreference != nil {
-            if stagePrefs.backend == .none {
-                refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
+            if prefs.backend == .none {
                 return outcome(
-                    "Saved virtual stage edge preference '\(stagePrefs.edge.rawValue)' (stage is off).")
+                    "Saved virtual stage edge preference '\(prefs.edge.rawValue)' (stage is off).")
             }
-            let displays = displayController.onlineDisplays()
             if viewerDisplays(in: displays).isEmpty {
-                refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
                 return outcome(
-                    "Saved virtual stage edge preference '\(stagePrefs.edge.rawValue)' "
-                        + "for external viewer sessions."
-                )
+                    "Saved virtual stage edge preference '\(prefs.edge.rawValue)' "
+                        + "for external viewer sessions.")
             }
-            if activeStage(in: displays) != nil {
-                let migrated = await reconcileTopologyAfterSystemEventLocked(
+            return (activeStage(in: displays) != nil)
+                ? await reconcileTopologyAfterSystemEventLocked(
                     reason: directive.reason ?? "configure_edge")
-                refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
-                return migrated
-            }
-            let ensured = await ensureStageLocked(requestedWindowSize: directive.windowSize)
-            refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
-            return ensured
+                : await ensureStageLocked(requestedWindowSize: directive.windowSize)
         }
-
-        refreshCursorFenceGeometry(resetCircuitBreaker: resetCircuit)
-        let wallState = stagePrefs.cursorWall ? "on" : "off"
+        let wallState = prefs.cursorWall ? "on" : "off"
         return outcome(
-            "Updated virtual stage preferences (backend=\(stagePrefs.backend.rawValue), "
-                + "edge=\(stagePrefs.edge.rawValue), wall=\(wallState), "
-                + "hotkey=\(stagePrefs.passthroughHotkey.rawValue))."
-        )
+            "Updated virtual stage preferences (backend=\(prefs.backend.rawValue), "
+                + "edge=\(prefs.edge.rawValue), wall=\(wallState), "
+                + "hotkey=\(prefs.passthroughHotkey.rawValue)).")
     }
 
     public func statusSnapshot(daemonRunning: Bool = true) -> StageStatusSnapshot {
@@ -415,25 +439,27 @@ public actor VirtualStageManager: StageControlling {
         let effectiveWindowState: StageWindowState =
             (stageDisp == nil && windowState == .cloakedOnStage) ? .degradedKeepBehind : windowState
         let env = readEnvironment(for: displays)
+        let syncHints = cursorFenceSync.withLock {
+            ($0.attachedEdge, $0.cornerMargins, $0.hostDisplayID, $0.wallDiagnostics, $0.isSessionPausedForWall)
+        }
         let inferred =
             (!isHeadless)
             ? stageDisp.flatMap {
                 StageTopologyPlanner.inferAttachedEdge(
-                    stageFrame: $0.frame,
-                    hostFrames: viewers.map(\.frame))
+                    stageFrame: $0.frame, hostFrames: viewers.map(\.frame))
             }
             : nil
         let resolvedEdge: StageAttachedEdge? =
-            (!isHeadless && stageDisp != nil) ? (inferred?.edge ?? lastAttachedEdge) : nil
+            (!isHeadless && stageDisp != nil) ? (inferred?.edge ?? syncHints.0) : nil
         let resolvedMargins: StageCornerMargins? =
-            (!isHeadless && stageDisp != nil) ? (inferred?.margins ?? lastCornerMargins) : nil
+            (!isHeadless && stageDisp != nil) ? (inferred?.margins ?? syncHints.1) : nil
         let resolvedHostID: UInt32? =
             (!isHeadless && stageDisp != nil)
-            ? (viewers.first(where: { $0.frame == inferred?.hostFrame })?.id ?? lastHostDisplayID
+            ? (viewers.first(where: { $0.frame == inferred?.hostFrame })?.id ?? syncHints.2
                 ?? mainDisp?.id)
             : nil
-        let wallDiag = cursorFenceSync.withLock { $0.wallDiagnostics }
-        let frozen = isTopologyReconfigurationFrozen
+        let wallDiag = syncHints.3
+        let frozen = isTopologyReconfigurationFrozen || syncHints.4
         let allowHardwareWarp = !viewers.contains { $0.role == .externalVirtualViewer }
         let effectiveWallBackend: CursorWallBackend =
             (isHeadless || !prefs.cursorWall || wallDiag.backend == .disabled)
@@ -480,12 +506,14 @@ public actor VirtualStageManager: StageControlling {
         guard !isWindowTransactionInFlight,
             !isTopologyReconfigurationFrozen,
             !isPerformingInternalTopologyMutation,
+            !cursorFenceSync.withLock({ $0.isSessionPausedForWall }),
             leaseMode != .headlessCanvas,
             StageWindowPrefsStore.isValidMainScreenFrame(frame)
         else {
             return false
         }
         let displays = displayController.onlineDisplays()
+        guard sessionInteractiveState(for: displays) == .active else { return false }
         let ownedIDs = ownedDisplayIDSet()
         guard let mainDisp = primaryOrRecallMain(in: displays),
             mainDisp.reclassified(ownedStageIDs: ownedIDs).role.isHumanViewer,
@@ -517,12 +545,15 @@ public actor VirtualStageManager: StageControlling {
         fallbackHostID: UInt32? = nil,
         keepExistingIfNil: Bool = false
     ) {
-        lastAttachedEdge =
-            keepExistingIfNil ? (placement.attachedEdge ?? lastAttachedEdge) : placement.attachedEdge
         let resolvedHost = placement.hostDisplay?.id ?? fallbackHostID
-        lastHostDisplayID = keepExistingIfNil ? (resolvedHost ?? lastHostDisplayID) : resolvedHost
-        lastCornerMargins =
-            keepExistingIfNil ? (placement.cornerMargins ?? lastCornerMargins) : placement.cornerMargins
+        cursorFenceSync.withLock { s in
+            s.attachedEdge =
+                keepExistingIfNil ? (placement.attachedEdge ?? s.attachedEdge) : placement.attachedEdge
+            s.hostDisplayID = keepExistingIfNil ? (resolvedHost ?? s.hostDisplayID) : resolvedHost
+            s.cornerMargins =
+                keepExistingIfNil
+                ? (placement.cornerMargins ?? s.cornerMargins) : placement.cornerMargins
+        }
     }
 
     public func ensureStage(requestedWindowSize: StageSize? = nil) async -> StageOutcome {
@@ -532,10 +563,17 @@ public actor VirtualStageManager: StageControlling {
     }
 
     internal func ensureStageLocked(requestedWindowSize: StageSize? = nil) async -> StageOutcome {
-        _ = reloadStagePrefsIfStored()
-        if stagePrefs.backend == .none {
-            stagePrefs.backend = .auto
-            stagePrefs.updatedAtMs = StageAutomationState.currentEpochMs()
+        var prefs = reloadStagePrefsIfStored()
+        let displays = displayController.onlineDisplays()
+        let sessionState = sessionInteractiveState(for: displays)
+        guard sessionState == .active else {
+            return outcome(
+                "Deferred stage provisioning while session is '\(sessionState.rawValue)'.")
+        }
+        if prefs.backend == .none {
+            prefs.backend = .auto
+            prefs.updatedAtMs = StageAutomationState.currentEpochMs()
+            stagePrefs = prefs
             persistStagePrefs()
         }
         if degradedReason == "manual_stage_off" {
@@ -546,7 +584,6 @@ public actor VirtualStageManager: StageControlling {
             requestedWindowSize
             ?? windowPositioner.readGeminiWindowFrame()?.size
             ?? StageDisplayConstants.defaultWindowSize
-        let displays = displayController.onlineDisplays()
         maybeHotUpgradeCursorWallIfTrusted(displays: displays)
         let viewers = viewerDisplays(in: displays)
 
@@ -570,6 +607,8 @@ public actor VirtualStageManager: StageControlling {
         requireExistingOwned: Bool = false
     ) async -> (outcome: StageOutcome, actionTag: String?) {
         let canvasSize = StageDisplayConstants.headlessCanvasSize
+        var activeCanvasID: UInt32?
+        var actionTag: String?
         if let owned = ownedStageAllocation,
             let existing = displays.first(where: { $0.id == owned.displayID })
         {
@@ -579,129 +618,96 @@ public actor VirtualStageManager: StageControlling {
                     lease: .none,
                     degraded: .stageBecameMainDisplay,
                     msg: "Virtual display API unavailable while stage collided with sole display, "
-                        + "degraded to keep_behind."
-                )
-                return (out, "detached_unowned_headless_stage")
+                        + "degraded to keep_behind.")
+                return (out, nil)
             }
             let needsResize =
                 abs(existing.frame.width - canvasSize.width) > 1.0
                 || abs(existing.frame.height - canvasSize.height) > 1.0
-            if needsResize {
-                let resized = await reconfigureOwnedVirtualDisplay(
-                    token: owned.token,
-                    width: Int(canvasSize.width),
-                    height: Int(canvasSize.height))
-                if !resized {
-                    await teardownOwned(mainID: nil, settle: true)
-                    let created = await createFreshHeadlessCanvasLocked(
-                        canvasSize: canvasSize, relocateFrom: preWin)
-                    return (
-                        created.outcome,
-                        created.outcome.ok
-                            ? "recreated_headless_canvas"
-                            : "destroyed_unreconfigurable_headless_canvas"
-                    )
+            let resizedOK: Bool =
+                if needsResize {
+                    await reconfigureOwnedVirtualDisplay(
+                        token: owned.token,
+                        width: Int(canvasSize.width),
+                        height: Int(canvasSize.height))
+                } else {
+                    true
                 }
-            }
-            let liveFrame =
-                displayController.onlineDisplays().first(where: { $0.id == existing.id })?.frame
-                ?? existing.frame
-            let needsTopologyFix =
-                requireExistingOwned
-                || abs(liveFrame.x) > 1.0
-                || abs(liveFrame.y) > 1.0
-                || existing.isInMirrorSet
-                || existing.mirrorsDisplayID != 0
-            if needsTopologyFix {
-                await withInternalTopologyMutationAsync(refreshFence: true) {
-                    try? displayController.configureDisplayTopology(
-                        origins: [(existing.id, StagePoint(x: 0, y: 0))],
-                        unmirrorDisplayIDs: [existing.id]
-                    )
-                    await sleepIfNeeded(topologySettleDelayNanoseconds)
+            if resizedOK {
+                let liveFrame =
+                    displayController.onlineDisplays().first(where: { $0.id == existing.id })?.frame
+                    ?? existing.frame
+                if requireExistingOwned
+                    || abs(liveFrame.x) > 1.0
+                    || abs(liveFrame.y) > 1.0
+                    || existing.isInMirrorSet
+                    || existing.mirrorsDisplayID != 0
+                {
+                    await withInternalTopologyMutationAsync(refreshFence: true) {
+                        try? displayController.configureDisplayTopology(
+                            origins: [(existing.id, StagePoint(x: 0, y: 0))],
+                            unmirrorDisplayIDs: [existing.id])
+                        await sleepIfNeeded(topologySettleDelayNanoseconds)
+                    }
                 }
+                activeCanvasID = existing.id
+                actionTag = "transitioned_stage_to_headless_canvas"
+            } else {
+                await teardownOwned(mainID: nil, settle: true)
             }
-            lastAttachedEdge = nil
-            lastHostDisplayID = nil
-            lastCornerMargins = nil
-            _ = setStage(id: existing.id, mainID: nil, lease: .headlessCanvas)
-            if requireExistingOwned,
-                let curWin = windowPositioner.readGeminiWindowFrame() ?? preWin,
-                let liveCanvas = activeStage(in: displayController.onlineDisplays()),
-                !Self.isParked(curWin, on: liveCanvas)
-            {
-                _ = await relocateParkedWindow(from: curWin, toStageFrame: liveCanvas.frame)
-            }
-            return (
-                outcome("Headless 1920x1080 virtual canvas active."),
-                "transitioned_stage_to_headless_canvas"
-            )
-        }
-
-        if requireExistingOwned {
+        } else if requireExistingOwned {
             return (outcome(), nil)
-        }
-        if ownedStageAllocation != nil {
+        } else if ownedStageAllocation != nil {
             await teardownOwned(mainID: nil)
-        } else if let unownedStage = activeStage(in: displays) {
-            let out = setStage(
-                mainID: unownedStage.id,
-                lease: .none,
-                degraded: .stageBecameMainDisplay,
-                msg: "External stage collided with sole display, degraded to keep_behind."
-            )
-            return (out, "detached_unowned_headless_stage")
         }
-        guard displayController.isVirtualDisplayAvailable else {
-            let out = setStage(
-                mainID: nil,
-                lease: .none,
-                degraded: .virtualDisplayAPIUnavailable,
-                msg: "Virtual stage unavailable (virtual_display_api_unavailable), "
-                    + "degraded to keep_behind."
-            )
-            return (out, nil)
-        }
-        return await createFreshHeadlessCanvasLocked(canvasSize: canvasSize, relocateFrom: preWin)
-    }
 
-    private func createFreshHeadlessCanvasLocked(
-        canvasSize: StageSize,
-        relocateFrom preWin: StageRect?
-    ) async -> (outcome: StageOutcome, actionTag: String?) {
-        do {
-            let alloc = try await withInternalTopologyMutationAsync(refreshFence: true) {
-                let created = try displayController.createVirtualDisplay(
-                    Self.makeStageDisplaySpec(size: canvasSize))
-                ownedStageAllocation = created
-                try displayController.configureDisplayTopology(
-                    origins: [(created.displayID, StagePoint(x: 0, y: 0))],
-                    unmirrorDisplayIDs: [created.displayID]
-                )
-                await sleepIfNeeded(topologySettleDelayNanoseconds)
-                return created
+        if activeCanvasID == nil {
+            guard displayController.isVirtualDisplayAvailable else {
+                let out = setStage(
+                    mainID: nil,
+                    lease: .none,
+                    degraded: .virtualDisplayAPIUnavailable,
+                    msg: "Virtual stage unavailable (virtual_display_api_unavailable), "
+                        + "degraded to keep_behind.")
+                return (out, nil)
             }
-            lastAttachedEdge = nil
-            lastHostDisplayID = nil
-            lastCornerMargins = nil
-            _ = setStage(id: alloc.displayID, mainID: nil, lease: .headlessCanvas)
-            if let curWin = windowPositioner.readGeminiWindowFrame() ?? preWin,
-                let liveCanvas = activeStage(in: displayController.onlineDisplays()),
-                preWin != nil && !Self.isParked(curWin, on: liveCanvas)
-            {
-                _ = await relocateParkedWindow(from: curWin, toStageFrame: liveCanvas.frame)
+            do {
+                let alloc = try await withInternalTopologyMutationAsync(refreshFence: true) {
+                    let created = try displayController.createVirtualDisplay(
+                        Self.makeStageDisplaySpec(size: canvasSize))
+                    ownedStageAllocation = created
+                    try displayController.configureDisplayTopology(
+                        origins: [(created.displayID, StagePoint(x: 0, y: 0))],
+                        unmirrorDisplayIDs: [created.displayID])
+                    await sleepIfNeeded(topologySettleDelayNanoseconds)
+                    return created
+                }
+                activeCanvasID = alloc.displayID
+                actionTag = "recreated_headless_canvas"
+            } catch {
+                let out = await teardownOwned(
+                    mainID: nil,
+                    degraded: .displayConfigurationFailed,
+                    settle: true,
+                    msg: "Headless virtual canvas creation failed: \(error.localizedDescription)")
+                return (out, "destroyed_unreconfigurable_headless_canvas")
             }
-            let out = outcome("Created on-demand 1920x1080 headless virtual canvas at (0, 0).")
-            return (out, "recreated_headless_canvas")
-        } catch {
-            let out = await teardownOwned(
-                mainID: nil,
-                degraded: .displayConfigurationFailed,
-                settle: true,
-                msg: "Headless virtual canvas creation failed: \(error.localizedDescription)"
-            )
-            return (out, "destroyed_unreconfigurable_headless_canvas")
         }
+
+        guard let canvasID = activeCanvasID else { return (outcome(), nil) }
+        _ = setStage(id: canvasID, mainID: nil, lease: .headlessCanvas)
+        if (requireExistingOwned || preWin != nil),
+            let curWin = windowPositioner.readGeminiWindowFrame() ?? preWin,
+            let liveCanvas = activeStage(in: displayController.onlineDisplays()),
+            !Self.isParked(curWin, on: liveCanvas)
+        {
+            _ = await relocateParkedWindow(from: curWin, toStageFrame: liveCanvas.frame)
+        }
+        let msg =
+            (actionTag == "recreated_headless_canvas")
+            ? "Created on-demand 1920x1080 headless virtual canvas at (0, 0)."
+            : "Headless 1920x1080 virtual canvas active."
+        return (outcome(msg), actionTag)
     }
 
     internal static func makeStageDisplaySpec(size: StageSize) -> VirtualDisplaySpec {
@@ -729,9 +735,7 @@ public actor VirtualStageManager: StageControlling {
                     height: height,
                     refreshRate: 60.0,
                     hiDPI: false)) != nil
-            if ok {
-                await sleepIfNeeded(topologySettleDelayNanoseconds)
-            }
+            if ok { await sleepIfNeeded(topologySettleDelayNanoseconds) }
             return ok
         }
     }
@@ -780,8 +784,7 @@ public actor VirtualStageManager: StageControlling {
     }
 
     /// Unified provisioning, in-place resize, recreate fallback, multi-viewer origin shift,
-    /// all-viewer isolation verification, and post-transition re-park / rescue for both `ensureStage`
-    /// and `reconcileTopologyAfterSystemEvent`.
+    /// all-viewer isolation verification, and post-transition re-park / rescue.
     internal func provisionOrMigrateIsolatedStageLocked(
         displays: [DisplayInfo],
         viewers: [DisplayInfo],
@@ -839,18 +842,16 @@ public actor VirtualStageManager: StageControlling {
             let heightNeedsShrink =
                 (desiredPlacement.attachedEdge != .diagonalCorner)
                 && (existing.frame.height > desiredSize.height + 1.0)
-            let needsResize: Bool =
-                if exactSizeMatch {
-                    abs(existing.frame.width - desiredSize.width) > 1.0
-                        || abs(existing.frame.height - desiredSize.height) > 1.0
-                } else {
-                    existing.frame.width < desiredSize.width
-                        || existing.frame.height < desiredSize.height
-                        || heightNeedsShrink
-                        || (wasHeadlessCanvas
-                            && (abs(existing.frame.width - desiredSize.width) > 1.0
-                                || abs(existing.frame.height - desiredSize.height) > 1.0))
-                }
+            let sizeMismatch =
+                abs(existing.frame.width - desiredSize.width) > 1.0
+                || abs(existing.frame.height - desiredSize.height) > 1.0
+            let needsResize =
+                exactSizeMatch
+                ? sizeMismatch
+                : (existing.frame.width < desiredSize.width
+                    || existing.frame.height < desiredSize.height
+                    || heightNeedsShrink
+                    || (wasHeadlessCanvas && sizeMismatch))
 
             if !wasHeadlessCanvas
                 && !wasMainCollision
@@ -869,8 +870,7 @@ public actor VirtualStageManager: StageControlling {
                     id: existing.id,
                     mainID: targetMain.id,
                     lease: .isolatedStage,
-                    msg: "Virtual stage already active."
-                )
+                    msg: "Virtual stage already active.")
                 return (out, nil)
             }
 
@@ -896,8 +896,7 @@ public actor VirtualStageManager: StageControlling {
                             await teardownOwned(
                                 mainID: targetMain.id,
                                 rescue: (onExisting, winBefore, viewers),
-                                settle: true
-                            )
+                                settle: true)
                             do {
                                 let alloc = try displayController.createVirtualDisplay(
                                     Self.makeStageDisplaySpec(size: desiredSize))
@@ -913,21 +912,18 @@ public actor VirtualStageManager: StageControlling {
                             }
                         }
                     }
-
                     let topo = buildIsolatedTopologyOrigins(
                         placement: desiredPlacement,
                         targetMain: targetMain,
                         stageID: activeStageID,
                         stageOrigin: desiredOrigin,
-                        normalizeMainToZero: wasHeadlessCanvas || wasMainCollision
-                    )
+                        normalizeMainToZero: wasHeadlessCanvas || wasMainCollision)
                     return await configureAndProtectMain(
                         topo.origins,
                         mainID: targetMain.id,
                         mainOrigin: topo.mainOrigin,
                         stageID: activeStageID,
-                        stageOrigin: topo.stageOrigin
-                    )
+                        stageOrigin: topo.stageOrigin)
                 }
             if let fail = configFail {
                 let failTag =
@@ -939,8 +935,7 @@ public actor VirtualStageManager: StageControlling {
                     degraded: fail.0,
                     rescue: (onExisting, winBefore, viewers),
                     settle: true,
-                    msg: fail.1
-                )
+                    msg: fail.1)
                 return (out, failTag)
             }
 
@@ -1004,13 +999,10 @@ public actor VirtualStageManager: StageControlling {
                 mainID: refreshedViewers.first?.id ?? expectedMainDisplayID,
                 lease: .none,
                 degraded: reason,
-                msg: "Virtual stage unavailable (\(reason.rawValue)), degraded to keep_behind."
-            )
+                msg: "Virtual stage unavailable (\(reason.rawValue)), degraded to keep_behind.")
             return (out, "destroyed_unrelocatable_stage")
         case .createSingleStage(let main, let size, let origin):
-            targetMain = main
-            stageSize = size
-            stageOrigin = origin
+            (targetMain, stageSize, stageOrigin) = (main, size, origin)
         case .leaseHeadlessCanvas, .teardownStage:
             return await provisionHeadlessCanvasLocked(in: refreshed)
         }
@@ -1027,15 +1019,13 @@ public actor VirtualStageManager: StageControlling {
                     targetMain: targetMain,
                     stageID: created.displayID,
                     stageOrigin: stageOrigin,
-                    normalizeMainToZero: false
-                )
+                    normalizeMainToZero: false)
                 let resFail = await configureAndProtectMain(
                     topo.origins,
                     mainID: targetMain.id,
                     mainOrigin: topo.mainOrigin,
                     stageID: created.displayID,
-                    stageOrigin: topo.stageOrigin
-                )
+                    stageOrigin: topo.stageOrigin)
                 return (created, resFail)
             }
             fail = cfgFail
@@ -1048,8 +1038,7 @@ public actor VirtualStageManager: StageControlling {
                     lease: .isolatedStage,
                     msg: "Created adaptive virtual stage display "
                         + "(\(Int(stageSize.width))x\(Int(stageSize.height)), edge=\(edgeDesc)) "
-                        + "at (\(Int(stageOrigin.x)), \(Int(stageOrigin.y)))."
-                )
+                        + "at (\(Int(stageOrigin.x)), \(Int(stageOrigin.y))).")
                 return (out, "created_isolated_stage")
             }
         } catch {
@@ -1065,8 +1054,7 @@ public actor VirtualStageManager: StageControlling {
             degraded: resolvedFail.0,
             restoreOrigins: preAttemptDisplays,
             settle: true,
-            msg: resolvedFail.1
-        )
+            msg: resolvedFail.1)
         return (out, "destroyed_unrelocatable_stage")
     }
 
@@ -1094,11 +1082,10 @@ public actor VirtualStageManager: StageControlling {
             } ?? false
         let surviving = viewers.map(\.frame)
         var recalled = true
-        let isOffscreenOnViewers: Bool =
+        let isOffscreenOnViewers =
             if let winFrame, !surviving.isEmpty {
                 StageTopologyPlanner.isWindowOffscreen(
-                    windowFrame: winFrame,
-                    onlineDisplayFrames: surviving)
+                    windowFrame: winFrame, onlineDisplayFrames: surviving)
             } else {
                 false
             }

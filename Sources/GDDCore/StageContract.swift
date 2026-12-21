@@ -79,7 +79,6 @@ public final class StageAutomationState: Sendable {
         var activeDepth = 0
         var lastReleasedMs: Int64?
         var latestHumanSummonMs: Int64?
-        var beginHandlers: [UUID: @Sendable () -> Void] = [:]
         var idleReleaseHandlers: [UUID: @Sendable () -> Void] = [:]
     }
 
@@ -92,14 +91,9 @@ public final class StageAutomationState: Sendable {
     }
 
     public func begin(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
-        let beginCallbacks: [@Sendable () -> Void] = lock.withLock { s in
-            guard nowMs != .min else { return [] }
-            let transitionedFromZero = (s.activeDepth == 0)
+        lock.withLock { s in
+            guard nowMs != .min else { return }
             s.activeDepth += 1
-            return transitionedFromZero ? Array(s.beginHandlers.values) : []
-        }
-        for notify in beginCallbacks {
-            notify()
         }
     }
 
@@ -113,16 +107,6 @@ public final class StageAutomationState: Sendable {
         for notify in releaseHandlers {
             notify()
         }
-    }
-
-    public func registerBeginHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
-        let id = UUID()
-        lock.withLock { $0.beginHandlers[id] = handler }
-        return id
-    }
-
-    public func unregisterBeginHandler(_ id: UUID) {
-        _ = lock.withLock { $0.beginHandlers.removeValue(forKey: id) }
     }
 
     public func registerIdleReleaseHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
@@ -503,6 +487,7 @@ public enum DisplayRole: String, Codable, Sendable, Equatable, CaseIterable {
     public static func classify(
         id: UInt32,
         frame: StageRect,
+        isMain: Bool = false,
         isBuiltin: Bool,
         isActive: Bool,
         isAsleep: Bool,
@@ -512,6 +497,7 @@ public enum DisplayRole: String, Codable, Sendable, Equatable, CaseIterable {
         modelNumber: UInt32,
         ownedStageIDs: Set<UInt32> = []
     ) -> DisplayRole {
+        _ = isMain
         if ownedStageIDs.contains(id)
             || (vendorNumber == StageDisplayConstants.gddVendorID
                 && (modelNumber == StageDisplayConstants.gddStageProductID || modelNumber == 0))
@@ -519,8 +505,7 @@ public enum DisplayRole: String, Codable, Sendable, Equatable, CaseIterable {
             return .gddOwnedStage
         }
         if id == 0
-            || !isActive
-            || isAsleep
+            || (!isActive && !isAsleep)
             || (isBuiltin && isClamshellClosed)
             || !frame.isValidPositive
         {
@@ -608,6 +593,7 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
             ?? DisplayRole.classify(
                 id: id,
                 frame: frame,
+                isMain: isMain,
                 isBuiltin: isBuiltin,
                 isActive: isActive,
                 isAsleep: isAsleep,
@@ -664,6 +650,7 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
         copy.role = DisplayRole.classify(
             id: id,
             frame: frame,
+            isMain: isMain,
             isBuiltin: isBuiltin,
             isActive: isActive,
             isAsleep: isAsleep,
@@ -929,6 +916,11 @@ public struct StageOutcome: Codable, Sendable, Equatable {
 public protocol StageControlling: Sendable {
     func handle(_ directive: StageDirective) async -> StageOutcome
     func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot
+    func sessionInteractiveState() async -> SessionInteractiveState
+}
+
+extension StageControlling {
+    public func sessionInteractiveState() async -> SessionInteractiveState { .active }
 }
 
 // MARK: - Top-Level `gdd stage` CLI Contract & Pure Parser
