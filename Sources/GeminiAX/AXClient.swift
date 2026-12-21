@@ -15,20 +15,12 @@ public struct AXNode: Codable, Sendable, Equatable {
 
     public init(
         role: String, subrole: String? = nil, identifier: String? = nil, title: String? = nil,
-        description: String? = nil,
-        value: String? = nil, enabled: Bool? = nil, selected: Bool? = nil, help: String? = nil,
-        children: [AXNode]? = nil
+        description: String? = nil, value: String? = nil, enabled: Bool? = nil,
+        selected: Bool? = nil, help: String? = nil, children: [AXNode]? = nil
     ) {
-        self.role = role
-        self.subrole = subrole
-        self.identifier = identifier
-        self.title = title
-        self.description = description
-        self.value = value
-        self.enabled = enabled
-        self.selected = selected
-        self.help = help
-        self.children = children
+        (self.role, self.subrole, self.identifier, self.title) = (role, subrole, identifier, title)
+        (self.description, self.value, self.enabled) = (description, value, enabled)
+        (self.selected, self.help, self.children) = (selected, help, children)
     }
 
     public func descendants(where predicate: (AXNode) -> Bool) -> [AXNode] {
@@ -161,50 +153,32 @@ public struct AXClient: Sendable {
     private static let menuBarRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem"]
 
     internal struct WindowCandidate: Sendable, Equatable {
-        let index: Int
+        let index, childCount: Int
         let size: CGSize?
-        let isMinimized: Bool
+        let isMinimized, hasMainChrome: Bool
         let subrole: String?
-        let childCount: Int
-        let hasMainChrome: Bool
 
         init(
-            index: Int,
-            size: CGSize?,
-            isMinimized: Bool,
-            subrole: String? = "AXStandardWindow",
-            childCount: Int = 2,
-            hasMainChrome: Bool = false
+            index: Int, size: CGSize?, isMinimized: Bool, subrole: String? = "AXStandardWindow",
+            childCount: Int = 2, hasMainChrome: Bool = false
         ) {
-            self.index = index
-            self.size = size
-            self.isMinimized = isMinimized
-            self.subrole = subrole
-            self.childCount = childCount
-            self.hasMainChrome = hasMainChrome
+            (self.index, self.size, self.isMinimized) = (index, size, isMinimized)
+            (self.subrole, self.childCount, self.hasMainChrome) = (subrole, childCount, hasMainChrome)
         }
     }
 
     public init() {}
 
     public func installedAppURL() -> URL? {
-        [
-            "/Applications/Gemini.app",
-            NSString(string: "~/Applications/Gemini.app").expandingTildeInPath,
-        ]
-        .first { FileManager.default.fileExists(atPath: $0) }
-        .map { URL(fileURLWithPath: $0) }
+        ["/Applications/Gemini.app", NSString(string: "~/Applications/Gemini.app").expandingTildeInPath]
+            .first { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
     }
 
     public func isAppInstalled() -> Bool { installedAppURL() != nil }
-
     public func runningApp() -> NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.geminiBundleIdentifier)
-            .first {
-                !$0.isTerminated
-            }
+            .first { !$0.isTerminated }
     }
-
     public func isAXTrusted() -> Bool {
         AXIsProcessTrustedWithOptions(
             [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false] as CFDictionary)
@@ -547,19 +521,30 @@ public struct AXClient: Sendable {
             from: copyMultipleWithError(element, attributes: Self.shallowNodeAttributes).0, children: nil)
     }
 
+    public func snapshotNodeSync(
+        _ element: AXUIElement, maxDepth: Int, outlineRowLimit: Int = 1,
+        skipMessageListRows: Bool = true
+    ) -> AXNode {
+        buildNode(
+            element, depth: 0, maxDepth: max(0, maxDepth), outlineRowLimit: outlineRowLimit,
+            skipMessageListRows: skipMessageListRows) ?? readShallowNode(element)
+    }
+
+    public func readMenuItemMarkChar(_ element: AXUIElement) -> String? {
+        guard let raw: String = copyAttr(element, kAXMenuItemMarkCharAttribute) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     public func copyElementArrayAttribute(_ element: AXUIElement, attribute: String) -> [AXUIElement] {
         copyAttr(element, attribute) ?? []
     }
-
-    public func isWindowElementAlive(_ element: AXUIElement) -> Bool {
-        readRole(element) == "AXWindow"
-    }
-
+    public func isWindowElementAlive(_ element: AXUIElement) -> Bool { readRole(element) == "AXWindow" }
     public func isWindowMinimized(_ element: AXUIElement) -> Bool {
         boolValue(copyAttributeWithError(element, kAXMinimizedAttribute).0) == true
     }
 
-    public func visibleRowSnapshot(of outline: AXUIElement, fallbackRowLimit: Int = 50) -> (
+    public func visibleRowSnapshot(of outline: AXUIElement, fallbackRowLimit: Int = 250) -> (
         rows: [AXUIElement], isNativeVisible: Bool
     ) {
         let visible = copyElementArrayAttribute(outline, attribute: kAXVisibleRowsAttribute)
@@ -573,12 +558,9 @@ public struct AXClient: Sendable {
         return (fallback, false)
     }
 
-    public func visibleRowElements(of outline: AXUIElement, fallbackRowLimit: Int = 50)
-        -> [AXUIElement]
-    {
+    public func visibleRowElements(of outline: AXUIElement, fallbackRowLimit: Int = 250) -> [AXUIElement] {
         visibleRowSnapshot(of: outline, fallbackRowLimit: fallbackRowLimit).rows
     }
-
     public func totalOutlineRowCount(of outline: AXUIElement) -> Int {
         let rows = copyElementArrayAttribute(outline, attribute: kAXRowsAttribute)
         return rows.isEmpty ? visibleRowElements(of: outline).count : rows.count
@@ -728,16 +710,16 @@ public struct AXClient: Sendable {
     @discardableResult public func press(_ element: AXUIElement) -> AXError {
         performAction(element, kAXPressAction as String)
     }
-
     @discardableResult public func cancel(_ element: AXUIElement) -> AXError {
         performAction(element, kAXCancelAction as String)
+    }
+    @discardableResult public func scrollToVisible(_ element: AXUIElement) -> AXError {
+        performAction(element, "AXScrollToVisible")
     }
 
     @discardableResult public func performActionAsync(
         _ element: AXUIElement, action: String, timeout: Float = 2.0
-    )
-        -> AXAsyncPressToken
-    {
+    ) -> AXAsyncPressToken {
         let token = AXAsyncPressToken()
         let handle = AXElementHandle(element)
         Self.asyncPressPool.enqueue {
@@ -746,16 +728,10 @@ public struct AXClient: Sendable {
         }
         return token
     }
-
-    @discardableResult public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0)
-        -> AXAsyncPressToken
-    {
+    @discardableResult public func pressAsync(_ element: AXUIElement, timeout: Float = 2.0) -> AXAsyncPressToken {
         performActionAsync(element, action: kAXPressAction as String, timeout: timeout)
     }
-
-    @discardableResult public func showMenuAsync(_ element: AXUIElement, timeout: Float = 1.5)
-        -> AXAsyncPressToken
-    {
+    @discardableResult public func showMenuAsync(_ element: AXUIElement, timeout: Float = 1.5) -> AXAsyncPressToken {
         performActionAsync(element, action: kAXShowMenuAction as String, timeout: timeout)
     }
 
@@ -791,7 +767,7 @@ public struct AXClient: Sendable {
         {
             collectUnique(
                 findAllElements(
-                    in: outline, maxDepth: 5, outlineRowLimit: 50, skipMessageListRows: true,
+                    in: outline, maxDepth: 5, outlineRowLimit: 250, skipMessageListRows: true,
                     skipRoles: skipInAnchor
                 ) { $0.role == "AXMenu" }, into: &found)
         }
@@ -892,58 +868,7 @@ public struct AXClient: Sendable {
         }
     }
 
-    public static func matchesMenuBarPasteItem(
-        _ node: AXNode, cmdChar: String?, cmdModifiers: Int?
-    ) -> Bool {
-        guard node.role == "AXMenuItem", node.enabled == true else { return false }
-        if let mods = cmdModifiers, mods != 0 { return false }
-        let normalizedChar = cmdChar?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if normalizedChar == "V" && (cmdModifiers ?? 0) == 0 {
-            return true
-        }
-        return GeminiSelectors.isPasteMenuItem(node)
-    }
 
-    private static let editMenuBarTitles: Set<String> = ["edit", "编辑", "編輯"]
-
-    /// Directly invokes `AXPress` on `Gemini.app`'s menu-bar `Edit -> Paste` item via IPC
-    /// without pressing `AXMenuBarItem`, producing zero visual popup and zero focus change.
-    @discardableResult
-    public func pressMenuBarPasteItem(appEl: AXUIElement) -> Bool {
-        guard
-            let menuBar = cfSafeCast(
-                copyAttributeWithError(appEl, kAXMenuBarAttribute).0,
-                expectedTypeID: AXUIElementGetTypeID(),
-                as: AXUIElement.self)
-        else { return false }
-        let barItems = copyChildren(menuBar).filter { readRole($0) == "AXMenuBarItem" }
-        guard !barItems.isEmpty else { return false }
-        let prioritized = barItems.sorted { lhs, rhs in
-            let lMatch = Self.editMenuBarTitles.contains(
-                (readShallowNode(lhs).primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased())
-            let rMatch = Self.editMenuBarTitles.contains(
-                (readShallowNode(rhs).primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased())
-            return lMatch && !rMatch
-        }
-        for barItem in prioritized {
-            for menu in copyChildren(barItem) where readRole(menu) == "AXMenu" {
-                for item in copyChildren(menu) where readRole(item) == "AXMenuItem" {
-                    let node = readShallowNode(item)
-                    let cmdChar: String? = copyAttr(item, kAXMenuItemCmdCharAttribute)
-                    let cmdModsNum: NSNumber? = copyAttr(item, kAXMenuItemCmdModifiersAttribute)
-                    if Self.matchesMenuBarPasteItem(
-                        node, cmdChar: cmdChar, cmdModifiers: cmdModsNum?.intValue)
-                    {
-                        setMessagingTimeout(item, seconds: 0.8)
-                        return press(item) == .success
-                    }
-                }
-            }
-        }
-        return false
-    }
 
     private struct SendableCGEvent: @unchecked Sendable {
         let event: CGEvent
@@ -1012,19 +937,31 @@ public struct AXClient: Sendable {
         await postKeyAsync(9, flags: [.maskCommand], to: pid)
     }
 
-    private func shouldSendEscapeAfterCancel(
-        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement?,
-        alwaysSendEscapeFallback: Bool, allowEscapeFallback: Bool
+    internal static func evaluateShouldSendEscapeAfterCancel(
+        initialOpenMenuCount: Int, cancelOpenMenus: () -> Bool,
+        remainingOpenMenuCount: () -> Int, allowEscapeFallback: Bool
     ) -> Bool {
-        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
-        guard allowEscapeFallback else { return false }
-        return (!cancelled && alwaysSendEscapeFallback)
-            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+        guard initialOpenMenuCount > 0 else { return false }
+        _ = cancelOpenMenus()
+        return allowEscapeFallback && remainingOpenMenuCount() > 0
+    }
+
+    internal func shouldSendEscapeAfterCancel(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement?,
+        alwaysSendEscapeFallback: Bool = false, allowEscapeFallback: Bool = true
+    ) -> Bool {
+        _ = alwaysSendEscapeFallback
+        let initialCount = findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count
+        return Self.evaluateShouldSendEscapeAfterCancel(
+            initialOpenMenuCount: initialCount,
+            cancelOpenMenus: { cancelOpenMenus(appEl: appEl, window: window, anchor: anchor) },
+            remainingOpenMenuCount: { findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).count },
+            allowEscapeFallback: allowEscapeFallback)
     }
 
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
+        alwaysSendEscapeFallback: Bool = false, allowEscapeFallback: Bool = true
     ) {
         if shouldSendEscapeAfterCancel(
             appEl: appEl, window: window, anchor: anchor,
@@ -1036,7 +973,7 @@ public struct AXClient: Sendable {
 
     public func dismissMenuSafelyAsync(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
+        alwaysSendEscapeFallback: Bool = false, allowEscapeFallback: Bool = true
     ) async {
         if shouldSendEscapeAfterCancel(
             appEl: appEl, window: window, anchor: anchor,
@@ -1046,44 +983,35 @@ public struct AXClient: Sendable {
         }
     }
 
-    @discardableResult
-    public func setFocused(_ element: AXUIElement) -> AXError {
+    @discardableResult public func setFocused(_ element: AXUIElement) -> AXError {
         setAttribute(element, kAXFocusedAttribute, kCFBooleanTrue)
     }
 
-    public func setValue(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
-        let err = setAttribute(element, kAXValueAttribute, text as CFString)
+    private func writeTextAttribute(
+        _ attribute: String, label: String, text: String, on element: AXUIElement
+    ) throws -> AXWriteDisposition {
+        let err = setAttribute(element, attribute, text as CFString)
         if err == .success { return .ok }
         if err == .cannotComplete { return .deliveredUnverified(err) }
         throw DriverError.submissionFailed(
-            "Failed to set AXValue on Gemini input field (AXError \(err.rawValue)).")
+            "Failed to \(label) on Gemini input field (AXError \(err.rawValue)).")
     }
 
-    /// Collapses the text selection to the end of `element` (`length = 0`) so subsequent
-    /// `AXSelectedText` insertions append cleanly without replacing a selected `ToolMentionSpan`.
-    @discardableResult
-    public func collapseSelectionToEnd(on element: AXUIElement) -> Bool {
-        var charCount = 0
-        if let num: NSNumber = copyAttr(element, kAXNumberOfCharactersAttribute) {
-            charCount = max(0, num.intValue)
-        } else if let val = readShallowNode(element).value {
-            charCount = val.utf16.count
-        }
+    public func setValue(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
+        try writeTextAttribute(kAXValueAttribute, label: "set AXValue", text: text, on: element)
+    }
+
+    @discardableResult public func collapseSelectionToEnd(on element: AXUIElement) -> Bool {
+        let charCount =
+            (copyAttr(element, kAXNumberOfCharactersAttribute) as NSNumber?).map { max(0, $0.intValue) }
+            ?? (readShallowNode(element).value?.utf16.count ?? 0)
         var range = CFRange(location: charCount, length: 0)
         guard let axRange = AXValueCreate(.cfRange, &range) else { return false }
         return setAttribute(element, kAXSelectedTextRangeAttribute, axRange) == .success
     }
 
-    /// Inserts text at the active caret/selection via `AXSelectedText` without overwriting existing
-    /// rich attributes such as `ToolMentionSpan` prefixes.
-    public func insertSelectedText(_ text: String, on element: AXUIElement) throws
-        -> AXWriteDisposition
-    {
-        let err = setAttribute(element, kAXSelectedTextAttribute, text as CFString)
-        if err == .success { return .ok }
-        if err == .cannotComplete { return .deliveredUnverified(err) }
-        throw DriverError.submissionFailed(
-            "Failed to insert AXSelectedText on Gemini input field (AXError \(err.rawValue)).")
+    public func insertSelectedText(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
+        try writeTextAttribute(kAXSelectedTextAttribute, label: "insert AXSelectedText", text: text, on: element)
     }
 
     internal static func cappedChildCount(

@@ -14,7 +14,7 @@ internal final class SidebarDeleteActivityTracker: Sendable {
 
 /// Single-engine macOS `AXUIElement` driver for `/Applications/Gemini.app`.
 public struct GeminiDriver: GeminiDriving {
-    public static let driverVersion = "5.8.1", sidebarOutlineRowLimit = 50
+    public static let driverVersion = "5.8.1", sidebarOutlineRowLimit = 250
     public static let foregroundActiveHIDIdleThresholdSeconds: Double = 20.0
     internal static let followupMountGateWindowSeconds: TimeInterval = 30.0
     internal static let capabilityCacheTTL: TimeInterval = 600.0,
@@ -41,8 +41,8 @@ public struct GeminiDriver: GeminiDriving {
 
     internal actor DriverState {
         struct Meta {
-            var startedAt: Date, promptPrefix: String?, lastFolder: String?, submittedPID: pid_t?,
-                beforeSidebarIDs: Set<String>, followupMountGate: FollowupMountGate?
+            var startedAt: Date, promptPrefix: String?, runNonce: String?, lastFolder: String?,
+                submittedPID: pid_t?, beforeSidebarIDs: Set<String>, followupMountGate: FollowupMountGate?
         }
         private static let maxMetadataEntries = 256
         private var metadata: [String: Meta] = [:], insertionOrder: [String] = []
@@ -51,14 +51,18 @@ public struct GeminiDriver: GeminiDriving {
         private var attachedFolderEntry: (pid: pid_t, path: String, updatedAt: Date)?
 
         func recordSubmission(
-            conversationId: String, promptPrefix: String?, folder: String? = nil,
-            pid: pid_t? = nil, beforeSidebarIDs: Set<String> = [],
+            conversationId: String, promptPrefix: String?, runNonce: String? = nil,
+            folder: String? = nil, pid: pid_t? = nil, beforeSidebarIDs: Set<String> = [],
             followupMountGate: FollowupMountGate? = nil
         ) {
+            let normalizedNonce = StatusBeacon.normalizeNonce(runNonce)
+            let effectiveNonce =
+                !normalizedNonce.isEmpty ? normalizedNonce : metadata[conversationId]?.runNonce
             if metadata[conversationId] == nil { insertionOrder.append(conversationId) }
             metadata[conversationId] = Meta(
-                startedAt: Date(), promptPrefix: promptPrefix, lastFolder: folder, submittedPID: pid,
-                beforeSidebarIDs: beforeSidebarIDs, followupMountGate: followupMountGate)
+                startedAt: Date(), promptPrefix: promptPrefix, runNonce: effectiveNonce,
+                lastFolder: folder, submittedPID: pid, beforeSidebarIDs: beforeSidebarIDs,
+                followupMountGate: followupMountGate)
             while insertionOrder.count > Self.maxMetadataEntries {
                 metadata.removeValue(forKey: insertionOrder.removeFirst())
             }
@@ -234,49 +238,40 @@ public struct GeminiDriver: GeminiDriving {
     internal let stagePrefsStore: StageUserPrefsStore?
     internal let environmentProvider: @Sendable () -> [String: String]
     internal let automationState: StageAutomationState
+    internal let isParkedOnVirtualStageOverride: (@Sendable () async -> Bool)?
 
     public init(
-        ax: AXClient = AXClient(),
-        clipboardGuard: ClipboardGuard = ClipboardGuard(),
+        ax: AXClient = AXClient(), clipboardGuard: ClipboardGuard = ClipboardGuard(),
         folderProvider: @escaping @Sendable () -> [AuthorizedFolderEntry] = {
             BookmarkReader.readAuthorizedFolders()
         },
-        stageController: (any StageControlling)? = nil,
-        stagePrefsStore: StageUserPrefsStore? = nil,
+        stageController: (any StageControlling)? = nil, stagePrefsStore: StageUserPrefsStore? = nil,
         automationState: StageAutomationState = .shared
     ) {
         self.init(
             ax: ax, clipboardGuard: clipboardGuard, folderProvider: folderProvider,
-            displayController: nil, windowPositioner: nil,
-            stageController: stageController, stagePrefsStore: stagePrefsStore,
-            environmentProvider: { ProcessInfo.processInfo.environment },
-            automationState: automationState)
+            displayController: nil, windowPositioner: nil, stageController: stageController,
+            stagePrefsStore: stagePrefsStore, automationState: automationState)
     }
 
     internal init(
-        ax: AXClient = AXClient(),
-        clipboardGuard: ClipboardGuard = ClipboardGuard(),
+        ax: AXClient = AXClient(), clipboardGuard: ClipboardGuard = ClipboardGuard(),
         folderProvider: @escaping @Sendable () -> [AuthorizedFolderEntry] = {
             BookmarkReader.readAuthorizedFolders()
         },
         displayController: (any SystemDisplayControlling)? = nil,
         windowPositioner: (any GeminiWindowPositioning)? = nil,
-        stageController: (any StageControlling)? = nil,
-        stagePrefsStore: StageUserPrefsStore? = nil,
-        environmentProvider: @escaping @Sendable () -> [String: String] = {
-            ProcessInfo.processInfo.environment
-        },
-        automationState: StageAutomationState = .shared
+        stageController: (any StageControlling)? = nil, stagePrefsStore: StageUserPrefsStore? = nil,
+        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
+        automationState: StageAutomationState = .shared,
+        isParkedOnVirtualStageOverride: (@Sendable () async -> Bool)? = nil
     ) {
-        self.ax = ax
-        self.clipboardGuard = clipboardGuard
-        self.folderProvider = folderProvider
-        self.stageController = stageController
-        self.stagePrefsStore = stagePrefsStore
+        (self.ax, self.clipboardGuard, self.folderProvider) = (ax, clipboardGuard, folderProvider)
+        (self.stageController, self.stagePrefsStore) = (stageController, stagePrefsStore)
         self.displayController = displayController ?? LiveSystemDisplayController()
         self.windowPositioner = windowPositioner ?? LiveGeminiWindowPositioner(ax: ax)
-        self.environmentProvider = environmentProvider
-        self.automationState = automationState
+        (self.environmentProvider, self.automationState) = (environmentProvider, automationState)
+        self.isParkedOnVirtualStageOverride = isParkedOnVirtualStageOverride
     }
 
     public static func effectiveTargetLevel(mode: GeminiMode, model: String, requestedLevel: String?)
@@ -625,35 +620,29 @@ public struct GeminiDriver: GeminiDriving {
         return (true, Array(trailingRows[range]))
     }
 
-    internal func messageRootElement(in pane: AXUIElement) -> AXUIElement {
-        findLastScrollArea(in: pane) ?? pane
-    }
+    internal func messageRootElement(in pane: AXUIElement) -> AXUIElement { findLastScrollArea(in: pane) ?? pane }
 
     internal func findLastScrollArea(in pane: AXUIElement) -> AXUIElement? {
-        ax.findAllElements(
-            in: pane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: { $0.role == "AXScrollArea" }
-        ).last
+        ax.findAllElements(in: pane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true) {
+            $0.role == "AXScrollArea"
+        }.last
     }
 
     internal func findStopGeneratingButton(in pane: AXUIElement) -> AXUIElement? {
         ax.findFirstElement(
             in: pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: { GeminiSelectors.isStopGeneratingButton($0) })
+            matching: GeminiSelectors.isStopGeneratingButton)
     }
 
     internal func detectPaneMode(in pane: AXUIElement, fallback: GeminiMode) async -> GeminiMode {
         (try? await ax.snapshotTree(pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true))
-            .flatMap {
-                GeminiSelectors.detectMode(in: $0)
-            } ?? fallback
+            .flatMap(GeminiSelectors.detectMode) ?? fallback
     }
 
     internal func snapshotOpenModals(appEl: AXUIElement, window: AXUIElement) async -> [AXNode] {
         let openModals = ax.findOpenModalContainers(appEl: appEl, window: window)
         guard !openModals.isEmpty else { return [] }
         var snaps: [AXNode] = []
-        snaps.reserveCapacity(openModals.count)
         for modal in openModals {
             if let snap = try? await ax.snapshotTree(
                 modal, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
@@ -665,26 +654,30 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     internal static func resolveWindowModalAttribution(
-        modalSnapshots: [AXNode],
-        targetConversationId: String,
-        selectedSidebarConversationId: String?,
-        isShowingTemporaryChat: Bool = false
+        modalSnapshots: [AXNode], targetConversationId: String,
+        selectedSidebarConversationId: String?, isShowingTemporaryChat: Bool = false
     ) throws -> TurnState? {
-        let nonDeleteModals = modalSnapshots.filter {
-            !GeminiSelectors.isSidebarDeleteConfirmationModal($0)
-        }
-        guard !nonDeleteModals.isEmpty else { return nil }
-        let targetMatchesActivePane =
-            !isShowingTemporaryChat
-            && !targetConversationId.isEmpty
+        let nonDelete = modalSnapshots.filter { !GeminiSelectors.isSidebarDeleteConfirmationModal($0) }
+        guard !nonDelete.isEmpty else { return nil }
+        guard !isShowingTemporaryChat && !targetConversationId.isEmpty
             && !targetConversationId.hasPrefix("pending-")
             && selectedSidebarConversationId == targetConversationId
-        guard targetMatchesActivePane else {
+        else {
             throw DriverError.windowBlockedByModal(
-                "Gemini.app window is blocked by an open modal dialog for another conversation."
-            )
+                "Gemini.app window is blocked by an open modal dialog for another conversation.")
         }
-        return Self.modalApprovalTurnState(from: nonDeleteModals)
+        return Self.modalApprovalTurnState(from: nonDelete)
+    }
+
+    private func checkOpenModalAttribution(
+        for convId: String, appEl: AXUIElement, window: AXUIElement
+    ) async throws -> TurnState? {
+        let modals = await snapshotOpenModals(appEl: appEl, window: window)
+        guard !modals.isEmpty else { return nil }
+        return try Self.resolveWindowModalAttribution(
+            modalSnapshots: modals, targetConversationId: convId,
+            selectedSidebarConversationId: readSelectedSidebarConversationId(in: window),
+            isShowingTemporaryChat: isRightPaneShowingUserTemporaryChat(in: window))
     }
 
     internal func readOnce(_ conv: ConversationRef) async throws -> TurnState {
@@ -707,18 +700,8 @@ public struct GeminiDriver: GeminiDriving {
         {
             _ = await dismissSidebarDeleteModalsInWindow(appEl: appEl, window: window)
         }
-        let preModals = await snapshotOpenModals(appEl: appEl, window: window)
-        if !preModals.isEmpty {
-            let selectedBefore = readSelectedSidebarConversationId(in: window)
-            let showingTempBefore = isRightPaneShowingUserTemporaryChat(in: window)
-            if let modalTurn = try Self.resolveWindowModalAttribution(
-                modalSnapshots: preModals,
-                targetConversationId: conv.id,
-                selectedSidebarConversationId: selectedBefore,
-                isShowingTemporaryChat: showingTempBefore)
-            {
-                return modalTurn
-            }
+        if let modalTurn = try await checkOpenModalAttribution(for: conv.id, appEl: appEl, window: window) {
+            return modalTurn
         }
         do {
             try await ensureConversationSelected(conv.id, in: window, pid: pid)
@@ -730,18 +713,8 @@ public struct GeminiDriver: GeminiDriving {
         }
         let meta = await state.meta(for: conv.id)
         let elapsed = meta.map { Date().timeIntervalSince($0.startedAt) } ?? 0
-        let postModals = await snapshotOpenModals(appEl: appEl, window: window)
-        if !postModals.isEmpty {
-            let selectedAfter = readSelectedSidebarConversationId(in: window)
-            let showingTempAfter = isRightPaneShowingUserTemporaryChat(in: window)
-            if let modalTurn = try Self.resolveWindowModalAttribution(
-                modalSnapshots: postModals,
-                targetConversationId: conv.id,
-                selectedSidebarConversationId: selectedAfter,
-                isShowingTemporaryChat: showingTempAfter)
-            {
-                return modalTurn
-            }
+        if let modalTurn = try await checkOpenModalAttribution(for: conv.id, appEl: appEl, window: window) {
+            return modalTurn
         }
         let rightPane = ax.findRightPaneElement(in: window) ?? window
         let messageRoot = messageRootElement(in: rightPane)

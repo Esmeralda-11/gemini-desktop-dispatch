@@ -280,6 +280,7 @@ extension ExecutionPipeline {
                             $0.approvalButtons = []
                             $0.errorReason = nil
                             $0.ignoredDomDoneCount = 0
+                            $0.consecutiveTransientCount = 0
                             $0.lastProgressAt = now
                             $0.note = Self.joinNotes($0.note, "handed_off_to_browser: \(btnLabel)")
                             return
@@ -292,6 +293,7 @@ extension ExecutionPipeline {
                         $0.approvalButtons = []
                         $0.errorReason = nil
                         $0.ignoredDomDoneCount = 0
+                        $0.consecutiveTransientCount = 0
                         $0.sidebarCleanedAt = nil
                         $0.sidebarCleanupState = nil
                         $0.lastProgressAt = now

@@ -1958,23 +1958,23 @@ struct GeminiAXTests {
     }
 
     @Test(
-        "Sidebar supports 30+ conversations (up to 50 outlineRowLimit) for 6-slot high concurrency extraction and lookup"
+        "Sidebar supports 30+ conversations (up to 250 outlineRowLimit) for 6-slot high concurrency"
     )
     func sidebarHighConcurrencyThirtyPlusConversationsExtractionAndLookup() throws {
-        #expect(GeminiDriver.sidebarOutlineRowLimit == 50)
+        #expect(GeminiDriver.sidebarOutlineRowLimit == 250)
         #expect(
             AXClient.cappedChildCount(
                 forRole: kAXOutlineRole,
-                totalChildren: 38,
+                totalChildren: 106,
                 outlineRowLimit: GeminiDriver.sidebarOutlineRowLimit
-            ) == 38
+            ) == 106
         )
         #expect(
             AXClient.cappedChildCount(
                 forRole: kAXOutlineRole,
-                totalChildren: 64,
+                totalChildren: 264,
                 outlineRowLimit: GeminiDriver.sidebarOutlineRowLimit
-            ) == 50
+            ) == 250
         )
 
         let totalRows = 38

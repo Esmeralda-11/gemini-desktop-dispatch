@@ -9,7 +9,7 @@ public struct ExecutionPipeline: Sendable {
         automationState: StageAutomationState
     public let pollIntervalNanoseconds, relayRetryDelayNanoseconds: UInt64
     public let deadlineOverrideSeconds, progressHeartbeatSeconds: TimeInterval?, maxIgnoredDomDoneChecks: Int,
-        pendingConversationTimeoutSeconds: TimeInterval
+        maxConsecutiveTransientFailures: Int, pendingConversationTimeoutSeconds: TimeInterval
     public let environmentProvider: @Sendable () -> [String: String]
     public let nowProvider: @Sendable () -> Double
     public static let maxConcurrentDesktopImageRuns = 6
@@ -44,6 +44,7 @@ public struct ExecutionPipeline: Sendable {
         pollIntervalNanoseconds: UInt64 = 400_000_000,
         relayRetryDelayNanoseconds: UInt64 = 350_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, maxIgnoredDomDoneChecks: Int = 3,
+        maxConsecutiveTransientFailures: Int = 6,
         pendingConversationTimeoutSeconds: TimeInterval = 20.0,
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
@@ -61,6 +62,7 @@ public struct ExecutionPipeline: Sendable {
         self.environmentProvider = environmentProvider
         self.nowProvider = nowProvider
         self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
+        self.maxConsecutiveTransientFailures = max(1, maxConsecutiveTransientFailures)
         self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
         self.autoDrainGate = OSAllocatedUnfairLock(initialState: AutoDrainGateState(provider: shouldAutoDrainProvider))
     }

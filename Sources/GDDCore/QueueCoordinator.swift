@@ -126,8 +126,8 @@ extension ExecutionPipeline {
             acq.branch ?? rec.branch, acq.baseCommit ?? rec.baseCommit, acq.sourceRepo ?? rec.sourceRepo
         )
         (rec.runNonce, rec.queuedSpecJSON, rec.errorReason, rec.note) = (nonce, nil, nil, note)
-        (rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds, rec.ignoredDomDoneCount) =
-            (startedAt, startedAt, 0, 0)
+        (rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds) = (startedAt, startedAt, 0)
+        (rec.ignoredDomDoneCount, rec.consecutiveTransientCount) = (0, 0)
         rec.sidebarCleanedAt = nil
         rec.sidebarCleanupState = nil
     }
@@ -143,8 +143,8 @@ extension ExecutionPipeline {
         (rec.slotId, rec.queuedSpecJSON, rec.errorReason) = (nil, nil, nil)
         rec.folder = isImage ? nil : (sub.appliedFolder ?? fallbackFolder)
         rec.note = note
-        (rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds, rec.ignoredDomDoneCount) =
-            (startedAt, startedAt, 0, 0)
+        (rec.createdAt, rec.lastProgressAt, rec.elapsedSeconds) = (startedAt, startedAt, 0)
+        (rec.ignoredDomDoneCount, rec.consecutiveTransientCount) = (0, 0)
         if !isImage, let connectedApp { rec.connectedApp = connectedApp }
         if trackCards { rec.beforeImageCardCount = sub.beforeImageCardCount ?? 0 }
     }

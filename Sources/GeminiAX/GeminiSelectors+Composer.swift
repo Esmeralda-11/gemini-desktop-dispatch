@@ -41,8 +41,11 @@ extension GeminiSelectors {
     private static let attachedChipExcludedLabels: Set<String> = [
         "移除", "remove", "共享屏幕", "share screen", "文件夹", "folder", "folders", "附加", "attach",
     ]
-    private static let toolsMenuLabels: Set<String> = [
-        "tools", "tool", "more tools", "工具", "更多工具", "add", "attach", "添加", "附加",
+    private static let explicitToolsMenuLabels: Set<String> = [
+        "tools", "tool", "more tools", "工具", "更多工具",
+    ]
+    private static let fallbackAttachToolsMenuLabels: Set<String> = [
+        "add", "attach", "添加", "附加",
     ]
     private static let generateImageLabels: Set<String> = [
         "generate image", "create image", "image generation", "imagen",
@@ -142,24 +145,58 @@ extension GeminiSelectors {
         return (val.hasPrefix("/") || val.hasPrefix("~")) && BookmarkReader.normalizePath(val) == normalizedTargetPath
     }
 
-    public static func isToolsMenuButton(_ node: AXNode) -> Bool {
-        guard ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(node.role), node.enabled != false else {
-            return false
-        }
+    private static func isEligibleToolbarMenuControl(_ node: AXNode) -> Bool {
+        guard ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(node.role),
+            node.enabled != false
+        else { return false }
+        let ident = (node.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !ident.hasPrefix("sidebar.") && !ident.contains("conversation")
+            && !ident.contains("notebook")
+    }
+
+    /// Tier-1 explicit Tools menu button matcher (`"工具"`, `"Tools"`, `"添加文件和工具"`, `"Add files and tools"`).
+    public static func isExplicitToolsMenuButton(_ node: AXNode) -> Bool {
+        guard isEligibleToolbarMenuControl(node) else { return false }
         if let ident = node.identifier?.lowercased(),
-            ident.contains("tools") || ident.contains("tool_picker") || ident.contains("attach")
+            ident.contains("tools") || ident.contains("tool_picker")
         {
             return true
         }
         return node.textCandidates.contains { cand in
             let norm = normalizeControlLabel(cand)
-            return toolsMenuLabels.contains(norm)
-                || norm.hasPrefix("添加文件和工具") || norm.hasPrefix("add files and tools")
+            return explicitToolsMenuLabels.contains(norm)
+                || norm.hasPrefix("添加文件和工具")
+                || norm.hasPrefix("add files and tools")
         }
     }
 
+    /// Tier-2 fallback Attach/Add button matcher (`"添加"`, `"add"`, `"附加"`, `"attach"`).
+    public static func isFallbackAttachToolsMenuButton(_ node: AXNode) -> Bool {
+        guard isEligibleToolbarMenuControl(node) else { return false }
+        if let ident = node.identifier?.lowercased(), ident.contains("attach") {
+            return true
+        }
+        return node.textCandidates.contains { cand in
+            fallbackAttachToolsMenuLabels.contains(normalizeControlLabel(cand))
+        }
+    }
+
+    public static func isToolsMenuButton(_ node: AXNode) -> Bool {
+        isExplicitToolsMenuButton(node) || isFallbackAttachToolsMenuButton(node)
+    }
+
+    public static func findPreferredToolsMenuButton(in root: AXNode) -> AXNode? {
+        let scope = findComposerToolbarScope(in: root)
+        return firstPrunedDescendant(
+            in: scope, skipRoles: attachmentSkipRoles, where: isExplicitToolsMenuButton)
+            ?? firstPrunedDescendant(
+                in: scope, skipRoles: attachmentSkipRoles, where: isFallbackAttachToolsMenuButton)
+    }
+
     public static func isGenerateImageMenuItem(_ node: AXNode) -> Bool {
-        guard ["AXMenuItem", "AXButton", "AXCheckBox"].contains(node.role), node.enabled != false else { return false }
+        guard ["AXMenuItem", "AXButton", "AXCheckBox"].contains(node.role), node.enabled != false else {
+            return false
+        }
         if let ident = node.identifier?.lowercased(),
             ident.contains("image_gen") || ident.contains("generate_image") || ident.contains("imagen")
         {
@@ -172,20 +209,25 @@ extension GeminiSelectors {
     }
 
     public static func isGenerateImageActiveChip(_ node: AXNode) -> Bool {
-        guard node.role == "AXButton" || node.role == "AXCheckBox" else { return false }
-        if let ident = node.identifier?.lowercased(), ident.contains("image_gen") || ident.contains("generate_image") {
+        guard node.role == "AXButton" || node.role == "AXCheckBox", !(node.identifier?.hasPrefix("sidebar.") ?? false)
+        else { return false }
+        if let ident = node.identifier?.lowercased(),
+            ident.contains("image_gen") || ident.contains("generate_image") || ident.contains("imagen_chip")
+        {
             return true
         }
-        let matchesLabel = node.textCandidates.contains { cand in
+        let allTexts = (node.textCandidates + [node.help].compactMap { $0 })
+        let matchesLabel = allTexts.contains { cand in
             let norm = normalizeControlLabel(cand)
             return generateImageLabels.contains { norm == $0 || norm.contains($0) }
         }
         guard matchesLabel else { return false }
+        if node.selected == true { return true }
         if node.role == "AXCheckBox" {
             return ["1", "true", "on"].contains(
                 (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
-        return node.textCandidates.contains { cand in
+        return allTexts.contains { cand in
             let lower = cand.lowercased()
             return chipRemoveOrSelectedMarkers.contains { lower.contains($0) }
         }
@@ -200,7 +242,8 @@ extension GeminiSelectors {
 
     public static func findComposerToolbarScope(in root: AXNode) -> AXNode {
         func findTightest(_ node: AXNode) -> AXNode? {
-            guard node.firstDescendant(where: { $0.role == "AXTextArea" || $0.role == "AXTextField" }) != nil else {
+            guard node.firstDescendant(where: { $0.role == "AXTextArea" || $0.role == "AXTextField" }) != nil
+            else {
                 return nil
             }
             for child in node.children ?? [] {
@@ -216,10 +259,12 @@ extension GeminiSelectors {
 
     private static func isRemoveImageToolLabel(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" || node.role == "AXCheckBox" else { return false }
-        return node.textCandidates.contains { cand in
+        let allTexts = node.textCandidates + [node.help].compactMap { $0 }
+        return allTexts.contains { cand in
             let norm = normalizeControlLabel(cand)
             return norm.hasPrefix("移除工具") || norm.hasPrefix("remove tool")
                 || norm.contains("移除生成图片") || norm.contains("remove create image")
+                || norm.contains("remove generate image")
         }
     }
 
@@ -229,39 +274,90 @@ extension GeminiSelectors {
     }
 
     public static func isImageGenComposerInput(_ node: AXNode) -> Bool {
-        guard node.role == "AXTextArea" || node.role == "AXTextField" else { return false }
-        return node.textCandidates.contains { cand in
+        guard (node.role == "AXTextArea" || node.role == "AXTextField"),
+            node.identifier != "code-widget"
+        else { return false }
+        let placeholders = [node.description, node.title, node.help].compactMap { $0 }
+        return placeholders.contains { cand in
             let low = cand.lowercased()
-            return low.contains("创作的图片") || low.contains("describe the image")
-                || low.contains("describe an image") || low.contains("describe your image")
-                || low.contains("image you want to create")
+            return low.contains("创作的图片") || low.contains("要生成的图片")
+                || low.contains("想要生成的图片") || low.contains("描述图片")
+                || low.contains("describe the image") || low.contains("describe an image")
+                || low.contains("describe your image") || low.contains("image you want to create")
+                || low.contains("create an image")
         }
     }
 
     private static func isImageToolChipLabel(_ node: AXNode) -> Bool {
         guard ["AXStaticText", "AXButton", "AXGroup"].contains(node.role) else { return false }
         let help = (node.help ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if ["图片", "图像", "圖片", "圖像", "image", "create image", "generate image"].contains(help) { return true }
-        return node.textCandidates.contains { ["图片", "图像", "圖片", "圖像", "image"].contains(normalizeControlLabel($0)) }
+        if ["图片", "图像", "圖片", "圖像", "image", "create image", "generate image"].contains(help) {
+            return true
+        }
+        return node.textCandidates.contains {
+            ["图片", "图像", "圖片", "圖像", "image", "生成图片", "create image", "generate image"]
+                .contains(normalizeControlLabel($0))
+        }
     }
 
     public static func hasActiveGenerateImageChip(in root: AXNode) -> Bool {
         let scope = findComposerToolbarScope(in: root)
-        if scope.firstDescendant(where: { isGenerateImageActiveChip($0) || isAspectRatioButton($0) }) != nil {
+        if firstPrunedDescendant(
+            in: scope, skipRoles: attachmentSkipRoles,
+            where: { isGenerateImageActiveChip($0) || isAspectRatioButton($0) || isImageGenComposerInput($0) })
+            != nil
+        {
             return true
         }
-        return scope.firstDescendant(where: isRemoveImageToolButton) != nil
-            && scope.firstDescendant(where: { isImageGenComposerInput($0) || isImageToolChipLabel($0) }) != nil
+        return firstPrunedDescendant(in: scope, skipRoles: attachmentSkipRoles, where: isRemoveImageToolButton) != nil
+            && firstPrunedDescendant(in: scope, skipRoles: attachmentSkipRoles, where: isImageToolChipLabel) != nil
     }
 
     public static func normalizeAspectRatio(_ raw: String) -> String? {
-        let normalized = raw.replacingOccurrences(of: "：", with: ":").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = raw.replacingOccurrences(of: "：", with: ":")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty,
             let match = knownAspectRatioRegex?.firstMatch(
                 in: normalized, range: NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)),
             let range = Range(match.range(at: 1), in: normalized)
         else { return nil }
         return String(normalized[range])
+    }
+
+    /// Extracts and normalizes the currently applied aspect ratio from an aspect-ratio button subtree
+    /// in strict precedence: `[value, title]` -> depth `<= 3` child `AXStaticText` -> `[help, description]`.
+    public static func extractAppliedAspectRatio(from buttonNode: AXNode) -> String? {
+        for direct in [buttonNode.value, buttonNode.title].compactMap({ $0 }) {
+            if let ratio = normalizeAspectRatio(direct) { return ratio }
+        }
+        func scanChildStaticText(_ node: AXNode, depth: Int) -> String? {
+            guard depth <= 3 else { return nil }
+            for child in node.children ?? [] {
+                if child.role == "AXStaticText" {
+                    for cand in [child.value, child.title, child.description].compactMap({ $0 }) {
+                        if let ratio = normalizeAspectRatio(cand) { return ratio }
+                    }
+                }
+                if let deeper = scanChildStaticText(child, depth: depth + 1) {
+                    return deeper
+                }
+            }
+            return nil
+        }
+        if let childRatio = scanChildStaticText(buttonNode, depth: 1) {
+            return childRatio
+        }
+        for fallback in [buttonNode.help, buttonNode.description].compactMap({ $0 }) {
+            if let ratio = normalizeAspectRatio(fallback) { return ratio }
+        }
+        return nil
+    }
+
+    public static func hasSelectedMenuItemMarkChar(_ rawMarkChar: String?) -> Bool {
+        guard let trimmed = rawMarkChar?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty
+        else { return false }
+        return trimmed != "-" && trimmed != "—"
     }
 
     private static func isCompactAspectRatioLabel(_ raw: String) -> Bool {
@@ -276,15 +372,14 @@ extension GeminiSelectors {
     }
 
     public static func isAspectRatioButton(_ node: AXNode) -> Bool {
-        guard ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(node.role), node.enabled != false else {
-            return false
-        }
+        guard isEligibleToolbarMenuControl(node) else { return false }
         if let ident = node.identifier?.lowercased(), ident.contains("aspect") || ident.contains("ratio") {
             return true
         }
         return node.textCandidates.contains { cand in
             let norm = normalizeControlLabel(cand)
-            return aspectRatioLabels.contains { norm == $0 || norm.contains($0) } || isCompactAspectRatioLabel(cand)
+            return aspectRatioLabels.contains { norm == $0 || norm.contains($0) }
+                || isCompactAspectRatioLabel(cand)
         }
     }
 

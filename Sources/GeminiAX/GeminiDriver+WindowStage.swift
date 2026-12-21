@@ -122,6 +122,9 @@ extension GeminiDriver {
     }
 
     public func isGeminiParkedOnVirtualStage() async -> Bool {
+        if let override = isParkedOnVirtualStageOverride {
+            return await override()
+        }
         guard let snap = (await stageController?.handle(.status))?.status else { return false }
         return snap.activeMode == .virtualStage && snap.isGeminiParked
             && snap.windowState == .cloakedOnStage
@@ -168,12 +171,12 @@ extension GeminiDriver {
     }
 
     internal func recordSubmissionForTesting(
-        conversationId: String, promptPrefix: String? = nil, folder: String? = nil,
-        pid: pid_t? = nil, beforeSidebarIDs: Set<String> = []
+        conversationId: String, promptPrefix: String? = nil, runNonce: String? = nil,
+        folder: String? = nil, pid: pid_t? = nil, beforeSidebarIDs: Set<String> = []
     ) async {
         await state.recordSubmission(
-            conversationId: conversationId, promptPrefix: promptPrefix, folder: folder,
-            pid: pid, beforeSidebarIDs: beforeSidebarIDs)
+            conversationId: conversationId, promptPrefix: promptPrefix, runNonce: runNonce,
+            folder: folder, pid: pid, beforeSidebarIDs: beforeSidebarIDs)
     }
 
     internal func migrateConversationIdForTesting(from oldId: String, to newId: String) async {
@@ -182,6 +185,10 @@ extension GeminiDriver {
 
     internal func metaPromptPrefixForTesting(_ conversationId: String) async -> String? {
         await state.meta(for: conversationId)?.promptPrefix
+    }
+
+    internal func metaRunNonceForTesting(_ conversationId: String) async -> String? {
+        await state.meta(for: conversationId)?.runNonce
     }
 
     internal func evaluateBackgroundSidebarCleanupAllowed(

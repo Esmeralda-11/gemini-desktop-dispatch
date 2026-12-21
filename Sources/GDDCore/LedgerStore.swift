@@ -84,6 +84,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, queuedSpecJSON, partialSnapshotPath,
         ownerClientKind: String?
     public var reworkCount, maxRework, autoResumeCount, maxAutoResume, ignoredDomDoneCount: Int
+    public var consecutiveTransientCount: Int
     public var reviewGate, detach: Bool
     public var approvalButtons, steps: [String], createdAt, updatedAt, elapsedSeconds: Double, lastProgressAt: Double?,
         ownerClientPID: Int32?
@@ -120,8 +121,8 @@ public struct RunRecord: Codable, Sendable, Equatable {
         updatedAt: Double = Date().timeIntervalSince1970, elapsedSeconds: Double = 0, queuedSpecJSON: String? = nil,
         autoResumeCount: Int = 0, maxAutoResume: Int = 2, partialSnapshotPath: String? = nil,
         lastProgressAt: Double? = nil, ownerClientKind: String? = nil, ownerClientPID: Int32? = nil,
-        ignoredDomDoneCount: Int = 0, imageGenerated: Bool? = nil, imageWidth: Int? = nil,
-        imageHeight: Int? = nil, imageByteCount: Int? = nil, imageSha256Prefix: String? = nil,
+        ignoredDomDoneCount: Int = 0, consecutiveTransientCount: Int = 0, imageGenerated: Bool? = nil,
+        imageWidth: Int? = nil, imageHeight: Int? = nil, imageByteCount: Int? = nil, imageSha256Prefix: String? = nil,
         aspectRatio: String? = nil, beforeImageCardCount: Int? = nil,
         connectedApp: String? = nil,
         sidebarCleanedAt: Double? = nil, sidebarCleanupState: String? = nil
@@ -177,6 +178,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.ownerClientKind = ownerClientKind
         self.ownerClientPID = ownerClientPID
         self.ignoredDomDoneCount = ignoredDomDoneCount
+        self.consecutiveTransientCount = consecutiveTransientCount
         self.imageGenerated = imageGenerated
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
@@ -196,7 +198,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         case outputFile, savedTo, runNonce, approvalPrompt, approvalButtons, markdown, steps, errorReason, note,
             requestedVerifyProfile, verifyJSON, reviewJSON, harvestJSON, createdAt, updatedAt, elapsedSeconds,
             queuedSpecJSON, autoResumeCount, maxAutoResume, partialSnapshotPath, lastProgressAt, ownerClientKind,
-            ownerClientPID, ignoredDomDoneCount
+            ownerClientPID, ignoredDomDoneCount, consecutiveTransientCount
         case imageGenerated, imageWidth, imageHeight, imageByteCount, imageSha256Prefix, aspectRatio,
             beforeImageCardCount, connectedApp, sidebarCleanedAt, sidebarCleanupState
     }
@@ -257,6 +259,7 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.ownerClientKind = try opt(.ownerClientKind)
         self.ownerClientPID = try opt(.ownerClientPID)
         self.ignoredDomDoneCount = try val(.ignoredDomDoneCount, 0)
+        self.consecutiveTransientCount = try val(.consecutiveTransientCount, 0)
         self.batchOutputDir = try opt(.batchOutputDir)
         self.trackIndex = try opt(.trackIndex)
         self.imageGenerated = try opt(.imageGenerated)

@@ -345,25 +345,102 @@ public enum GeminiSelectors {
         return normalized == "关闭临时对话" || normalized == "exit temporary chat"
     }
 
-    /// Matches a single AX node indicating a user-opened Temporary Chat surface (active exit control,
-    /// temporary-chat composer description/title — never `AXValue` — or temporary-chat banner text).
-    internal static func isTemporaryChatNode(_ node: AXNode) -> Bool {
-        if isActiveExitTempChatButton(node) { return true }
-        if node.role == "AXTextArea" || node.role == "AXTextField" {
-            let hint = (node.description ?? node.title ?? "").lowercased()
-            return hint.contains("临时对话") || hint.contains("temporary chat")
-        }
-        guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
-        let text = (node.primaryLabel ?? "").lowercased()
-        return text == "临时对话" || text == "temporary chat" || text.contains("temporary chats")
-            || text.contains("不会出现在近期对话") || text.contains("won't appear in recent chats")
+    internal static func isTemporaryChatComposerNode(_ node: AXNode) -> Bool {
+        guard (node.role == "AXTextArea" || node.role == "AXTextField"),
+            node.identifier != "code-widget"
+        else { return false }
+        let hint = (node.description ?? node.title ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !hint.isEmpty && (hint.contains("临时对话") || hint.contains("temporary chat"))
     }
 
-    /// Detects a user-opened Temporary Chat screen strictly so `submitNewChat` refuses to mistake it for a
-    /// persistent blank composer and retries New Chat recovery back to persistent chat.
-    /// Prunes sidebar `AXOutline` and never inspects user-typed draft text inside `AXValue`.
-    internal static func isUserOpenedTemporaryChatView(in root: AXNode) -> Bool {
-        firstPrunedDescendant(in: root, skipRoles: nonModeSearchSkipRoles, where: isTemporaryChatNode) != nil
+    internal static func isTemporaryChatBannerNode(_ node: AXNode) -> Bool {
+        guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
+        let text = (node.primaryLabel ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return text.contains("temporary chats") || text.contains("不会出现在近期对话")
+            || text.contains("won't appear in recent chats")
+            || text.contains("不会保存到近期对话")
+            || text.contains("not saved to recent chats")
+    }
+
+    /// Matches a single AX node indicating a user-opened Temporary Chat surface (active exit control,
+    /// temporary-chat composer description/title — never `AXValue` — or empty-state temporary-chat banner).
+    internal static func isTemporaryChatNode(_ node: AXNode) -> Bool {
+        isActiveExitTempChatButton(node)
+            || isTemporaryChatComposerNode(node)
+            || isTemporaryChatBannerNode(node)
+    }
+
+    /// Detects a user-opened Temporary Chat screen strictly so `submitNewChat` and `readOnce` never
+    /// false-positive on persistent conversations whose title or message prose contains `"临时对话"`.
+    internal static func isUserOpenedTemporaryChatView(
+        in root: AXNode, selectedSidebarConversationId: String? = nil
+    ) -> Bool {
+        if firstPrunedDescendant(
+            in: root, skipRoles: nonModeSearchSkipRoles, where: isActiveExitTempChatButton) != nil
+        {
+            return true
+        }
+        if let sel = selectedSidebarConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+            sel.hasPrefix("c_")
+        {
+            return false
+        }
+        let nonMessageSkip = nonModeSearchSkipRoles.union(["AXRow", "AXTable"])
+        if firstPrunedDescendant(
+            in: root, skipRoles: nonMessageSkip, where: isTemporaryChatComposerNode) != nil
+        {
+            return true
+        }
+        guard collectMessageRows(from: root).isEmpty else { return false }
+        return firstPrunedDescendant(
+            in: root, skipRoles: nonMessageSkip, where: isTemporaryChatBannerNode) != nil
+    }
+
+    private static let runNoncePromptRegex = try? NSRegularExpression(
+        pattern:
+            "run_nonce[`\"'\\s:=]+[`\"']?"
+            + "([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        options: [.caseInsensitive]
+    )
+
+    public static func extractRunNonceFromPrompt(_ prompt: String) -> String? {
+        guard !prompt.isEmpty, let regex = runNoncePromptRegex else { return nil }
+        let nsRange = NSRange(prompt.startIndex..<prompt.endIndex, in: prompt)
+        guard let lastMatch = regex.matches(in: prompt, range: nsRange).last,
+            lastMatch.numberOfRanges >= 2,
+            let range = Range(lastMatch.range(at: 1), in: prompt)
+        else { return nil }
+        let extracted = StatusBeacon.normalizeNonce(String(prompt[range]))
+        return extracted.isEmpty ? nil : extracted
+    }
+
+    private static func collapseWhitespace(_ raw: String) -> String {
+        raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Two-factor right-pane fingerprint check used strictly when `kAXSelectedRowsAttribute` reports
+    /// zero selected sidebar conversations after pressing the target conversation row.
+    public static func matchesRightPaneConversationFingerprint(
+        in rightPane: AXNode, runNonce: String?, promptPrefix: String?
+    ) -> Bool {
+        let cleanNonce = StatusBeacon.normalizeNonce(runNonce)
+        let cleanPrefix = (promptPrefix ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanNonce.isEmpty || cleanPrefix.count >= 24 else { return false }
+        let texts = prunedDescendants(in: rightPane, skipRoles: nonModeSearchSkipRoles) {
+            !$0.textCandidates.isEmpty
+        }.flatMap(\.textCandidates)
+        guard !texts.isEmpty else { return false }
+        let joined = texts.joined(separator: "\n")
+        let lowerJoined = joined.lowercased()
+        if !cleanNonce.isEmpty {
+            return lowerJoined.contains(cleanNonce)
+                && !ExecutionPipeline.containsMismatchedRunNonce(in: joined, expectedNonce: cleanNonce)
+        }
+        let collapsedPrefix = collapseWhitespace(cleanPrefix.lowercased())
+        guard collapsedPrefix.count >= 24 else { return false }
+        return collapseWhitespace(lowerJoined).contains(collapsedPrefix)
     }
 
     public static func extractSidebarConversations(from outline: AXNode) -> [SidebarConversation] {
@@ -380,24 +457,9 @@ public enum GeminiSelectors {
             return SidebarConversation(
                 id: convId, title: rawDesc, selected: (btn.selected == true) || (row.selected == true),
                 ready: UnreadSidebarInspector.hasUnreadReadySuffix(rawDesc),
-                needsAttention: rawDesc.lowercased().contains(", needs attention") || rawDesc.contains("，需要注意"))
+                needsAttention: rawDesc.lowercased().contains(", needs attention")
+                    || rawDesc.contains("，需要注意"))
         }
-    }
-
-    public static func isSidebarImagesButton(_ node: AXNode) -> Bool {
-        guard node.role == "AXButton", node.enabled != false else { return false }
-        let ident = node.identifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ident.hasPrefix("sidebar.conversation.") || ident.contains("conversation") || ident.contains("notebook") {
-            return false
-        }
-        let disqualified = ["键盘快捷键", "keyboard shortcut", "未读", "unread"]
-        guard
-            !node.textCandidates.contains(where: { cand in
-                let low = cand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                return disqualified.contains { low.contains($0) }
-            })
-        else { return false }
-        return node.textCandidates.contains { ["图片", "圖片", "images"].contains(normalizeControlLabel($0)) }
     }
 
     // MARK: - Turn Extraction, Follow-Up Mount Gate, Image Cards & Markdown

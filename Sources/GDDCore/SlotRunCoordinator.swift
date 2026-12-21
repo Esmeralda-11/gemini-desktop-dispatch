@@ -5,7 +5,7 @@ import os
 extension ExecutionPipeline {
     internal static func isSameActiveSlotGeneration(_ latest: RunRecord, as expected: RunRecord) -> Bool {
         !latest.status.isTerminal
-            && latest.runNonce == expected.runNonce
+            && StatusBeacon.matchesNormalizedNonce(expected.runNonce, candidate: latest.runNonce)
             && latest.createdAt == expected.createdAt
     }
 
@@ -203,6 +203,7 @@ extension ExecutionPipeline {
                     $0.runNonce = newNonce
                     $0.autoResumeCount = attempt
                     $0.ignoredDomDoneCount = 0
+                    $0.consecutiveTransientCount = 0
                     $0.lastProgressAt = now
                     $0.errorReason = nil
                     $0.elapsedSeconds = wallElapsed
@@ -406,6 +407,7 @@ extension ExecutionPipeline {
                     $0.conversationId = sub.conversation.id
                     $0.savedTo = nil
                     $0.ignoredDomDoneCount = 0
+                    $0.consecutiveTransientCount = 0
                     ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) =
                         (
                             effVerify.rawValue, verifyStr,
@@ -484,6 +486,7 @@ extension ExecutionPipeline {
                 $0.harvestJSON = harvestStr
                 $0.verifyJSON = verifyStr
                 $0.elapsedSeconds = wallElapsed
+                $0.consecutiveTransientCount = 0
                 $0.lastProgressAt = Date().timeIntervalSince1970
                 $0.approvalPrompt = nil
                 $0.approvalButtons = []
@@ -635,6 +638,7 @@ extension ExecutionPipeline {
                         rec.autoResumeCount = 0
                         rec.reworkCount = 0
                         rec.ignoredDomDoneCount = 0
+                        rec.consecutiveTransientCount = 0
                         rec.errorReason = nil
                         rec.queuedSpecJSON = specJSON
                         rec.createdAt = now

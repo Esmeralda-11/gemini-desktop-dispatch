@@ -66,11 +66,19 @@ extension GeminiSelectors {
         "删除", "确认删除", "删除对话", "删除聊天",
         "刪除", "確認刪除", "刪除對話", "刪除聊天",
     ]
+    private static let maxInlineApprovalCardChars = 600
+    private static let approvalCancelOrRejectLabels: Set<String> = [
+        "cancel", "deny", "reject", "decline", "no",
+        "取消", "拒绝", "不允许", "暂不",
+    ]
     private static let browserHandoffContextCues: [String] = [
         "open this chat in your browser", "only supported on the web",
         "aren’t available in the app", "aren't available in the app",
-        "open in browser", "open in your browser",
-        "在浏览器中打开", "仅支持网页", "暂不支持", "在应用内不可用", "前往网页版",
+        "open in your browser", "continue in browser", "authorize in browser",
+        "sign in in your browser", "log in in your browser",
+        "请在浏览器中打开", "在浏览器中打开以", "在浏览器中打开继续",
+        "仅支持网页", "暂不支持", "在应用内不可用", "前往网页版",
+        "在浏览器中登录", "浏览器中授权",
     ]
     private static let inlineConsentContextCues: [String] =
         browserHandoffContextCues + [
@@ -80,6 +88,12 @@ extension GeminiSelectors {
             "关联到", "关联你的", "关联账号", "授权",
             "请确认", "需要确认", "需要你的确认", "确认执行", "确认发送", "确认上传", "确认提交", "确认删除",
             "允许 gemini",
+        ]
+    private static let streamingApprovalPromptCues: [String] =
+        inlineConsentContextCues + [
+            "?", "？", "waiting for input", "正在等待输入",
+            "allow ", "approve", "permission", "run ", "command", "workspace",
+            "是否", "允许", "确认?", "确认？",
         ]
 
     public static func isStopGeneratingButton(_ node: AXNode) -> Bool {
@@ -153,22 +167,37 @@ extension GeminiSelectors {
     }
 
     private static func hasNonRowInterruptionSignal(in root: AXNode, checkCopyButton: Bool) -> Bool {
+        let nonRowSkip: Set<String> = ["AXRow", "AXOutline", "AXMenuBar", "AXMenuBarItem", "AXScrollBar"]
+        if firstPrunedDescendant(in: root, skipRoles: nonRowSkip, where: {
+            $0.identifier == "chat.failedTurnErrorView"
+                || (($0.role == "AXStaticText" || $0.role == "AXHeading")
+                    && ($0.primaryLabel.map(isWaitingForInputText) ?? false))
+                || (checkCopyButton && isResponseCopyButton($0))
+        }) != nil {
+            return true
+        }
+        let nonRowTexts = prunedDescendants(in: root, skipRoles: nonRowSkip) {
+            approvalTextRoles.contains($0.role) && !isComposerControlNode($0)
+        }.compactMap(\.primaryLabel)
+        let nonRowCharCount = nonRowTexts.reduce(0) { $0 + $1.count }
+        guard nonRowCharCount <= maxInlineApprovalCardChars else { return false }
         let attachedFolderLower = attachedFolderChipName(
-            in: prunedDescendants(in: root, skipRoles: ["AXRow"]) { $0.role == "AXButton" })?.lowercased()
-        return firstPrunedDescendant(in: root, skipRoles: ["AXRow"]) { node in
-            if node.identifier == "chat.failedTurnErrorView" { return true }
-            if node.role == "AXButton", node.enabled != false,
+            in: prunedDescendants(in: root, skipRoles: nonRowSkip) { $0.role == "AXButton" }
+        )?.lowercased()
+        return firstPrunedDescendant(in: root, skipRoles: nonRowSkip) { node in
+            guard node.role == "AXButton", node.enabled != false,
                 node.identifier != "tab_stop_model_selector",
                 !isStopGeneratingButton(node), !isComposerControlNode(node)
-            {
-                let stripped = stripShortcutSuffix(buttonCandidateLabel(node))
-                if stripped.lowercased() != attachedFolderLower && matchesApprovalLabel(stripped) {
-                    return true
-                }
-                if checkCopyButton && isResponseCopyButton(node) { return true }
+            else { return false }
+            let stripped = stripShortcutSuffix(buttonCandidateLabel(node))
+            guard stripped.lowercased() != attachedFolderLower,
+                let tier = classifyApprovalLabel(stripped, role: node.role)
+            else { return false }
+            if tier == .browserHandoff {
+                let lowerJoined = nonRowTexts.joined(separator: "\n").lowercased()
+                return browserHandoffContextCues.contains { lowerJoined.contains($0) }
             }
-            return (node.role == "AXStaticText" || node.role == "AXHeading")
-                && (node.primaryLabel.map(isWaitingForInputText) ?? false)
+            return true
         } != nil
     }
 
@@ -409,87 +438,100 @@ extension GeminiSelectors {
             || isThinkingOrTaskStepNode(node)
     }
 
-    private static func scanInlineApprovalContainer(_ container: AXNode) -> (
-        buttons: [String], texts: [String], allBrowserHandoff: Bool
-    ) {
+    private struct InlineApprovalCardScan {
         var buttons: [String] = []
         var texts: [String] = []
-        var allBrowserHandoff = true
+        var allBrowserHandoff: Bool = false
+        var allLinks: Bool = false
+        var hasPermanentGrant: Bool = false
+        var hasCancelOrRejectSibling: Bool = false
+
+        var hasButtonGroupFeature: Bool {
+            buttons.count >= 2 || hasPermanentGrant || hasCancelOrRejectSibling
+        }
+    }
+
+    private static func scanInlineApprovalContainer(_ container: AXNode) -> InlineApprovalCardScan {
+        var scan = InlineApprovalCardScan()
+        var sawNonBrowserHandoff = false
+        var sawButtonRole = false
         func walk(_ node: AXNode) {
             if isNonApprovalContentSubtree(node) { return }
             if isInlineApprovalCandidateControl(node) {
                 let stripped = stripShortcutSuffix(buttonCandidateLabel(node))
-                if let tier = classifyApprovalLabel(stripped, role: node.role) {
-                    appendUnique(stripped, to: &buttons)
-                    if tier != .browserHandoff { allBrowserHandoff = false }
+                let lower = stripped.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if node.role == "AXButton" && approvalCancelOrRejectLabels.contains(lower) {
+                    scan.hasCancelOrRejectSibling = true
+                } else if let tier = classifyApprovalLabel(stripped, role: node.role) {
+                    appendUnique(stripped, to: &scan.buttons)
+                    if node.role == "AXButton" { sawButtonRole = true }
+                    if tier == .permanent { scan.hasPermanentGrant = true }
+                    if tier != .browserHandoff { sawNonBrowserHandoff = true }
                 }
             }
             if approvalTextRoles.contains(node.role), let candidate = node.primaryLabel,
                 !candidate.isEmpty
             {
-                appendUnique(candidate, to: &texts)
+                appendUnique(candidate, to: &scan.texts)
             }
             for child in node.children ?? [] {
                 walk(child)
             }
         }
         walk(container)
-        return (buttons, texts, !buttons.isEmpty && allBrowserHandoff)
+        scan.allBrowserHandoff = !scan.buttons.isEmpty && !sawNonBrowserHandoff
+        scan.allLinks = !scan.buttons.isEmpty && !sawButtonRole
+        return scan
     }
 
     /// Unified inline interactive approval & Connected App consent/browser-handoff card scanner.
-    /// When `requireCompactConsentContext` is `true` (e.g. a trailing `Copy response` bar is already mounted),
-    /// isolates the deepest compact card (`<= 500`/`600` chars) with explicit authorization/confirmation cues
-    /// so long completed Markdown replies never false-trigger `.needsApproval`.
+    /// Requires both streaming and completed inline approvals to reside inside a compact card container
+    /// (`<= 600` chars) with explicit authorization cues or multi-button approval group features,
+    /// preventing long streaming Markdown / code-review prose from false-triggering `.needsApproval`.
     public static func findApprovalInfo(
         in rows: [AXNode], requireCompactConsentContext: Bool = false
     ) -> (prompt: String, buttons: [String])? {
-        if requireCompactConsentContext {
-            func findCompactCard(in node: AXNode) -> (prompt: String, buttons: [String])? {
-                for child in node.children ?? [] where child.role == "AXGroup" && !isActionBarGroup(child) {
-                    if let nested = findCompactCard(in: child) { return nested }
-                }
-                let card = scanInlineApprovalContainer(node)
-                guard !card.buttons.isEmpty else { return nil }
-                let combined = card.texts.joined(separator: "\n")
-                guard combined.count <= (card.allBrowserHandoff ? 600 : 500) else { return nil }
+        func findCompactCard(in node: AXNode) -> (prompt: String, buttons: [String])? {
+            for child in node.children ?? []
+            where (child.role == "AXGroup" || child.role == "AXCell")
+                && !isNonApprovalContentSubtree(child)
+            {
+                if let nested = findCompactCard(in: child) { return nested }
+            }
+            let card = scanInlineApprovalContainer(node)
+            let combined = card.texts.joined(separator: "\n")
+            let lower = combined.lowercased()
+            if !requireCompactConsentContext && card.texts.contains(where: isWaitingForInputText)
+                && combined.count <= maxInlineApprovalCardChars
+            {
+                return (combined, card.buttons)
+            }
+            guard !card.buttons.isEmpty else { return nil }
+            let charCap =
+                requireCompactConsentContext
+                ? (card.allBrowserHandoff ? maxInlineApprovalCardChars : 500)
+                : maxInlineApprovalCardChars
+            guard combined.count <= charCap else { return nil }
+            if requireCompactConsentContext || card.allBrowserHandoff {
                 let cues = card.allBrowserHandoff ? browserHandoffContextCues : inlineConsentContextCues
-                guard cues.contains(where: { combined.lowercased().contains($0) }) else { return nil }
-                return (
+                guard cues.contains(where: { lower.contains($0) }) else { return nil }
+                let msg =
                     combined.isEmpty
-                        ? "Connected App requires human authorization or browser action." : combined,
-                    card.buttons
-                )
+                    ? "Connected App requires human authorization or browser action." : combined
+                return (msg, card.buttons)
             }
-            for row in rows {
-                if let hit = findCompactCard(in: row) { return hit }
-            }
-            return nil
+            let qualifies =
+                card.hasButtonGroupFeature || (card.texts.isEmpty && !card.allLinks)
+                || streamingApprovalPromptCues.contains(where: { lower.contains($0) })
+            return qualifies ? (combined.isEmpty ? "Gemini is waiting for approval." : combined, card.buttons) : nil
         }
-        var buttons: [String] = []
-        var promptParts: [String] = []
-        for row in rows {
-            let scanned = scanInlineApprovalContainer(row)
-            for btn in scanned.buttons { appendUnique(btn, to: &buttons) }
-            for line in scanned.texts { appendUnique(line, to: &promptParts) }
-        }
-        guard !buttons.isEmpty || promptParts.contains(where: isWaitingForInputText) else { return nil }
-        return (
-            promptParts.isEmpty ? "Gemini is waiting for approval." : promptParts.joined(separator: "\n"),
-            buttons
-        )
+        for row in rows { if let hit = findCompactCard(in: row) { return hit } }
+        return nil
     }
 
-    public static func matchesExactApprovalButton(candidateLabel: String, requestedLabel: String)
-        -> Bool
-    {
-        let candidate = stripShortcutSuffix(candidateLabel).trimmingCharacters(
-            in: .whitespacesAndNewlines
-        ).lowercased()
-        let target = stripShortcutSuffix(requestedLabel).trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return !candidate.isEmpty && !target.isEmpty
-            && (!permanentApprovalLabels.contains(candidate) || candidate == target)
-            && candidate == target
+    public static func matchesExactApprovalButton(candidateLabel: String, requestedLabel: String) -> Bool {
+        let candidate = stripShortcutSuffix(candidateLabel).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let target = stripShortcutSuffix(requestedLabel).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !candidate.isEmpty && candidate == target
     }
 }

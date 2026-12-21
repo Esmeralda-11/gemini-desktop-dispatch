@@ -418,6 +418,16 @@ public struct StatusBeacon: Codable, Sendable, Equatable {
         outputs = try c.decodeIfPresent([String].self, forKey: .outputs)
         blockingIssues = try c.decodeIfPresent([String].self, forKey: .blockingIssues)
     }
+
+    public static func normalizeNonce(_ raw: String?) -> String {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    }
+
+    public static func matchesNormalizedNonce(_ expected: String?, candidate: String?) -> Bool {
+        let lhs = normalizeNonce(expected)
+        let rhs = normalizeNonce(candidate)
+        return !lhs.isEmpty && !rhs.isEmpty && lhs == rhs
+    }
 }
 
 public struct HarvestReport: Codable, Sendable, Equatable {
@@ -1464,7 +1474,7 @@ public struct WorkspaceEngine: Sendable {
         let url = URL(fileURLWithPath: slotPath).appendingPathComponent("STATUS.json")
         guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
             let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data),
-            beacon.runNonce == expectedNonce
+            StatusBeacon.matchesNormalizedNonce(expectedNonce, candidate: beacon.runNonce)
         else { return nil }
         return beacon
     }

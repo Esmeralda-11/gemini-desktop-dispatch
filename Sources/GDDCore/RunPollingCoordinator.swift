@@ -187,7 +187,10 @@ extension ExecutionPipeline {
 
     private func mutateActiveGeneration(_ target: RunRecord, _ body: (inout RunRecord) -> Void) throws -> RunRecord {
         try ledger.mutateRun(target.runId) {
-            guard !$0.status.isTerminal, $0.createdAt == target.createdAt, $0.runNonce == target.runNonce else {
+            guard !$0.status.isTerminal,
+                $0.createdAt == target.createdAt,
+                StatusBeacon.matchesNormalizedNonce(target.runNonce, candidate: $0.runNonce)
+            else {
                 return
             }
             body(&$0)
@@ -241,7 +244,7 @@ extension ExecutionPipeline {
             }
             didEnterApproval = ($0.status != .needsApproval)
             ($0.status, $0.deliveryState, $0.elapsedSeconds) = (.needsApproval, .running, wallElapsed)
-            ($0.lastProgressAt, $0.ignoredDomDoneCount) = (now, 0)
+            ($0.lastProgressAt, $0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (now, 0, 0)
             ($0.approvalPrompt, $0.approvalButtons) = (scrubbed, scrubbedButtons)
         }
         if (didEnterApproval || !wasAlreadyRecalled) && shouldRecall {
@@ -296,7 +299,8 @@ extension ExecutionPipeline {
                 autoDrain: autoDrain)
         }
         return try mutateActiveGeneration(active) {
-            ($0.status, $0.elapsedSeconds, $0.note, $0.ignoredDomDoneCount) = (.running, wallElapsed, note, nextIgnored)
+            ($0.status, $0.elapsedSeconds, $0.note) = (.running, wallElapsed, note)
+            ($0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (nextIgnored, 0)
         }
     }
 
@@ -313,13 +317,13 @@ extension ExecutionPipeline {
         guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
             let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data)
         else { return .empty }
-        if beacon.runNonce == run.runNonce {
+        if StatusBeacon.matchesNormalizedNonce(run.runNonce, candidate: beacon.runNonce) {
             return SlotBeaconProbe(validBeacon: beacon, hasMismatchedNonce: false)
         }
-        let diskNonce = beacon.runNonce?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let expected = run.runNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        let diskNonce = StatusBeacon.normalizeNonce(beacon.runNonce)
+        let expected = StatusBeacon.normalizeNonce(run.runNonce)
         return SlotBeaconProbe(
-            validBeacon: nil, hasMismatchedNonce: !diskNonce.isEmpty && diskNonce.lowercased() != expected.lowercased())
+            validBeacon: nil, hasMismatchedNonce: !diskNonce.isEmpty && diskNonce != expected)
     }
 
     private func settleSlotRunFromBeacon(
@@ -336,7 +340,7 @@ extension ExecutionPipeline {
             }
             let active = ledger.getRun(current.runId) ?? current
             guard let freshBeacon = probeSlotBeacon(for: active).validBeacon,
-                freshBeacon.runNonce == active.runNonce,
+                StatusBeacon.matchesNormalizedNonce(active.runNonce, candidate: freshBeacon.runNonce),
                 let st = freshBeacon.status?.lowercased()
             else { return active }
             if st == "done" {
@@ -373,16 +377,35 @@ extension ExecutionPipeline {
 
     private func recordTransientRetry(
         _ active: RunRecord, error: DriverError, renewSlotIfDue: Bool, ctx: RunPollContext
-    ) throws -> RunRecord {
-        let nextNote = "transient_retry: \(error.localizedDescription)"
-        if renewSlotIfDue && active.note == nextNote && (ctx.now - active.updatedAt) < 60 {
-            return Self.withElapsed(active, ctx.wallElapsed)
+    ) async throws -> RunRecord {
+        let nextCount = active.consecutiveTransientCount + 1
+        if nextCount > maxConsecutiveTransientFailures {
+            if active.strategy.usesSlot {
+                let lateProbe = probeSlotBeacon(for: active)
+                if let settled = try await settleSlotRunFromBeacon(
+                    active, beacon: lateProbe.validBeacon, ctx: ctx)
+                {
+                    return settled
+                }
+            }
+            let reason = FailureReasonSanitizer.sanitize(
+                "transient_recovery_exhausted (\(nextCount) consecutive failures): \(error.localizedDescription)",
+                stage: "driver_read_transient_exhausted", runId: active.runId,
+                slotId: active.slotId, conversationId: active.conversationId,
+                extraContext: "code=\(error.errorCode)")
+            return try await failActiveRun(active, reason: reason, forceNewConversation: false, ctx: ctx)
         }
-        if renewSlotIfDue, active.strategy.usesSlot, let sid = active.slotId, (ctx.now - active.updatedAt) >= 60 {
-            workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId)
+        let nextNote =
+            "transient_retry (\(nextCount)/\(maxConsecutiveTransientFailures)): \(error.localizedDescription)"
+        let progressAnchor = active.lastProgressAt ?? active.createdAt
+        if renewSlotIfDue, active.strategy.usesSlot, let sid = active.slotId,
+            (ctx.now - active.updatedAt) >= 60,
+            (ctx.now - progressAnchor) < WorkspaceEngine.defaultTTLSeconds
+        {
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId, now: ctx.now)
         }
         return try mutateActiveGeneration(active) {
-            ($0.elapsedSeconds, $0.lastProgressAt, $0.note) = (ctx.wallElapsed, ctx.now, nextNote)
+            ($0.elapsedSeconds, $0.consecutiveTransientCount, $0.note) = (ctx.wallElapsed, nextCount, nextNote)
         }
     }
 
@@ -438,13 +461,14 @@ extension ExecutionPipeline {
     private func handleDriverReadFailure(
         _ error: Error, active: RunRecord, refreshedProbe: SlotBeaconProbe, ctx: RunPollContext
     ) async throws -> RunRecord {
-        if let err = error as? DriverError, err.isRecoverableTransient {
-            return try recordTransientRetry(active, error: err, renewSlotIfDue: true, ctx: ctx)
-        }
         if active.strategy.usesSlot,
-            let settled = try await settleSlotRunFromBeacon(active, beacon: refreshedProbe.validBeacon, ctx: ctx)
+            let settled = try await settleSlotRunFromBeacon(
+                active, beacon: refreshedProbe.validBeacon, ctx: ctx)
         {
             return settled
+        }
+        if let err = error as? DriverError, err.isRecoverableTransient {
+            return try await recordTransientRetry(active, error: err, renewSlotIfDue: true, ctx: ctx)
         }
         let drvErr = error as? DriverError
         let reason = FailureReasonSanitizer.sanitize(
@@ -512,7 +536,8 @@ extension ExecutionPipeline {
 
     private func staleOrTerminalLiveRun(for active: RunRecord) -> RunRecord? {
         guard let live = ledger.getRun(active.runId),
-            live.status.isTerminal || live.createdAt != active.createdAt || live.runNonce != active.runNonce
+            live.status.isTerminal || live.createdAt != active.createdAt
+                || !StatusBeacon.matchesNormalizedNonce(live.runNonce, candidate: active.runNonce)
         else { return nil }
         return live
     }
@@ -524,7 +549,8 @@ extension ExecutionPipeline {
         let wasNeedsApproval = (active.status == .needsApproval)
         let done = try mutateActiveGeneration(active) {
             ($0.status, $0.deliveryState, $0.markdown, $0.steps) = (.done, .pendingDelivery, cleaned, steps)
-            ($0.elapsedSeconds, $0.lastProgressAt, $0.ignoredDomDoneCount) = (ctx.wallElapsed, ctx.now, 0)
+            ($0.elapsedSeconds, $0.lastProgressAt) = (ctx.wallElapsed, ctx.now)
+            ($0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (0, 0)
             ($0.approvalPrompt, $0.approvalButtons) = (nil, [])
             applySpecific(&$0)
         }
@@ -599,7 +625,7 @@ extension ExecutionPipeline {
         } catch is CancellationError {
             throw CancellationError()
         } catch let err as DriverError where err.isRecoverableTransient {
-            return try recordTransientRetry(active, error: err, renewSlotIfDue: false, ctx: ctx)
+            return try await recordTransientRetry(active, error: err, renewSlotIfDue: false, ctx: ctx)
         } catch {
             let cleanErr = Security.scrubSecrets(error.localizedDescription)
             if Self.isRetryableImageExtractError(error), active.ignoredDomDoneCount + 1 <= maxIgnoredDomDoneChecks {
@@ -607,7 +633,8 @@ extension ExecutionPipeline {
                 let retryNote = "image_extract_retry (\(nextAttempt)/\(maxIgnoredDomDoneChecks)): \(cleanErr)"
                 return try mutateActiveGeneration(active) {
                     ($0.status, $0.elapsedSeconds, $0.lastProgressAt) = (.running, ctx.wallElapsed, ctx.now)
-                    ($0.ignoredDomDoneCount, $0.note) = (nextAttempt, retryNote)
+                    ($0.ignoredDomDoneCount, $0.consecutiveTransientCount, $0.note) =
+                        (nextAttempt, 0, retryNote)
                 }
             }
             if active.strategy != .askImage && !cleaned.isEmpty {
@@ -698,13 +725,15 @@ extension ExecutionPipeline {
             let effectiveElapsed = max(elapsed, ctx.wallElapsed)
             guard
                 renewSlot || active.status != .running || active.approvalPrompt != nil
-                    || active.ignoredDomDoneCount > 0
+                    || active.ignoredDomDoneCount > 0 || active.consecutiveTransientCount > 0
             else {
                 return Self.withElapsed(active, effectiveElapsed)
             }
             return try mutateActiveGeneration(active) {
                 ($0.status, $0.elapsedSeconds, $0.lastProgressAt) = (.running, effectiveElapsed, now)
-                ($0.ignoredDomDoneCount, $0.approvalPrompt, $0.approvalButtons) = (0, nil, [])
+                ($0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (0, 0)
+                ($0.approvalPrompt, $0.approvalButtons) = (nil, [])
+                if $0.note?.hasPrefix("transient_retry") == true { $0.note = nil }
             }
         case .needsApproval(let prompt, let buttons):
             return try await transitionToNeedsApproval(
