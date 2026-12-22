@@ -710,7 +710,15 @@ public struct WorkspaceEngine: Sendable {
         guard canonWS.hasPrefix(canonParent.hasSuffix("/") ? canonParent : canonParent + "/") else {
             return false
         }
-        return inode(of: wsURL.appendingPathComponent(".git").path) != nil
+        let dotGitURL = wsURL.appendingPathComponent(".git")
+        guard inode(of: dotGitURL.path) != nil else { return false }
+        for forbidden in ["commondir", "config.worktree", "gitdir"] {
+            var st = Darwin.stat()
+            if Darwin.lstat(dotGitURL.appendingPathComponent(forbidden).path, &st) == 0 || errno != ENOENT {
+                return false
+            }
+        }
+        return true
     }
 
     public func sanitizeIsolatedGitWorktree(

@@ -909,11 +909,16 @@ extension ExecutionPipeline {
                 || pre.slotId == "claiming" || pre.leaseId != nil)
         {
             stopped =
-                (try? await uiActor.withSerialUI {
+                (await withSerialUIIfAutomationAllowed {
                     guard let live = self.ledger.getRun(valid), !live.status.isTerminal,
-                        live.strategy.usesSlot,
-                        live.status == .running || live.status == .needsApproval
+                        live.strategy.usesSlot
                     else { return true }
+                    if live.status == .queued {
+                        _ = try? self.cancelRunCore(
+                            valid, quarantineOnUnstoppedSlot: false, now: self.nowProvider())
+                        return true
+                    }
+                    guard live.status == .running || live.status == .needsApproval else { return true }
                     let convId = await self.resolvePendingSlotConversationLocked(
                         live, slotId: live.slotId)
                     return await self.driver.stopTurn(convId)

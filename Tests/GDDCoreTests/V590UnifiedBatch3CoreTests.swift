@@ -214,5 +214,20 @@ struct V590UnifiedBatch3CoreTests {
         #expect(overrides.contains("filter.a]b.clean="))
         #expect(overrides.contains("filter.a]b.required=false"))
         #expect(overrides.contains("filter.incpwn.clean="))
+
+        // 3. Round 2 P0: isolated slot MUST reject .git/commondir, config.worktree, and gitdir!
+        try Data("[core]\n\tbare = false\n".utf8).write(to: cfgURL)
+        for meta in ["commondir", "config.worktree", "gitdir"] {
+            let metaURL = dotGit.appendingPathComponent(meta)
+            try Data("../../evil\n".utf8).write(to: metaURL)
+            #expect(
+                WorkspaceEngine.isValidIsolatedGitWorktreeRoot(
+                    root, expectedParent: root.deletingLastPathComponent()) == false)
+            await #expect(throws: SecurityError.self) {
+                _ = try await WorkspaceEngine.inspectGitConfigSafety(
+                    repoRoot: root, strictIsolatedSlot: true)
+            }
+            try FileManager.default.removeItem(at: metaURL)
+        }
     }
 }

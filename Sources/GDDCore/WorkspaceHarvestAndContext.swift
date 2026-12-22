@@ -713,6 +713,16 @@ extension WorkspaceEngine {
         if gitMode == S_IFLNK { throw SecurityError.symlinkRejected(dotGit.path) }
         let configPath: String
         if gitMode == S_IFDIR {
+            if strictIsolatedSlot {
+                for forbidden in ["commondir", "config.worktree", "gitdir"] {
+                    var metaSt = Darwin.stat()
+                    let metaPath = dotGit.appendingPathComponent(forbidden).path
+                    if Darwin.lstat(metaPath, &metaSt) == 0 || errno != ENOENT {
+                        throw SecurityError.invalidPath(
+                            "Forbidden git worktree metadata '\(forbidden)' rejected in isolated slot.")
+                    }
+                }
+            }
             configPath = dotGit.appendingPathComponent("config").path
         } else if gitMode == S_IFREG && !strictIsolatedSlot {
             guard let ptrData = try readRegularFileNoFollow(dotGit.path, maxBytes: 4096),
@@ -828,12 +838,16 @@ extension WorkspaceEngine {
     ) async throws -> SubprocessResult {
         let dynamicOverrides = try await inspectGitConfigSafety(
             repoRoot: cwd, strictIsolatedSlot: strictIsolatedSlot)
+        var env = isolatedGitEnvironment
+        if strictIsolatedSlot {
+            env["GIT_COMMON_DIR"] = cwd.appendingPathComponent(".git", isDirectory: true).path
+        }
         return try await SubprocessRunner.run(
             executable: "/usr/bin/git",
             arguments: hardenedGitBaseArguments(allowFileProtocol: allowFileProtocol)
                 + dynamicOverrides + args,
             currentDirectory: cwd,
-            environment: isolatedGitEnvironment, timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
+            environment: env, timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
     }
 
     internal func parsePorcelainPaths(_ data: Data) -> [String] {

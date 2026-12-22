@@ -512,14 +512,13 @@ extension GeminiDriver {
         {
             return false
         }
+        guard (await sessionExecutionCapability()).allowsUIAutomation else { return false }
         guard ax.isAXTrusted(), let running = ax.runningApp() else { return false }
         return await withFocusedCriticalSection(geminiApp: running) {
-            guard !isSessionHardFrozen else { return false }
-            if !allowUnminimize {
-                guard !windowPositioner.isGeminiFrontmost(),
-                    (await sessionExecutionCapability()).allowsUIAutomation
-                else { return false }
+            guard !isSessionHardFrozen, (await sessionExecutionCapability()).allowsUIAutomation else {
+                return false
             }
+            if !allowUnminimize && windowPositioner.isGeminiFrontmost() { return false }
             guard let liveRunning = ax.runningApp(),
                 let window = await resolveAccessibleWindow(
                     pid: liveRunning.processIdentifier, allowUnminimize: allowUnminimize)

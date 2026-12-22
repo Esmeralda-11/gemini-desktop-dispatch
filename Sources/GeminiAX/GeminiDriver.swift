@@ -550,9 +550,15 @@ public struct GeminiDriver: GeminiDriving {
     ) async throws -> ConversationRef? {
         try Task.checkCancellation()
         guard conv.id.hasPrefix("pending-") else { return conv }
+        guard !isSessionHardFrozen, (await sessionExecutionCapability()).allowsUIAutomation else {
+            return nil
+        }
         guard ax.isAXTrusted(), let running = ax.runningApp() else { return nil }
         return try await withFocusedCriticalSection(geminiApp: running) {
             try Task.checkCancellation()
+            guard !isSessionHardFrozen, (await sessionExecutionCapability()).allowsUIAutomation else {
+                return nil
+            }
             let window: AXUIElement
             do {
                 window = try await ax.findMainWindow(
@@ -810,41 +816,48 @@ public struct GeminiDriver: GeminiDriving {
                         + "extracted response is empty."
                 )
             }
-            return try await Self.resolveEmptyDoneTurnWithBackoff(
-                conversationId: conv.id, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed,
-                isHidden: { appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) },
-                snapshotter: {
-                    guard let liveApp = ax.runningApp() else {
-                        throw DriverError.unavailable("Gemini.app is not running.")
-                    }
-                    let livePID = liveApp.processIdentifier
-                    if let submittedPID = meta?.submittedPID, submittedPID != livePID {
-                        throw DriverError.emptyResponse(
-                            "Gemini.app restarted mid-turn (PID \(submittedPID) -> \(livePID)), "
-                                + "response is empty."
-                        )
-                    }
-                    let liveAppEl = ax.appElement(for: livePID)
-                    let liveWin = try await ax.findMainWindow(appEl: liveAppEl, maxAttempts: 1)
-                    await state.setCachedWindow(AXElementHandle(liveWin), pid: livePID)
-                    if try await checkOpenModalAttribution(
-                        for: conv.id, appEl: liveAppEl, window: liveWin) != nil
-                    {
-                        throw DriverError.transientWindowLost(
-                            "Modal dialog appeared for '\(conv.id)' during empty-response retry.")
-                    }
-                    guard !isRightPaneShowingUserTemporaryChat(in: liveWin),
-                        readSelectedSidebarConversationId(in: liveWin) == conv.id
-                    else {
-                        throw DriverError.transientWindowLost(
-                            "Gemini.app selection drifted from '\(conv.id)' during empty-response retry.")
-                    }
-                    let livePane = self.rightPane(in: liveWin)
-                    return try await snapshotLatestMessageWindow(
-                        in: messageRootElement(in: livePane), window: liveWin)
-                })
+            do {
+                return try await Self.resolveEmptyDoneTurnWithBackoff(
+                    conversationId: conv.id, expectedPromptPrefix: meta?.promptPrefix, elapsed: elapsed,
+                    isHidden: { appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) },
+                    snapshotter: {
+                        guard let liveApp = ax.runningApp() else {
+                            throw DriverError.unavailable("Gemini.app is not running.")
+                        }
+                        let livePID = liveApp.processIdentifier
+                        if let submittedPID = meta?.submittedPID, submittedPID != livePID {
+                            throw DriverError.emptyResponse(
+                                "Gemini.app restarted mid-turn (PID \(submittedPID) -> \(livePID)), "
+                                    + "response is empty."
+                            )
+                        }
+                        let liveAppEl = ax.appElement(for: livePID)
+                        let liveWin = try await ax.findMainWindow(appEl: liveAppEl, maxAttempts: 1)
+                        await state.setCachedWindow(AXElementHandle(liveWin), pid: livePID)
+                        if let modalTurn = try await checkOpenModalAttribution(
+                            for: conv.id, appEl: liveAppEl, window: liveWin)
+                        {
+                            throw EmptyRetryModalSignal.ownConversationModal(modalTurn)
+                        }
+                        guard !isRightPaneShowingUserTemporaryChat(in: liveWin),
+                            readSelectedSidebarConversationId(in: liveWin) == conv.id
+                        else {
+                            throw DriverError.transientWindowLost(
+                                "Gemini.app selection drifted from '\(conv.id)' during empty-response retry.")
+                        }
+                        let livePane = self.rightPane(in: liveWin)
+                        return try await snapshotLatestMessageWindow(
+                            in: messageRootElement(in: livePane), window: liveWin)
+                    })
+            } catch EmptyRetryModalSignal.ownConversationModal(let modalTurn) {
+                return modalTurn
+            }
         }
         return turn
+    }
+
+    internal enum EmptyRetryModalSignal: Error {
+        case ownConversationModal(TurnState)
     }
 
     internal static func resolveEmptyDoneTurnWithBackoff(
@@ -865,6 +878,8 @@ public struct GeminiDriver: GeminiDriving {
             let retrySnap: AXNode
             do { retrySnap = try await snapshotter() } catch is CancellationError {
                 throw CancellationError()
+            } catch let modalSignal as EmptyRetryModalSignal {
+                throw modalSignal
             } catch let driverErr as DriverError {
                 if case .windowBlockedByModal = driverErr { throw driverErr }
                 lastSnapshotError = driverErr

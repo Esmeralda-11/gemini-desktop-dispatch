@@ -748,7 +748,6 @@ extension ExecutionPipeline {
                 let launched = try await activateAndLaunchSlotRun(
                     runId: candidate.runId, acq: acq, ignitionPrompt: ignition, model: spec.model, slotTitle: slotTitle,
                     nonce: nonce, baseNote: spec.note, extraNote: "dequeued_to_\(acq.slotId)")
-                if !launched.activated { rollbackCancelledSlotClaim(acq: acq) }
                 return .started(launched.activated ? launched.record : nil)
             } catch {
                 if let acq = acquiredSlot { rollbackCancelledSlotClaim(acq: acq) }

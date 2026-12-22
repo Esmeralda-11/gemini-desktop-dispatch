@@ -97,6 +97,7 @@ struct V590UnifiedBatch2AXTests {
         _ = clamped
 
         let manager = VirtualStageManager(
+            displayController: Batch2ViewerDisplayStub(),
             moveVerifyDelayNanoseconds: 0, topologySettleDelayNanoseconds: 0)
         let validID = UUID()
         let staleID = UUID()
@@ -115,4 +116,27 @@ struct V590UnifiedBatch2AXTests {
         #expect(snap2.cursorWallBackend == .cgeventtap)
         #expect(snap2.cursorWallTripped == false)
     }
+}
+
+private final class Batch2ViewerDisplayStub: SystemDisplayControlling, Sendable {
+    let isVirtualDisplayAvailable = true
+    func onlineDisplays() -> [DisplayInfo] {
+        [
+            DisplayInfo(
+                id: 1, frame: StageRect(x: 0, y: 0, width: 1920, height: 1080),
+                isMain: true, isBuiltin: true, vendorNumber: 0x0610)
+        ]
+    }
+    func mainDisplayID() -> UInt32 { 1 }
+    func createVirtualDisplay(_ spec: VirtualDisplaySpec) throws -> VirtualDisplayAllocation {
+        VirtualDisplayAllocation(token: UUID(), displayID: 99)
+    }
+    func reconfigureVirtualDisplay(
+        token: UUID, width: Int, height: Int, refreshRate: Double, hiDPI: Bool
+    ) throws {}
+    func destroyVirtualDisplay(token: UUID) {}
+    func configureDisplayOrigins(_ origins: [(displayID: UInt32, origin: StagePoint)]) throws {}
+    func configureDisplayTopology(
+        origins: [(displayID: UInt32, origin: StagePoint)], unmirrorDisplayIDs: [UInt32]
+    ) throws {}
 }
