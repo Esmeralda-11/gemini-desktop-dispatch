@@ -953,6 +953,13 @@ extension GeminiDriver {
             promptTail: meta.promptTail)
     }
 
+    /// SwiftUI `AXOutline` sidebar conversation buttons routinely return `AXError.failure` (`-25200`)
+    /// or `.attributeUnsupported` (`-25205`) from `AXPress` even when the row switches immediately.
+    /// Proceed to post-press selection verification unless the element itself is stale (`.invalidUIElement`).
+    internal static func isSidebarConversationPressProceedable(_ err: AXError) -> Bool {
+        err != .invalidUIElement
+    }
+
     internal func ensureConversationSelected(_ convID: String, in window: AXUIElement, pid: pid_t)
         async throws
     {
@@ -975,8 +982,15 @@ extension GeminiDriver {
                 guard let targetBtn = btn else { return false }
                 self.ax.setMessagingTimeout(targetBtn, seconds: 1.0)
                 _ = self.ax.scrollToVisible(targetBtn)
-                let err = self.ax.press(targetBtn)
-                guard Self.isPressAccepted(err) else { return false }
+                var err = self.ax.press(targetBtn)
+                if err == .invalidUIElement,
+                    let refreshedBtn = self.findSidebarConversationButton(convID, in: window)
+                {
+                    self.ax.setMessagingTimeout(refreshedBtn, seconds: 1.0)
+                    _ = self.ax.scrollToVisible(refreshedBtn)
+                    err = self.ax.press(refreshedBtn)
+                }
+                guard Self.isSidebarConversationPressProceedable(err) else { return false }
                 _ = await TurnObserver.waitForChange(pid: pid, element: window, timeout: 0.20)
                 return true
             })

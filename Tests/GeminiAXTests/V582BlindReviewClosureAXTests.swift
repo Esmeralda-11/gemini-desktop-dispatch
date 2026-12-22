@@ -895,5 +895,14 @@ struct V582BlindReviewClosureAXTests {
             arguments: .object(["scope": .string("doctor"), "live_smoke": .bool(true)]),
             baseTimeoutMs: 30_000)
         #expect(smokeTimeoutMs >= 60_000)
+
+        // 6. SwiftUI AXOutline sidebar buttons return `.failure` (-25200) even when switching succeeds:
+        //    must proceed to verification for `.success`/`.cannotComplete`/`.attributeUnsupported`/`.failure`
+        //    and only reject `.invalidUIElement` (-25202).
+        #expect(GeminiDriver.isSidebarConversationPressProceedable(.success) == true)
+        #expect(GeminiDriver.isSidebarConversationPressProceedable(.cannotComplete) == true)
+        #expect(GeminiDriver.isSidebarConversationPressProceedable(.attributeUnsupported) == true)
+        #expect(GeminiDriver.isSidebarConversationPressProceedable(.failure) == true)
+        #expect(GeminiDriver.isSidebarConversationPressProceedable(.invalidUIElement) == false)
     }
 }
