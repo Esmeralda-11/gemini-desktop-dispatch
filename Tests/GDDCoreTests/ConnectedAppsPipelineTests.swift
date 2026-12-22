@@ -32,48 +32,48 @@ struct ConnectedAppsPipelineTests {
         }
 
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Create brand poster", command: "image", connectedApp: "Google Pomelli")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Create brand poster", command: "image", connectedApp: "Google Pomelli"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
+            _ = try RouteCompiler.compile(RouteCompileRequest(
                 prompt: "", command: "image",
-                explicitTrackInputs: [ExplicitTrackInput(prompt: "Poster 1", connectedApp: "Google Pomelli")])
+                explicitTrackInputs: [ExplicitTrackInput(prompt: "Poster 1", connectedApp: "Google Pomelli")]))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Style image", profile: .power, aspectRatio: "16:9", connectedApp: "Google Pomelli")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Style image", profile: .power, aspectRatio: "16:9", connectedApp: "Google Pomelli"))
         }
 
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Summarize notebook", explicitMode: .task, connectedApp: "Gemini Notebook")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Summarize notebook", explicitMode: .task, connectedApp: "Gemini Notebook"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Summarize notebook", explicitFolder: "/tmp/slot-1", connectedApp: "Gemini Notebook")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Summarize notebook", explicitFolder: "/tmp/slot-1", connectedApp: "Gemini Notebook"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Summarize notebook", slotMode: "pack", connectedApp: "Gemini Notebook")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Summarize notebook", slotMode: "pack", connectedApp: "Gemini Notebook"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Summarize notebook", slotMode: "git", connectedApp: "Gemini Notebook")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Summarize notebook", slotMode: "git", connectedApp: "Gemini Notebook"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Summarize notebook", sourceRepo: "/tmp/repo", connectedApp: "Gemini Notebook")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Summarize notebook", sourceRepo: "/tmp/repo", connectedApp: "Gemini Notebook"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "Summarize notebook", hasBinaryFiles: true, connectedApp: "Gemini Notebook")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "Summarize notebook", hasBinaryFiles: true, connectedApp: "Gemini Notebook"))
         }
 
-        let buildPlan = try RouteCompiler.compile(
+        let buildPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "帮我重构并实现一个完整网页原型", requestedIntent: .build, profile: .power,
             repoDir: "/tmp/repo", hasFiles: true, estimatedContextBytes: 32_768,
-            hasIdleSlot: true, idleSlotCount: 4, isGitRepoDir: true, connectedApp: " @Gemini Notebook ")
+            hasIdleSlot: true, idleSlotCount: 4, isGitRepoDir: true, connectedApp: " @Gemini Notebook "))
         #expect(buildPlan.escalatedToSlot == false)
         #expect(buildPlan.tracks.count == 1)
         #expect(buildPlan.tracks[0].strategy == .ask)
@@ -81,21 +81,21 @@ struct ConnectedAppsPipelineTests {
         #expect(buildPlan.tracks[0].connectedApp == "Gemini Notebook")
 
         for intent in [DispatchIntent.brainstorm, DispatchIntent.review] {
-            let plan = try RouteCompiler.compile(
+            let plan = try RouteCompiler.compile(RouteCompileRequest(
                 prompt: "对比三种技术架构方案并做全面安全审查", requestedIntent: intent,
-                profile: .power, parallel: true, connectedApp: "Gemini Notebook")
+                profile: .power, parallel: true, connectedApp: "Gemini Notebook"))
             #expect(plan.tracks.count == 1)
             #expect(plan.tracks[0].strategy == .ask)
             #expect(plan.tracks[0].connectedApp == "Gemini Notebook")
         }
 
-        let multiPlan = try RouteCompiler.compile(
+        let multiPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "", profile: .power,
             explicitTrackInputs: [
                 ExplicitTrackInput(prompt: "Check notebook A", roleLabel: "nb"),
                 ExplicitTrackInput(prompt: "Find playlist B", roleLabel: "ytm", connectedApp: "@YouTube Music"),
             ],
-            connectedApp: "@Gemini Notebook")
+            connectedApp: "@Gemini Notebook"))
         #expect(multiPlan.tracks.count == 2)
         #expect(multiPlan.tracks[0].connectedApp == "Gemini Notebook")
         #expect(multiPlan.tracks[1].connectedApp == "YouTube Music")

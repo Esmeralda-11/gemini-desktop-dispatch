@@ -252,82 +252,85 @@ extension VirtualStageManager {
         }
     }
 
-    nonisolated public func setSleepPaused(_ paused: Bool) {
-        let displays = paused ? displayController.onlineDisplays() : []
-        let owned = paused ? currentOwnedStageDisplayIDs : []
-        let humanViewers =
-            paused
-            ? StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: owned)
-            : []
-        let outcome = syncBridge.withLock {
-            s -> (cancelled: Task<Void, Never>?, notifyFreeze: (@Sendable (Bool) -> Void)?) in
-            let wasSleeping = s.sessionLatches.contains(.systemSleep)
-            var toCancel: Task<Void, Never>?
-            if paused {
-                s.hadPhysicalViewerBeforeSleep =
-                    !humanViewers.isEmpty || s.hadPhysicalViewerBeforeDisplaySleep
-                s.sessionLatches.insert(.systemSleep)
+    internal struct DisplayViewerContext: Sendable {
+        let displays: [DisplayInfo]
+        let ownedIDs: Set<UInt32>
+        let viewers: [DisplayInfo]
+        var isHeadless: Bool { viewers.isEmpty }
+        var hasAwakeHuman: Bool { viewers.contains { !$0.isAsleep } }
+        var allHumanAsleep: Bool { !viewers.isEmpty && viewers.allSatisfy(\.isAsleep) }
+        var primaryMain: DisplayInfo? { viewers.first(where: \.isMain) ?? viewers.first }
+    }
+
+    internal nonisolated func viewerContext(
+        displaysOverride: [DisplayInfo]? = nil, ownedIDsOverride: Set<UInt32>? = nil
+    ) -> DisplayViewerContext {
+        let displays = displaysOverride ?? displayController.onlineDisplays()
+        let ownedIDs = ownedIDsOverride ?? currentOwnedStageDisplayIDs
+        let viewers = StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: ownedIDs)
+        return DisplayViewerContext(displays: displays, ownedIDs: ownedIDs, viewers: viewers)
+    }
+
+    private nonisolated static func clearSleepLatchesLocked(
+        _ s: inout StageSyncBridgeState, includeDisplaySleep: Bool, includeScreenLock: Bool = false
+    ) -> (@Sendable (Bool) -> Void)? {
+        let wasSys = s.sessionLatches.contains(.systemSleep)
+        s.sessionLatches.remove(includeDisplaySleep ? [.systemSleep, .displaySleep] : .systemSleep)
+        if includeScreenLock { s.sessionLatches.remove(.screenLocked) }
+        s.hadPhysicalViewerBeforeSleep = false
+        if includeDisplaySleep { s.hadPhysicalViewerBeforeDisplaySleep = false }
+        return wasSys ? s.onSystemSleepFrozenChanged : nil
+    }
+
+    private nonisolated func applySessionLatch(
+        _ latch: SessionLatchMask, latched: Bool, wakeIntentToClear: WakeIntentMask,
+        trackSystemSleepNotify: Bool = false,
+        onLatch: (@Sendable (inout StageSyncBridgeState) -> Void)? = nil,
+        onUnlatch: (@Sendable (inout StageSyncBridgeState) -> Void)? = nil
+    ) {
+        let res = syncBridge.withLock {
+            s -> (cancelled: Task<Void, Never>?, notify: (@Sendable (Bool) -> Void)?) in
+            let wasSys = s.sessionLatches.contains(.systemSleep)
+            if latched {
+                onLatch?(&s)
+                s.sessionLatches.insert(latch)
                 s.sleepEpoch &+= 1
-                s.wakeHealWindow?.intents.remove(.explicitWake)
-                toCancel = s.wakeHeadlessSettleTask
+                s.wakeHealWindow?.intents.remove(wakeIntentToClear)
+                let old = s.wakeHeadlessSettleTask
                 s.wakeHeadlessSettleTask = nil
-                return (toCancel, wasSleeping ? nil : s.onSystemSleepFrozenChanged)
+                return (old, (trackSystemSleepNotify && !wasSys) ? s.onSystemSleepFrozenChanged : nil)
             }
-            s.sessionLatches.remove(.systemSleep)
-            s.hadPhysicalViewerBeforeSleep = false
-            return (nil, wasSleeping ? s.onSystemSleepFrozenChanged : nil)
+            s.sessionLatches.remove(latch)
+            onUnlatch?(&s)
+            return (nil, (trackSystemSleepNotify && wasSys) ? s.onSystemSleepFrozenChanged : nil)
         }
-        outcome.cancelled?.cancel()
-        outcome.notifyFreeze?(paused)
+        res.cancelled?.cancel()
+        res.notify?(latched)
         refreshCursorFenceGeometry()
+    }
+
+    nonisolated public func setSleepPaused(_ paused: Bool) {
+        let hasViewers = paused ? !viewerContext().isHeadless : false
+        applySessionLatch(
+            .systemSleep, latched: paused, wakeIntentToClear: .explicitWake, trackSystemSleepNotify: true,
+            onLatch: { $0.hadPhysicalViewerBeforeSleep = hasViewers || $0.hadPhysicalViewerBeforeDisplaySleep },
+            onUnlatch: { $0.hadPhysicalViewerBeforeSleep = false })
     }
 
     nonisolated public func setDisplaySleepLatched(_ latched: Bool) {
-        let displays = latched ? displayController.onlineDisplays() : []
-        let owned = latched ? currentOwnedStageDisplayIDs : []
-        let humanViewers =
-            latched
-            ? StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: owned)
-            : []
-        let cancelled = syncBridge.withLock { s -> Task<Void, Never>? in
-            if latched {
-                let hasViewer =
-                    !humanViewers.isEmpty
-                    || s.leaseMode == .isolatedStage
-                    || s.expectedMainDisplayID != nil
-                if hasViewer {
-                    s.hadPhysicalViewerBeforeDisplaySleep = true
+        let hasViewers = latched ? !viewerContext().isHeadless : false
+        applySessionLatch(
+            .displaySleep, latched: latched, wakeIntentToClear: .explicitWake,
+            onLatch: {
+                if hasViewers || $0.leaseMode == .isolatedStage || $0.expectedMainDisplayID != nil {
+                    $0.hadPhysicalViewerBeforeDisplaySleep = true
                 }
-                s.sessionLatches.insert(.displaySleep)
-                s.sleepEpoch &+= 1
-                s.wakeHealWindow?.intents.remove(.explicitWake)
-                let old = s.wakeHeadlessSettleTask
-                s.wakeHeadlessSettleTask = nil
-                return old
-            }
-            s.sessionLatches.remove(.displaySleep)
-            s.hadPhysicalViewerBeforeDisplaySleep = false
-            return nil
-        }
-        cancelled?.cancel()
-        refreshCursorFenceGeometry()
+            },
+            onUnlatch: { $0.hadPhysicalViewerBeforeDisplaySleep = false })
     }
 
     nonisolated public func setScreenLockLatched(_ latched: Bool) {
-        let cancelled = syncBridge.withLock { s -> Task<Void, Never>? in
-            if latched {
-                s.sessionLatches.insert(.screenLocked)
-                s.sleepEpoch &+= 1
-                s.wakeHealWindow?.intents.remove(.explicitUnlock)
-                let old = s.wakeHeadlessSettleTask
-                s.wakeHeadlessSettleTask = nil
-                return old
-            }
-            s.sessionLatches.remove(.screenLocked)
-            return nil
-        }
-        cancelled?.cancel()
-        refreshCursorFenceGeometry()
+        applySessionLatch(.screenLocked, latched: latched, wakeIntentToClear: .explicitUnlock)
     }
 
     nonisolated public var hasPendingWakeHealWindow: Bool {
@@ -377,21 +380,14 @@ extension VirtualStageManager {
     nonisolated public func recordWakeOrUnlockEvent(
         reason: String, displaysOverride: [DisplayInfo]? = nil
     ) -> Bool {
-        let displays = displaysOverride ?? displayController.onlineDisplays()
-        let ownedIDs = currentOwnedStageDisplayIDs
-        let humanViewers = StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: ownedIDs)
-        let hasAwakeHuman = humanViewers.contains { !$0.isAsleep }
-        let allHumanAsleep = !humanViewers.isEmpty && humanViewers.allSatisfy(\.isAsleep)
-        let liveLocked = screenLockReader()
-        let isUnlock = Self.explicitUnlockReasons.contains(reason)
-
+        let ctx = viewerContext(displaysOverride: displaysOverride)
         if reason == "system_wake" {
-            if hasAwakeHuman {
+            if ctx.hasAwakeHuman {
                 armPendingWakeHealWindow(reason: reason)
-                unfreezeSleepLatchesImmediately(clearScreenLock: false)
+                unfreezeSleepLatches(includeDisplaySleep: true, clearScreenLock: false)
                 return true
             }
-            if allHumanAsleep {
+            if ctx.allHumanAsleep {
                 // DarkWake with sleeping physical viewer(s) online: keep `.systemSleep` & power freeze active.
                 cancelWakeHeadlessSettleTask()
                 refreshCursorFenceGeometry()
@@ -402,71 +398,42 @@ extension VirtualStageManager {
             scheduleWakeHeadlessSettleTask()
             return false
         }
-
+        armPendingWakeHealWindow(reason: reason)
         if reason == "screens_wake" {
-            armPendingWakeHealWindow(reason: reason)
-            let holdDisplayForSlowDP = syncBridge.withLock { s -> Bool in
-                humanViewers.isEmpty && s.hadPhysicalViewerBeforeDisplaySleep
-            }
-            if holdDisplayForSlowDP {
-                unfreezeSystemSleepLatchOnly()
+            if ctx.isHeadless && syncBridge.withLock({ $0.hadPhysicalViewerBeforeDisplaySleep }) {
+                unfreezeSleepLatches(includeDisplaySleep: false, clearScreenLock: false)
                 scheduleWakeHeadlessSettleTask()
             } else {
-                unfreezeSleepLatchesImmediately(clearScreenLock: false)
+                unfreezeSleepLatches(includeDisplaySleep: true, clearScreenLock: false)
             }
             return true
         }
-
-        if isUnlock {
-            armPendingWakeHealWindow(reason: reason)
-            guard !liveLocked else {
+        if Self.explicitUnlockReasons.contains(reason) {
+            guard !screenLockReader() else {
                 refreshCursorFenceGeometry()
                 return false
             }
-            if hasAwakeHuman {
-                unfreezeSleepLatchesImmediately(clearScreenLock: true)
+            if ctx.hasAwakeHuman {
+                unfreezeSleepLatches(includeDisplaySleep: true, clearScreenLock: true)
                 return true
             }
-            let shouldArmSettle = syncBridge.withLock { s -> Bool in
+            let armSettle = syncBridge.withLock { s -> Bool in
                 s.sessionLatches.remove(.screenLocked)
-                return humanViewers.isEmpty
-                    && (s.sessionLatches.contains(.systemSleep)
-                        || s.sessionLatches.contains(.displaySleep))
+                return ctx.isHeadless && !s.sessionLatches.isDisjoint(with: [.systemSleep, .displaySleep])
             }
-            if shouldArmSettle {
-                scheduleWakeHeadlessSettleTask()
-            } else {
-                refreshCursorFenceGeometry()
-            }
-            return true
+            if armSettle { scheduleWakeHeadlessSettleTask() } else { refreshCursorFenceGeometry() }
         }
-
-        armPendingWakeHealWindow(reason: reason)
         return true
     }
 
-    private nonisolated func unfreezeSystemSleepLatchOnly() {
-        let notify = syncBridge.withLock { s -> (@Sendable (Bool) -> Void)? in
-            let wasSys = s.sessionLatches.contains(.systemSleep)
-            s.sessionLatches.remove(.systemSleep)
-            s.hadPhysicalViewerBeforeSleep = false
-            return wasSys ? s.onSystemSleepFrozenChanged : nil
-        }
-        notify?(false)
-        refreshCursorFenceGeometry()
-    }
-
-    private nonisolated func unfreezeSleepLatchesImmediately(clearScreenLock: Bool) {
+    private nonisolated func unfreezeSleepLatches(includeDisplaySleep: Bool, clearScreenLock: Bool) {
         let res = syncBridge.withLock {
             s -> (cancelled: Task<Void, Never>?, notify: (@Sendable (Bool) -> Void)?) in
-            let oldTask = s.wakeHeadlessSettleTask
-            s.wakeHeadlessSettleTask = nil
-            let wasSys = s.sessionLatches.contains(.systemSleep)
-            s.sessionLatches.remove([.systemSleep, .displaySleep])
-            if clearScreenLock { s.sessionLatches.remove(.screenLocked) }
-            s.hadPhysicalViewerBeforeDisplaySleep = false
-            s.hadPhysicalViewerBeforeSleep = false
-            return (oldTask, wasSys ? s.onSystemSleepFrozenChanged : nil)
+            let oldTask = includeDisplaySleep ? s.wakeHeadlessSettleTask : nil
+            if includeDisplaySleep { s.wakeHeadlessSettleTask = nil }
+            let notify = Self.clearSleepLatchesLocked(
+                &s, includeDisplaySleep: includeDisplaySleep, includeScreenLock: clearScreenLock)
+            return (oldTask, notify)
         }
         res.cancelled?.cancel()
         res.notify?(false)
@@ -477,9 +444,7 @@ extension VirtualStageManager {
         let delayNs = wakeHeadlessSettleNanoseconds
         let epoch = syncBridge.withLock { $0.sleepEpoch }
         let settleTask = Task.detached(priority: .utility) { [weak self] in
-            if delayNs > 0 {
-                try? await Task.sleep(nanoseconds: delayNs)
-            }
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
             guard !Task.isCancelled, let self else { return }
             await self.evaluateWakeHeadlessSettleOnExpiry(expectedEpoch: epoch)
         }
@@ -495,47 +460,25 @@ extension VirtualStageManager {
 
     internal func evaluateWakeHeadlessSettleOnExpiry(expectedEpoch: UInt64) async {
         guard !Task.isCancelled else { return }
-        let displays = displayController.onlineDisplays()
-        let ownedIDs = ownedDisplayIDSet()
-        let humanViewers = StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: ownedIDs)
-        if !humanViewers.isEmpty {
+        let ctx = viewerContext(ownedIDsOverride: ownedDisplayIDSet())
+        if !ctx.isHeadless {
             cancelWakeHeadlessSettleTask()
-            if humanViewers.contains(where: { !$0.isAsleep }) {
-                _ = await healStageAfterWakeOrUnlock(reason: "cg_display_reconfigured")
-            }
+            if ctx.hasAwakeHuman { _ = await healStageAfterWakeOrUnlock(reason: "cg_display_reconfigured") }
             return
         }
         let fullWakeCap = fullWakeCapabilityReader()
-        let isClamshell = clamshellClosedReader() || displays.contains(where: \.isClamshellClosed)
+        let isClamshell = clamshellClosedReader() || ctx.displays.contains(where: \.isClamshellClosed)
         let liveLocked = screenLockReader()
-
         let verdict = syncBridge.withLock {
-            s -> (
-                proceed: Bool,
-                notifyUnfreeze: (@Sendable (Bool) -> Void)?,
-                notifyWakeSettled: (@Sendable () -> Void)?
-            ) in
+            s -> (proceed: Bool, notify: (@Sendable (Bool) -> Void)?, settled: (@Sendable () -> Void)?) in
             guard s.sleepEpoch == expectedEpoch else { return (false, nil, nil) }
             s.wakeHeadlessSettleTask = nil
-            if liveLocked || s.sessionLatches.contains(.screenLocked) {
-                return (false, nil, nil)
-            }
+            if liveLocked || s.sessionLatches.contains(.screenLocked) { return (false, nil, nil) }
             if s.sessionLatches.contains(.systemSleep) {
-                let allowFullWake: Bool
-                switch fullWakeCap {
-                case .some(true):
-                    allowFullWake = true
-                case .some(false):
-                    // Hard veto: explicit DarkWake capability must never unfreeze regardless of heuristics.
-                    allowFullWake = false
-                case .none:
-                    allowFullWake = !s.hadPhysicalViewerBeforeSleep && !isClamshell
-                }
+                // Hard veto: explicit DarkWake capability must never unfreeze regardless of heuristics.
+                let allowFullWake = fullWakeCap ?? (!s.hadPhysicalViewerBeforeSleep && !isClamshell)
                 guard allowFullWake else { return (false, nil, nil) }
-                s.sessionLatches.remove([.systemSleep, .displaySleep])
-                s.hadPhysicalViewerBeforeDisplaySleep = false
-                s.hadPhysicalViewerBeforeSleep = false
-                return (true, s.onSystemSleepFrozenChanged, s.onWakeHeadlessSettled)
+                return (true, Self.clearSleepLatchesLocked(&s, includeDisplaySleep: true), s.onWakeHeadlessSettled)
             }
             if s.sessionLatches.contains(.displaySleep) {
                 guard !isClamshell else { return (false, nil, nil) }
@@ -545,58 +488,43 @@ extension VirtualStageManager {
             }
             return (false, nil, nil)
         }
-        verdict.notifyUnfreeze?(false)
+        verdict.notify?(false)
         guard verdict.proceed else { return }
         refreshCursorFenceGeometry()
-        verdict.notifyWakeSettled?()
+        verdict.settled?()
         _ = await reconcileTopologyAfterSystemEvent(reason: "wake_headless_settle")
     }
 
     internal func clearWakeOrUnlockLatchesIfEligible(
         reason: String, displays: [DisplayInfo], armWindowIfExplicit: Bool = true
     ) {
-        let isExplicitWakeOrUnlock = Self.isExplicitWakeOrUnlockReason(reason)
-        if armWindowIfExplicit && isExplicitWakeOrUnlock {
+        let isExplicit = Self.isExplicitWakeOrUnlockReason(reason)
+        if armWindowIfExplicit && isExplicit {
             _ = recordWakeOrUnlockEvent(reason: reason, displaysOverride: displays)
         }
-        let ownedIDs = ownedDisplayIDSet()
-        let humanViewers = StageTopologyPlanner.extractViewerDisplays(from: displays, excludingIDs: ownedIDs)
-        let hasAwakeHuman = humanViewers.contains { !$0.isAsleep }
-        let allHumanAsleep = !humanViewers.isEmpty && humanViewers.allSatisfy(\.isAsleep)
+        let ctx = viewerContext(displaysOverride: displays, ownedIDsOverride: ownedDisplayIDSet())
         let liveLocked = screenLockReader()
         let nowNs = uptimeNanosecondsProvider()
         let explicitUnlock = Self.explicitUnlockReasons.contains(reason)
-
         let transition = syncBridge.withLock {
-            s -> (cancelled: Task<Void, Never>?, notifyUnfreeze: (@Sendable (Bool) -> Void)?) in
-            var toCancel: Task<Void, Never>?
-            if !humanViewers.isEmpty, s.wakeHeadlessSettleTask != nil {
-                toCancel = s.wakeHeadlessSettleTask
-                s.wakeHeadlessSettleTask = nil
-            }
+            s -> (cancelled: Task<Void, Never>?, notify: (@Sendable (Bool) -> Void)?) in
+            let toCancel: Task<Void, Never>? = !ctx.isHeadless ? s.wakeHeadlessSettleTask : nil
+            if toCancel != nil { s.wakeHeadlessSettleTask = nil }
             let activeWin = Self.activeWakeHealWindowLocked(&s, nowNs: nowNs)
-            let hasIntent = activeWin != nil || isExplicitWakeOrUnlock
-            guard hasIntent || toCancel != nil else { return (toCancel, nil) }
-
+            guard activeWin != nil || isExplicit || toCancel != nil else { return (toCancel, nil) }
             if ((activeWin?.intents.contains(.explicitUnlock) == true) || explicitUnlock) && !liveLocked {
                 s.sessionLatches.remove(.screenLocked)
             }
-            if hasAwakeHuman && !allHumanAsleep && !liveLocked
+            if ctx.hasAwakeHuman && !ctx.allHumanAsleep && !liveLocked
                 && !s.sessionLatches.contains(.screenLocked)
             {
-                let wasSys = s.sessionLatches.contains(.systemSleep)
-                s.sessionLatches.remove([.systemSleep, .displaySleep])
-                s.hadPhysicalViewerBeforeDisplaySleep = false
-                s.hadPhysicalViewerBeforeSleep = false
-                return (toCancel, wasSys ? s.onSystemSleepFrozenChanged : nil)
+                return (toCancel, Self.clearSleepLatchesLocked(&s, includeDisplaySleep: true))
             }
             return (toCancel, nil)
         }
         transition.cancelled?.cancel()
-        transition.notifyUnfreeze?(false)
-        if isExplicitWakeOrUnlock && !armWindowIfExplicit {
-            refreshCursorFenceGeometry()
-        }
+        transition.notify?(false)
+        if isExplicit && !armWindowIfExplicit { refreshCursorFenceGeometry() }
     }
 
     nonisolated internal var currentFenceGeometry: CursorFenceGeometry? {

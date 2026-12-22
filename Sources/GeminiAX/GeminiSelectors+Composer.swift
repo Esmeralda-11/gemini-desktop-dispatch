@@ -94,7 +94,7 @@ extension GeminiSelectors {
         if rawValue.contains("\u{FFFC}") { return true }
         let raw = cleanObjectText(rawValue)
         guard !raw.isEmpty, !composerPreferredNames.contains(raw.lowercased()) else { return false }
-        if let desc = composerNode.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty,
+        if let desc = composerNode.description?.trimmed, !desc.isEmpty,
             desc.caseInsensitiveCompare(raw) == .orderedSame,
             composerPreferredNames.contains(where: { desc.lowercased().contains($0) })
         {
@@ -109,7 +109,7 @@ extension GeminiSelectors {
             guard label == "移除" || label == "remove" else { continue }
             let nextBtn = buttons[idx + 1]
             if isComposerControlNode(nextBtn) || isAttachmentChipNode(nextBtn) { continue }
-            let nextLabel = (nextBtn.primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextLabel = (nextBtn.primaryLabel ?? "").trimmed
             if !nextLabel.isEmpty && !attachedChipExcludedLabels.contains(nextLabel.lowercased())
                 && !attachedChipExcludedLabels.contains(normalizeControlLabel(nextLabel))
             {
@@ -132,7 +132,7 @@ extension GeminiSelectors {
     public static func canFastSkipAttachedFolder(
         currentAttachedName: String?, targetFolder: AuthorizedFolderEntry, authorizedFolders: [AuthorizedFolderEntry]
     ) -> Bool {
-        guard let attached = currentAttachedName?.trimmingCharacters(in: .whitespacesAndNewlines), !attached.isEmpty
+        guard let attached = currentAttachedName?.trimmed, !attached.isEmpty
         else { return false }
         let matches = authorizedFolders.filter { $0.name.caseInsensitiveCompare(attached) == .orderedSame }
         return matches.count == 1
@@ -141,7 +141,7 @@ extension GeminiSelectors {
 
     public static func matchFolderMenuItem(_ node: AXNode, normalizedTargetPath: String) -> Bool {
         guard node.role == "AXMenuItem", node.identifier != "performAction", node.enabled != false else { return false }
-        let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let val = (node.value ?? "").trimmed
         return (val.hasPrefix("/") || val.hasPrefix("~")) && BookmarkReader.normalizePath(val) == normalizedTargetPath
     }
 
@@ -149,7 +149,7 @@ extension GeminiSelectors {
         guard ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(node.role),
             node.enabled != false
         else { return false }
-        let ident = (node.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ident = (node.identifier ?? "").trimmedLower
         return !ident.hasPrefix("sidebar.") && !ident.contains("conversation")
             && !ident.contains("notebook")
     }
@@ -226,7 +226,7 @@ extension GeminiSelectors {
         if node.selected == true { return true }
         if node.role == "AXCheckBox" {
             return ["1", "true", "on"].contains(
-                (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                (node.value ?? "").trimmedLower)
         }
         return allTexts.contains { cand in
             let lower = cand.lowercased()
@@ -291,7 +291,7 @@ extension GeminiSelectors {
 
     private static func isImageToolChipLabel(_ node: AXNode) -> Bool {
         guard ["AXStaticText", "AXButton", "AXGroup"].contains(node.role) else { return false }
-        let help = (node.help ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let help = (node.help ?? "").trimmedLower
         if ["图片", "图像", "圖片", "圖像", "image", "create image", "generate image"].contains(help) {
             return true
         }
@@ -316,7 +316,7 @@ extension GeminiSelectors {
 
     public static func normalizeAspectRatio(_ raw: String) -> String? {
         let normalized = raw.replacingOccurrences(of: "：", with: ":")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmed
         guard !normalized.isEmpty,
             let match = knownAspectRatioRegex?.firstMatch(
                 in: normalized, range: NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)),
@@ -355,7 +355,7 @@ extension GeminiSelectors {
     }
 
     public static func hasSelectedMenuItemMarkChar(_ rawMarkChar: String?) -> Bool {
-        guard let trimmed = rawMarkChar?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let trimmed = rawMarkChar?.trimmed,
             !trimmed.isEmpty
         else { return false }
         return trimmed != "-" && trimmed != "—"
@@ -367,7 +367,7 @@ extension GeminiSelectors {
         let cleaned = norm.replacingOccurrences(of: ratio, with: "")
             .replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "")
             .replacingOccurrences(of: "（", with: "").replacingOccurrences(of: "）", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmed
         return cleaned.isEmpty
             || ["方形", "square", "横向", "纵向", "landscape", "portrait", "宽屏", "竖屏"].contains(cleaned)
     }
@@ -399,7 +399,7 @@ extension GeminiSelectors {
     // MARK: - Single-Pass Composer Attachment Count & Upload Spinner Scan
 
     private static func hasAttachmentImageExtension(_ raw: String?) -> Bool {
-        guard let low = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !low.isEmpty else {
+        guard let low = raw?.trimmedLower, !low.isEmpty else {
             return false
         }
         return attachmentImageExtensions.contains { low.hasSuffix($0) }
@@ -424,7 +424,7 @@ extension GeminiSelectors {
     /// `"Name:移除附件\nTarget:0x0\nSelector:(null)"` or `"Remove attachment"` on attachment preview chips.
     public static func matchingRemoveAttachmentActionName(in actionNames: [String]) -> String? {
         actionNames.first { raw in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = raw.trimmed
             guard !trimmed.isEmpty, !trimmed.hasPrefix("AX") else { return false }
             let firstLine =
                 trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
@@ -503,7 +503,7 @@ extension GeminiSelectors {
                 previewCount += 1
             } else if isRemoveAttachmentButton(btn) {
                 if let folderChipName, idx + 1 < buttons.count,
-                    (buttons[idx + 1].primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    (buttons[idx + 1].primaryLabel ?? "").trimmedLower
                         == folderChipName
                 {
                     continue
@@ -575,7 +575,7 @@ extension GeminiSelectors {
     ]
 
     private static func classifyMentionSection(_ raw: String) -> MentionPopoverSection? {
-        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let norm = raw.trimmedLower
         if mentionSectionConnectedAppsLabels.contains(norm) { return .connectedApps }
         if mentionSectionSkillsLabels.contains(norm) { return .skills }
         if mentionSectionDesktopLabels.contains(norm) { return .desktop }
@@ -599,11 +599,11 @@ extension GeminiSelectors {
 
         func walk(_ node: AXNode) {
             if node.role == "AXHeading" {
-                let direct = (node.primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let direct = (node.primaryLabel ?? "").trimmed
                 let heading =
                     direct.isEmpty
                     ? node.descendants { $0.role == "AXStaticText" }.compactMap(\.primaryLabel).joined(separator: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmed
                     : direct
                 if let sec = classifyMentionSection(heading) { currentSection = sec }
                 return
@@ -622,7 +622,7 @@ extension GeminiSelectors {
                 guard !rawDesc.isEmpty else { return }
                 let segments = rawDesc.split(
                     omittingEmptySubsequences: false, whereSeparator: { $0 == "," || $0 == "，" }
-                ).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                ).map { $0.trimmed }
                 let displayName = segments.first ?? rawDesc
                 guard !displayName.isEmpty, !mentionDirectoryActionLabels.contains(displayName.lowercased()) else {
                     return
@@ -649,8 +649,8 @@ extension GeminiSelectors {
     }
 
     private static func normalizeMentionKey(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while s.hasPrefix("@") { s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
+        var s = raw.trimmed
+        while s.hasPrefix("@") { s = String(s.dropFirst()).trimmed }
         return s.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
     }
 
@@ -690,13 +690,13 @@ extension GeminiSelectors {
     public static func stripLeadingConnectedAppMention(
         from prompt: String, requestedApp: String, matchedDisplayName: String? = nil
     ) -> String {
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = prompt.trimmed
         guard trimmed.hasPrefix("@") else { return prompt }
         let candidates = [matchedDisplayName, requestedApp]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .compactMap { $0?.trimmed }
             .map { raw -> String in
                 var s = raw
-                while s.hasPrefix("@") { s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
+                while s.hasPrefix("@") { s = String(s.dropFirst()).trimmed }
                 return s
             }
             .filter { !$0.isEmpty }.sorted { $0.count > $1.count }
@@ -709,7 +709,7 @@ extension GeminiSelectors {
                 let tail = afterAt[afterAt.index(afterAt.startIndex, offsetBy: name.count)...]
                 if let first = tail.first, first.isWhitespace || ":,：，".contains(first) {
                     let bodyTail = ":,：，".contains(first) ? tail.dropFirst() : tail
-                    return String(bodyTail).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return String(bodyTail).trimmed
                 }
             }
         }

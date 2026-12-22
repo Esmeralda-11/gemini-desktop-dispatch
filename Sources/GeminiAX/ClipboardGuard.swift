@@ -189,14 +189,18 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         Self.onMainThreadSync { clearContentsFn(pasteboardOnMain) }
     }
 
-    @discardableResult public func writeFileURL(_ url: URL) -> Int {
+    private func writeStagedObjects(_ objects: () -> [any NSPasteboardWriting]) -> Int {
         Self.onMainThreadSync {
             let pb = pasteboardOnMain
-            let preparedCount = prepareContentsFn(pb, Self.stagedContentsOptions)
-            _ = writeObjectsFn(pb, [url as NSURL])
-            let liveCount = changeCountFn(pb)
-            return liveCount != 0 ? liveCount : preparedCount
+            let prepared = prepareContentsFn(pb, Self.stagedContentsOptions)
+            _ = writeObjectsFn(pb, objects())
+            let live = changeCountFn(pb)
+            return live != 0 ? live : prepared
         }
+    }
+
+    @discardableResult public func writeFileURL(_ url: URL) -> Int {
+        writeStagedObjects { [url as NSURL] }
     }
 
     @discardableResult public func writeTransientReferenceImage(
@@ -204,21 +208,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     ) -> Int {
         let urlData = fileURL.standardizedFileURL.dataRepresentation
         let nonceData = Data(nonce.utf8)
-        return Self.onMainThreadSync {
-            let pb = pasteboardOnMain
-            let preparedCount = prepareContentsFn(pb, Self.stagedContentsOptions)
+        return writeStagedObjects {
             let item = NSPasteboardItem()
-            Self.transientPasteboardTypes.forEach { _ = item.setData(Data(), forType: NSPasteboard.PasteboardType($0)) }
-            if !nonceData.isEmpty {
-                _ = item.setData(nonceData, forType: NSPasteboard.PasteboardType(Self.stagedPasteNonceType))
-            }
-            if !data.isEmpty && !imageUTI.isEmpty {
-                _ = item.setData(data, forType: NSPasteboard.PasteboardType(imageUTI))
-            }
+            Self.transientPasteboardTypes.forEach { _ = item.setData(Data(), forType: .init($0)) }
+            if !nonceData.isEmpty { _ = item.setData(nonceData, forType: .init(Self.stagedPasteNonceType)) }
+            if !data.isEmpty && !imageUTI.isEmpty { _ = item.setData(data, forType: .init(imageUTI)) }
             if !urlData.isEmpty { _ = item.setData(urlData, forType: .fileURL) }
-            _ = writeObjectsFn(pb, [item])
-            let liveCount = changeCountFn(pb)
-            return liveCount != 0 ? liveCount : preparedCount
+            return [item]
         }
     }
 
@@ -270,13 +266,24 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         return b.starts(with: [0x42, 0x4D])
     }
 
-    private static func readBytesFromFD(_ fd: Int32, into base: UnsafeMutableRawPointer, count: Int) -> Int? {
-        var readTotal = 0
-        while readTotal < count {
-            let n = Darwin.read(fd, base.advanced(by: readTotal), count - readTotal)
-            if n > 0 { readTotal += n } else if n == 0 { break } else if errno != EINTR { return nil }
+    private static func readFDData(_ fd: Int32, count: Int) -> Data? {
+        var data = Data(count: count)
+        let readTotal = data.withUnsafeMutableBytes { raw -> Int? in
+            guard let base = raw.baseAddress else { return nil }
+            var total = 0
+            while total < count {
+                let n = Darwin.read(fd, base.advanced(by: total), count - total)
+                if n > 0 { total += n } else if n == 0 { break } else if errno != EINTR { return nil }
+            }
+            return total
         }
-        return readTotal
+        guard let readTotal else { return nil }
+        if readTotal < count { data.removeSubrange(readTotal..<count) }
+        return data
+    }
+
+    private static func isRegularFile(_ st: Darwin.stat, maxBytes: Int) -> Bool {
+        (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0 && st.st_size <= Int64(maxBytes)
     }
 
     public static func readSafeLocalImageFileURL(
@@ -285,9 +292,8 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         guard !rawFileURLData.isEmpty, maxBytes > 0 else { return nil }
         let parsedURL: URL? =
             URL(dataRepresentation: rawFileURLData, relativeTo: nil)
-            ?? String(data: rawFileURLData, encoding: .utf8)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .flatMap { $0.isEmpty ? nil : ($0.hasPrefix("/") ? URL(fileURLWithPath: $0) : URL(string: $0)) }
+            ?? String(data: rawFileURLData, encoding: .utf8)?.trimmedNonEmpty
+            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : URL(string: $0) }
         guard let url = parsedURL, url.isFileURL else { return nil }
         let nsURL = url as NSURL
         let stdURL = (nsURL.isFileReferenceURL() ? nsURL.filePathURL : nil)?.standardizedFileURL
@@ -297,16 +303,13 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
             !hasUnsafeSymlinkComponent(in: path), !isUnsafeClipboardFilePath(path)
         else { return nil }
         var lstatBuf = Darwin.stat()
-        guard Darwin.lstat(path, &lstatBuf) == 0, (lstatBuf.st_mode & S_IFMT) == S_IFREG,
-            lstatBuf.st_size > 0, lstatBuf.st_size <= Int64(maxBytes)
-        else { return nil }
+        guard Darwin.lstat(path, &lstatBuf) == 0, isRegularFile(lstatBuf, maxBytes: maxBytes) else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
         var fstatBuf = Darwin.stat()
-        guard Darwin.fstat(fd, &fstatBuf) == 0, (fstatBuf.st_mode & S_IFMT) == S_IFREG,
-            fstatBuf.st_ino == lstatBuf.st_ino, fstatBuf.st_dev == lstatBuf.st_dev,
-            fstatBuf.st_size > 0, fstatBuf.st_size <= Int64(maxBytes)
+        guard Darwin.fstat(fd, &fstatBuf) == 0, isRegularFile(fstatBuf, maxBytes: maxBytes),
+            fstatBuf.st_ino == lstatBuf.st_ino, fstatBuf.st_dev == lstatBuf.st_dev
         else { return nil }
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard Darwin.fcntl(fd, F_GETPATH, &pathBuf) == 0 else { return nil }
@@ -319,24 +322,14 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
             .contains { Security.isSubpath($0, of: "/tmp") || Security.isSubpath($0, of: "/private/tmp") }
         if inSharedTmp && fstatBuf.st_uid != Darwin.getuid() { return nil }
         let expectedSize = Int(fstatBuf.st_size)
-        let probeTarget = min(16, expectedSize)
-        var header = Data(count: probeTarget)
-        let probeRead = header.withUnsafeMutableBytes { raw -> Int? in
-            raw.baseAddress.flatMap { readBytesFromFD(fd, into: $0, count: probeTarget) }
-        }
-        guard let probeRead, probeRead > 0 else { return nil }
-        if probeRead < probeTarget { header.removeSubrange(probeRead..<probeTarget) }
-        guard hasValidImageMagicBytes(header) else { return nil }
-        if expectedSize <= probeRead { return header }
-        var buffer = Data(count: expectedSize)
-        buffer.replaceSubrange(0..<probeRead, with: header)
-        let restRead = buffer.withUnsafeMutableBytes { raw -> Int? in
-            raw.baseAddress.flatMap {
-                readBytesFromFD(fd, into: $0.advanced(by: probeRead), count: expectedSize - probeRead)
-            }
-        }
-        guard let restRead else { return nil }
-        if probeRead + restRead < expectedSize { buffer.removeSubrange((probeRead + restRead)..<expectedSize) }
+        guard let header = readFDData(fd, count: min(16, expectedSize)), !header.isEmpty,
+            hasValidImageMagicBytes(header)
+        else { return nil }
+        if expectedSize <= header.count { return header }
+        guard let rest = readFDData(fd, count: expectedSize - header.count) else { return nil }
+        var buffer = Data(capacity: header.count + rest.count)
+        buffer.append(header)
+        buffer.append(rest)
         return buffer.isEmpty ? nil : buffer
     }
 
@@ -539,13 +532,10 @@ public actor ClipboardGuard {
                 state.withLock { $0.restored = true }
                 return true
             }
-            guard owner.pasteboard.changeCount != expectedCount else { return false }
-            let echo = inspectEchoSnapshot(expectedCount: expectedCount)
-            guard echo.verifiedCount != expectedCount, echo.isEcho else {
-                state.withLock { $0.userPreempted = true }
+            guard case .sameOriginEcho(let verified) = inspectDrift(expectedCount: expectedCount) else {
                 return false
             }
-            let ok = owner.restoreIfUnchanged(initialSnapshot, expectedCount: echo.verifiedCount)
+            let ok = owner.restoreIfUnchanged(initialSnapshot, expectedCount: verified)
             state.withLock { if ok { $0.restored = true } else { $0.userPreempted = true } }
             return ok
         }
@@ -740,7 +730,7 @@ public actor ClipboardGuard {
                 guard !spec.canonicalStagedPath.isEmpty, resolved == spec.canonicalStagedPath else { return false }
                 matchedPath = true
             } else if plainTextPasteboardTypes.contains(rawType) {
-                let txt = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let txt = String(data: data, encoding: .utf8)?.trimmed ?? ""
                 guard !txt.isEmpty,
                     [spec.rawStagedPath, spec.canonicalStagedPath, spec.stagedURLString].contains(txt)
                 else { return false }

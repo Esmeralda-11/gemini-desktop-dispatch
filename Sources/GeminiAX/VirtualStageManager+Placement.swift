@@ -122,7 +122,7 @@ extension VirtualStageManager {
     }
 
     internal func releaseRecallHoldLocked(reason: String? = nil) -> StageOutcome {
-        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = reason?.trimmed
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
         if normalized == nil || normalized == "needs_approval" {
             pendingApprovalRecallOnWake = false
@@ -151,6 +151,18 @@ extension VirtualStageManager {
         }
     }
 
+    private func isStageAutoHealDisabled() -> Bool {
+        reloadStagePrefsIfStored().backend == .none || degradedReason == "manual_stage_off"
+            || !displayController.isVirtualDisplayAvailable
+    }
+
+    private func autoParkIfEligibleOnWake() async -> StageOutcome? {
+        guard recallHoldReason == nil, !windowPositioner.isGeminiFrontmost(),
+            windowPositioner.readGeminiWindowFrame() != nil
+        else { return nil }
+        return await parkGeminiWindowLocked(respectRecallHold: true)
+    }
+
     /// Unified topology reconciliation and wake/unlock self-heal convergence entry.
     @discardableResult
     internal func reconcileTopologyAfterSystemEventLocked(
@@ -162,37 +174,31 @@ extension VirtualStageManager {
                 endTopologyReconfigurationFreeze(generation: entryFreezeGeneration)
             }
         }
-
-        let isWakeHealPass =
-            allowWakeHealRebuild || hasPendingWakeHealWindow
+        let isWakeHealPass = allowWakeHealRebuild || hasPendingWakeHealWindow
             || pendingExplicitWakeIntent || pendingExplicitUnlockIntent
-
-        var displays = displayController.onlineDisplays()
+        var ctx = viewerContext(ownedIDsOverride: ownedDisplayIDSet())
         clearWakeOrUnlockLatchesIfEligible(
-            reason: reason, displays: displays, armWindowIfExplicit: allowWakeHealRebuild)
-        guard allowsDisplayTopologyMutation(for: displays) else {
-            let sessionState = sessionInteractiveState(for: displays)
+            reason: reason, displays: ctx.displays, armWindowIfExplicit: allowWakeHealRebuild)
+        guard allowsDisplayTopologyMutation(for: ctx.displays) else {
+            let sessionState = sessionInteractiveState(for: ctx.displays)
             refreshCursorFenceGeometry()
             let verb = isWakeHealPass ? "Deferred wake/unlock stage self-heal" : "Skipped stage topology reconcile"
             return outcome("\(verb) while session is '\(sessionState.rawValue)' (\(reason)).")
         }
 
         var actions: [String] = []
-        var viewers = viewerDisplays(in: displays)
-
-        if activeStageDisplayID != nil, activeStage(in: displays) == nil {
-            await teardownOwned(mainID: viewers.first?.id)
+        if activeStageDisplayID != nil, activeStage(in: ctx.displays) == nil {
+            await teardownOwned(mainID: ctx.viewers.first?.id)
             actions.append("invalidated_offline_stage")
-            displays = displayController.onlineDisplays()
-            viewers = viewerDisplays(in: displays)
+            ctx = viewerContext(ownedIDsOverride: ownedDisplayIDSet())
         }
 
-        if viewers.isEmpty {
-            if let owned = ownedStageAllocation, displays.contains(where: { $0.id == owned.displayID }) {
+        if ctx.isHeadless {
+            if let owned = ownedStageAllocation, ctx.displays.contains(where: { $0.id == owned.displayID }) {
                 if isLiveRenderDemandActive() {
                     noteHeadlessCanvasActivity()
                     let res = await provisionHeadlessCanvasLocked(
-                        in: displays, relocateFrom: windowPositioner.readGeminiWindowFrame(),
+                        in: ctx.displays, relocateFrom: windowPositioner.readGeminiWindowFrame(),
                         requireExistingOwned: true)
                     if let tag = res.actionTag { actions.append(tag) }
                 } else if !(leaseMode == .isolatedStage && hasPendingWakeHealWindow) {
@@ -201,22 +207,13 @@ extension VirtualStageManager {
                 }
             }
             if isWakeHealPass {
-                let prefs = reloadStagePrefsIfStored()
-                if prefs.backend == .none || degradedReason == "manual_stage_off"
-                    || !displayController.isVirtualDisplayAvailable
-                {
+                if isStageAutoHealDisabled() {
                     clearPendingWakeHealWindow()
                 } else if isLiveRenderDemandActive() {
                     let built = await ensureStageLocked(
                         requestedWindowSize: windowPositioner.readGeminiWindowFrame()?.size)
-                    if built.ok {
-                        clearPendingWakeHealWindow()
-                    }
-                    if recallHoldReason == nil, !windowPositioner.isGeminiFrontmost(),
-                        windowPositioner.readGeminiWindowFrame() != nil
-                    {
-                        return await parkGeminiWindowLocked(respectRecallHold: true)
-                    }
+                    if built.ok { clearPendingWakeHealWindow() }
+                    if let parked = await autoParkIfEligibleOnWake() { return parked }
                     refreshCursorFenceGeometry()
                     return outcome("Restored on-demand headless canvas after '\(reason)'.")
                 }
@@ -226,63 +223,52 @@ extension VirtualStageManager {
             return outcome("Reconciled stage topology after '\(reason)' (\(joined)).")
         }
 
-        if let stageDisp = activeStage(in: displays), let owned = ownedStageAllocation,
+        if let stageDisp = activeStage(in: ctx.displays), let owned = ownedStageAllocation,
             owned.displayID == stageDisp.id
         {
             let targetWinSize =
                 windowPositioner.readGeminiWindowFrame()?.size ?? StageDisplayConstants.defaultWindowSize
             let migrated = await provisionOrMigrateIsolatedStageLocked(
-                displays: displays, viewers: viewers, targetSize: targetWinSize,
+                displays: ctx.displays, viewers: ctx.viewers, targetSize: targetWinSize,
                 exactSizeMatch: true, requireOnStageForRepark: false)
             if let tag = migrated.actionTag { actions.append(tag) }
-            displays = displayController.onlineDisplays()
-            viewers = viewerDisplays(in: displays)
-        } else if degradedReason != nil && degradedReason != "manual_stage_off" && !viewers.isEmpty {
+            ctx = viewerContext(ownedIDsOverride: ownedDisplayIDSet())
+        } else if degradedReason != nil && degradedReason != "manual_stage_off" {
             degradedReason = nil
             if windowState == .degradedKeepBehind { windowState = resolvedUnparkedState() }
         }
 
-        let onlineFrames = displays.filter {
-            let role = $0.reclassified(ownedStageIDs: ownedDisplayIDSet()).role
-            return role.isHumanViewer || ($0.id == activeStageDisplayID && effectiveStageDisplay(in: displays) != nil)
+        let hasEffectiveStage = effectiveStageDisplay(in: ctx.displays) != nil
+        let onlineFrames = ctx.displays.filter {
+            $0.reclassified(ownedStageIDs: ctx.ownedIDs).role.isHumanViewer
+                || ($0.id == activeStageDisplayID && hasEffectiveStage)
         }.map(\.frame).filter(\.isValidPositive)
 
         if let w = windowPositioner.readGeminiWindowFrame(), !onlineFrames.isEmpty,
             StageTopologyPlanner.isWindowOffscreen(windowFrame: w, onlineDisplayFrames: onlineFrames),
-            let ok = await rescueToMainIfPossible(w, from: viewers, excludingOwned: true)
+            let ok = await rescueToMainIfPossible(w, from: ctx.viewers, excludingOwned: true)
         {
             actions.append(ok ? "rescued_offscreen_window" : "offscreen_rescue_unverified")
         }
 
         let shouldRecallDeferredApproval = resolveDeferredApprovalRecallOnActiveWake()
-
         if isWakeHealPass {
-            let prefs = reloadStagePrefsIfStored()
-            if prefs.backend == .none || degradedReason == "manual_stage_off"
-                || !displayController.isVirtualDisplayAvailable
-            {
+            if isStageAutoHealDisabled() {
                 clearPendingWakeHealWindow()
                 if shouldRecallDeferredApproval {
                     return await bringWindowToMainLocked(summonSource: nil, reason: "needs_approval")
                 }
             } else {
-                displays = displayController.onlineDisplays()
-                if isolatedStage(in: displays) != nil {
-                    clearPendingWakeHealWindow()
-                } else {
+                if isolatedStage(in: displayController.onlineDisplays()) == nil {
                     let rebuilt = await ensureStageLocked(
                         requestedWindowSize: windowPositioner.readGeminiWindowFrame()?.size)
                     guard rebuilt.ok else { return rebuilt }
-                    clearPendingWakeHealWindow()
                 }
+                clearPendingWakeHealWindow()
                 if shouldRecallDeferredApproval {
                     return await bringWindowToMainLocked(summonSource: nil, reason: "needs_approval")
                 }
-                if recallHoldReason == nil, !windowPositioner.isGeminiFrontmost(),
-                    windowPositioner.readGeminiWindowFrame() != nil
-                {
-                    return await parkGeminiWindowLocked(respectRecallHold: true)
-                }
+                if let parked = await autoParkIfEligibleOnWake() { return parked }
                 if allowWakeHealRebuild {
                     refreshCursorFenceGeometry()
                     maybeHotUpgradeCursorWallIfTrusted(displays: displayController.onlineDisplays())
@@ -294,7 +280,7 @@ extension VirtualStageManager {
         }
 
         refreshCursorFenceGeometry()
-        maybeHotUpgradeCursorWallIfTrusted(displays: displays)
+        maybeHotUpgradeCursorWallIfTrusted(displays: ctx.displays)
         let summary = actions.isEmpty ? "no_change" : actions.joined(separator: ",")
         return outcome("Reconciled stage topology after '\(reason)' (\(summary)).")
     }
@@ -319,7 +305,7 @@ extension VirtualStageManager {
     internal func bringWindowToMainLocked(summonSource: String?, reason: String?) async -> StageOutcome {
         let isSummon = (summonSource != nil)
         let displays = displayController.onlineDisplays()
-        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = reason?.trimmed
 
         if !isSummon, trimmed == "needs_approval", !allowsDisplayTopologyMutation(for: displays) {
             pendingApprovalRecallOnWake = true

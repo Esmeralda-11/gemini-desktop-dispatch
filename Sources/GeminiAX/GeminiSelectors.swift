@@ -125,7 +125,7 @@ public enum GeminiSelectors {
     }
 
     internal static func cleanObjectText(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmed
     }
 
     internal static func appendUnique(_ item: String, to list: inout [String]) {
@@ -146,8 +146,8 @@ public enum GeminiSelectors {
     }
 
     public static func buttonCandidateLabel(_ node: AXNode) -> String {
-        if let t = node.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
-        return node.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let t = node.title?.trimmed, !t.isEmpty { return t }
+        return node.description?.trimmed ?? ""
     }
 
     public static func stripShortcutSuffix(_ label: String) -> String {
@@ -155,12 +155,12 @@ public enum GeminiSelectors {
     }
 
     public static func normalizeControlLabel(_ raw: String) -> String {
-        var out = stripShortcutSuffix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = stripShortcutSuffix(raw).trimmed
         for (openCh, closeCh) in [("(", ")"), ("（", "）")] {
             if out.hasSuffix(closeCh), let openRange = out.range(of: openCh, options: .backwards) {
                 let inside = out[openRange.upperBound..<out.index(before: out.endIndex)]
                 if inside.contains("⌘") || inside.contains("⇧") || inside.contains("⌥") || inside.contains("⌃") {
-                    out = String(out[..<openRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    out = String(out[..<openRange.lowerBound]).trimmed
                 }
             }
         }
@@ -191,7 +191,7 @@ public enum GeminiSelectors {
     public static func isModeButtonSelected(_ node: AXNode) -> Bool {
         if node.selected == true { return true }
         guard node.role == "AXRadioButton" || node.role == "AXCheckBox" else { return false }
-        let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let val = (node.value ?? "").trimmedLower
         return val == "1" || val == "true"
     }
 
@@ -232,7 +232,7 @@ public enum GeminiSelectors {
         for btn in paneSnap.descendants(where: { $0.role == "AXButton" || $0.role == "AXRadioButton" })
         where btn.identifier?.hasPrefix("sidebar.conversation.") != true {
             let clean = (btn.identifier ?? btn.primaryLabel ?? "").replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmed
             guard !clean.isEmpty else { continue }
             appendUnique(clean.count > 28 ? String(clean.prefix(28)) + "…" : clean, to: &buttonTokens)
             if buttonTokens.count >= 8 { break }
@@ -243,7 +243,7 @@ public enum GeminiSelectors {
     }
 
     public static func parseModelSelectorDescription(_ raw: String) -> (model: String?, level: String?) {
-        var prefix = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var prefix = raw.trimmed
         guard !prefix.isEmpty else { return (nil, nil) }
         for sep in [", Choose model", ", Select model", "，选择模型", "、选择模型", ", select model"] {
             if let sepRange = prefix.range(of: sep, options: .caseInsensitive) {
@@ -254,7 +254,7 @@ public enum GeminiSelectors {
         for lead in ["当前模式为", "current mode is"] where prefix.lowercased().hasPrefix(lead) {
             prefix = String(prefix.dropFirst(lead.count))
         }
-        prefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        prefix = prefix.trimmed
         let tokens = prefix.split(whereSeparator: \.isWhitespace).map(String.init)
         var detectedModel: String?
         var detectedLevel: String?
@@ -269,7 +269,7 @@ public enum GeminiSelectors {
         if detectedModel == nil, detectedLevel == nil, tokens.count == 1, let lastChar = prefix.last,
             let normLevel = normalizeLocalizedLevel(String(lastChar)),
             let normModel = Presets.normalizeModel(
-                String(prefix.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines))
+                String(prefix.dropLast()).trimmed)
         {
             return (normModel, normLevel)
         }
@@ -281,7 +281,7 @@ public enum GeminiSelectors {
         build: (String, String, Bool) -> T
     ) -> [T] {
         popover.descendants { $0.role == "AXButton" }.compactMap { btn in
-            let desc = (btn.primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let desc = (btn.primaryLabel ?? "").trimmed
             guard !desc.isEmpty, !skipLabels.contains(desc.lowercased()), let canonical = match(desc) else {
                 return nil
             }
@@ -299,7 +299,7 @@ public enum GeminiSelectors {
     }
 
     public static func normalizeLocalizedLevel(_ raw: String) -> String? {
-        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let low = raw.trimmedLower
         return Presets.normalizeLevel(low) ?? ["低": "low", "中": "medium", "高": "high"][low]
     }
 
@@ -313,7 +313,7 @@ public enum GeminiSelectors {
         let lower = desc.lowercased()
         let head =
             lower.components(separatedBy: CharacterSet(charactersIn: ",，、")).first?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? lower
+            .trimmed ?? lower
         return normalizeLocalizedLevel(head)
             ?? levelKeywordRules.first { lower.hasPrefix($0.prefix) || $0.keywords.contains { lower.contains($0) } }?
             .canonical
@@ -329,7 +329,7 @@ public enum GeminiSelectors {
 
     public static func isFallbackNewChatHelpNode(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" || node.role == "AXLink", node.enabled != false,
-            let help = node.help?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !help.isEmpty
+            let help = node.help?.trimmedLower, !help.isEmpty
         else { return false }
         return help.hasPrefix("new chat") || help.hasPrefix("发起新对话") || help.hasPrefix("新建对话")
     }
@@ -350,14 +350,14 @@ public enum GeminiSelectors {
             node.identifier != "code-widget"
         else { return false }
         let hint = (node.description ?? node.title ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .trimmedLower
         return !hint.isEmpty && (hint.contains("临时对话") || hint.contains("temporary chat"))
     }
 
     internal static func isTemporaryChatBannerNode(_ node: AXNode) -> Bool {
         guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
         let text = (node.primaryLabel ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .trimmedLower
         return text.contains("temporary chats") || text.contains("不会出现在近期对话")
             || text.contains("won't appear in recent chats")
             || text.contains("不会保存到近期对话")
@@ -374,7 +374,7 @@ public enum GeminiSelectors {
         {
             return true
         }
-        if let sel = selectedSidebarConversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let sel = selectedSidebarConversationId?.trimmed,
             sel.hasPrefix("c_")
         {
             return false
@@ -424,7 +424,7 @@ public enum GeminiSelectors {
         in rightPane: AXNode, runNonce: String?, promptPrefix: String?, promptTail: String? = nil
     ) -> Bool {
         let cleanNonce = StatusBeacon.normalizeNonce(runNonce)
-        let cleanPrefix = (promptPrefix ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrefix = (promptPrefix ?? "").trimmed
         guard !cleanNonce.isEmpty || cleanPrefix.count >= 24 else { return false }
         let texts = prunedDescendants(in: rightPane, skipRoles: nonModeSearchSkipRoles) {
             !$0.textCandidates.isEmpty
@@ -622,7 +622,7 @@ public enum GeminiSelectors {
     ) -> Range<Int> {
         let userIndices = rows.indices.filter { isUserMessageRow(rows[$0]) }
         guard let lastUser = userIndices.last else { return rows.startIndex..<rows.endIndex }
-        if let rawPrefix = expectedPromptPrefix?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPrefix.isEmpty {
+        if let rawPrefix = expectedPromptPrefix?.trimmed, !rawPrefix.isEmpty {
             let needle = String(rawPrefix.prefix(24)).lowercased()
             if let matchedIdx = userIndices.last(where: {
                 (rows[$0].firstDescendant { $0.role == "AXHeading" }?.primaryLabel ?? "").lowercased().contains(needle)

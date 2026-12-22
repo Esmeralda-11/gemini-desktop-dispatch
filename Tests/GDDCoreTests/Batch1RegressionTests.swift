@@ -553,11 +553,11 @@ struct Batch1RegressionTests {
 
         // 3. `@g compare A vs B` and explicit `tasks` array still fan out into multi-track parallel runs.
         let cmpParsed = try CommandParser.parse("@g compare 方案A vs 方案B")
-        let cmpPlan = try RouteCompiler.compile(
+        let cmpPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: cmpParsed.cleanedPrompt,
             requestedIntent: cmpParsed.explicitIntent ?? .auto,
             explicitTasks: cmpParsed.compareTasks
-        )
+        ))
         #expect(cmpPlan.tracks.count == 2)
 
         // 4. Removed legacy alias `no_wait` returns explicit validation_error (never silently blocks),

@@ -705,17 +705,17 @@ struct SidebarGCTests {
 
         // 6. Bug fixes A1 (RouteCompiler slot_mode validation) & A3 (HookEngine harvest guidance):
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "review", profile: .balanced, sourceRepo: "/tmp/repo", slotMode: "pack")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "review", profile: .balanced, sourceRepo: "/tmp/repo", slotMode: "pack"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
-                prompt: "ask", profile: .balanced, sourceRepo: "/tmp/repo", slotMode: "none")
+            _ = try RouteCompiler.compile(RouteCompileRequest(
+                prompt: "ask", profile: .balanced, sourceRepo: "/tmp/repo", slotMode: "none"))
         }
         #expect(throws: CommandParseError.self) {
-            _ = try RouteCompiler.compile(
+            _ = try RouteCompiler.compile(RouteCompileRequest(
                 prompt: "pack", profile: .balanced, repoDir: "/tmp/repo", slotMode: "pack",
-                hasDiff: false, hasFiles: false)
+                hasDiff: false, hasFiles: false))
         }
         try ledger.upsertRun(
             RunRecord(

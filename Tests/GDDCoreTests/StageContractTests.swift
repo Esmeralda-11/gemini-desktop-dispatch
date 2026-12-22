@@ -1348,7 +1348,7 @@ struct StageContractTests {
         #expect(afterTerm.positional == ["--not-a-flag"])
 
         // 5. R-08: RouteCompiler keeps single-track default without parallel, and review fan-out on parallel == true.
-        let revSingle = try RouteCompiler.compile(
+        let revSingle = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "请对本次改动做全面代码审查并找出潜在 bug",
             requestedIntent: .auto,
             profile: .power,
@@ -1356,12 +1356,12 @@ struct StageContractTests {
             repoDir: dir.path,
             slotMode: "git",
             isGitRepoDir: true
-        )
+        ))
         #expect(revSingle.resolvedIntent == .review)
         #expect(revSingle.tracks.count == 1)
         #expect(revSingle.tracks[0].attachDiff == true)
 
-        let revPlan = try RouteCompiler.compile(
+        let revPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "请对本次改动做全面代码审查并找出潜在 bug",
             requestedIntent: .auto,
             profile: .power,
@@ -1370,7 +1370,7 @@ struct StageContractTests {
             repoDir: dir.path,
             slotMode: "git",
             isGitRepoDir: true
-        )
+        ))
         #expect(revPlan.resolvedIntent == .review)
         #expect(revPlan.tracks.count >= 2)
         #expect(revPlan.tracks.allSatisfy { $0.attachDiff })

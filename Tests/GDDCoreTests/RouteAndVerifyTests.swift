@@ -45,10 +45,10 @@ struct RouteAndVerifyTests {
     @Test("RouteCompiler recognizes product/design build cues, auto-escalates >16KB to slot, and enforces Task level=nil")
     func routeCompilerProductCuesAndAutoSlotEscalation() throws {
         // 1. Product/design cue "交互原型" -> build -> packSlot, mode = .task, level = nil!
-        let protoPlan = try RouteCompiler.compile(
+        let protoPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "帮我做一个可点击的新版后台交互原型单页",
             profile: .power
-        )
+        ))
         #expect(protoPlan.resolvedIntent == .build)
         #expect(protoPlan.tracks.count == 1)
         #expect(protoPlan.tracks[0].strategy == .slotPack)
@@ -58,7 +58,7 @@ struct RouteAndVerifyTests {
 
         // 2. >16KB repo context on review auto-escalates to File Bus slot even when 0 slots are idle
         //    (queues FIFO, 1 track by default), and fans out to 2 tracks when `parallel: true` is passed.
-        let bigRepoSingle = try RouteCompiler.compile(
+        let bigRepoSingle = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "全面盲审整个仓库的架构与安全边界",
             requestedIntent: .review,
             profile: .power,
@@ -67,13 +67,13 @@ struct RouteAndVerifyTests {
             hasIdleSlot: false,
             idleSlotCount: 0,
             isGitRepoDir: true
-        )
+        ))
         #expect(bigRepoSingle.escalatedToSlot == true)
         #expect(bigRepoSingle.tracks.count == 1)
         #expect(bigRepoSingle.tracks[0].strategy == .slotReadOnly)
         #expect(bigRepoSingle.tracks[0].mode == .task && bigRepoSingle.tracks[0].level == nil)
 
-        let bigRepoPlan = try RouteCompiler.compile(
+        let bigRepoPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "全面盲审整个仓库的架构与安全边界",
             requestedIntent: .review,
             profile: .power,
@@ -83,7 +83,7 @@ struct RouteAndVerifyTests {
             hasIdleSlot: true,
             idleSlotCount: 4,
             isGitRepoDir: true
-        )
+        ))
         #expect(bigRepoPlan.escalatedToSlot == true)
         #expect(bigRepoPlan.tracks.count == 2)
         #expect(bigRepoPlan.tracks.map(\.model) == ["carbon", "neon"])
@@ -91,7 +91,7 @@ struct RouteAndVerifyTests {
         #expect(bigRepoPlan.tracks.allSatisfy { $0.mode == .task && $0.level == nil })
 
         // 2b. Explicit `parallel: true` slot-mode brainstorm respects idleSlotCount cap (2 idle slots -> 2 tracks).
-        let bigBrainstormCap = try RouteCompiler.compile(
+        let bigBrainstormCap = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
             profile: .power,
@@ -99,28 +99,28 @@ struct RouteAndVerifyTests {
             slotMode: "pack",
             hasIdleSlot: true,
             idleSlotCount: 2
-        )
+        ))
         #expect(bigBrainstormCap.tracks.count == 2)
         #expect(bigBrainstormCap.tracks.allSatisfy { $0.strategy == .slotPack && $0.mode == .task && $0.level == nil })
 
         // Explicit `slot_mode: "none"` suppresses auto-slot escalation.
-        let noSlotPlan = try RouteCompiler.compile(
+        let noSlotPlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "重构路由层",
             requestedIntent: .build,
             profile: .power,
             slotMode: "none"
-        )
+        ))
         #expect(noSlotPlan.tracks[0].strategy == .ask)
         #expect(noSlotPlan.tracks[0].mode == .ask)
 
         // 3. Explicit level in Task mode is always stripped cleanly with skip note.
-        let taskWithLevel = try RouteCompiler.compile(
+        let taskWithLevel = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "重构路由层",
             requestedIntent: .build,
             profile: .power,
             explicitMode: .task,
             explicitLevel: "high"
-        )
+        ))
         #expect(taskWithLevel.tracks[0].level == nil)
         #expect((taskWithLevel.tracks[0].note ?? "").contains("skipped"))
     }
@@ -128,7 +128,7 @@ struct RouteAndVerifyTests {
     @Test("Zero-trust anti-downgrade guard blocks unauthorized Hydrogen/low under power profile but honors human brackets")
     func zeroTrustAntiDowngradeGuard() throws {
         // 1. Unauthorized model="hydrogen" + level="low" without human bracket or turn_intent -> BLOCKED & upgraded!
-        let blocked = try RouteCompiler.compile(
+        let blocked = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "深度分析整个架构优化方向",
             requestedIntent: .deep,
             profile: .power,
@@ -136,13 +136,13 @@ struct RouteAndVerifyTests {
             explicitLevel: "low",
             fromBracketOverride: false,
             humanTurnIntent: nil
-        )
+        ))
         #expect(blocked.tracks[0].downgradeBlocked == true)
         #expect(blocked.tracks[0].model != "hydrogen")
         #expect(blocked.tracks[0].level != "low")
 
         // 2. Explicit human `@g[hydrogen low]` (fromBracketOverride: true) -> HONORED!
-        let allowedBracket = try RouteCompiler.compile(
+        let allowedBracket = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "简短翻译",
             requestedIntent: .quick,
             profile: .power,
@@ -150,7 +150,7 @@ struct RouteAndVerifyTests {
             explicitLevel: "low",
             fromBracketOverride: true,
             humanTurnIntent: nil
-        )
+        ))
         #expect(allowedBracket.tracks[0].downgradeBlocked == false)
         #expect(allowedBracket.tracks[0].model == "hydrogen")
         #expect(allowedBracket.tracks[0].level == "low")
@@ -165,7 +165,7 @@ struct RouteAndVerifyTests {
             updatedAt: now,
             expiresAt: now + 600
         )
-        let allowedHook = try RouteCompiler.compile(
+        let allowedHook = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "简短翻译",
             requestedIntent: .quick,
             profile: .power,
@@ -173,7 +173,7 @@ struct RouteAndVerifyTests {
             explicitLevel: "low",
             fromBracketOverride: false,
             humanTurnIntent: humanIntent
-        )
+        ))
         #expect(allowedHook.tracks[0].downgradeBlocked == false)
         #expect(allowedHook.tracks[0].model == "hydrogen")
         #expect(allowedHook.tracks[0].level == "low")
@@ -182,7 +182,7 @@ struct RouteAndVerifyTests {
         let denyIntent = TurnIntentRecord(
             conversationId: "c-deny", allowDowngrade: false, explicitModel: nil, explicitLevel: nil, updatedAt: now, expiresAt: now + 600
         )
-        let bypassAttempt = try RouteCompiler.compile(
+        let bypassAttempt = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "深度分析架构",
             requestedIntent: .deep,
             profile: .balanced,
@@ -190,7 +190,7 @@ struct RouteAndVerifyTests {
             explicitLevel: "low",
             fromBracketOverride: true,
             humanTurnIntent: denyIntent
-        )
+        ))
         #expect(bypassAttempt.tracks[0].downgradeBlocked == true)
         #expect(bypassAttempt.tracks[0].model == "neon")
         #expect(bypassAttempt.tracks[0].level == "high")
@@ -198,22 +198,22 @@ struct RouteAndVerifyTests {
 
     @Test("Desktop-first quota keeps single-request brainstorm to 1 track and fans out on parallel: true")
     func desktopFirstQuotaPolicy() throws {
-        let defaultSingle = try RouteCompiler.compile(
+        let defaultSingle = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
             profile: .power
-        )
+        ))
         #expect(defaultSingle.tracks.count == 1)
         #expect(defaultSingle.tracks[0].strategy == .ask)
         #expect(defaultSingle.tracks[0].model == "carbon")
         #expect(defaultSingle.tracks[0].level == "high")
 
-        let plan = try RouteCompiler.compile(
+        let plan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "头脑风暴三套产品改版方案",
             requestedIntent: .brainstorm,
             profile: .power,
             parallel: true
-        )
+        ))
         #expect(plan.tracks.count == 3)
         #expect(plan.tracks.allSatisfy { $0.strategy == .ask })
         #expect(plan.tracks.map(\.model) == ["carbon", "neon", "carbon"])
@@ -336,17 +336,25 @@ struct RouteAndVerifyTests {
 
         // 2. [Carbon P1-3] Unknown desktop model/level throws `PresetError.unknownModel` / `PresetError.unknownLevel`:
         #expect(throws: PresetError.unknownModel("gpt-99")) {
-            _ = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitModel: "gpt-99")
+            _ = try RouteCompiler.compile(
+                RouteCompileRequest(prompt: "Quick check", requestedIntent: .quick, explicitModel: "gpt-99"))
         }
         #expect(throws: PresetError.unknownLevel("ultra")) {
-            _ = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitLevel: "ultra")
+            _ = try RouteCompiler.compile(
+                RouteCompileRequest(prompt: "Quick check", requestedIntent: .quick, explicitLevel: "ultra"))
         }
         // Discovered desktop model in non-empty `availableModels` remains permitted:
-        let customDesktop = try RouteCompiler.compile(prompt: "Quick check", requestedIntent: .quick, explicitModel: "experimental-pro", availableModels: ["experimental-pro", "carbon"])
+        let customDesktop = try RouteCompiler.compile(
+            RouteCompileRequest(
+                prompt: "Quick check",
+                requestedIntent: .quick,
+                explicitModel: "experimental-pro",
+                availableModels: ["experimental-pro",
+                "carbon"]))
         #expect(customDesktop.tracks[0].model == "experimental-pro")
 
         // 3. [Carbon P1-3] `@g[high]` and `@g[carbon]` NEVER grant downgrade permission to outer `hydrogen` / `low` args:
-        let highBracketNoModelDowngrade = try RouteCompiler.compile(
+        let highBracketNoModelDowngrade = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "深度分析架构演进",
             requestedIntent: .deep,
             profile: .power,
@@ -355,12 +363,12 @@ struct RouteAndVerifyTests {
             fromBracketOverride: true,
             bracketModel: nil,
             bracketLevel: "high"
-        )
+        ))
         #expect(highBracketNoModelDowngrade.tracks[0].downgradeBlocked == true)
         #expect(highBracketNoModelDowngrade.tracks[0].model == "neon")
         #expect(highBracketNoModelDowngrade.tracks[0].level == "high")
 
-        let carbonBracketNoLevelDowngrade = try RouteCompiler.compile(
+        let carbonBracketNoLevelDowngrade = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "深度分析架构演进",
             requestedIntent: .deep,
             profile: .power,
@@ -369,7 +377,7 @@ struct RouteAndVerifyTests {
             fromBracketOverride: true,
             bracketModel: "carbon",
             bracketLevel: nil
-        )
+        ))
         #expect(carbonBracketNoLevelDowngrade.tracks[0].downgradeBlocked == true)
         #expect(carbonBracketNoLevelDowngrade.tracks[0].model == "carbon")
         #expect(carbonBracketNoLevelDowngrade.tracks[0].level == "high")

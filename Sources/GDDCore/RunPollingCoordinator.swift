@@ -22,7 +22,8 @@ extension ExecutionPipeline {
     /// a terminal/approval beacon freshly appeared during this watch (`!hadTerminalBefore && hasTerminalBeacon()`),
     /// preventing 100% CPU spin when a pre-existing beacon is gated by `harvestLock`, pending approvals, or draining.
     public func awaitRuns(
-        runIds: [String], waitMode: String = "all", waitSeconds: Int = 100, verifyProfile: VerifyProfile = .none
+        runIds: [String], waitMode: String = "all", waitSeconds: Int = 100,
+        verifyProfile: VerifyProfile = .none
     ) async throws -> BatchWaitResult {
         let clampedBudget = deadlineOverrideSeconds ?? TimeInterval(min(1800, max(15, waitSeconds)))
         let waitStartedAt = Date()
@@ -39,7 +40,7 @@ extension ExecutionPipeline {
             states[id] = rec
         }
         let baseSec = max(0.01, Double(pollIntervalNanoseconds) / 1_000_000_000.0)
-        let sidebarFallbackInterval: TimeInterval = pollIntervalNanoseconds < 100_000_000 ? 0.05 : 8.0
+        let fallbackInterval: TimeInterval = pollIntervalNanoseconds < 100_000_000 ? 0.05 : 8.0
         while true {
             try Task.checkCancellation()
             await autoDrainIfAllowed()
@@ -49,10 +50,9 @@ extension ExecutionPipeline {
                 canAutomateUI && runIds.count > 1
                 && runIds.contains {
                     guard let r = states[$0] else { return false }
-                    return (r.strategy == .ask || r.strategy == .askImage) && !r.status.isTerminal
-                        && r.status != .queued
+                    return !r.strategy.usesSlot && !r.status.isTerminal && r.status != .queued
                 }
-            let sidebarSnap: SidebarReadySnapshot =
+            let sidebarSnap =
                 multiAsk
                 ? ((try? await uiActor.withSerialUI { await driver.readSidebarReadySnapshot() })
                     ?? SidebarReadySnapshot())
@@ -72,9 +72,10 @@ extension ExecutionPipeline {
                 } else if current.status == .queued {
                     allSettled = false
                 } else if let checkAX = nextPollAXMode(
-                    for: current, idx: idx, polls: polls, multiAsk: multiAsk, sidebarSnap: sidebarSnap,
-                    liveSelectedId: liveSelectedId, lastPollAt: &lastImagePollAt, waitStartedAt: waitStartedAt,
-                    fallbackInterval: sidebarFallbackInterval)
+                    for: current, idx: idx, polls: polls, multiAsk: multiAsk,
+                    sidebarSnap: sidebarSnap, liveSelectedId: liveSelectedId,
+                    lastPollAt: &lastImagePollAt, waitStartedAt: waitStartedAt,
+                    fallbackInterval: fallbackInterval)
                 {
                     let updated = try await pollSingleRunOnce(
                         current, verifyProfile: verifyProfile, checkAXNow: checkAX)
@@ -92,7 +93,9 @@ extension ExecutionPipeline {
                 } else {
                     allSettled = false
                 }
-                if states[id]?.status != prevStatus || states[id]?.runNonce != prevNonce { didProgress = true }
+                if states[id]?.status != prevStatus || states[id]?.runNonce != prevNonce {
+                    didProgress = true
+                }
             }
             if allSettled || (stopOnAny && anyTerminalOrApproval) || Date() >= deadline { break }
             if let hbInterval = progressHeartbeatSeconds, hbInterval > 0,
@@ -106,15 +109,14 @@ extension ExecutionPipeline {
                 let termCount = snapRuns.filter(\.status.isTerminal).count
                 let elapsedSec = Int(lastHeartbeatAt.timeIntervalSince(waitStartedAt))
                 StderrLog.write(
-                    "[gdd wait] \(elapsedSec)s elapsed: \(termCount)/\(runIds.count) terminal; pending: \(activeParts)")
+                    "[gdd wait] \(elapsedSec)s elapsed: \(termCount)/\(runIds.count) terminal; "
+                        + "pending: \(activeParts)")
             }
             polls += 1
             let remaining = max(0.01, deadline.timeIntervalSinceNow)
             let toSlotTarget: (RunRecord) -> (slotPath: String, expectedNonce: String)? = { run in
-                guard run.status == .running, run.strategy.usesSlot, let folder = run.folder else {
-                    return nil
-                }
-                return (folder, run.runNonce)
+                (run.status == .running && run.strategy.usesSlot)
+                    ? run.folder.map { ($0, run.runNonce) } : nil
             }
             var slotTargets = runIds.compactMap { states[$0] }.compactMap(toSlotTarget)
             if slotTargets.isEmpty && runIds.contains(where: { states[$0]?.status == .queued }) {
@@ -123,61 +125,70 @@ extension ExecutionPipeline {
             if !slotTargets.isEmpty {
                 let hasTerminalBeacon: () -> Bool = {
                     slotTargets.contains { target in
-                        workspace.readValidBeacon(slotPath: target.slotPath, expectedNonce: target.expectedNonce)?
-                            .status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) }
-                            == true
+                        workspace.readValidBeacon(
+                            slotPath: target.slotPath, expectedNonce: target.expectedNonce
+                        ).map(WorkspaceEngine.isTerminalOrAttentionBeacon) == true
                     }
                 }
                 let hadTerminalBefore = hasTerminalBeacon()
                 let watchStarted = Date()
                 await workspace.waitForAnyBeaconEvent(
-                    slots: slotTargets, maxWait: min(remaining, min(5.0, baseSec * Double(min(12, polls)))))
+                    slots: slotTargets,
+                    maxWait: min(remaining, min(5.0, baseSec * Double(min(12, polls)))))
                 if !didProgress && !(!hadTerminalBefore && hasTerminalBeacon())
                     && Date().timeIntervalSince(watchStarted) < 0.01 && !Task.isCancelled
                 {
                     let backoff = min(max(0.0, deadline.timeIntervalSinceNow), baseSec)
-                    if backoff > 0 { try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000)) }
+                    if backoff > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
+                    }
                 }
             } else if let runningAsk = runIds.compactMap({ states[$0] }).first(where: {
                 $0.status == .running && !$0.conversationId.isEmpty
             }) {
                 await driver.waitForTurnSignal(
-                    runningAsk.conversationRef, maxWait: min(remaining, min(2.0, baseSec * Double(min(3, polls)))))
+                    runningAsk.conversationRef,
+                    maxWait: min(remaining, min(2.0, baseSec * Double(min(3, polls)))))
             } else {
-                try? await Task.sleep(
-                    nanoseconds: UInt64(min(remaining, min(1.0, baseSec * Double(min(3, polls)))) * 1_000_000_000))
+                let ns = UInt64(
+                    min(remaining, min(1.0, baseSec * Double(min(3, polls)))) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ns)
             }
         }
         try Task.checkCancellation()
         let ordered: [RunRecord] = runIds.compactMap { id in
             guard var rec = ledger.getRun(id) ?? states[id] else { return nil }
             if rec.status == .done && rec.deliveryState != .delivered {
-                if let saved = try? ledger.mutateRun(
-                    rec.runId, { if $0.status == .done { $0.deliveryState = .delivered } })
-                {
-                    rec = saved
-                } else {
-                    rec.deliveryState = .delivered
-                }
+                rec =
+                    (try? ledger.mutateRun(rec.runId) {
+                        if $0.status == .done { $0.deliveryState = .delivered }
+                    })
+                    ?? {
+                        var copy = rec
+                        copy.deliveryState = .delivered
+                        return copy
+                    }()
             }
             return rec
         }
         return BatchWaitResult(
             runs: ordered, completedIds: ordered.filter { $0.status == .done }.map(\.runId),
-            stillRunningIds: ordered.filter { $0.status == .running || $0.status == .queued }.map(\.runId),
+            stillRunningIds: ordered.filter { $0.status == .running || $0.status == .queued }
+                .map(\.runId),
             approvalRuns: ordered.filter { $0.status == .needsApproval })
     }
 
     private func nextPollAXMode(
-        for current: RunRecord, idx: Int, polls: Int, multiAsk: Bool, sidebarSnap: SidebarReadySnapshot,
-        liveSelectedId: String?, lastPollAt: inout [String: Date], waitStartedAt: Date, fallbackInterval: TimeInterval
+        for current: RunRecord, idx: Int, polls: Int, multiAsk: Bool,
+        sidebarSnap: SidebarReadySnapshot, liveSelectedId: String?,
+        lastPollAt: inout [String: Date], waitStartedAt: Date, fallbackInterval: TimeInterval
     ) -> Bool? {
         if current.strategy.usesSlot {
             // Slot runs check lock-free STATUS.json on every wakeup; AX fallback runs every 6th poll.
             return polls > 0 && (polls + idx) % 6 == 0
         }
-        if multiAsk && (current.strategy == .ask || current.strategy == .askImage)
-            && !current.conversationId.isEmpty && !current.conversationId.hasPrefix("pending-")
+        if multiAsk && !current.conversationId.isEmpty
+            && !current.conversationId.hasPrefix("pending-")
         {
             let isReady =
                 sidebarSnap.readyIds.contains(current.conversationId)
@@ -189,18 +200,6 @@ extension ExecutionPipeline {
         return true
     }
 
-    private func mutateActiveGeneration(_ target: RunRecord, _ body: (inout RunRecord) -> Void) throws -> RunRecord {
-        try ledger.mutateRun(target.runId) {
-            guard !$0.status.isTerminal,
-                $0.createdAt == target.createdAt,
-                StatusBeacon.matchesNormalizedNonce(target.runNonce, candidate: $0.runNonce)
-            else {
-                return
-            }
-            body(&$0)
-        } ?? target
-    }
-
     private static let browserOrOAuthRecallPromptCues: [String] = [
         "open in browser", "open in your browser", "open in default browser",
         "open this chat in your browser", "continue in browser",
@@ -210,12 +209,11 @@ extension ExecutionPipeline {
         "在浏览器中登录", "浏览器登录", "浏览器中完成登录", "浏览器中授权",
     ]
 
-    internal static func approvalRequiresMainDisplayRecall(prompt: String, buttons: [String]) -> Bool {
-        if buttons.contains(where: Security.isExternalBrowserHandoffButton) {
-            return true
-        }
-        let lowerPrompt = prompt.lowercased()
-        return browserOrOAuthRecallPromptCues.contains { lowerPrompt.contains($0) }
+    internal static func approvalRequiresMainDisplayRecall(
+        prompt: String, buttons: [String]
+    ) -> Bool {
+        buttons.contains(where: Security.isExternalBrowserHandoffButton)
+            || browserOrOAuthRecallPromptCues.contains(where: prompt.lowercased().contains)
     }
 
     internal func transitionToNeedsApproval(
@@ -223,23 +221,25 @@ extension ExecutionPipeline {
         requiresMainDisplayRecall: Bool = false, allowAutoRecall: Bool = true
     ) async throws -> RunRecord {
         let scrubbed = Security.scrubSecrets(prompt)
-        let scrubbedButtons = buttons.map(Security.scrubSecrets)
+        let scrubbedBtns = buttons.map(Security.scrubSecrets)
         let shouldRecall =
             requiresMainDisplayRecall
-            || (allowAutoRecall && Self.approvalRequiresMainDisplayRecall(prompt: scrubbed, buttons: scrubbedButtons))
-        let wasAlreadyRecalled =
+            || (allowAutoRecall
+                && Self.approvalRequiresMainDisplayRecall(prompt: scrubbed, buttons: scrubbedBtns))
+        let wasRecalled =
             current.status == .needsApproval
             && Self.approvalRequiresMainDisplayRecall(
                 prompt: current.approvalPrompt ?? "", buttons: current.approvalButtons)
         if current.status == .needsApproval && current.approvalPrompt == scrubbed
-            && current.approvalButtons == scrubbedButtons && (now - (current.lastProgressAt ?? 0)) < 60
+            && current.approvalButtons == scrubbedBtns
+            && (now - (current.lastProgressAt ?? 0)) < 60
         {
             return current
         }
         if current.strategy.usesSlot, let sid = current.slotId {
             workspace.renewSlotLease(slotId: sid, expectedLeaseId: current.leaseId, now: now)
         }
-        var didEnterApproval = false
+        var didEnter = false
         let updated = try mutateActiveGeneration(current) {
             if current.status == .needsApproval && $0.status == .running { return }
             if let approvedAt = uiActor.lastUIApprovalSync(for: current.runId),
@@ -247,7 +247,7 @@ extension ExecutionPipeline {
             {
                 return
             }
-            didEnterApproval = ($0.status != .needsApproval)
+            didEnter = ($0.status != .needsApproval)
             $0.status = .needsApproval
             $0.deliveryState = .running
             $0.elapsedSeconds = wallElapsed
@@ -255,11 +255,13 @@ extension ExecutionPipeline {
             $0.ignoredDomDoneCount = 0
             $0.consecutiveTransientCount = 0
             $0.approvalPrompt = scrubbed
-            $0.approvalButtons = scrubbedButtons
+            $0.approvalButtons = scrubbedBtns
         }
-        if (didEnterApproval || !wasAlreadyRecalled) && shouldRecall {
+        if (didEnter || !wasRecalled) && shouldRecall {
             await driver.recallWindowToMainDisplay(reason: "needs_approval")
-            if !hasPendingApprovalRuns() { await releaseApprovalHoldIfCleared(wasNeedsApproval: true) }
+            if !hasPendingApprovalRuns() {
+                await releaseApprovalHoldIfCleared(wasNeedsApproval: true)
+            }
         }
         return updated
     }
@@ -267,7 +269,7 @@ extension ExecutionPipeline {
     internal func failNonSlotRun(
         _ run: RunRecord, reason: String, wallElapsed: Double, autoDrain: Bool = true
     ) async throws -> RunRecord {
-        let wasNeedsApproval = (run.status == .needsApproval)
+        let wasNeedsApproval = run.status == .needsApproval
         let failed = try mutateActiveGeneration(run) {
             $0.status = .failed
             $0.errorReason = reason
@@ -275,7 +277,7 @@ extension ExecutionPipeline {
         }
         if failed.status == .failed && failed.createdAt == run.createdAt {
             await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
-            if failed.strategy == .askImage || failed.strategy == .ask { await autoDrainIfAllowed(autoDrain) }
+            if !failed.strategy.usesSlot { await autoDrainIfAllowed(autoDrain) }
         }
         return failed
     }
@@ -290,25 +292,28 @@ extension ExecutionPipeline {
                     active, reason: reason, wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
             }
             if applyAskQuotaCooldown {
-                let cooldownTier = (active.strategy == .askImage) ? "ask_image" : active.model
-                ledger.setTierCooldown(tier: cooldownTier, durationSeconds: 900, reason: reason)
+                ledger.setTierCooldown(
+                    tier: active.strategy == .askImage ? "ask_image" : active.model,
+                    durationSeconds: 900, reason: reason)
             }
         }
         return active.strategy.usesSlot
             ? try await handleSlotInterruptionFailure(
-                active, reason: reason, forceNewConversation: forceNewConversation, wallElapsed: ctx.wallElapsed,
-                autoDrain: ctx.autoDrain)
-            : try await failNonSlotRun(active, reason: reason, wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
+                active, reason: reason, forceNewConversation: forceNewConversation,
+                wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
+            : try await failNonSlotRun(
+                active, reason: reason, wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
     }
 
     internal func ignorePrematureSlotDone(
-        _ active: RunRecord, note: String, timeoutReason: (Int) -> String, wallElapsed: Double, autoDrain: Bool
+        _ active: RunRecord, note: String, timeoutReason: (Int) -> String, wallElapsed: Double,
+        autoDrain: Bool
     ) async throws -> RunRecord {
         let nextIgnored = active.ignoredDomDoneCount + 1
         guard nextIgnored <= maxIgnoredDomDoneChecks else {
             return try await handleSlotInterruptionFailure(
-                active, reason: timeoutReason(nextIgnored), forceNewConversation: false, wallElapsed: wallElapsed,
-                autoDrain: autoDrain)
+                active, reason: timeoutReason(nextIgnored), forceNewConversation: false,
+                wallElapsed: wallElapsed, autoDrain: autoDrain)
         }
         return try mutateActiveGeneration(active) {
             $0.status = .running
@@ -320,15 +325,16 @@ extension ExecutionPipeline {
     }
 
     internal static func isRetryableImageExtractError(_ error: Error) -> Bool {
-        if error is CancellationError { return false }
-        return (error as? RetryableImageExtractError)?.isRetryableImageExtract ?? false
+        !(error is CancellationError)
+            && ((error as? RetryableImageExtractError)?.isRetryableImageExtract == true)
     }
 
     /// Reads and decodes `STATUS.json` from disk at most once per probe, classifying both matching `validBeacon`
     /// and cross-conversation `hasMismatchedNonce` without redundant disk reads.
     private func probeSlotBeacon(for run: RunRecord) -> SlotBeaconProbe {
         guard run.strategy.usesSlot, let slotPath = run.folder else { return .empty }
-        let url = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent("STATUS.json")
+        let url = URL(fileURLWithPath: slotPath, isDirectory: true)
+            .appendingPathComponent("STATUS.json")
         guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
             let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data)
         else { return .empty }
@@ -336,36 +342,32 @@ extension ExecutionPipeline {
             return SlotBeaconProbe(validBeacon: beacon, hasMismatchedNonce: false)
         }
         let diskNonce = StatusBeacon.normalizeNonce(beacon.runNonce)
-        let expected = StatusBeacon.normalizeNonce(run.runNonce)
         return SlotBeaconProbe(
-            validBeacon: nil, hasMismatchedNonce: !diskNonce.isEmpty && diskNonce != expected)
+            validBeacon: nil,
+            hasMismatchedNonce: !diskNonce.isEmpty
+                && diskNonce != StatusBeacon.normalizeNonce(run.runNonce))
     }
 
     private func settleSlotRunFromBeacon(
         _ current: RunRecord, beacon: StatusBeacon?, ctx: RunPollContext
     ) async throws -> RunRecord? {
-        guard let beacon, let initialSt = beacon.status?.lowercased(),
-            ["done", "failed", "needs_approval", "blocked"].contains(initialSt)
-        else { return nil }
-        if initialSt == "done", Self.isDeferredVerifyReworkPending(current),
+        guard let beacon, WorkspaceEngine.isTerminalOrAttentionBeacon(beacon) else { return nil }
+        if beacon.status?.lowercased() == "done", Self.isDeferredVerifyReworkPending(current),
             !(await driver.sessionExecutionCapability()).allowsUIAutomation
         {
             if let sid = current.slotId {
                 renewInactiveSlotLease(
-                    slotId: sid, expectedLeaseId: current.leaseId, restoreLeased: true, now: ctx.now)
+                    slotId: sid, expectedLeaseId: current.leaseId, restoreLeased: true,
+                    now: ctx.now)
             }
             return Self.withElapsed(current, ctx.wallElapsed)
         }
         return try await withClaimedHarvest(current) {
-            if let latest = ledger.getRun(current.runId),
-                !Self.isSameActiveSlotGeneration(latest, as: current)
-            {
-                return latest
-            }
+            if let stale = staleOrSupersededRun(for: current) { return stale }
             let active = ledger.getRun(current.runId) ?? current
-            guard let freshBeacon = probeSlotBeacon(for: active).validBeacon,
-                StatusBeacon.matchesNormalizedNonce(active.runNonce, candidate: freshBeacon.runNonce),
-                let st = freshBeacon.status?.lowercased()
+            guard let fresh = probeSlotBeacon(for: active).validBeacon,
+                StatusBeacon.matchesNormalizedNonce(active.runNonce, candidate: fresh.runNonce),
+                let st = fresh.status?.lowercased()
             else { return active }
             if st == "done" {
                 if Self.isDeferredVerifyReworkPending(active),
@@ -373,36 +375,37 @@ extension ExecutionPipeline {
                 {
                     if let sid = active.slotId {
                         renewInactiveSlotLease(
-                            slotId: sid, expectedLeaseId: active.leaseId,
-                            restoreLeased: true, now: ctx.now)
+                            slotId: sid, expectedLeaseId: active.leaseId, restoreLeased: true,
+                            now: ctx.now)
                     }
                     return Self.withElapsed(active, ctx.wallElapsed)
                 }
                 return try await uiActor.runNonCancellableAtomicWrite {
                     try await finalizeSlotRunClaimed(
-                        active, beaconMarkdown: freshBeacon.summary, verifyProfile: ctx.verifyProfile,
+                        active, beaconMarkdown: fresh.summary, verifyProfile: ctx.verifyProfile,
                         wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
                 }
             }
             if st == "failed" {
-                let nonVagueIssues =
-                    freshBeacon.blockingIssues?.filter { !FailureReasonSanitizer.isVagueOrIconOnly($0) } ?? []
+                let issues =
+                    fresh.blockingIssues?.filter { !FailureReasonSanitizer.isVagueOrIconOnly($0) }
+                    ?? []
                 let rawReason =
-                    (freshBeacon.summary.flatMap { FailureReasonSanitizer.isVagueOrIconOnly($0) ? nil : $0 })
-                    ?? (nonVagueIssues.isEmpty ? freshBeacon.summary : nonVagueIssues.joined(separator: "; "))
+                    fresh.summary.flatMap { FailureReasonSanitizer.isVagueOrIconOnly($0) ? nil : $0 }
+                    ?? (issues.isEmpty ? fresh.summary : issues.joined(separator: "; "))
                 let err = FailureReasonSanitizer.sanitize(
-                    rawReason ?? "Slot task reported failed in STATUS.json.", stage: "file_bus_beacon",
-                    runId: active.runId, slotId: active.slotId, conversationId: active.conversationId)
+                    rawReason ?? "Slot task reported failed in STATUS.json.",
+                    stage: "file_bus_beacon", runId: active.runId, slotId: active.slotId,
+                    conversationId: active.conversationId)
                 return try await failAndReleaseSlot(
-                    active, reason: err, snapshotTag: "final", note: nil, wallElapsed: ctx.wallElapsed,
-                    autoDrain: ctx.autoDrain)
+                    active, reason: err, snapshotTag: "final", note: nil,
+                    wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
             }
             if st == "needs_approval" || st == "blocked" {
-                let beaconPrompt = freshBeacon.summary ?? "Slot task reported '\(st)' in STATUS.json."
-                let beaconButtons = freshBeacon.blockingIssues ?? []
                 return try await transitionToNeedsApproval(
-                    active, prompt: beaconPrompt, buttons: beaconButtons,
-                    wallElapsed: ctx.wallElapsed, now: ctx.now,
+                    active,
+                    prompt: fresh.summary ?? "Slot task reported '\(st)' in STATUS.json.",
+                    buttons: fresh.blockingIssues ?? [], wallElapsed: ctx.wallElapsed, now: ctx.now,
                     requiresMainDisplayRecall: false, allowAutoRecall: false)
             }
             return active
@@ -415,35 +418,33 @@ extension ExecutionPipeline {
         let nextCount = active.consecutiveTransientCount + 1
         if nextCount > maxConsecutiveTransientFailures {
             if active.strategy.usesSlot,
-                (await driver.sessionExecutionCapability()).allowsFileBusHarvest
+                (await driver.sessionExecutionCapability()).allowsFileBusHarvest,
+                let settled = try await settleSlotRunFromBeacon(
+                    active, beacon: probeSlotBeacon(for: active).validBeacon, ctx: ctx)
             {
-                let lateProbe = probeSlotBeacon(for: active)
-                if let settled = try await settleSlotRunFromBeacon(
-                    active, beacon: lateProbe.validBeacon, ctx: ctx)
-                {
-                    return settled
-                }
+                return settled
             }
             let reason = FailureReasonSanitizer.sanitize(
-                "transient_recovery_exhausted (\(nextCount) consecutive failures): \(error.localizedDescription)",
+                "transient_recovery_exhausted (\(nextCount) consecutive failures): "
+                    + error.localizedDescription,
                 stage: "driver_read_transient_exhausted", runId: active.runId,
                 slotId: active.slotId, conversationId: active.conversationId,
                 extraContext: "code=\(error.errorCode)")
-            return try await failActiveRun(active, reason: reason, forceNewConversation: false, ctx: ctx)
+            return try await failActiveRun(
+                active, reason: reason, forceNewConversation: false, ctx: ctx)
         }
-        let nextNote =
-            "transient_retry (\(nextCount)/\(maxConsecutiveTransientFailures)): \(error.localizedDescription)"
-        let progressAnchor = active.lastProgressAt ?? active.createdAt
+        let anchor = active.lastProgressAt ?? active.createdAt
         if renewSlotIfDue, active.strategy.usesSlot, let sid = active.slotId,
             (ctx.now - active.updatedAt) >= 60,
-            (ctx.now - progressAnchor) < WorkspaceEngine.defaultTTLSeconds
+            (ctx.now - anchor) < WorkspaceEngine.defaultTTLSeconds
         {
             workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId, now: ctx.now)
         }
+        let cap = maxConsecutiveTransientFailures
         return try mutateActiveGeneration(active) {
             $0.elapsedSeconds = ctx.wallElapsed
             $0.consecutiveTransientCount = nextCount
-            $0.note = nextNote
+            $0.note = "transient_retry (\(nextCount)/\(cap)): \(error.localizedDescription)"
         }
     }
 
@@ -452,53 +453,34 @@ extension ExecutionPipeline {
     ) async throws -> (active: RunRecord, settledOrDeferred: RunRecord?) {
         guard current.conversationId.hasPrefix("pending-") else { return (current, nil) }
         var active = current
-        let knownIds: Set<String> = ledger.allKnownManagedConversationIds(excludingRunId: active.runId)
-            .union(
-                workspace.slotStatus().filter { $0.runId != active.runId }.compactMap(\.convId).filter {
-                    !$0.isEmpty && !$0.hasPrefix("pending-")
-                })
+        let knownIds = knownConversationIds(excludingRunId: active.runId)
         let pendingRef = active.conversationRef
         let resolved: ConversationRef?
         do {
             resolved = try await uiActor.withSerialUI {
-                try await driver.resolvePendingConversation(pendingRef, knownExistingConversationIds: knownIds)
+                try await driver.resolvePendingConversation(
+                    pendingRef, knownExistingConversationIds: knownIds)
             }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             resolved = nil
         }
-        if let resolved, !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
-            if let sid = active.slotId { workspace.bindConversation(slotId: sid, convId: resolved.id) }
-            if let saved = try? ledger.mutateRun(
-                active.runId,
-                {
-                    $0.conversationId = resolved.id
-                    if let t = resolved.title, $0.title == nil || $0.title?.isEmpty == true { $0.title = t }
-                })
-            {
-                active = saved
-            } else {
-                active.conversationId = resolved.id
-            }
-        }
-        guard active.conversationId.hasPrefix("pending-") else {
+        if applyResolvedPendingConversation(resolved, to: &active) {
             clearPendingBindTracking(runId: active.runId)
             return (active, nil)
         }
         try Task.checkCancellation()
-        let activePendingElapsed = observePendingBindElapsed(
+        let activeElapsed = observePendingBindElapsed(
             runId: active.runId, createdAt: active.createdAt, now: ctx.now, isActive: true)
-        guard activePendingElapsed < pendingConversationTimeoutSeconds else {
+        guard activeElapsed < pendingConversationTimeoutSeconds else {
             try Task.checkCancellation()
             clearPendingBindTracking(runId: active.runId)
-            let timeoutSec = Int(pendingConversationTimeoutSeconds.rounded())
-            let timeoutReason =
-                "pending_conversation_bind_timeout: sidebar conversation ID ('\(active.conversationId)') "
-                + "could not be resolved within \(timeoutSec)s."
-            let failed = try await failActiveRun(
-                active, reason: timeoutReason, forceNewConversation: true, ctx: ctx)
-            return (active, failed)
+            let sec = Int(pendingConversationTimeoutSeconds.rounded())
+            let reason =
+                "pending_conversation_bind_timeout: sidebar conversation ID "
+                + "('\(active.conversationId)') could not be resolved within \(sec)s."
+            return (active, try await failActiveRun(active, reason: reason, forceNewConversation: true, ctx: ctx))
         }
         return (active, Self.withElapsed(active, ctx.wallElapsed))
     }
@@ -526,15 +508,16 @@ extension ExecutionPipeline {
         }
         let drvErr = error as? DriverError
         let reason = FailureReasonSanitizer.sanitize(
-            error.localizedDescription, stage: "driver_read", runId: active.runId, slotId: active.slotId,
-            conversationId: active.conversationId, extraContext: drvErr.map { "code=\($0.errorCode)" })
+            error.localizedDescription, stage: "driver_read", runId: active.runId,
+            slotId: active.slotId, conversationId: active.conversationId,
+            extraContext: drvErr.map { "code=\($0.errorCode)" })
         let forceNew = if case .conversationNotFound? = drvErr { true } else { false }
         return try await failActiveRun(active, reason: reason, forceNewConversation: forceNew, ctx: ctx)
     }
 
     private func handleSlotTurnDone(
-        _ active: RunRecord, probe: SlotBeaconProbe, markdown: String, cleaned: String, steps: [String],
-        ctx: RunPollContext
+        _ active: RunRecord, probe: SlotBeaconProbe, markdown: String, cleaned: String,
+        steps: [String], ctx: RunPollContext
     ) async throws -> RunRecord {
         if let settled = try await settleSlotRunFromBeacon(active, beacon: probe.validBeacon, ctx: ctx) {
             return settled
@@ -550,16 +533,14 @@ extension ExecutionPipeline {
                         active, beaconMarkdown: markdown, verifyProfile: ctx.verifyProfile,
                         wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
             }
-            let hasOutputs = active.folder.map { Self.slotOutputsContainAnyFile(slotPath: $0) } ?? false
-            let hasGit: Bool
-            if active.strategy == .slotGit, let slotFolder = active.folder {
-                hasGit = await Self.slotGitHasAnyChanges(
-                    slotPath: slotFolder, baseCommit: active.baseCommit)
-            } else {
-                hasGit = false
-            }
+            let hasOutputs = active.folder.map(Self.slotOutputsContainAnyFile(slotPath:)) ?? false
+            let hasGit =
+                (active.strategy == .slotGit && active.folder != nil)
+                ? await Self.slotGitHasAnyChanges(
+                    slotPath: active.folder ?? "", baseCommit: active.baseCommit) : false
             if probe.hasMismatchedNonce
-                || (!hasGit && Self.containsMismatchedRunNonce(in: markdown, expectedNonce: active.runNonce))
+                || (!hasGit
+                    && Self.containsMismatchedRunNonce(in: markdown, expectedNonce: active.runNonce))
             {
                 return try await ignorePrematureSlotDone(
                     active, note: "ignored_cross_conversation_mismatched_run_nonce",
@@ -584,23 +565,15 @@ extension ExecutionPipeline {
             }
         }
         return try await finalizeSlotRun(
-            active, beaconMarkdown: probe.validBeacon?.summary ?? markdown, verifyProfile: ctx.verifyProfile,
-            wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
-    }
-
-    private func staleOrTerminalLiveRun(for active: RunRecord) -> RunRecord? {
-        guard let live = ledger.getRun(active.runId),
-            live.status.isTerminal || live.createdAt != active.createdAt
-                || !StatusBeacon.matchesNormalizedNonce(live.runNonce, candidate: active.runNonce)
-        else { return nil }
-        return live
+            active, beaconMarkdown: probe.validBeacon?.summary ?? markdown,
+            verifyProfile: ctx.verifyProfile, wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
     }
 
     private func completeNonSlotRun(
         _ active: RunRecord, cleaned: String, steps: [String], ctx: RunPollContext,
         applySpecific: (inout RunRecord) -> Void
     ) async throws -> RunRecord {
-        let wasNeedsApproval = (active.status == .needsApproval)
+        let wasNeedsApproval = active.status == .needsApproval
         let done = try mutateActiveGeneration(active) {
             $0.status = .done
             $0.deliveryState = .pendingDelivery
@@ -622,8 +595,8 @@ extension ExecutionPipeline {
     }
 
     private func completeTextFallbackWithoutImage(
-        _ active: RunRecord, textOutputPath: String?, reasonNote: String, cleaned: String, steps: [String],
-        ctx: RunPollContext
+        _ active: RunRecord, textOutputPath: String?, reasonNote: String, cleaned: String,
+        steps: [String], ctx: RunPollContext
     ) async throws -> RunRecord {
         let (textSaved, textErr) = Self.writeExplicitOutputSafely(
             to: textOutputPath, existingSavedTo: active.savedTo, content: cleaned)
@@ -637,11 +610,11 @@ extension ExecutionPipeline {
     private func classifyNonSlotOutputs(for active: RunRecord) -> (imageOut: String?, textOut: String?) {
         guard let explicitOut = active.outputFile else { return (nil, nil) }
         let ext = URL(fileURLWithPath: explicitOut).pathExtension.lowercased()
-        let isImgOut =
+        let isImg =
             Security.isSupportedDesktopImageOutputExtension(explicitOut)
             || (active.strategy == .askImage && ext.isEmpty)
-        let textOut = (isImgOut || WorkspaceEngine.isKnownBinaryExtension(explicitOut)) ? nil : explicitOut
-        return (isImgOut ? explicitOut : nil, textOut)
+        let textOut = (isImg || WorkspaceEngine.isKnownBinaryExtension(explicitOut)) ? nil : explicitOut
+        return (isImg ? explicitOut : nil, textOut)
     }
 
     private func harvestGeneratedImageCard(
@@ -662,20 +635,21 @@ extension ExecutionPipeline {
             targetPath = defaultDir.appendingPathComponent(baseFile).path
         }
         do {
-            let imgConvRef = active.conversationRef
-            let beforeCardCount = active.beforeImageCardCount ?? 0
-            let minEdge = (active.strategy == .askImage) ? 1024 : 256
+            let convRef = active.conversationRef
+            let beforeCards = active.beforeImageCardCount ?? 0
+            let minEdge = active.strategy == .askImage ? 1024 : 256
             try await driver.prepareForClipboardOperation()
             let extracted = try await uiActor.withSerialUI {
                 try await driver.extractLatestImage(
-                    imgConvRef, beforeCardCount: beforeCardCount, outputPath: targetPath, minShortEdge: minEdge)
+                    convRef, beforeCardCount: beforeCards, outputPath: targetPath,
+                    minShortEdge: minEdge)
             }
-            if let live = staleOrTerminalLiveRun(for: active) { return live }
-            let textSideNote: String? = explicitTextOut.map { outPath in
+            if let stale = staleOrSupersededRun(for: active) { return stale }
+            let textNote: String? = explicitTextOut.map { outPath in
                 guard !cleaned.isEmpty else { return "explicit_text_output_skipped_image_returned" }
-                let (textSaved, textErr) = Self.writeExplicitOutputSafely(
+                let (saved, err) = Self.writeExplicitOutputSafely(
                     to: outPath, existingSavedTo: nil, content: cleaned)
-                return textErr ?? textSaved.map { "text_output_saved_to:\($0)" }
+                return err ?? saved.map { "text_output_saved_to:\($0)" }
                     ?? "explicit_text_output_skipped_image_returned"
             }
             return try await completeNonSlotRun(active, cleaned: cleaned, steps: steps, ctx: ctx) {
@@ -685,7 +659,7 @@ extension ExecutionPipeline {
                 $0.imageHeight = extracted.height
                 $0.imageByteCount = extracted.byteCount
                 $0.imageSha256Prefix = extracted.sha256Prefix
-                if let textSideNote { $0.note = Self.joinNotes($0.note, textSideNote) }
+                if let textNote { $0.note = Self.joinNotes($0.note, textNote) }
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -693,22 +667,25 @@ extension ExecutionPipeline {
             return try await recordTransientRetry(active, error: err, renewSlotIfDue: false, ctx: ctx)
         } catch {
             let cleanErr = Security.scrubSecrets(error.localizedDescription)
-            if Self.isRetryableImageExtractError(error), active.ignoredDomDoneCount + 1 <= maxIgnoredDomDoneChecks {
+            if Self.isRetryableImageExtractError(error),
+                active.ignoredDomDoneCount + 1 <= maxIgnoredDomDoneChecks
+            {
                 let nextAttempt = active.ignoredDomDoneCount + 1
-                let retryNote = "image_extract_retry (\(nextAttempt)/\(maxIgnoredDomDoneChecks)): \(cleanErr)"
+                let cap = maxIgnoredDomDoneChecks
                 return try mutateActiveGeneration(active) {
                     $0.status = .running
                     $0.elapsedSeconds = ctx.wallElapsed
                     $0.lastProgressAt = ctx.now
                     $0.ignoredDomDoneCount = nextAttempt
                     $0.consecutiveTransientCount = 0
-                    $0.note = retryNote
+                    $0.note = "image_extract_retry (\(nextAttempt)/\(cap)): \(cleanErr)"
                 }
             }
             if active.strategy != .askImage && !cleaned.isEmpty {
                 return try await completeTextFallbackWithoutImage(
                     active, textOutputPath: explicitTextOut,
-                    reasonNote: "image_card_extract_skipped: \(cleanErr)", cleaned: cleaned, steps: steps, ctx: ctx)
+                    reasonNote: "image_card_extract_skipped: \(cleanErr)", cleaned: cleaned,
+                    steps: steps, ctx: ctx)
             }
             return try await failNonSlotRun(
                 active, reason: "image_extract_failed: \(cleanErr)", wallElapsed: ctx.wallElapsed,
@@ -717,13 +694,15 @@ extension ExecutionPipeline {
     }
 
     private func handleNonSlotTurnDone(
-        _ active: RunRecord, cleaned: String, steps: [String], imageCardCount: Int, ctx: RunPollContext
+        _ active: RunRecord, cleaned: String, steps: [String], imageCardCount: Int,
+        ctx: RunPollContext
     ) async throws -> RunRecord {
         if active.strategy == .askImage || imageCardCount > 0 {
             return try await withClaimedHarvest(active) {
-                if let live = staleOrTerminalLiveRun(for: active) { return live }
+                if let stale = staleOrSupersededRun(for: active) { return stale }
                 if imageCardCount > 0 {
-                    return try await harvestGeneratedImageCard(for: active, cleaned: cleaned, steps: steps, ctx: ctx)
+                    return try await harvestGeneratedImageCard(
+                        for: active, cleaned: cleaned, steps: steps, ctx: ctx)
                 }
                 if cleaned.isEmpty && steps.isEmpty {
                     return try await failNonSlotRun(
@@ -735,8 +714,8 @@ extension ExecutionPipeline {
                     URL(fileURLWithPath: $0).pathExtension.isEmpty ? nil : $0
                 }
                 return try await completeTextFallbackWithoutImage(
-                    active, textOutputPath: textOut, reasonNote: "text_only_no_image_card", cleaned: cleaned,
-                    steps: steps, ctx: ctx)
+                    active, textOutputPath: textOut, reasonNote: "text_only_no_image_card",
+                    cleaned: cleaned, steps: steps, ctx: ctx)
             }
         }
         if cleaned.isEmpty && steps.isEmpty {
@@ -745,7 +724,7 @@ extension ExecutionPipeline {
                 reason: "empty_response_after_completion: Gemini.app finished with no readable output (retry safe).",
                 wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
         }
-        if let live = staleOrTerminalLiveRun(for: active) { return live }
+        if let stale = staleOrSupersededRun(for: active) { return stale }
         if active.connectedApp != nil, classifyNonSlotOutputs(for: active).imageOut != nil {
             return try await completeTextFallbackWithoutImage(
                 active, textOutputPath: nil, reasonNote: "text_only_no_image_card", cleaned: cleaned,
@@ -770,14 +749,12 @@ extension ExecutionPipeline {
             verifyProfile: verifyProfile, wallElapsed: max(0, now - current.createdAt), now: now,
             autoDrain: autoDrain)
         let cap = await driver.sessionExecutionCapability()
-        if cap.allowsFileBusHarvest {
-            let initialProbe = probeSlotBeacon(for: current)
-            if let settled = try await settleSlotRunFromBeacon(
-                current, beacon: initialProbe.validBeacon, ctx: ctx)
-            {
-                clearPendingBindTracking(runId: current.runId)
-                return settled
-            }
+        if cap.allowsFileBusHarvest,
+            let settled = try await settleSlotRunFromBeacon(
+                current, beacon: probeSlotBeacon(for: current).validBeacon, ctx: ctx)
+        {
+            clearPendingBindTracking(runId: current.runId)
+            return settled
         }
         guard cap.allowsUIAutomation else {
             if current.conversationId.hasPrefix("pending-") {
@@ -797,9 +774,9 @@ extension ExecutionPipeline {
             return Self.withElapsed(active, ctx.wallElapsed)
         }
         let turn: TurnState
-        let activeConvRef = active.conversationRef
+        let activeRef = active.conversationRef
         do {
-            turn = try await uiActor.withSerialUI { try await driver.read(activeConvRef) }
+            turn = try await uiActor.withSerialUI { try await driver.read(activeRef) }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -811,24 +788,26 @@ extension ExecutionPipeline {
             } else {
                 refreshed = .empty
             }
-            return try await handleDriverReadFailure(error, active: active, refreshedProbe: refreshed, ctx: ctx)
+            return try await handleDriverReadFailure(
+                error, active: active, refreshedProbe: refreshed, ctx: ctx)
         }
         switch turn {
         case .running(let elapsed):
-            let renewSlot = active.strategy.usesSlot && active.slotId != nil && (now - active.updatedAt) >= 60
+            let renewSlot =
+                active.strategy.usesSlot && active.slotId != nil && (now - active.updatedAt) >= 60
             if renewSlot, let sid = active.slotId {
                 workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId, now: now)
             }
-            let effectiveElapsed = max(elapsed, ctx.wallElapsed)
+            let effElapsed = max(elapsed, ctx.wallElapsed)
             guard
                 renewSlot || active.status != .running || active.approvalPrompt != nil
                     || active.ignoredDomDoneCount > 0 || active.consecutiveTransientCount > 0
             else {
-                return Self.withElapsed(active, effectiveElapsed)
+                return Self.withElapsed(active, effElapsed)
             }
             return try mutateActiveGeneration(active) {
                 $0.status = .running
-                $0.elapsedSeconds = effectiveElapsed
+                $0.elapsedSeconds = effElapsed
                 $0.lastProgressAt = now
                 $0.ignoredDomDoneCount = 0
                 $0.consecutiveTransientCount = 0
@@ -845,15 +824,17 @@ extension ExecutionPipeline {
             let reason = FailureReasonSanitizer.sanitize(
                 rawReason, stage: "ax_turn_failed", runId: active.runId, slotId: active.slotId,
                 conversationId: active.conversationId)
-            return try await failActiveRun(active, reason: reason, applyAskQuotaCooldown: true, ctx: ctx)
+            return try await failActiveRun(
+                active, reason: reason, applyAskQuotaCooldown: true, ctx: ctx)
         case .done(let markdown, let steps, let imageCardCount):
-            let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = markdown.trimmed
             if active.strategy.usesSlot {
                 let refreshed =
                     (await driver.sessionExecutionCapability()).allowsFileBusHarvest
                     ? probeSlotBeacon(for: active) : .empty
                 return try await handleSlotTurnDone(
-                    active, probe: refreshed, markdown: markdown, cleaned: cleaned, steps: steps, ctx: ctx)
+                    active, probe: refreshed, markdown: markdown, cleaned: cleaned, steps: steps,
+                    ctx: ctx)
             }
             return try await handleNonSlotTurnDone(
                 active, cleaned: cleaned, steps: steps, imageCardCount: imageCardCount, ctx: ctx)
@@ -864,8 +845,10 @@ extension ExecutionPipeline {
         _ current: RunRecord, verifyProfile: VerifyProfile, checkAXNow: Bool, autoDrain: Bool = true
     ) async throws -> RunRecord {
         try Task.checkCancellation()
-        let wasNeedsApproval = (current.status == .needsApproval)
-        return try await Self.$currentPollApprovalReleaseFlag.withValue(OSAllocatedUnfairLock(initialState: false)) {
+        let wasNeedsApproval = current.status == .needsApproval
+        return try await Self.$currentPollApprovalReleaseFlag.withValue(
+            OSAllocatedUnfairLock(initialState: false)
+        ) {
             let updated = try await pollSingleRunBody(
                 current, verifyProfile: verifyProfile, checkAXNow: checkAXNow, autoDrain: autoDrain)
             if wasNeedsApproval && updated.status != .needsApproval {

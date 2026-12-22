@@ -134,7 +134,7 @@ extension GeminiDriver {
             if hasUnsentDraft { insertAtCaret(" ") }
             return
         }
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !prompt.trimmed.isEmpty else { return }
         if !hasUnsentDraft {
             overwriteValue(prompt)
             await sleepNanoseconds(40_000_000)
@@ -220,7 +220,7 @@ extension GeminiDriver {
         insertSelectedText: (String) throws -> AXWriteDisposition,
         sleepNanoseconds: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) async throws {
-        let trimmedBody = remainingBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = remainingBody.trimmed
         guard !trimmedBody.isEmpty else { return }
         focus()
         _ = collapseSelectionToEnd()
@@ -329,7 +329,7 @@ extension GeminiDriver {
                     "Gemini.app '@' mention popover did not close after selecting Connected App '\(matched.name)'."))
         }
         if let readValue = ops.readComposerValue {
-            let postText = readValue().trimmingCharacters(in: .whitespacesAndNewlines)
+            let postText = readValue().trimmed
             if postText.isEmpty || postText == "@" {
                 throw await abortWithCleanComposer(
                     popover: ops.findOpenPopover(),
@@ -340,13 +340,13 @@ extension GeminiDriver {
         }
         let remainingBody = GeminiSelectors.stripLeadingConnectedAppMention(
             from: prompt, requestedApp: cleanApp, matchedDisplayName: matched.name
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        ).trimmed
         if !remainingBody.isEmpty { try await ops.appendPromptBodyAtCaret(remainingBody) }
         return ConnectedAppMentionSelectionOutcome(matchedOption: matched, appendedBody: remainingBody)
     }
 
     private func liveComposerElement(in window: AXUIElement) -> AXUIElement? {
-        let pane = ax.findRightPaneElement(in: window) ?? window
+        let pane = rightPane(in: window)
         return findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window)
     }
 
@@ -409,8 +409,7 @@ extension GeminiDriver {
                 },
                 findOpenPopover: { self.ax.findOpenMentionPopover(in: window) },
                 snapshotPopover: { pop in
-                    try await self.ax.snapshotTree(
-                        pop, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+                    try await self.snap(pop, maxDepth: 8)
                 },
                 dismissPopover: { pop in
                     guard let pop else { return }
@@ -420,8 +419,7 @@ extension GeminiDriver {
                     }
                 },
                 findMatchingOptionButton: { pop, option in
-                    self.ax.findFirstElement(
-                        in: pop, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
+                    self.findFirst(in: pop, maxDepth: 8,
                         matching: { GeminiSelectors.matchesMentionOptionButton($0, option: option) })
                 },
                 pressOptionButton: { btn in
@@ -442,9 +440,7 @@ extension GeminiDriver {
                         dismissModal: { modal in
                             self.ax.setMessagingTimeout(modal, seconds: 0.8)
                             if self.ax.cancel(modal) != .success,
-                                let cancelBtn = self.ax.findFirstElement(
-                                    in: modal, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-                                    matching: {
+                                let cancelBtn = self.findFirst(in: modal, maxDepth: 6, matching: {
                                         $0.role == "AXButton"
                                             && ["cancel", "close", "取消", "关闭"].contains(
                                                 GeminiSelectors.normalizeControlLabel(
@@ -488,9 +484,9 @@ extension GeminiDriver {
         } else {
             _ = ax.setFocused(composer)
             if case .deliveredUnverified = try ax.setValue(prompt, on: composer),
-                !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !prompt.trimmed.isEmpty
             {
-                try await Task.sleep(nanoseconds: 120_000_000)
+                try await sleepMsThrowing(120)
                 let live = liveComposerElement(in: window) ?? composer
                 if !GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(live)) {
                     _ = ax.setFocused(live)
@@ -508,13 +504,12 @@ extension GeminiDriver {
             try await Self.awaitSendButtonReady(
                 expectedAttachmentCount: expectedAttachmentCount,
                 probe: {
-                    let pane = ax.findRightPaneElement(in: window) ?? window
+                    let pane = rightPane(in: window)
                     var count = 0
                     var uploading = false
                     var snapshotFailed = false
                     if expectedAttachmentCount > 0 {
-                        if let snap = try? await ax.snapshotTree(
-                            pane, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+                        if let snap = try? await snap(pane, maxDepth: 10)
                         {
                             count = GeminiSelectors.countComposerImageAttachments(in: snap)
                             uploading = GeminiSelectors.hasAttachmentUploadingIndicator(in: snap)
@@ -545,7 +540,7 @@ extension GeminiDriver {
                     )
                 }
             )
-            guard let sendBtn = readySendBtn ?? findSendLiveButton(in: ax.findRightPaneElement(in: window) ?? window)
+            guard let sendBtn = readySendBtn ?? findSendLiveButton(in: rightPane(in: window))
             else {
                 throw DriverError.submissionFailed("Gemini send button ('send_button') not found.")
             }
@@ -554,7 +549,7 @@ extension GeminiDriver {
                 let confirmed = try await Self.awaitCondition(
                     timeout: 1.6, pollNanoseconds: 200_000_000, evaluateFirst: false
                 ) { () -> Bool? in
-                    let pane = ax.findRightPaneElement(in: window) ?? window
+                    let pane = rightPane(in: window)
                     return (findStopGeneratingButton(in: pane) != nil || findSendLiveButton(in: pane) == nil)
                         ? true : nil
                 }
@@ -564,7 +559,7 @@ extension GeminiDriver {
                 }
             } else {
                 _ = await TurnObserver.waitForChange(
-                    pid: pid, element: ax.findRightPaneElement(in: window) ?? window, timeout: 0.4)
+                    pid: pid, element: rightPane(in: window), timeout: 0.4)
             }
         } catch {
             clearAutomatedDraftIfNeeded()

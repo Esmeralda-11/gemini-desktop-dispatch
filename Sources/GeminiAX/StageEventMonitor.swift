@@ -300,12 +300,11 @@ public final class StageEventMonitor {
     }
 
     public func start() {
-        var prev = true
-        cleanupState.withLockUnchecked { s in
-            prev = s.isStarted
+        guard !cleanupState.withLockUnchecked({ s -> Bool in
+            let prev = s.isStarted
             s.isStarted = true
-        }
-        guard !prev else { return }
+            return prev
+        }) else { return }
         let fenceID: UUID? = cursorFenceEnabled ? UUID() : nil
         refreshMainThreadScreenCaches()
 
@@ -316,10 +315,10 @@ public final class StageEventMonitor {
                 allowSessionEventTap: allowLiveSessionEventTap, cursorLocationProvider: cursorLocationProvider,
                 warpHandler: cursorWarpHandler, uptimeNanosecondsProvider: uptimeNanosecondsProvider,
                 fallbackDebounceNanoseconds: cursorFenceDebounceNanoseconds,
-                diagnosticsSink: { diag in mgr.updateWallDiagnostics(diag) })
+                diagnosticsSink: { mgr.updateWallDiagnostics($0) })
             mgr.registerWallBindings(
                 subscriberID: fenceID,
-                sink: { fastSnap, resetTrip in ctrl.updateSnapshot(fastSnap, resetCircuitBreaker: resetTrip) },
+                sink: { ctrl.updateSnapshot($0, resetCircuitBreaker: $1) },
                 upgradeIfNeeded: { _ = ctrl.tryUpgradeToEventTapIfNeeded() })
             ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
             wallCtrl = ctrl
@@ -329,77 +328,78 @@ public final class StageEventMonitor {
         }
 
         var cgTokenPtr: UnsafeMutableRawPointer?
-        var cgRegistered = false
         if displayController is LiveSystemDisplayController {
             let rawPtr = Self.callbackRegistry.register(self)
             if CGDisplayRegisterReconfigurationCallback(cgDisplayReconfigCallback, rawPtr) == .success {
                 cgTokenPtr = rawPtr
-                cgRegistered = true
             } else {
                 Self.callbackRegistry.unregister(rawPtr)
             }
         }
 
+        func add(
+            _ center: NotificationCenter, _ name: Notification.Name,
+            _ body: @escaping @MainActor @Sendable () -> Void
+        ) -> NSObjectProtocol {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated(body)
+            }
+        }
         let ws = NSWorkspace.shared.notificationCenter
+        func addApp(
+            _ name: Notification.Name, _ body: @escaping @MainActor @Sendable (String?, pid_t) -> Void
+        ) -> NSObjectProtocol {
+            ws.addObserver(forName: name, object: nil, queue: .main) { notif in
+                let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let bid = app?.bundleIdentifier
+                let pid = app?.processIdentifier ?? 0
+                MainActor.assumeIsolated { body(bid, pid) }
+            }
+        }
         var wsTokens = [
             NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
             NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
         ].map { name in
-            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] notif in
-                let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard app?.bundleIdentifier == AXClient.geminiBundleIdentifier, let pid = app?.processIdentifier
-                else { return }
-                MainActor.assumeIsolated { self?.handleWorkspaceAppEvent(name, pid: pid) }
+            addApp(name) { [weak self] bid, pid in
+                guard bid == AXClient.geminiBundleIdentifier, pid > 0 else { return }
+                self?.handleWorkspaceAppEvent(name, pid: pid)
             }
         }
-        wsTokens.append(
-            ws.addObserver(forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main) {
-                [weak self] notif in
-                let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard app?.bundleIdentifier != AXClient.geminiBundleIdentifier else { return }
-                MainActor.assumeIsolated { self?.setTask(.dockReclick) }
-            })
-        wsTokens += [
-            (NSWorkspace.willSleepNotification, "system_sleep"),
-            (NSWorkspace.screensDidSleepNotification, "screens_sleep"),
-            (NSWorkspace.sessionDidResignActiveNotification, "session_resigned"),
-        ].map { name, reason in
-            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleSessionSleepOrLockEvent(reason: reason) }
-            }
-        }
-        wsTokens += [
-            (NSWorkspace.didWakeNotification, "system_wake"),
-            (NSWorkspace.screensDidWakeNotification, "screens_wake"),
-            (NSWorkspace.sessionDidBecomeActiveNotification, "session_active"),
-        ].map { name, reason in
-            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleSessionWakeOrUnlockEvent(reason: reason) }
+        wsTokens.append(addApp(NSWorkspace.willLaunchApplicationNotification) { [weak self] bid, _ in
+            if bid != AXClient.geminiBundleIdentifier { self?.setTask(.dockReclick) }
+        })
+        let sessionEvents: [(Notification.Name, String, Bool)] = [
+            (NSWorkspace.willSleepNotification, "system_sleep", true),
+            (NSWorkspace.screensDidSleepNotification, "screens_sleep", true),
+            (NSWorkspace.sessionDidResignActiveNotification, "session_resigned", true),
+            (NSWorkspace.didWakeNotification, "system_wake", false),
+            (NSWorkspace.screensDidWakeNotification, "screens_wake", false),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "session_active", false),
+        ]
+        wsTokens += sessionEvents.map { name, reason, isSleep in
+            add(ws, name) { [weak self] in
+                if isSleep { self?.handleSessionSleepOrLockEvent(reason: reason) }
+                else { self?.handleSessionWakeOrUnlockEvent(reason: reason) }
             }
         }
         let dist = DistributedNotificationCenter.default()
-        let distTokens: [NSObjectProtocol] = [
-            dist.addObserver(forName: Self.screenIsLockedNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleSessionSleepOrLockEvent(reason: "screen_locked") }
+        let distTokens = [
+            add(dist, Self.screenIsLockedNotification) { [weak self] in
+                self?.handleSessionSleepOrLockEvent(reason: "screen_locked")
             },
-            dist.addObserver(forName: Self.screenIsUnlockedNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleSessionWakeOrUnlockEvent(reason: "screen_unlocked") }
+            add(dist, Self.screenIsUnlockedNotification) { [weak self] in
+                self?.handleSessionWakeOrUnlockEvent(reason: "screen_unlocked")
             },
         ]
-        let appToken = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.syncCachesAndFence(reconcileReason: "screen_parameters_changed") }
+        let appToken = add(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] in
+            self?.syncCachesAndFence(reconcileReason: "screen_parameters_changed")
         }
-        let leftClickToken: Any? =
-            allowLiveSessionEventTap
+        let leftClickToken: Any? = allowLiveSessionEventTap
             ? NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
-                if event.cgEvent?.getIntegerValueField(.eventSourceUserData)
-                    == StageDisplayConstants.gddAutomationEventMagic
-                {
-                    return
-                }
+                guard event.cgEvent?.getIntegerValueField(.eventSourceUserData)
+                    != StageDisplayConstants.gddAutomationEventMagic
+                else { return }
                 MainActor.assumeIsolated { self?.handleGlobalLeftMouseUp() }
             } : nil
         let idleObserverID = automationState.registerIdleReleaseHandler { [weak self] in
@@ -414,7 +414,7 @@ public final class StageEventMonitor {
             $0.leftClickMonitorToken = leftClickToken
             $0.idleReleaseObserverID = idleObserverID
             $0.cgDisplayCallbackTokenPtr = cgTokenPtr
-            $0.cgDisplayCallbackRegistered = cgRegistered
+            $0.cgDisplayCallbackRegistered = (cgTokenPtr != nil)
         }
         if let running = axClient.runningApp() { attachAXObserverIfNeeded(pid: running.processIdentifier) }
     }
@@ -581,7 +581,7 @@ public final class StageEventMonitor {
         {
             return true
         }
-        if let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        if let clean = title?.trimmedLower,
             clean == "gemini" || clean.hasPrefix("gemini ")
         {
             return true
@@ -655,9 +655,7 @@ public final class StageEventMonitor {
                 if let cached = pidBundleCache[pid] {
                     bundleID = cached
                 } else {
-                    let resolved = bundleIdentifierForPID(pid)?.trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    ).lowercased()
+                    let resolved = bundleIdentifierForPID(pid)?.trimmedLower
                     pidBundleCache[pid] = resolved
                     bundleID = resolved
                 }

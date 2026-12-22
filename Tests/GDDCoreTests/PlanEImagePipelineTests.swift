@@ -201,13 +201,13 @@ struct PlanEImagePipelineTests {
     @Test("RouteCompiler routes image to desktop ask_image, enforces 12-track cap, and guards binary full-slot")
     func routeCompilerImageAndBinaryRules() throws {
         // 1. Desktop command="image" routes to .askImage (pure desktop pool).
-        let desktopImg = try RouteCompiler.compile(
+        let desktopImg = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "Draw a cozy watercolor cat",
             profile: .power,
             command: "image",
             aspectRatio: "16:9",
             imageInputFiles: ["/tmp/ref.png"]
-        )
+        ))
         #expect(desktopImg.tracks.count == 1)
         #expect(desktopImg.tracks[0].strategy == .askImage)
         #expect(desktopImg.tracks[0].strategy.usesSlot == false)
@@ -217,48 +217,48 @@ struct PlanEImagePipelineTests {
 
         // 2. Desktop image pool supports 1..12 tracks (first 6 run concurrently, 7..12 queue FIFO); >12 rejected.
         let twelveTasks = (1...12).map { ExplicitTrackInput(prompt: "Cat \($0)") }
-        let twelvePlan = try RouteCompiler.compile(
+        let twelvePlan = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "",
             profile: .power,
             command: "image",
             explicitTrackInputs: twelveTasks
-        )
+        ))
         #expect(twelvePlan.tracks.count == 12)
         #expect(twelvePlan.tracks.allSatisfy { $0.strategy == .askImage })
 
         let thirteenTasks = (1...13).map { ExplicitTrackInput(prompt: "Cat \($0)") }
         var capError: String?
         do {
-            _ = try RouteCompiler.compile(
+            _ = try RouteCompiler.compile(RouteCompileRequest(
                 prompt: "",
                 profile: .power,
                 command: "image",
                 explicitTrackInputs: thirteenTasks
-            )
+            ))
         } catch {
             capError = error.localizedDescription
         }
         #expect(capError?.contains("at most 12 tracks per batch") == true)
 
         // 3. Brainstorm / review lens fan-out is disabled on .askImage.
-        let brainstormImg = try RouteCompiler.compile(
+        let brainstormImg = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "Brainstorm three poster styles",
             requestedIntent: .brainstorm,
             profile: .power,
             command: "image"
-        )
+        ))
         #expect(brainstormImg.tracks.count == 1)
         #expect(brainstormImg.tracks[0].strategy == .askImage)
 
         // 4. Binary files with 0 idle slots still force .slotPack (never degrade to .ask!).
-        let binaryFullSlot = try RouteCompiler.compile(
+        let binaryFullSlot = try RouteCompiler.compile(RouteCompileRequest(
             prompt: "Inspect these screenshots",
             requestedIntent: .deep,
             profile: .power,
             hasBinaryFiles: true,
             hasIdleSlot: false,
             idleSlotCount: 0
-        )
+        ))
         #expect(binaryFullSlot.tracks[0].strategy == .slotPack)
         #expect(binaryFullSlot.tracks[0].mode == .task)
     }

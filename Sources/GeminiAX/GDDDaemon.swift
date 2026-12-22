@@ -672,7 +672,7 @@ public final class GDDDaemon: Sendable {
         let obj = req.arguments?.objectValue ?? [:]
         if obj["detach"]?.boolValue == true { return false }
         let actionRaw = (obj["action"]?.stringValue ?? "wait")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmed
             .lowercased()
         return req.method == .dispatch
             || (req.method == .continueTool

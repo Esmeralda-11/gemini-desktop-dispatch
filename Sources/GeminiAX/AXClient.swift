@@ -58,7 +58,7 @@ public struct AXNode: Codable, Sendable, Equatable {
 
     private static func trimmed(_ items: [String?]) -> [String] {
         items
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .compactMap { $0?.trimmed }
             .filter { !$0.isEmpty }
     }
     public var textCandidates: [String] { Self.trimmed([title, description, value]) }
@@ -185,7 +185,7 @@ public struct AXClient: Sendable {
         if FocusGuard.isAppHidden(existing) {
             didMutate = true
             unhideInBackground(existing, appEl: appEl, focusSnap: focusSnap)
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await sleepMsThrowing(100)
             FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
             if hasUsableWindow(appEl) { return pid }
         }
@@ -340,7 +340,7 @@ public struct AXClient: Sendable {
         while Date() < deadline {
             try Task.checkCancellation()
             if hasUsableWindow(appEl) { return true }
-            try await Task.sleep(nanoseconds: 200_000_000)
+            try await sleepMsThrowing(200)
         }
         try Task.checkCancellation()
         return hasUsableWindow(appEl)
@@ -417,7 +417,7 @@ public struct AXClient: Sendable {
             if allowUnminimize && !triedUnminimize {
                 triedUnminimize = true
                 unminimizePrimaryWindowIfNeeded(appEl)
-                try await Task.sleep(nanoseconds: 150_000_000)
+                try await sleepMsThrowing(150)
                 let (refreshed, candidates) = windowCandidates(for: appEl)
                 if let bestIdx = Self.selectBestWindowIndex(from: candidates),
                     bestIdx < refreshed.count
@@ -518,7 +518,7 @@ public struct AXClient: Sendable {
 
     public func readMenuItemMarkChar(_ element: AXUIElement) -> String? {
         guard let raw: String = copyAttr(element, kAXMenuItemMarkCharAttribute) else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw.trimmed
         return trimmed.isEmpty ? nil : trimmed
     }
 

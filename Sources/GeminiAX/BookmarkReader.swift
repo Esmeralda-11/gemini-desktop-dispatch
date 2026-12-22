@@ -131,8 +131,7 @@ public enum BookmarkReader {
                 let end = pos + Int(len64)
                 defer { pos = end }
                 if (tag >> 3) == 4,
-                    let cand = String(bytes: bytes[pos..<end], encoding: .utf8)?.trimmingCharacters(
-                        in: .whitespacesAndNewlines), isValidUserAlias(cand)
+                    let cand = String(bytes: bytes[pos..<end], encoding: .utf8)?.trimmed, isValidUserAlias(cand)
                 {
                     return cand
                 }
@@ -189,7 +188,7 @@ public enum BookmarkReader {
     }
 
     public static func normalizePath(_ rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawPath.trimmed
         guard !trimmed.isEmpty else { return "" }
         var out = Security.canonicalizePath(trimmed)
         while out.count > 1 && out.hasSuffix("/") { out.removeLast() }
@@ -199,7 +198,7 @@ public enum BookmarkReader {
     public static func matchAuthorizedFolder(_ requestedFolder: String, in authorizedFolders: [AuthorizedFolderEntry])
         -> AuthorizedFolderEntry?
     {
-        let trimmed = requestedFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = requestedFolder.trimmed
         guard isExplicitPath(trimmed, allowSingleDot: true) else { return nil }
         let targetNorm = normalizePath(trimmed).lowercased()
         return targetNorm.isEmpty ? nil : authorizedFolders.first { normalizePath($0.path).lowercased() == targetNorm }
@@ -208,7 +207,7 @@ public enum BookmarkReader {
     public static func validateAuthorizedFolder(_ requestedFolder: String, authorizedFolders: [AuthorizedFolderEntry])
         throws -> AuthorizedFolderEntry
     {
-        let trimmed = requestedFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = requestedFolder.trimmed
         guard !trimmed.isEmpty else { throw DriverError.unauthorizedFolder("Requested folder path is empty.") }
         if let matched = matchAuthorizedFolder(trimmed, in: authorizedFolders) {
             return AuthorizedFolderEntry(path: normalizePath(matched.path), name: matched.name)
@@ -258,7 +257,7 @@ public enum BookmarkReader {
         let fm = FileManager.default
         var seen: Set<String> = []
         return rawPaths.compactMap { raw -> AuthorizedFolderEntry? in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = raw.trimmed
             var isDir: ObjCBool = false
             guard !trimmed.isEmpty,
                 !requireExistingDirectory || (fm.fileExists(atPath: trimmed, isDirectory: &isDir) && isDir.boolValue)

@@ -82,7 +82,7 @@ extension GeminiDriver {
     internal static func resolveUnambiguousAuthorizedPath(
         forAttachedChipName chipName: String?, authorizedFolders: [AuthorizedFolderEntry]
     ) -> String? {
-        guard let trimmed = chipName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty
+        guard let trimmed = chipName?.trimmed, !trimmed.isEmpty
         else {
             return nil
         }
@@ -128,9 +128,7 @@ extension GeminiDriver {
         let running = ax.runningApp()
         return await resolveAttachedFolderHint(pid: running?.processIdentifier) {
             guard let window = await liveVisibleGeminiWindow(),
-                let snap = try? await ax.snapshotTree(
-                    ax.findRightPaneElement(in: window) ?? window, maxDepth: 6, outlineRowLimit: 1,
-                    skipMessageListRows: true, maxAttempts: 1)
+                let snap = try? await snap(rightPane(in: window), maxDepth: 6)
             else { return nil }
             return GeminiSelectors.detectAttachedFolderName(in: snap)
         }
@@ -208,7 +206,7 @@ extension GeminiDriver {
         hasUnsentDraft: Bool, selectedConversationId: String?
     ) -> SidebarDraftDisposition {
         guard hasUnsentDraft else { return .clear }
-        let selected = selectedConversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selected = selectedConversationId?.trimmed ?? ""
         return selected.isEmpty ? .yieldAllWithoutEscape : .skipConversation(selected)
     }
 
@@ -261,7 +259,7 @@ extension GeminiDriver {
     }
 
     internal func hasUnsentUserComposerDraft(in window: AXUIElement) -> Bool {
-        let rightPane = ax.findRightPaneElement(in: window) ?? window
+        let rightPane = rightPane(in: window)
         guard
             let composer = findComposerLiveElement(in: rightPane) ?? findComposerLiveElement(in: window)
         else {
@@ -360,7 +358,7 @@ extension GeminiDriver {
     )
         async throws -> String?
     {
-        let trimmedFolder = folder?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFolder = folder?.trimmed
         var authorizedFolders = folderProvider()
         let targetEntry: AuthorizedFolderEntry?
         if let trimmedFolder, !trimmedFolder.isEmpty {
@@ -376,7 +374,7 @@ extension GeminiDriver {
         } else {
             targetEntry = nil
         }
-        let rightPane = ax.findRightPaneElement(in: window) ?? window
+        let rightPane = rightPane(in: window)
         let currentAttached = GeminiSelectors.detectAttachedFolderName(
             in: try await ax.snapshotTree(
                 rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true))
@@ -402,9 +400,7 @@ extension GeminiDriver {
         }
         guard let targetEntry else { return nil }
         let findFolderBtn: () -> AXUIElement? = {
-            ax.findFirstElement(
-                in: ax.findRightPaneElement(in: window) ?? window, maxDepth: 6, skipMessageListRows: true
-            ) {
+            self.findFirst(in: self.rightPane(in: window), maxDepth: 6) {
                 $0.role == "AXButton"
                     && ["folder", "folders", "文件夹"].contains(($0.primaryLabel ?? "").lowercased())
             }
@@ -416,7 +412,7 @@ extension GeminiDriver {
         let isFolderChipMounted: () async -> Bool = {
             guard
                 let snap = try? await self.ax.snapshotTree(
-                    self.ax.findRightPaneElement(in: window) ?? window, maxDepth: 6, outlineRowLimit: 1,
+                    self.rightPane(in: window), maxDepth: 6, outlineRowLimit: 1,
                     skipMessageListRows: true),
                 let attachedChip = GeminiSelectors.detectAttachedFolderName(in: snap)
             else { return false }

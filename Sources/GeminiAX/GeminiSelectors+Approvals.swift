@@ -99,8 +99,7 @@ extension GeminiSelectors {
     public static func isStopGeneratingButton(_ node: AXNode) -> Bool {
         guard node.enabled != false else { return false }
         if node.identifier == "stop_button" { return true }
-        let label = stripShortcutSuffix(node.primaryLabel ?? "").trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        let label = stripShortcutSuffix(node.primaryLabel ?? "").trimmed
         return node.role == "AXButton" && stopGeneratingLabels.contains(label.lowercased())
     }
 
@@ -110,8 +109,8 @@ extension GeminiSelectors {
 
     internal static func isResponseCopyButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" else { return false }
-        let titleLow = (node.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let descLow = (node.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleLow = (node.title ?? "").trimmedLower
+        let descLow = (node.description ?? "").trimmed
             .lowercased()
         if tableCopyLabels.contains(titleLow) || tableCopyLabels.contains(descLow) { return false }
         return node.identifier == "copy-button" || responseCopyLabels.contains(titleLow)
@@ -209,7 +208,7 @@ extension GeminiSelectors {
             let cleaned = cleanObjectText(raw)
             guard !cleaned.isEmpty, !FailureReasonSanitizer.isVagueOrIconOnly(cleaned) else { return nil }
             let low = cleaned.lowercased()
-            let strippedLow = stripShortcutSuffix(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+            let strippedLow = stripShortcutSuffix(cleaned).trimmed
                 .lowercased()
             return
                 (!blockedFailureTokens.contains(low) && !blockedFailureTokens.contains(strippedLow)
@@ -282,7 +281,7 @@ extension GeminiSelectors {
             if node.role == "AXButton", node.enabled != false {
                 if (node.identifier ?? "").lowercased().contains("retry") { return true }
                 for raw in [node.title, node.description].compactMap({ $0 }) {
-                    let stripped = stripShortcutSuffix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let stripped = stripShortcutSuffix(raw).trimmed
                         .lowercased()
                     if explicitRetryButtonLabels.contains(stripped)
                         || (!hasCompletedCopy && nowInErr && (stripped == "regenerate" || stripped == "重新生成"))
@@ -314,7 +313,7 @@ extension GeminiSelectors {
     ) -> [String] {
         var texts: [String] = []
         if includeContainerTitle,
-            let title = container.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty
+            let title = container.title?.trimmed, !title.isEmpty
         {
             appendUnique(title, to: &texts)
         }
@@ -329,7 +328,7 @@ extension GeminiSelectors {
     private static func classifyApprovalLabel(_ rawLabel: String, role: String = "AXButton")
         -> ApprovalControlTier?
     {
-        let stripped = stripShortcutSuffix(rawLabel).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = stripShortcutSuffix(rawLabel).trimmed
         let lower = stripped.lowercased()
         guard !lower.isEmpty else { return nil }
         // Tier 3: External browser handoff (valid on both AXButton and AXLink).
@@ -378,7 +377,7 @@ extension GeminiSelectors {
     }
 
     internal static func isSidebarDeleteConfirmationModal(texts: [String], buttons: [String]) -> Bool {
-        let trimmedTexts = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+        let trimmedTexts = texts.map { $0.trimmed }.filter {
             !$0.isEmpty
         }
         let combinedLower = trimmedTexts.joined(separator: "\n").lowercased()
@@ -387,7 +386,7 @@ extension GeminiSelectors {
         }
         let normalizedButtons = Set(
             buttons.map {
-                stripShortcutSuffix($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                stripShortcutSuffix($0).trimmedLower
             }
             .filter { !$0.isEmpty }
         )
@@ -459,7 +458,7 @@ extension GeminiSelectors {
             if isNonApprovalContentSubtree(node) { return }
             if isInlineApprovalCandidateControl(node) {
                 let stripped = stripShortcutSuffix(buttonCandidateLabel(node))
-                let lower = stripped.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let lower = stripped.trimmedLower
                 if node.role == "AXButton" && approvalCancelOrRejectLabels.contains(lower) {
                     scan.hasCancelOrRejectSibling = true
                 } else if let tier = classifyApprovalLabel(stripped, role: node.role) {
@@ -530,8 +529,8 @@ extension GeminiSelectors {
     }
 
     public static func matchesExactApprovalButton(candidateLabel: String, requestedLabel: String) -> Bool {
-        let candidate = stripShortcutSuffix(candidateLabel).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let target = stripShortcutSuffix(requestedLabel).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let candidate = stripShortcutSuffix(candidateLabel).trimmedLower
+        let target = stripShortcutSuffix(requestedLabel).trimmedLower
         return !candidate.isEmpty && candidate == target
     }
 }

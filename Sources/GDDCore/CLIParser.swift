@@ -1,27 +1,34 @@
 import Foundation
 
+extension String {
+    public var trimmed: String {
+        trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var nonEmptyTrimmed: String? {
+        let clean = trimmed
+        return clean.isEmpty ? nil : clean
+    }
+
+    public var lowerTrimmed: String {
+        trimmed.lowercased()
+    }
+
+    public var expandedTildePath: String {
+        NSString(string: self).expandingTildeInPath
+    }
+}
+
 /// Lightweight, single-source CLI option parser shared across `main.swift`, `DaemonCLIParser`,
 /// `StageCLIParser`, `SidebarGCCLIParser`, and `UpdateChecker.runCLI`.
 ///
 /// Supports `--option value`, `--option=value`, boolean flags, positional arguments, and optional
 /// help-token short-circuiting without pulling in any external argument-parsing dependency.
 public struct ParsedCLIArgs: Sendable, Equatable {
-    public var flags: Set<String>
-    public var values: [String: [String]]
-    public var positional: [String]
-    public var helpRequested: Bool
-
-    public init(
-        flags: Set<String> = [],
-        values: [String: [String]] = [:],
-        positional: [String] = [],
-        helpRequested: Bool = false
-    ) {
-        self.flags = flags
-        self.values = values
-        self.positional = positional
-        self.helpRequested = helpRequested
-    }
+    public var flags: Set<String> = []
+    public var values: [String: [String]] = [:]
+    public var positional: [String] = []
+    public var helpRequested: Bool = false
 
     public func has(_ flag: String) -> Bool { flags.contains(flag) }
 
@@ -29,8 +36,7 @@ public struct ParsedCLIArgs: Sendable, Equatable {
 
     public func expandedPath(_ key: String) -> String? {
         guard let raw = last(key) else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? raw : NSString(string: raw).expandingTildeInPath
+        return raw.trimmed.isEmpty ? raw : raw.expandedTildePath
     }
 }
 
@@ -44,14 +50,12 @@ public enum CLIParser {
     ) throws -> ParsedCLIArgs {
         var out = ParsedCLIArgs()
         let suffix = commandLabel.map { " for \($0)" } ?? ""
+        let knownTokens = valued.union(allowedFlags ?? []).union(helpTokens)
         var i = 0
-        let knownOptionTokens: Set<String> = valued.union(allowedFlags ?? []).union(helpTokens)
         while i < args.count {
             let arg = args[i]
             if arg == "--" {
-                if i + 1 < args.count {
-                    out.positional.append(contentsOf: args[(i + 1)...])
-                }
+                if i + 1 < args.count { out.positional.append(contentsOf: args[(i + 1)...]) }
                 break
             }
             if helpTokens.contains(arg) {
@@ -60,17 +64,16 @@ public enum CLIParser {
             }
             if let eq = arg.firstIndex(of: "="), arg.hasPrefix("--") {
                 let key = String(arg[..<eq])
-                let val = String(arg[arg.index(after: eq)...])
                 guard valued.contains(key) else {
                     throw CommandParseError.invalidInput("Unknown option '\(arg)'\(suffix).")
                 }
-                out.values[key, default: []].append(val)
+                out.values[key, default: []].append(String(arg[arg.index(after: eq)...]))
             } else if valued.contains(arg) {
                 guard i + 1 < args.count else {
                     throw CommandParseError.invalidInput("Missing value for \(arg).")
                 }
                 let nextVal = args[i + 1]
-                if nextVal == "--" || (nextVal.hasPrefix("-") && knownOptionTokens.contains(nextVal)) {
+                if nextVal == "--" || (nextVal.hasPrefix("-") && knownTokens.contains(nextVal)) {
                     throw CommandParseError.invalidInput("Missing value for \(arg) (got option '\(nextVal)').")
                 }
                 out.values[arg, default: []].append(nextVal)
@@ -97,21 +100,16 @@ extension GDDPaths {
         socketPath: String? = nil,
         lockPath: String? = nil
     ) -> URL? {
-        if let raw = stateDirPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
-                .standardizedFileURL
+        if let raw = stateDirPath?.nonEmptyTrimmed {
+            return URL(fileURLWithPath: raw.expandedTildePath, isDirectory: true).standardizedFileURL
         }
-        let candidates: [(raw: String?, defaultPath: String, skipShortFallback: Bool)] = [
+        for (rawOpt, defaultPath, skipShort) in [
             (lockPath, defaultDaemonLockFilePath, false),
             (socketPath, defaultDaemonSocketFilePath, true),
-        ]
-        for entry in candidates {
-            guard let raw = entry.raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                continue
-            }
-            let expanded = NSString(string: raw).expandingTildeInPath
-            if expanded == entry.defaultPath { continue }
-            if entry.skipShortFallback && isShortSocketFallbackPath(expanded) { continue }
+        ] {
+            guard let raw = rawOpt?.nonEmptyTrimmed else { continue }
+            let expanded = raw.expandedTildePath
+            if expanded == defaultPath || (skipShort && isShortSocketFallbackPath(expanded)) { continue }
             return URL(fileURLWithPath: expanded).deletingLastPathComponent().standardizedFileURL
         }
         return nil

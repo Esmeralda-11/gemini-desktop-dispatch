@@ -87,12 +87,12 @@ extension AXClient {
             ) { el, node in
                 guard node.role == "AXMenuItem" else { return true }
                 if requirePathValue {
-                    let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let val = (node.value ?? "").trimmed
                     guard val.hasPrefix("/") || val.hasPrefix("~") else { return true }
                     results.append((el, node))
                     return false
                 }
-                let label = (node.primaryLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (node.primaryLabel ?? "").trimmed
                 if !label.isEmpty && node.enabled != false { results.append((el, node)) }
                 return true
             }

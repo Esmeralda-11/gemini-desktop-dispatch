@@ -874,7 +874,8 @@ struct GDDEngineAndDaemonClientTests {
         let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
 
         // 1. RouteCompiler deterministic rules: solo Ask, Task, and footer formatting are all persistent (no temporary chat).
-        let soloPlan = try RouteCompiler.compile(prompt: "Quick solo question", requestedIntent: .quick)
+        let soloPlan = try RouteCompiler.compile(
+            RouteCompileRequest(prompt: "Quick solo question", requestedIntent: .quick))
         #expect(soloPlan.tracks.count == 1)
         #expect(soloPlan.tracks[0].strategy == .ask)
         #expect(soloPlan.tracks[0].mode == .ask)

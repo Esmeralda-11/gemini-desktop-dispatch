@@ -286,10 +286,65 @@ public struct GeminiDriver: GeminiDriving {
         self.isParkedOnVirtualStageOverride = isParkedOnVirtualStageOverride
     }
 
+    @inline(__always)
+    internal func rightPane(in window: AXUIElement) -> AXUIElement {
+        ax.findRightPaneElement(in: window) ?? window
+    }
+
+    internal func findFirst(
+        in root: AXUIElement, maxDepth: Int = 8, rows: Int = 1, skipMsg: Bool = true,
+        skipRoles: Set<String> = [], matching: (AXNode) -> Bool
+    ) -> AXUIElement? {
+        ax.findFirstElement(
+            in: root, maxDepth: maxDepth, outlineRowLimit: rows,
+            skipMessageListRows: skipMsg, skipRoles: skipRoles, matching: matching)
+    }
+
+    internal func findAll(
+        in root: AXUIElement, maxDepth: Int = 8, rows: Int = 1, skipMsg: Bool = true,
+        skipRoles: Set<String> = [], matching: (AXNode) -> Bool
+    ) -> [AXUIElement] {
+        ax.findAllElements(
+            in: root, maxDepth: maxDepth, outlineRowLimit: rows,
+            skipMessageListRows: skipMsg, skipRoles: skipRoles, matching: matching)
+    }
+
+    internal func snap(
+        _ root: AXUIElement, maxDepth: Int = 10, rows: Int = 1, skipMsg: Bool = true, attempts: Int = 1
+    ) async throws -> AXNode {
+        try await ax.snapshotTree(
+            root, maxDepth: maxDepth, outlineRowLimit: rows,
+            skipMessageListRows: skipMsg, maxAttempts: attempts)
+    }
+
+    internal func withCapturedFocus<T>(
+        geminiApp: NSRunningApplication?, rehide: Bool = false, _ body: () async throws -> T
+    ) async rethrows -> T {
+        let snap = FocusGuard.capture(geminiApp: geminiApp)
+        defer { FocusGuard.restoreIfStolen(snap, geminiApp: ax.runningApp(), rehideIfWasHidden: rehide) }
+        return try await body()
+    }
+
+    internal func withFocusedCriticalSection<T>(
+        geminiApp: NSRunningApplication? = nil, _ body: () async throws -> T
+    ) async rethrows -> T {
+        try await withAutomationCriticalSection {
+            try await withCapturedFocus(geminiApp: geminiApp ?? ax.runningApp(), body)
+        }
+    }
+
+    @discardableResult
+    internal func sweepIdleSidebarDeleteModals(appEl: AXUIElement, window: AXUIElement) async -> Int {
+        guard !sidebarDeleteTracker.isActive,
+            !ax.findOpenModalContainers(appEl: appEl, window: window).isEmpty
+        else { return 0 }
+        return await dismissSidebarDeleteModalsInWindow(appEl: appEl, window: window)
+    }
+
     public static func effectiveTargetLevel(
         mode: GeminiMode, model: String, requestedLevel: String?
     ) -> (level: String?, note: String?) {
-        let trimmedRaw = requestedLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRaw = requestedLevel?.trimmed
         let nonEmptyRaw = (trimmedRaw?.isEmpty == false) ? trimmedRaw : nil
         if mode == .task {
             guard let raw = nonEmptyRaw else { return (nil, nil) }
@@ -299,7 +354,7 @@ public struct GeminiDriver: GeminiDriving {
         }
         let canonicalModel =
             Presets.normalizeModel(model)
-            ?? model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            ?? model.trimmedLower
         return canonicalModel == "auto"
             ? (nil, nil)
             : (
@@ -383,9 +438,7 @@ public struct GeminiDriver: GeminiDriving {
                     appEl: ax.appElement(for: running.processIdentifier), allowUnminimize: false)
                 windowHandle = AXElementHandle(win)
                 await state.setCachedWindow(windowHandle, pid: running.processIdentifier)
-                if let msBtn = ax.findFirstElement(
-                    in: ax.findRightPaneElement(in: win) ?? win, maxDepth: 5, outlineRowLimit: 1,
-                    skipMessageListRows: true,
+                if let msBtn = findFirst(in: rightPane(in: win), maxDepth: 5,
                     matching: { $0.identifier == "tab_stop_model_selector" })
                 {
                     let parsed = GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn))
@@ -432,7 +485,7 @@ public struct GeminiDriver: GeminiDriving {
 
     public func submit(_ req: SubmitRequest) async throws -> SubmitResult {
         if req.approvalButton == nil && req.conversation == nil && req.mode == .task,
-            let rawFolder = req.folder?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let rawFolder = req.folder?.trimmed,
             !rawFolder.isEmpty
         {
             _ = try BookmarkReader.validateAuthorizedFolder(
@@ -503,10 +556,8 @@ public struct GeminiDriver: GeminiDriving {
 
     public func read(_ conv: ConversationRef) async throws -> TurnState {
         guard ax.isAXTrusted() else { throw DriverError.unavailable("Accessibility trust is missing.") }
-        return try await withAutomationCriticalSection {
-            let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
-            return try await Self.executeReadWithTransientReconnect(
+        return try await withFocusedCriticalSection {
+            try await Self.executeReadWithTransientReconnect(
                 backoffNanoseconds: Self.transientReadBackoffNanoseconds,
                 onBeforeRetry: { _ in
                     await state.clearCachedRefs()
@@ -521,10 +572,8 @@ public struct GeminiDriver: GeminiDriving {
         try Task.checkCancellation()
         guard conv.id.hasPrefix("pending-") else { return conv }
         guard ax.isAXTrusted(), let running = ax.runningApp() else { return nil }
-        return try await withAutomationCriticalSection {
+        return try await withFocusedCriticalSection(geminiApp: running) {
             try Task.checkCancellation()
-            let focusSnap = FocusGuard.capture(geminiApp: running)
-            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
             let window: AXUIElement
             do {
                 window = try await ax.findMainWindow(
@@ -552,9 +601,7 @@ public struct GeminiDriver: GeminiDriving {
             targets.append(rightPane)
             if let stopBtn = findStopGeneratingButton(in: rightPane) { targets.append(stopBtn) }
         }
-        if let outline = ax.findFirstElement(
-            in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: { $0.role == kAXOutlineRole })
+        if let outline = findFirst(in: window, maxDepth: 6, matching: { $0.role == kAXOutlineRole })
         {
             targets.append(outline)
         }
@@ -660,15 +707,13 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     internal func findLastScrollArea(in pane: AXUIElement) -> AXUIElement? {
-        ax.findAllElements(in: pane, maxDepth: 2, outlineRowLimit: 1, skipMessageListRows: true) {
+        findAll(in: pane, maxDepth: 2) {
             $0.role == "AXScrollArea"
         }.last
     }
 
     internal func findStopGeneratingButton(in pane: AXUIElement) -> AXUIElement? {
-        ax.findFirstElement(
-            in: pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-            matching: GeminiSelectors.isStopGeneratingButton)
+        findFirst(in: pane, maxDepth: 6, matching: GeminiSelectors.isStopGeneratingButton)
     }
 
     internal func detectPaneMode(in pane: AXUIElement, fallback: GeminiMode) async -> GeminiMode {
@@ -682,8 +727,7 @@ public struct GeminiDriver: GeminiDriving {
         guard !openModals.isEmpty else { return [] }
         var snaps: [AXNode] = []
         for modal in openModals {
-            if let snap = try? await ax.snapshotTree(
-                modal, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+            if let snap = try? await snap(modal, maxDepth: 8)
             {
                 snaps.append(snap)
             }
@@ -736,11 +780,7 @@ public struct GeminiDriver: GeminiDriving {
                     + "(refusing cross-conversation DOM read)."
             )
         }
-        if !sidebarDeleteTracker.isActive,
-            !ax.findOpenModalContainers(appEl: appEl, window: window).isEmpty
-        {
-            _ = await dismissSidebarDeleteModalsInWindow(appEl: appEl, window: window)
-        }
+        await sweepIdleSidebarDeleteModals(appEl: appEl, window: window)
         if let modalTurn = try await checkOpenModalAttribution(
             for: conv.id, appEl: appEl, window: window)
         {
@@ -761,12 +801,10 @@ public struct GeminiDriver: GeminiDriving {
         {
             return modalTurn
         }
-        let rightPane = ax.findRightPaneElement(in: window) ?? window
+        let rightPane = rightPane(in: window)
         let messageRoot = messageRootElement(in: rightPane)
         if findStopGeneratingButton(in: rightPane) != nil,
-            let outerSnap = try? await ax.snapshotTree(
-                rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
-                maxAttempts: 1)
+            let outerSnap = try? await snap(rightPane, maxDepth: 6)
         {
             let trailingRows = ax.snapshotTrailingMessageRows(
                 in: messageRoot, trailingCount: 8, maxDepth: 20)
@@ -801,7 +839,7 @@ public struct GeminiDriver: GeminiDriving {
                     rawReason, stage: "ax_read_turn", conversationId: conv.id))
         }
         if case .done(let md, let steps, let imageCardCount) = turn,
-            md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            md.trimmed.isEmpty,
             steps.isEmpty, imageCardCount == 0
         {
             if appIsHidden || FocusGuard.isAppHidden(ax.runningApp()) {
@@ -831,7 +869,7 @@ public struct GeminiDriver: GeminiDriving {
                     let liveWin = try await ax.findMainWindow(
                         appEl: ax.appElement(for: livePID), maxAttempts: 1)
                     await state.setCachedWindow(AXElementHandle(liveWin), pid: livePID)
-                    let livePane = ax.findRightPaneElement(in: liveWin) ?? liveWin
+                    let livePane = self.rightPane(in: liveWin)
                     return try await snapshotLatestMessageWindow(
                         in: messageRootElement(in: livePane), window: liveWin)
                 })
@@ -865,7 +903,7 @@ public struct GeminiDriver: GeminiDriving {
                 from: retrySnap, expectedPromptPrefix: expectedPromptPrefix, elapsed: elapsed)
             switch retried {
             case .done(let md2, let steps2, let imageCardCount2):
-                if !md2.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !steps2.isEmpty
+                if !md2.trimmed.isEmpty || !steps2.isEmpty
                     || imageCardCount2 > 0
                 {
                     return retried

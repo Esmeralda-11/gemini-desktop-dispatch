@@ -21,20 +21,23 @@ public struct ExecutionPipeline: Sendable {
     public let nowProvider: @Sendable () -> Double
     public static let maxConcurrentDesktopImageRuns = 6
     public static let maxConcurrentDesktopAskRuns = 6
+
     internal struct PendingBindPauseEntry: Sendable {
         var lastActiveAt: Double?
         var inactiveSince: Double?
         var accumulatedPausedSeconds: Double = 0
     }
+
     internal struct AutoDrainGateState: Sendable {
         var provider: @Sendable () -> Bool
-        var onQueueEnqueued: (@Sendable () -> Void)? = nil
+        var onQueueEnqueued: (@Sendable () -> Void)?
         var pendingBindPauses: [String: PendingBindPauseEntry] = [:]
         var asleepOrphanNotGeneratingCounts: [String: Int] = [:]
     }
+
     internal let autoDrainGate: OSAllocatedUnfairLock<AutoDrainGateState>
     internal static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
-    @TaskLocal internal static var currentPollApprovalReleaseFlag: OSAllocatedUnfairLock<Bool>? = nil
+    @TaskLocal internal static var currentPollApprovalReleaseFlag: OSAllocatedUnfairLock<Bool>?
     public var shouldAutoDrainProvider: @Sendable () -> Bool {
         get { autoDrainGate.withLock { $0.provider } }
         nonmutating set { autoDrainGate.withLock { $0.provider = newValue } }
@@ -58,9 +61,8 @@ public struct ExecutionPipeline: Sendable {
     ) -> Double {
         autoDrainGate.withLock { state in
             if state.pendingBindPauses.count > 256, state.pendingBindPauses[runId] == nil {
-                state.pendingBindPauses = state.pendingBindPauses.filter { _, existing in
-                    let lastSeen = max(existing.lastActiveAt ?? 0, existing.inactiveSince ?? 0)
-                    return (now - lastSeen) <= 3600.0
+                state.pendingBindPauses = state.pendingBindPauses.filter { _, e in
+                    (now - max(e.lastActiveAt ?? 0, e.inactiveSince ?? 0)) <= 3600.0
                 }
             }
             var entry = state.pendingBindPauses[runId] ?? PendingBindPauseEntry()
@@ -104,14 +106,17 @@ public struct ExecutionPipeline: Sendable {
     }
 
     public init(
-        driver: any GeminiDriving, uiActor: UIActor = UIActor(), ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
-        automationState: StageAutomationState = .shared,
+        driver: any GeminiDriving, uiActor: UIActor = UIActor(), ledger: LedgerStore,
+        workspace: WorkspaceEngine? = nil, automationState: StageAutomationState = .shared,
         pollIntervalNanoseconds: UInt64 = 400_000_000,
-        relayRetryDelayNanoseconds: UInt64 = 350_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
+        relayRetryDelayNanoseconds: UInt64 = 350_000_000,
+        deadlineOverrideSeconds: TimeInterval? = nil,
         progressHeartbeatSeconds: TimeInterval? = nil, maxIgnoredDomDoneChecks: Int = 3,
         maxConsecutiveTransientFailures: Int = 6,
         pendingConversationTimeoutSeconds: TimeInterval = 20.0,
-        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
+        environmentProvider: @escaping @Sendable () -> [String: String] = {
+            ProcessInfo.processInfo.environment
+        },
         nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
         shouldAutoDrainProvider: @escaping @Sendable () -> Bool = { true }
     ) {
@@ -129,7 +134,8 @@ public struct ExecutionPipeline: Sendable {
         self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
         self.maxConsecutiveTransientFailures = max(1, maxConsecutiveTransientFailures)
         self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
-        self.autoDrainGate = OSAllocatedUnfairLock(initialState: AutoDrainGateState(provider: shouldAutoDrainProvider))
+        self.autoDrainGate = OSAllocatedUnfairLock(
+            initialState: AutoDrainGateState(provider: shouldAutoDrainProvider))
     }
 
     public func currentAuthorizedFolders() async -> [AuthorizedFolderEntry] {
@@ -164,26 +170,83 @@ public struct ExecutionPipeline: Sendable {
         return rec
     }
 
-    internal func sleepNs(_ ns: UInt64) async { if ns > 0 { try? await Task.sleep(nanoseconds: ns) } }
+    internal func sleepNs(_ ns: UInt64) async {
+        if ns > 0 { try? await Task.sleep(nanoseconds: ns) }
+    }
 
     internal func autoDrainIfAllowed(_ enabled: Bool = true) async {
         if enabled && shouldAutoDrainProvider() { _ = await drainQueueIfPossible() }
     }
 
-    internal func finishOrAwait(_ rec: RunRecord, noWait: Bool, waitSeconds: Int) async throws -> RunRecord {
+    internal func finishOrAwait(
+        _ rec: RunRecord, noWait: Bool, waitSeconds: Int
+    ) async throws -> RunRecord {
         noWait
             ? rec
-            : (try await awaitRuns(runIds: [rec.runId], waitMode: "all", waitSeconds: waitSeconds).runs.first ?? rec)
+            : (try await awaitRuns(
+                runIds: [rec.runId], waitMode: "all", waitSeconds: waitSeconds
+            ).runs.first ?? rec)
     }
 
-    internal func withClaimedHarvest(_ current: RunRecord, _ body: () async throws -> RunRecord) async throws
-        -> RunRecord
-    {
+    internal func withClaimedHarvest(
+        _ current: RunRecord, _ body: () async throws -> RunRecord
+    ) async throws -> RunRecord {
         try Task.checkCancellation()
-        guard await uiActor.tryClaimHarvest(current.runId) else { return ledger.getRun(current.runId) ?? current }
+        guard await uiActor.tryClaimHarvest(current.runId) else {
+            return ledger.getRun(current.runId) ?? current
+        }
         defer { uiActor.releaseHarvestSync(current.runId) }
         try Task.checkCancellation()
         return try await body()
+    }
+
+    internal func knownConversationIds(excludingRunId runId: String) -> Set<String> {
+        ledger.allKnownManagedConversationIds(excludingRunId: runId).union(
+            workspace.slotStatus().filter { $0.runId != runId }.compactMap(\.convId)
+                .filter { !$0.isEmpty && !$0.hasPrefix("pending-") })
+    }
+
+    internal func applyResolvedPendingConversation(
+        _ resolved: ConversationRef?, to rec: inout RunRecord, slotId: String? = nil
+    ) -> Bool {
+        guard let resolved, !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") else {
+            return false
+        }
+        if let sid = slotId ?? rec.slotId {
+            workspace.bindConversation(slotId: sid, convId: resolved.id)
+        }
+        if let updated = try? ledger.mutateRun(rec.runId, {
+            $0.conversationId = resolved.id
+            if let t = resolved.title, $0.title?.isEmpty != false { $0.title = t }
+        }) {
+            rec = updated
+        } else {
+            rec.conversationId = resolved.id
+        }
+        return true
+    }
+
+    internal func rotateSlotBeacon(
+        slotPath: String, oldNonce: String, newNonce: String
+    ) -> (url: URL, data: Data?) {
+        let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true)
+            .appendingPathComponent("STATUS.json")
+        let backup =
+            !Security.isSymlink(beaconURL.path)
+            ? GDDPaths.readPrivateRegularFile(atPath: beaconURL.path) : nil
+        workspace.removeStaleBeacon(slotPath: slotPath)
+        workspace.updateBriefNonce(slotPath: slotPath, oldNonce: oldNonce, newNonce: newNonce)
+        return (beaconURL, backup)
+    }
+
+    internal func restoreRotatedSlotBeacon(
+        slotPath: String, oldNonce: String, newNonce: String,
+        backup: (url: URL, data: Data?)
+    ) {
+        workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: oldNonce)
+        if let data = backup.data, !Security.isSymlink(backup.url.path) {
+            try? GDDPaths.atomicWritePrivate(data, to: backup.url)
+        }
     }
 
     internal func tryAcquireIfIdle(
@@ -191,20 +254,22 @@ public struct ExecutionPipeline: Sendable {
         _ acquire: (String?) async throws -> AcquiredWorkspace
     ) async throws -> AcquiredWorkspace? {
         guard workspace.idleSlotCount(authorizedFolders: authorizedFolders) > 0 else { return nil }
-        let preferred = await resolvePreferredSlotId(sessionId: sessionId, authorizedFolders: authorizedFolders)
-        do { return try await acquire(preferred) } catch  where WorkspaceEngine.isAllSlotsBusyError(error) {
+        let pref = await resolvePreferredSlotId(
+            sessionId: sessionId, authorizedFolders: authorizedFolders)
+        do {
+            return try await acquire(pref)
+        } catch where WorkspaceEngine.isAllSlotsBusyError(error) {
             return nil
         }
     }
 
-    internal func resolvePreferredSlotId(sessionId: String?, authorizedFolders: [AuthorizedFolderEntry]) async -> String?
-    {
+    internal func resolvePreferredSlotId(
+        sessionId: String?, authorizedFolders: [AuthorizedFolderEntry]
+    ) async -> String? {
         let now = nowProvider()
         let idleIds = Set(
             workspace.slotStatus(authorizedFolders: authorizedFolders)
-                .filter { workspace.isSlotClaimable($0, at: now) }
-                .map(\.slotId)
-        )
+                .filter { workspace.isSlotClaimable($0, at: now) }.map(\.slotId))
         guard !idleIds.isEmpty else { return nil }
         if let hint = await driver.currentAttachedFolderHint(),
             let hot = workspace.slotId(matchingFolderHint: hint, authorizedFolders: authorizedFolders),
@@ -212,10 +277,12 @@ public struct ExecutionPipeline: Sendable {
         {
             return hot
         }
-        if let sessionId, !sessionId.isEmpty, let sticky = ledger.getStickySession(sessionId)?.lastSlotId,
-            idleIds.contains(sticky),
+        if let sessionId, !sessionId.isEmpty,
+            let sticky = ledger.getStickySession(sessionId)?.lastSlotId, idleIds.contains(sticky),
             workspace.slotId(
-                matchingFolderHint: workspace.slotsRoot.appendingPathComponent(sticky, isDirectory: true).path,
+                matchingFolderHint: workspace.slotsRoot.appendingPathComponent(
+                    sticky, isDirectory: true
+                ).path,
                 authorizedFolders: authorizedFolders) == sticky
         {
             return sticky
@@ -224,7 +291,6 @@ public struct ExecutionPipeline: Sendable {
     }
 
     internal func hasPendingApprovalRuns() -> Bool { ledger.hasPendingApprovalRuns() }
-
 
     internal func releaseApprovalHoldIfCleared(wasNeedsApproval: Bool) async {
         guard wasNeedsApproval, !hasPendingApprovalRuns() else { return }
@@ -245,9 +311,7 @@ public struct ExecutionPipeline: Sendable {
     internal func parkStageUnlessApprovalPending() async {
         guard !hasPendingApprovalRuns(),
             (await driver.sessionExecutionCapability()).allowsDisplayTopologyMutation
-        else {
-            return
-        }
+        else { return }
         await driver.parkWindowOnStageIfEnabled()
     }
 
@@ -257,16 +321,13 @@ public struct ExecutionPipeline: Sendable {
         let leasedBusy = workspace.slotStatus().filter { !workspace.isSlotClaimable($0, at: now) }.count
         let busySlots = leasedBusy + uiActor.inFlightHarvestRunIds().count
         let cap = await driver.sessionExecutionCapability()
-        let isWinFront = await driver.isGeminiWindowFrontmost()
-        let frontmost =
-            isWinFront ? true : await driver.isUserActivelyUsingGeminiForeground()
+        let isFront =
+            (await driver.isGeminiWindowFrontmost())
+            ? true : await driver.isUserActivelyUsingGeminiForeground()
         return LiveSmokeReport.evaluatePreflightGate(
-            runningRuns: sum.runningRuns,
-            queuedRuns: sum.queuedRuns,
-            needsApprovalRuns: sum.needsApprovalRuns,
-            busySlots: busySlots,
-            isGeminiFrontmost: frontmost,
-            sessionState: cap.interactiveState,
+            runningRuns: sum.runningRuns, queuedRuns: sum.queuedRuns,
+            needsApprovalRuns: sum.needsApprovalRuns, busySlots: busySlots,
+            isGeminiFrontmost: isFront, sessionState: cap.interactiveState,
             allowsLiveSmoke: cap.allowsLiveSmoke)
     }
 
@@ -294,15 +355,16 @@ public struct ExecutionPipeline: Sendable {
 
     public static func isQuotaOrRateLimitError(_ message: String) -> Bool {
         let lower = message.lowercased()
-        return ["rate limit", "rate_limit", "quota", "429"].contains(where: { lower.contains($0) })
+        return ["rate limit", "rate_limit", "quota", "429"].contains(where: lower.contains)
             || message.contains("限流") || message.contains("额度")
     }
+
     internal var configStateDir: URL { ledger.databaseURL.deletingLastPathComponent() }
     internal func loadConfig() -> GDDConfig { GDDConfigStore.load(stateDir: configStateDir) }
 
-
     internal func submitBoundSlotRequest<T: Sendable>(
-        _ req: SubmitRequest, workspace acq: AcquiredWorkspace, onSubmitted: @Sendable (SubmitResult) throws -> T
+        _ req: SubmitRequest, workspace acq: AcquiredWorkspace,
+        onSubmitted: @Sendable (SubmitResult) throws -> T
     ) async throws -> T {
         do {
             return try await uiActor.withSerialUI {
@@ -320,35 +382,29 @@ public struct ExecutionPipeline: Sendable {
         previousOutputFile: String?, batchOutputDir: String?
     ) -> String? {
         let fm = FileManager.default
-        if let prev = previousOutputFile?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty {
+        if let prev = previousOutputFile?.nonEmptyTrimmed {
             let prevURL = URL(fileURLWithPath: prev)
             if prevURL.pathExtension.isEmpty || Security.isSupportedDesktopImageOutputExtension(prev) {
                 let dirURL = prevURL.deletingLastPathComponent()
                 let ext = prevURL.pathExtension.isEmpty ? "png" : prevURL.pathExtension
                 let rawStem = prevURL.deletingPathExtension().lastPathComponent
-                let baseStem: String
-                if let range = rawStem.range(of: #"_edit\d+$"#, options: .regularExpression) {
-                    baseStem = String(rawStem[..<range.lowerBound])
-                } else {
-                    baseStem = rawStem
-                }
+                let baseStem =
+                    rawStem.range(of: #"_edit\d+$"#, options: .regularExpression).map {
+                        String(rawStem[..<$0.lowerBound])
+                    } ?? rawStem
                 for idx in 1...999 {
-                    let candidate = dirURL.appendingPathComponent("\(baseStem)_edit\(idx).\(ext)").path
-                    if !fm.fileExists(atPath: candidate),
-                        let valid = try? Security.validateOutputPath(candidate)
-                    {
+                    let cand = dirURL.appendingPathComponent("\(baseStem)_edit\(idx).\(ext)").path
+                    if !fm.fileExists(atPath: cand), let valid = try? Security.validateOutputPath(cand) {
                         return valid
                     }
                 }
             }
         }
-        if let dir = batchOutputDir?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+        if let dir = batchOutputDir?.nonEmptyTrimmed {
             let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
             for idx in 1...999 {
-                let candidate = dirURL.appendingPathComponent("edit-\(idx).png").path
-                if !fm.fileExists(atPath: candidate),
-                    let valid = try? Security.validateOutputPath(candidate)
-                {
+                let cand = dirURL.appendingPathComponent("edit-\(idx).png").path
+                if !fm.fileExists(atPath: cand), let valid = try? Security.validateOutputPath(cand) {
                     return valid
                 }
             }
@@ -361,61 +417,57 @@ public struct ExecutionPipeline: Sendable {
         if raw.contains("\0") || raw.contains("\n") || raw.contains("\r") {
             return try Security.validateOutputPath(raw)
         }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : try Security.validateOutputPath(raw)
+        return try raw.nonEmptyTrimmed.map(Security.validateOutputPath)
     }
 
     public static func buildImageArtifactJSON(_ r: RunRecord, index: Int) -> JSONValue {
         let trackIdx = r.trackIndex ?? (index + 1)
-        let candId = String(format: "cand-%02d", trackIdx)
         var item: [String: JSONValue] = [
             "index": .int(trackIdx),
-            "candidate_id": .string(candId),
+            "candidate_id": .string(String(format: "cand-%02d", trackIdx)),
             "job_id": .string(r.runId),
             "conversation_id": .string(r.conversationId),
             "status": .string(r.status.rawValue),
             "image_generated": .bool(r.imageGenerated ?? false),
         ]
-        if let role = r.roleLabel { item["role"] = .string(role) }
-        if let saved = r.savedTo { item["saved_to"] = .string(saved) }
-        if let w = r.imageWidth { item["width"] = .int(w) }
-        if let h = r.imageHeight { item["height"] = .int(h) }
-        if let bc = r.imageByteCount { item["byte_count"] = .int(bc) }
-        if let sha = r.imageSha256Prefix { item["sha256_prefix"] = .string(sha) }
-        if let ar = r.aspectRatio { item["aspect_ratio"] = .string(ar) }
-        if let note = r.note { item["note"] = .string(note) }
-        if let err = r.errorReason { item["error"] = .string(err) }
+        for (k, v) in [
+            ("role", r.roleLabel), ("saved_to", r.savedTo), ("sha256_prefix", r.imageSha256Prefix),
+            ("aspect_ratio", r.aspectRatio), ("note", r.note), ("error", r.errorReason),
+        ] { if let v { item[k] = .string(v) } }
+        for (k, v) in [
+            ("width", r.imageWidth), ("height", r.imageHeight), ("byte_count", r.imageByteCount),
+        ] { if let v { item[k] = .int(v) } }
         return .object(item)
     }
 
     public func writeImageBatchManifestIfReady(runs: [RunRecord], outputDir: String?) -> String? {
-        guard let rawDir = outputDir?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDir.isEmpty,
+        guard let rawDir = outputDir?.nonEmptyTrimmed,
             let validDir = try? Security.validateOutputDirectoryPath(rawDir)
         else { return nil }
-        let manifestRuns: [RunRecord]
-        if let batchId = runs.compactMap(\.batchId).first {
-            let fullBatch = ledger.findRuns(byBatchId: batchId)
-            manifestRuns = (fullBatch.isEmpty ? runs : fullBatch).sorted {
-                ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max)
-            }
-        } else {
-            manifestRuns = runs.sorted { ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max) }
+        let sourceRuns: [RunRecord] =
+            runs.compactMap(\.batchId).first.map { bid in
+                let full = ledger.findRuns(byBatchId: bid)
+                return full.isEmpty ? runs : full
+            } ?? runs
+        let manifestRuns = sourceRuns.sorted {
+            ($0.trackIndex ?? Int.max) < ($1.trackIndex ?? Int.max)
         }
         guard !manifestRuns.isEmpty,
             manifestRuns.allSatisfy({ $0.strategy == .askImage && $0.status.isTerminal })
         else { return nil }
         let dirURL = URL(fileURLWithPath: validDir, isDirectory: true)
         guard (try? Security.ensureExplicitOutputDirectory(dirURL)) != nil else { return nil }
-        let manifestPath = dirURL.appendingPathComponent("manifest.json").path
-        let artifacts = manifestRuns.enumerated().map { Self.buildImageArtifactJSON($1, index: $0) }
-        let iso = ISO8601DateFormatter().string(from: Date())
         let manifest: JSONValue = .object([
             "schema": .string("gdd-image-batch/v1"),
-            "generated_at": .string(iso),
+            "generated_at": .string(ISO8601DateFormatter().string(from: Date())),
             "output_dir": .string(validDir),
             "all_terminal": .bool(true),
-            "artifacts": .array(artifacts),
+            "artifacts": .array(
+                manifestRuns.enumerated().map { Self.buildImageArtifactJSON($1, index: $0) }),
         ])
-        return try? Security.writeExplicitOutput(to: manifestPath, content: manifest.prettyPrintedJSONString() + "\n")
+        return try? Security.writeExplicitOutput(
+            to: dirURL.appendingPathComponent("manifest.json").path,
+            content: manifest.prettyPrintedJSONString() + "\n")
     }
 
     /// Writes combined Markdown `batchOutputFile` when all sibling `.ask` tracks in a detached batch finish.
@@ -425,25 +477,27 @@ public struct ExecutionPipeline: Sendable {
             !WorkspaceEngine.isKnownBinaryExtension(batchOut)
         else { return }
         let peers = ledger.findRuns(byBatchId: batchId)
-        guard peers.count > 1, peers.allSatisfy({ $0.status.isTerminal }) else { return }
+        guard peers.count > 1, peers.allSatisfy(\.status.isTerminal) else { return }
         let combined = peers.enumerated().map { idx, r in
             let heading = r.roleLabel ?? r.title ?? "Track \(idx + 1)"
-            let body = (r.markdown?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? r.errorReason ?? "(no output)"
+            let body = r.markdown?.nonEmptyTrimmed ?? r.errorReason ?? "(no output)"
             return "## \(heading)\n\n\(body)"
         }.joined(separator: "\n\n---\n\n")
         _ = Self.writeExplicitOutputSafely(to: batchOut, existingSavedTo: nil, content: combined)
     }
 
-    internal static func writeExplicitOutputSafely(to rawPath: String?, existingSavedTo: String?, content: String) -> (
-        savedTo: String?, writeError: String?
-    ) {
-        guard existingSavedTo == nil, let out = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines), !out.isEmpty
-        else { return (existingSavedTo, nil) }
+    internal static func writeExplicitOutputSafely(
+        to rawPath: String?, existingSavedTo: String?, content: String
+    ) -> (savedTo: String?, writeError: String?) {
+        guard existingSavedTo == nil, let out = rawPath?.nonEmptyTrimmed else {
+            return (existingSavedTo, nil)
+        }
         if WorkspaceEngine.isKnownBinaryExtension(out) {
             return (nil, "output_write_failed: refusing to write plain text to binary path '\(out)'")
         }
-        do { return (try Security.writeExplicitOutput(to: out, content: content), nil) } catch {
+        do {
+            return (try Security.writeExplicitOutput(to: out, content: content), nil)
+        } catch {
             return (nil, "output_write_failed: \(Security.scrubSecrets(error.localizedDescription))")
         }
     }
@@ -455,28 +509,26 @@ public struct ExecutionPipeline: Sendable {
         let targetURL = URL(fileURLWithPath: targetPath)
         let targetName = targetURL.lastPathComponent.lowercased()
         let targetExt = targetURL.pathExtension.lowercased()
-        let declaredNorms: [String] = (harvest.beacon?.outputs ?? []).compactMap { raw in
-            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/")
+        let declared: [String] = (harvest.beacon?.outputs ?? []).compactMap { raw in
+            var s = raw.trimmed.replacingOccurrences(of: "\\", with: "/")
             while s.hasPrefix("./") { s = String(s.dropFirst(2)) }
             if s.lowercased().hasPrefix("outputs/") { s = String(s.dropFirst(8)) }
             return s.isEmpty ? nil : s.lowercased()
         }
         let beaconFiles = harvest.outputFiles.filter { path in
-            declaredNorms.contains {
-                path.lowercased().hasSuffix("/" + $0) || URL(fileURLWithPath: path.lowercased()).lastPathComponent == $0
+            let lp = path.lowercased()
+            return declared.contains {
+                lp.hasSuffix("/" + $0) || URL(fileURLWithPath: lp).lastPathComponent == $0
             }
         }
-        let byName = (beaconFiles + harvest.outputFiles).first {
-            URL(fileURLWithPath: $0).lastPathComponent.lowercased() == targetName
-        }
+        let pool = beaconFiles + harvest.outputFiles
+        let byName = pool.first { URL(fileURLWithPath: $0).lastPathComponent.lowercased() == targetName }
         let byExt =
             targetExt.isEmpty
-            ? nil
-            : (beaconFiles + harvest.outputFiles).first {
-                URL(fileURLWithPath: $0).pathExtension.lowercased() == targetExt
-            }
+            ? nil : pool.first { URL(fileURLWithPath: $0).pathExtension.lowercased() == targetExt }
         let sole =
-            beaconFiles.count == 1 ? beaconFiles[0] : (harvest.outputFiles.count == 1 ? harvest.outputFiles[0] : nil)
+            beaconFiles.count == 1
+            ? beaconFiles[0] : (harvest.outputFiles.count == 1 ? harvest.outputFiles[0] : nil)
         guard let matched = byName ?? byExt ?? sole, !Security.isSymlink(matched) else { return nil }
         return matched
     }
@@ -497,47 +549,31 @@ public struct ExecutionPipeline: Sendable {
         guard existingSavedTo == nil else { return (existingSavedTo, nil) }
         do {
             let validTarget = try Security.validateOutputPath(targetPath)
-            let targetURL = URL(fileURLWithPath: validTarget)
             try GDDPaths.atomicCopyPrivate(
-                from: URL(fileURLWithPath: sourcePath), to: targetURL, preserveExistingParentPermissions: true)
+                from: URL(fileURLWithPath: sourcePath), to: URL(fileURLWithPath: validTarget),
+                preserveExistingParentPermissions: true)
             return (validTarget, nil)
         } catch {
-            return (existingSavedTo, "output_file_write_failed: \(Security.scrubSecrets(error.localizedDescription))")
+            return (
+                existingSavedTo,
+                "output_file_write_failed: \(Security.scrubSecrets(error.localizedDescription))"
+            )
         }
     }
 
     internal func convergePendingConversationBeforeNextTrack(_ initial: RunRecord) async -> RunRecord {
         var rec = initial
         guard rec.conversationId.hasPrefix("pending-") else { return rec }
-        let budget = min(4.0, pendingConversationTimeoutSeconds)
-        let deadline = Date().addingTimeInterval(budget)
+        let deadline = Date().addingTimeInterval(min(4.0, pendingConversationTimeoutSeconds))
         let tickNs = max(10_000_000, min(250_000_000, pollIntervalNanoseconds))
         while rec.conversationId.hasPrefix("pending-"), Date() < deadline, !Task.isCancelled {
-            let knownIds = ledger.allKnownManagedConversationIds(excludingRunId: rec.runId)
-                .union(
-                    workspace.slotStatus().filter { $0.runId != rec.runId }.compactMap(\.convId).filter {
-                        !$0.isEmpty && !$0.hasPrefix("pending-")
-                    })
+            let knownIds = knownConversationIds(excludingRunId: rec.runId)
             let pendingRef = rec.conversationRef
-            if let resolved = try? await uiActor.withSerialUI({
-                try await driver.resolvePendingConversation(pendingRef, knownExistingConversationIds: knownIds)
-            }), !resolved.id.isEmpty, !resolved.id.hasPrefix("pending-") {
-                if let sid = rec.slotId { workspace.bindConversation(slotId: sid, convId: resolved.id) }
-                if let updated = try? ledger.mutateRun(
-                    rec.runId,
-                    {
-                        $0.conversationId = resolved.id
-                        if let t = resolved.title, $0.title == nil || $0.title?.isEmpty == true {
-                            $0.title = t
-                        }
-                    })
-                {
-                    rec = updated
-                } else {
-                    rec.conversationId = resolved.id
-                }
-                break
+            let resolved = try? await uiActor.withSerialUI {
+                try await driver.resolvePendingConversation(
+                    pendingRef, knownExistingConversationIds: knownIds)
             }
+            if applyResolvedPendingConversation(resolved, to: &rec) { break }
             try? await Task.sleep(nanoseconds: tickNs)
         }
         return rec

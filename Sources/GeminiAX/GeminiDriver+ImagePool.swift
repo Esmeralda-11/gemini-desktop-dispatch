@@ -8,10 +8,6 @@ import os
 extension GeminiDriver {
     // MARK: - Native Desktop Image Generation & Extraction (Plan E)
 
-    private func rightPane(in window: AXUIElement) -> AXUIElement {
-        ax.findRightPaneElement(in: window) ?? window
-    }
-
     internal static func awaitAspectRatioButtonAfterWakeup<Button>(
         timeout: TimeInterval = 1.5, pollNanoseconds: UInt64 = 60_000_000,
         findButton: () -> Button?, writeWakeupPrompt: () -> Void
@@ -29,9 +25,9 @@ extension GeminiDriver {
     ) async throws {
         try await ensureGenerateImageToolEnabled(
             expectedConversationId: expectedConversationId, in: window, appEl: appEl, pid: pid)
-        guard let rawRatio = options.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRatio.isEmpty
+        guard let rawRatio = options.aspectRatio?.trimmed, !rawRatio.isEmpty
         else { return }
-        if !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !promptText.trimmed.isEmpty {
             _ = try await Self.awaitAspectRatioButtonAfterWakeup(
                 findButton: {
                     self.findComposerToolbarLiveButton(
@@ -278,15 +274,12 @@ extension GeminiDriver {
 
     internal func clearActiveImageGenToolIfPresent(in window: AXUIElement) async {
         let pane = rightPane(in: window)
-        guard let snap = try? await ax.snapshotTree(
-            pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1),
+        guard let snap = try? await snap(pane, maxDepth: 8),
             GeminiSelectors.hasActiveGenerateImageChip(in: snap),
-            let removeBtn = ax.findFirstElement(
-                in: pane, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
-                matching: GeminiSelectors.isRemoveImageToolButton)
+            let removeBtn = findFirst(in: pane, maxDepth: 8, matching: GeminiSelectors.isRemoveImageToolButton)
         else { return }
         _ = ax.press(removeBtn)
-        try? await Task.sleep(nanoseconds: 180_000_000)
+        await sleepMs(180)
     }
 
     internal static func validatePostImageToolActivation(
@@ -326,8 +319,7 @@ extension GeminiDriver {
         expectedConversationId: String? = nil, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws {
         let isChipActiveNow: () async -> Bool = {
-            let snap = try? await self.ax.snapshotTree(
-                self.rightPane(in: window), maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+            let snap = try? await self.snap(self.rightPane(in: window), maxDepth: 8)
             return snap.map(GeminiSelectors.hasActiveGenerateImageChip) ?? false
         }
         let findToolsBtn = { self.findPreferredToolsToolbarLiveButton(in: self.rightPane(in: window)) }
@@ -447,8 +439,7 @@ extension GeminiDriver {
     }
 
     private func snapshotComposerPane(in window: AXUIElement) async -> AXNode? {
-        try? await ax.snapshotTree(
-            rightPane(in: window), maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true, maxAttempts: 1)
+        try? await snap(rightPane(in: window), maxDepth: 10)
     }
 
     internal func countComposerAttachments(in window: AXUIElement) async -> Int {
@@ -507,7 +498,7 @@ extension GeminiDriver {
                 where GeminiSelectors.isRemoveAttachmentButton(self.ax.readShallowNode(btn)) {
                     if let folderChip, idx + 1 < buttons.count {
                         let next = (self.ax.readShallowNode(buttons[idx + 1]).primaryLabel ?? "")
-                            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            .trimmedLower
                         if next == folderChip { continue }
                     }
                     let err = self.ax.press(btn)
@@ -859,7 +850,7 @@ extension GeminiDriver {
                     axClient.setMessagingTimeout(activeCardHandle.element, seconds: 0.8)
                     var postScrollCard = activeCardHandle
                     if axClient.scrollToVisible(activeCardHandle.element) == .success {
-                        try await Task.sleep(nanoseconds: 25_000_000)
+                        try await sleepMsThrowing(25)
                         if let refreshed = await self.findLatestImageCardElement(in: msgRootNow())
                             .map(AXElementHandle.init) ?? refreshLatestCardHandle()
                         {

@@ -349,7 +349,7 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
         let key = VendorProductKey(vendor: vendor, product: product)
         physicalVendorProducts.insert(key)
         physicalVendors.insert(vendor)
-        if let trimmed = productName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+        if let trimmed = productName?.trimmed, !trimmed.isEmpty {
             productNamesByKey[key] = trimmed
         }
     }
@@ -372,7 +372,7 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     }
 
     public static func decodePnPManufacturerID(_ raw: String?) -> UInt32? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+        guard let trimmed = raw?.trimmed.uppercased(),
             trimmed.utf8.count == 3
         else { return nil }
         let bytes = Array(trimmed.utf8)
