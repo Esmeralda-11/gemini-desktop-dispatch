@@ -48,8 +48,7 @@ public struct BackgroundKeeperTickReport: Sendable, Equatable {
 }
 
 public actor UIActor {
-    private var isBusy = false
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private nonisolated let serialGate = AsyncSerialGate()
     private nonisolated let harvestLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
     private nonisolated let drainInFlightLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private nonisolated let uiApprovalTimestamps = OSAllocatedUnfairLock<[String: Double]>(initialState: [:])
@@ -79,46 +78,14 @@ public actor UIActor {
         return try await Task(priority: .userInitiated) { try await operation() }.value
     }
 
-    private func cancelWaiter(id: UUID) {
-        if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            waiters.remove(at: idx).continuation.resume(returning: false)
-        }
-    }
-
-    private func releaseSerialLock() {
-        if waiters.isEmpty {
-            isBusy = false
-        } else {
-            waiters.removeFirst().continuation.resume(returning: true)
-        }
-    }
-
     public func withSerialUI<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
-        try Task.checkCancellation()
-        if isBusy {
-            let waiterId = UUID()
-            let acquired = await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                    if Task.isCancelled {
-                        cont.resume(returning: false)
-                    } else {
-                        waiters.append((id: waiterId, continuation: cont))
-                    }
-                }
-            } onCancel: {
-                Task { await self.cancelWaiter(id: waiterId) }
-            }
-            guard acquired else { throw CancellationError() }
-        } else {
-            isBusy = true
+        try await serialGate.withCancellableLock {
+            try await operation()
         }
-        defer { releaseSerialLock() }
-        try Task.checkCancellation()
-        return try await operation()
     }
 
     public func hasPendingSerialWaiters() -> Bool {
-        !waiters.isEmpty
+        serialGate.hasPendingWaiters
     }
 
     public func tryClaimHarvest(_ runId: String) -> Bool {

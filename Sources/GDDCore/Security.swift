@@ -443,7 +443,7 @@ public enum GDDPaths {
             fallback, isDirectory: true)
     }
 
-    private static func item(_ name: String, _ stateDir: URL?) -> URL {
+    internal static func itemURL(_ name: String, _ stateDir: URL? = nil) -> URL {
         (stateDir ?? stateDirectoryURL).standardizedFileURL.appendingPathComponent(name)
     }
     public static var stateDirectoryURL: URL {
@@ -455,17 +455,17 @@ public enum GDDPaths {
     public static var defaultSlotsRootURL: URL { envDir(["GDD_SLOTS_ROOT"], fallback: "gemini-slots") }
     public static var defaultDaemonLockFilePath: String { daemonLockPath(stateDir: nil) }
     public static var defaultDaemonSocketFilePath: String { daemonSocketPath(stateDir: nil) }
-    public static var defaultLedgerDatabaseURL: URL { stateDirectoryURL.appendingPathComponent("gdd.sqlite3") }
+    public static var defaultLedgerDatabaseURL: URL { itemURL("gdd.sqlite3") }
     public static var defaultRunsDirectoryURL: URL {
         stateDirectoryURL.appendingPathComponent("runs", isDirectory: true)
     }
 
-    public static func daemonLockPath(stateDir: URL? = nil) -> String { item("gdd.lock", stateDir).path }
+    public static func daemonLockPath(stateDir: URL? = nil) -> String { itemURL("gdd.lock", stateDir).path }
 
-    public static func configFileURL(stateDir: URL? = nil) -> URL { item("config.json", stateDir) }
+    public static func configFileURL(stateDir: URL? = nil) -> URL { itemURL("config.json", stateDir) }
 
     public static func stageWindowPrefsPath(stateDir: URL? = nil) -> String {
-        item("stage_window_prefs.json", stateDir).path
+        itemURL("stage_window_prefs.json", stateDir).path
     }
 
     public static func privateShortSocketDirectoryPath() -> String {

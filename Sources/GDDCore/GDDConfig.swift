@@ -165,16 +165,11 @@ public enum GDDConfigStore {
     private static let writeLock = NSLock()
     private static let maxCachedPaths = 32
 
-    private static func configLockFileURL(stateDir: URL?) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL.appendingPathComponent(".config.lock")
-    }
-
     private static func withConfigWriteLock<T>(stateDir: URL?, _ body: () throws -> T) throws -> T {
         writeLock.lock()
         defer { writeLock.unlock() }
-        let dir = (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL
-        try GDDPaths.ensurePrivateDirectory(dir)
-        let lockURL = configLockFileURL(stateDir: stateDir)
+        let lockURL = GDDPaths.itemURL(".config.lock", stateDir)
+        try GDDPaths.ensurePrivateDirectory(lockURL.deletingLastPathComponent())
         if Security.isSymlink(lockURL.path) { throw SecurityError.symlinkRejected(lockURL.path) }
         let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         if fd >= 0 {
@@ -207,7 +202,7 @@ public enum GDDConfigStore {
 
     /// Loads the effective configuration snapshot using an `lstat`-verified `mtime` cache for zero-restart hot reload.
     public static func loadSnapshot(stateDir: URL? = nil) -> GDDConfigSnapshot {
-        let url = configFileURL(stateDir: stateDir)
+        let url = GDDPaths.configFileURL(stateDir: stateDir)
         let path = url.path
         if Security.isSymlink(url.deletingLastPathComponent().path) || Security.isSymlink(path) {
             return GDDConfigSnapshot(config: GDDConfig(), fileURL: url, source: .defaults)
@@ -253,12 +248,12 @@ public enum GDDConfigStore {
     }
 
     public static func hasSavedStagePrefs(stateDir: URL? = nil) -> Bool {
-        let cfgURL = configFileURL(stateDir: stateDir)
+        let cfgURL = GDDPaths.configFileURL(stateDir: stateDir)
         return !Security.isSymlink(cfgURL.path) && FileManager.default.fileExists(atPath: cfgURL.path)
     }
 
     public static func save(_ config: GDDConfig, stateDir: URL? = nil) throws {
-        let url = configFileURL(stateDir: stateDir)
+        let url = GDDPaths.configFileURL(stateDir: stateDir)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(config)
