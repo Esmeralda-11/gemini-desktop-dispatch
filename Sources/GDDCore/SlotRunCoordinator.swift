@@ -256,7 +256,7 @@ extension ExecutionPipeline {
                     current, reason: normReason, snapshotTag: "final", note: exhaustedNote,
                     wallElapsed: wallElapsed, autoDrain: autoDrain)
             }
-            let now = Date().timeIntervalSince1970
+            let now = Date.nowUnix
             if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
                 workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
             }
@@ -592,7 +592,7 @@ extension ExecutionPipeline {
             $0.verifyJSON = verifyStr
             $0.elapsedSeconds = wallElapsed
             $0.consecutiveTransientCount = 0
-            $0.lastProgressAt = Date().timeIntervalSince1970
+            $0.lastProgressAt = Date.nowUnix
             $0.approvalPrompt = nil
             $0.approvalButtons = []
             if let writeErr {
@@ -735,7 +735,7 @@ extension ExecutionPipeline {
                 await parkStageUnlessApprovalPending()
                 targetRun = try await driver.withBatchFocusScope {
                     try await submitBoundSlotRequest(req, workspace: acq) { sub in
-                        let now = Date().timeIntervalSince1970
+                        let now = Date.nowUnix
                         return try ledger.mutateRun(existing.runId) { rec in
                             Self.activateSlotRun(
                                 &rec, acq: acq, sub: sub, nonce: newNonce, startedAt: now,
@@ -757,7 +757,7 @@ extension ExecutionPipeline {
                         attachDiff: false, model: existing.model, mode: .task,
                         strategy: existing.strategy, outputFile: validatedOut ?? existing.outputFile,
                         note: "manual_resume_from_snapshot", restoreSnapshotPath: snapPath))
-                let now = Date().timeIntervalSince1970
+                let now = Date.nowUnix
                 targetRun =
                     try ledger.mutateRun(existing.runId) { rec in
                         rec.status = .queued

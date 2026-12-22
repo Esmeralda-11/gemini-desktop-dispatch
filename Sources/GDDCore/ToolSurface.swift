@@ -68,7 +68,7 @@ public struct ToolExecutor: Sendable {
         },
         defaultIdentity: DaemonClientIdentity? = nil,
         isProcessAlive: @escaping @Sendable (Int32) -> Bool = ToolExecutor.defaultIsProcessAlive,
-        nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }
+        nowProvider: @escaping @Sendable () -> Double = { Date.nowUnix }
     ) throws {
         let resolvedLedger = try ledger ?? LedgerStore.persistent(stateDir: profileStateDir)
         let resolvedWS =
@@ -514,7 +514,7 @@ public struct ToolExecutor: Sendable {
                     ids = [found.runId]
                 }
                 let preferPending = action == "harvest" || trim(args["action"]) == nil
-                let since = Date().timeIntervalSince1970 - 86_400
+                let since = Date.nowUnix - 86_400
                 if ids.isEmpty && preferPending {
                     ids = pipeline.ledger.listPendingDeliveryRuns(
                         sessionId: scopedSid, sinceEpoch: since, limit: 12

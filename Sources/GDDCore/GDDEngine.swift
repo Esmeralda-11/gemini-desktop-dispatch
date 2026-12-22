@@ -9,7 +9,7 @@ public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable
     case antigravity, codex, cli
 
     internal static func nonEmptyEnv(_ env: [String: String], _ key: String) -> String? {
-        guard let trimmed = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        guard let trimmed = env[key]?.trimmed, !trimmed.isEmpty else {
             return nil
         }
         return trimmed
@@ -23,7 +23,7 @@ public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable
         {
             return parsed
         }
-        if let n = clientName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !n.isEmpty {
+        if let n = clientName?.lowerTrimmed, !n.isEmpty {
             if n.contains("codex") { return .codex }
             if n.contains("antigravity") || n.contains("gemini") { return .antigravity }
             if n.contains("cli") { return .cli }
@@ -58,7 +58,7 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
         clientKind: DaemonClientKind, sessionId: String, clientPID: Int32? = Darwin.getpid(),
         isSyntheticSession: Bool = false
     ) {
-        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sessionId.trimmed
         self.clientKind = clientKind
         self.clientPID = clientPID
         self.isSyntheticSession = isSyntheticSession
@@ -88,7 +88,7 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
         let pid = Darwin.getpid()
         if kind == .cli {
             let envSid = DaemonClientKind.nonEmptyEnv(environment, "GDD_SESSION_ID")
-            let sid = envSid ?? (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sid = envSid ?? (fallbackSessionId ?? "").trimmed
             let synthetic =
                 (envSid == nil && !sid.isEmpty) && (fallbackIsSynthetic || Self.looksLikeSyntheticMCPFallback(sid))
             return DaemonClientIdentity(
@@ -102,11 +102,11 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
             case .cli: ["GDD_SESSION_ID"]
             }
         if let envSid = scopedEnvKeys.compactMap({
-            environment[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            environment[$0]?.trimmed
         }).first(where: { !$0.isEmpty }) {
             return DaemonClientIdentity(clientKind: kind, sessionId: envSid, clientPID: pid)
         }
-        let clean = (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = (fallbackSessionId ?? "").trimmed
         return clean.isEmpty
             ? DaemonClientIdentity(
                 clientKind: kind, sessionId: "\(kind.rawValue)-\(pid)", clientPID: pid, isSyntheticSession: true)
@@ -259,7 +259,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
                 (obj["approve_button"] == nil || obj["approve_button"] == .null)
                     && (obj["prompt"] == nil || obj["prompt"] == .null)
             else { return false }
-            let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let act = obj["action"]?.stringValue?.lowerTrimmed
             return act == nil || ["wait", "tick", "harvest"].contains(act)
         case .gc: return obj["dry_run"]?.boolValue == true
         case .dispatch, .shutdown: return false
@@ -270,7 +270,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
         guard method == .continueTool, isIdempotent else { return false }
         if (toolName ?? "continue").lowercased() == "wait" { return true }
         let obj = arguments?.objectValue ?? [:]
-        let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let act = obj["action"]?.stringValue?.lowerTrimmed
         return act == "wait"
             || (act == nil && ["job_id", "job_ids", "conversation_id"].contains(where: { obj[$0] != nil }))
     }
@@ -385,7 +385,7 @@ public final class DaemonUpgradeWatcher: Sendable {
     public init(
         execPath: String, bootFingerprint: BinaryFingerprint, expectedUID: uid_t = Darwin.geteuid(),
         bootUID: uid_t? = nil,
-        nowEpochNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
+        nowEpochNs: @escaping @Sendable () -> Int64 = { Int64(Date.nowUnix * 1_000_000_000) },
         statProvider: @escaping StatProvider = DaemonUpgradeWatcher.liveStat
     ) {
         self.rawExecPath = URL(fileURLWithPath: execPath).standardizedFileURL.path
@@ -563,8 +563,8 @@ public final class GDDEngine: Sendable {
     }
 
     public func waitForInFlightDrain(timeoutNanoseconds: UInt64 = 15_000_000_000) async -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds + max(1_000_000, timeoutNanoseconds)
-        while state.withLock({ $0.atomicWriteInFlight > 0 }) && DispatchTime.now().uptimeNanoseconds < deadline {
+        let deadline = DispatchTime.nowNs + max(1_000_000, timeoutNanoseconds)
+        while state.withLock({ $0.atomicWriteInFlight > 0 }) && DispatchTime.nowNs < deadline {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
         return state.withLock { $0.atomicWriteInFlight == 0 }
@@ -601,7 +601,7 @@ public final class GDDEngine: Sendable {
     }
 
     public func handleRPC(_ request: DaemonRPCRequest) async -> DaemonRPCResponse {
-        recordSession(request.identity, now: Date().timeIntervalSince1970)
+        recordSession(request.identity, now: Date.nowUnix)
         switch request.method {
         case .ping, .health:
             let h = await healthSnapshot()

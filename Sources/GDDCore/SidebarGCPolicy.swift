@@ -210,23 +210,19 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
 
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = [
-            "ok": .bool(true),
-            "version": .string(Tools.version),
-            "dry_run": .bool(dryRun),
-            "candidate_count": .int(candidates.count),
-            "total_eligible": .int(totalEligibleBeforeLimit),
+            "ok": .bool(true), "version": .string(Tools.version), "dry_run": .bool(dryRun),
+            "candidate_count": .int(candidates.count), "total_eligible": .int(totalEligibleBeforeLimit),
             "candidates": .array(candidates.map { $0.toJSON() }),
-            "deleted_count": .int(deletedIds.count),
-            "deleted": .array(deletedIds.map(JSONValue.string)),
-            "already_missing_count": .int(alreadyMissingIds.count),
-            "already_missing": .array(alreadyMissingIds.map(JSONValue.string)),
-            "not_visible_in_sidebar_count": .int(notVisibleInSidebarIds.count),
-            "not_visible_in_sidebar": .array(notVisibleInSidebarIds.map(JSONValue.string)),
-            "failed_or_yielded_count": .int(failedOrYieldedIds.count),
-            "failed_or_yielded": .array(failedOrYieldedIds.map(JSONValue.string)),
             "skipped_protected": protectedCounts.toJSON(),
             "personal_chats_untouched": .bool(personalChatsUntouched),
         ]
+        for (key, ids) in [
+            ("deleted", deletedIds), ("already_missing", alreadyMissingIds),
+            ("not_visible_in_sidebar", notVisibleInSidebarIds), ("failed_or_yielded", failedOrYieldedIds),
+        ] {
+            obj["\(key)_count"] = .int(ids.count)
+            obj[key] = .array(ids.map(JSONValue.string))
+        }
         if let diskSnapshots { obj["disk_snapshots"] = diskSnapshots.toJSON() }
         return .object(obj)
     }
@@ -234,12 +230,12 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
 
 public enum SidebarGCPlanner {
     public static func isManagedSidebarConversationId(_ raw: String) -> Bool {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = raw.trimmed
         return clean.hasPrefix("c_") && clean.count > 2 && !clean.contains(where: { $0.isWhitespace || $0.isNewline })
     }
 
     public static func parseDuration(_ raw: String) -> TimeInterval? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = raw.lowerTrimmed
         guard !trimmed.isEmpty else { return nil }
         if let plain = Double(trimmed), plain.isFinite, plain >= 0 { return min(plain, 365 * 86_400) }
         guard let unit = trimmed.last, let mult: Double = ["s": 1, "m": 60, "h": 3600, "d": 86_400][unit],
@@ -252,7 +248,7 @@ public enum SidebarGCPlanner {
     public static let savedImageFileGraceSeconds: TimeInterval = 7 * 86_400
 
     public static func defaultIsSavedImageFilePresentAndNonEmpty(_ rawPath: String) -> Bool {
-        let expanded = NSString(string: rawPath).expandingTildeInPath
+        let expanded = rawPath.expandedTildePath
         var st = Darwin.stat()
         guard stat(expanded, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0
@@ -270,7 +266,7 @@ public enum SidebarGCPlanner {
     ) -> SidebarGCPlan {
         var grouped: [String: [RunRecord]] = [:]
         for run in runs {
-            let cid = run.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cid = run.conversationId.trimmed
             if isManagedSidebarConversationId(cid) {
                 grouped[cid, default: []].append(run)
             }
@@ -316,7 +312,7 @@ public enum SidebarGCPlanner {
                     return false
                 }
                 let cleanSavedTo =
-                    run.savedTo?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    run.savedTo?.trimmed ?? ""
                 if cleanSavedTo.isEmpty {
                     return true
                 }
@@ -326,7 +322,7 @@ public enum SidebarGCPlanner {
                 return false
             }
             let latestTitle = group.sorted { $0.updatedAt > $1.updatedAt }.compactMap(\.title).first {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !$0.trimmed.isEmpty
             }
             readyConvs.append(
                 ConvMeta(
@@ -404,7 +400,7 @@ public enum SidebarGCPlanner {
     public static func previewOfflineGC(
         request: SidebarGCRequest,
         stateDir: URL?,
-        now: Double = Date().timeIntervalSince1970
+        now: Double = Date.nowUnix
     ) -> SidebarGCResult {
         let cfg = GDDConfigStore.load(stateDir: stateDir)
         let roLedger = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir)
@@ -490,8 +486,9 @@ public enum SidebarGCCLIParser {
             }
             req.olderThanSeconds = sec
         }
-        if let rawLimit = parsed.last("--limit") {
-            guard let n = Int(rawLimit.trimmingCharacters(in: .whitespacesAndNewlines)), (1...200).contains(n) else {
+        let rawLimit = parsed.last("--limit")
+        if let rawLimit {
+            guard let n = Int(rawLimit.trimmed), (1...200).contains(n) else {
                 throw CommandParseError.invalidInput(
                     "Invalid '--limit' value '\(rawLimit)'. Expected integer in 1..200.")
             }
@@ -499,8 +496,7 @@ public enum SidebarGCCLIParser {
         }
         func requirePath(_ flag: String, _ label: String) throws -> String? {
             guard let raw = parsed.last(flag) else { return nil }
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else {
+            guard let clean = raw.nonEmptyTrimmed else {
                 throw CommandParseError.invalidInput("Option '\(flag)' requires a non-empty \(label) path.")
             }
             return clean

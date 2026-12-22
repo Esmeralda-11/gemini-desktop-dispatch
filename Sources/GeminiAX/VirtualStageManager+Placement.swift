@@ -292,10 +292,6 @@ extension VirtualStageManager {
         return provider?() ?? false
     }
 
-    internal var hasPendingApprovalRecallOnWakeForTesting: Bool {
-        pendingApprovalRecallOnWake
-    }
-
     internal func resolvedUnparkedState() -> StageWindowState {
         if recallHoldReason != nil { return .pinnedForHuman }
         if windowPositioner.isGeminiFrontmost() { return .foregroundMain }

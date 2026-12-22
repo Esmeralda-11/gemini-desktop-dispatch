@@ -57,7 +57,7 @@ extension GeminiDriver {
         postUploadSettle: TimeInterval = postUploadSettleSeconds,
         activationNudgeDelay: TimeInterval? = nil,
         pollNanoseconds: UInt64 = 80_000_000,
-        now: () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 },
+        now: () -> TimeInterval = { Double(DispatchTime.nowNs) / 1_000_000_000.0 },
         sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         probe: () async -> (
             attachmentCount: Int, uploading: Bool, snapshotFailed: Bool, sendButtonState: SendButtonProbeState
@@ -160,7 +160,7 @@ extension GeminiDriver {
     }
 
     internal struct MentionSelectionOps<Popover, Button> {
-        var now: () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 }
+        var now: () -> TimeInterval = { Double(DispatchTime.nowNs) / 1_000_000_000.0 }
         var sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
         var ensureNoPreExistingBlockingModal: () throws -> Void = {}
         var focusAndClearComposer: () throws -> Void

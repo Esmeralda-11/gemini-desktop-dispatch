@@ -216,8 +216,8 @@ public struct GeminiDriver: GeminiDriving {
         let budgetNs =
             timeout >= Double(UInt64.max / 2) / 1_000_000_000.0
             ? (UInt64.max / 2) : UInt64(timeout * 1_000_000_000.0)
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ budgetNs
-        while DispatchTime.now().uptimeNanoseconds < deadlineNs {
+        let deadlineNs = DispatchTime.nowNs &+ budgetNs
+        while DispatchTime.nowNs < deadlineNs {
             try Task.checkCancellation()
             if pollNanoseconds > 0 { try await Task.sleep(nanoseconds: pollNanoseconds) }
             try Task.checkCancellation()

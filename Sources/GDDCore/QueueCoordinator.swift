@@ -203,7 +203,7 @@ extension ExecutionPipeline {
         do {
             return try await submitBoundSlotRequest(req, workspace: acq) { sub in
                 var activated = false
-                let ts = startedAt ?? Date().timeIntervalSince1970
+                let ts = startedAt ?? Date.nowUnix
                 let mergedNote = Self.joinNotes(baseNote, sub.note, extraNote)
                 let mutated = try self.ledger.mutateRun(runId) { rec in
                     guard rec.status == .queued else { return }
@@ -333,7 +333,7 @@ extension ExecutionPipeline {
         let verifyReqJSON = reqVerifyRaw.map { JSONValue.object(["requested": .string($0)]).prettyPrintedJSONString() }
         let batchId = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
         let batchOut = tracks.count > 1 ? validatedOut : nil
-        let baseNow = Date().timeIntervalSince1970
+        let baseNow = Date.nowUnix
 
         @Sendable func makeSeed(
             runId: String, nonce: String, orderedAt: Double, track: CompiledTrack, singleOut: String?, title: String?,
@@ -606,7 +606,7 @@ extension ExecutionPipeline {
                     lastSlotId: last.slotId ?? prev?.lastSlotId, lastDigest: prev?.lastDigest,
                     lastGlobalDigest: prev?.lastGlobalDigest, lastStopDigest: prev?.lastStopDigest,
                     phase: prev?.phase ?? "build", midTurnKey: prev?.midTurnKey,
-                    updatedAt: Date().timeIntervalSince1970))
+                    updatedAt: Date.nowUnix))
         }
         if queuedCount > 0 {
             notifyQueueEnqueued()
@@ -771,7 +771,7 @@ extension ExecutionPipeline {
                 connectedApp: spec.connectedApp, batchOutputDir: spec.batchOutputDir,
                 requireQueuedRunId: candidate.runId,
                 onSubmitted: { sub, appliedMode, trackCards in
-                    let startedAt = Date().timeIntervalSince1970
+                    let startedAt = Date.nowUnix
                     var cancelled = false
                     let mutated = try? self.ledger.mutateRun(candidate.runId) { rec in
                         guard rec.status == .queued else {

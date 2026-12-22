@@ -12,7 +12,7 @@ public enum VerifyProfile: String, Codable, Sendable, CaseIterable, Equatable {
 
     public static func parse(_ raw: JSONValue?) throws -> VerifyProfile {
         guard let raw, raw != .null else { return .none }
-        guard let s = raw.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let s = raw.stringValue?.lowerTrimmed
         else {
             throw SecurityError.invalidPath("Parameter 'verify' must be a closed-set string profile.")
         }
@@ -196,7 +196,7 @@ public enum VerifyGate {
                 executable: "/usr/bin/env", arguments: cmd, currentDirectory: wdURL,
                 environment: sanitizedHostEnvironment(), timeoutSeconds: min(300, max(10, timeoutSec)))
             let combined = [res.stdoutString, res.stderrString].filter {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !$0.trimmed.isEmpty
             }.joined(separator: "\n")
             let tail = Security.scrubSecrets(String(combined.suffix(3000)))
             let dur = Date().timeIntervalSince(start)
@@ -242,7 +242,7 @@ public enum VerifyGate {
     }
 
     public static func validateHTML(_ html: String, label: String) -> [String] {
-        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !html.trimmed.isEmpty else {
             return ["\(label): empty HTML."]
         }
         var stripped =

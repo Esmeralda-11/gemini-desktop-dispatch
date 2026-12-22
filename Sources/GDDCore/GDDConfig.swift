@@ -82,7 +82,7 @@ public struct GDDConfig: Codable, Sendable, Equatable {
             (try? c.decodeIfPresent(RunSnapshotGCConfig.self, forKey: .snapshotGC)) ?? RunSnapshotGCConfig()
         self.proactiveHook = try? c.decodeIfPresent(Bool.self, forKey: .proactiveHook)
         let rawPreview = (try? c.decodeIfPresent(String.self, forKey: .previewURL))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmed
         self.previewURL = (rawPreview?.isEmpty == false) ? rawPreview : nil
         self.updateCheck = try? c.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck)
         self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
@@ -210,7 +210,7 @@ public enum GDDConfigStore {
         if let fp = readFingerprint(path: path) {
             let cached: GDDConfig? = cacheLock.withLock { map in
                 guard var entry = map[path], entry.fingerprint == fp else { return nil }
-                entry.accessedAt = Date().timeIntervalSince1970
+                entry.accessedAt = Date.nowUnix
                 map[path] = entry
                 return entry.config
             }
@@ -220,7 +220,7 @@ public enum GDDConfigStore {
             if let data = GDDPaths.readPrivateRegularFile(atPath: path), !data.isEmpty {
                 do {
                     let decoded = try JSONDecoder().decode(GDDConfig.self, from: data)
-                    let now = Date().timeIntervalSince1970
+                    let now = Date.nowUnix
                     cacheLock.withLock { map in
                         if map[path] == nil && map.count >= maxCachedPaths,
                             let oldest = map.min(by: { $0.value.accessedAt < $1.value.accessedAt })?.key

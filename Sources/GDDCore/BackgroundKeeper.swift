@@ -126,7 +126,7 @@ extension ExecutionPipeline {
 
     @discardableResult
     public func reapStaleRuns(
-        staleAskSeconds: TimeInterval = 3600, now: Double = Date().timeIntervalSince1970
+        staleAskSeconds: TimeInterval = 3600, now: Double = Date.nowUnix
     ) -> [RunRecord] {
         let cutoff = now - max(1, staleAskSeconds)
         return ledger.listStaleRunningAskRuns(olderThanCutoff: cutoff, limit: 100).compactMap { c in
@@ -145,7 +145,7 @@ extension ExecutionPipeline {
 
     public static func hasRecentSlotDiskActivity(
         slotPath: String, withinSeconds: TimeInterval = 600,
-        now: Double = Date().timeIntervalSince1970, maxScannedEntries: Int = 2048
+        now: Double = Date.nowUnix, maxScannedEntries: Int = 2048
     ) -> Bool {
         let cutoff = now - max(1, withinSeconds)
         let root = URL(fileURLWithPath: slotPath, isDirectory: true)
@@ -214,7 +214,7 @@ extension ExecutionPipeline {
             root.appendingPathComponent("workspace", isDirectory: true), budget: maxScannedEntries)
     }
 
-    internal func refreshGraceProtectedLeases(now: Double = Date().timeIntervalSince1970) {
+    internal func refreshGraceProtectedLeases(now: Double = Date.nowUnix) {
         for rawSlot in ledger.loadAllSlots() where rawSlot.status == "leased" {
             let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
             guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now,
@@ -268,7 +268,7 @@ extension ExecutionPipeline {
         return didMutate
     }
 
-    public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async
+    public func tickBackgroundKeeper(now: Double = Date.nowUnix) async
         -> BackgroundKeeperTickReport
     {
         if Task.isCancelled { return BackgroundKeeperTickReport(shortCircuited: true) }

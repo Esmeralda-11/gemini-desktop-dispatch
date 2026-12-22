@@ -86,7 +86,7 @@ public final class StageAutomationState: Sendable {
     public init() {}
 
     public static func currentEpochMs() -> Int64 {
-        Int64((Date().timeIntervalSince1970 * 1_000.0).rounded())
+        Int64((Date.nowUnix * 1_000.0).rounded())
     }
 
     public func begin(nowMs: Int64 = StageAutomationState.currentEpochMs()) {
@@ -195,7 +195,7 @@ public enum StageBackendPreference: String, Codable, Sendable, Equatable, CaseIt
     case auto, none
 
     public static func parse(_ raw: String) -> StageBackendPreference? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch raw.lowerTrimmed {
         case "auto", "on", "enable", "enabled", "virtual_stage", "stage": StageBackendPreference.auto
         case "none", "off", "disable", "disabled": StageBackendPreference.none
         default: nil
@@ -207,7 +207,7 @@ public enum StageEdgePreference: String, Codable, Sendable, Equatable, CaseItera
     case auto, right, left, top, corner
 
     public static func parse(_ raw: String) -> StageEdgePreference? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch raw.lowerTrimmed {
         case "auto": .auto
         case "right": .right
         case "left": .left
@@ -224,7 +224,7 @@ public enum StagePassthroughHotkey: String, Codable, Sendable, Equatable, CaseIt
     case none = "none"
 
     public static func parse(_ raw: String) -> StagePassthroughHotkey? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch raw.lowerTrimmed {
         case "ctrl+opt", "ctrl-opt", "ctrl_opt", "control+option", "ctrl+option", "opt+ctrl":
             StagePassthroughHotkey.ctrlOpt
         case "opt", "option", "alt": StagePassthroughHotkey.opt
@@ -238,7 +238,7 @@ public enum StageDockOrientation: String, Codable, Sendable, Equatable, CaseIter
     case bottom, left, right, unknown
 
     public static func parse(_ raw: String?) -> StageDockOrientation {
-        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch raw?.lowerTrimmed {
         case "bottom": .bottom
         case "left": .left
         case "right": .right
@@ -396,7 +396,7 @@ public enum StageMode: String, Codable, Sendable, Equatable, CaseIterable {
     case autoHide = "auto_hide"
 
     public static func parse(_ raw: String) -> StageMode? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch raw.lowerTrimmed {
         case "auto": .auto
         case "virtual_stage", "virtualstage", "stage": .virtualStage
         case "keep_behind", "keepbehind": .keepBehind
@@ -902,7 +902,7 @@ public enum StageCLIParser {
             guard positionals.count == 2 else {
                 return .error(message: "Usage: gdd stage wall <on|off> [--json]", outputJSON: opts.outputJSON)
             }
-            let raw = positionals[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let raw = positionals[1].lowerTrimmed
             if ["on", "true", "1", "enable", "enabled"].contains(raw) {
                 opts.subcommand = .wall(true)
             } else if ["off", "false", "0", "disable", "disabled"].contains(raw) {

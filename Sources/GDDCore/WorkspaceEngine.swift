@@ -64,7 +64,7 @@ public struct WorkspaceEngine: Sendable {
     public init(
         ledger: LedgerStore, slotsRoot: URL = GDDPaths.defaultSlotsRootURL,
         runsRoot: URL = GDDPaths.defaultRunsDirectoryURL,
-        wallNowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
+        wallNowProvider: @escaping @Sendable () -> Double = { Date.nowUnix },
         uptimeProvider: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
         monotonicLeaseStore: MonotonicLeaseStore = .shared
     ) {
@@ -85,7 +85,7 @@ public struct WorkspaceEngine: Sendable {
     }
 
     internal static func normalizePathForAuthMatch(_ rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawPath.trimmed
         guard !trimmed.isEmpty,
             trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("./")
                 || trimmed.hasPrefix("../")
@@ -107,9 +107,9 @@ public struct WorkspaceEngine: Sendable {
     public func slotId(
         matchingFolderHint hint: String?, authorizedFolders: [AuthorizedFolderEntry]?
     ) -> String? {
-        guard let rawHint = hint?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHint.isEmpty,
+        guard let rawHint = hint?.trimmed, !rawHint.isEmpty,
             !Security.isSymlink(
-                URL(fileURLWithPath: NSString(string: rawHint).expandingTildeInPath).standardizedFileURL
+                URL(fileURLWithPath: rawHint.expandedTildePath).standardizedFileURL
                     .path)
         else { return nil }
         let normHint = Self.normalizePathForAuthMatch(rawHint)
@@ -378,14 +378,14 @@ public struct WorkspaceEngine: Sendable {
                     throw SecurityError.invalidPath("Not a git repo: \(validRepo)")
                 }
                 let repoRoot = try Security.validateMountFolderPath(
-                    top.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines))
+                    top.stdoutString.trimmed)
                 let repoURL = URL(fileURLWithPath: repoRoot)
                 let rev = try await Self.runGitAsync(
                     cwd: repoURL, args: ["rev-parse", "--verify", "\(baseRef)^{commit}"])
                 guard rev.exitCode == 0 else {
                     throw SecurityError.invalidPath("Cannot resolve baseRef '\(baseRef)'.")
                 }
-                let commit = rev.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                let commit = rev.stdoutString.trimmed
                 let dirtyLines =
                     (try await Self.runGitAsync(
                         cwd: repoURL, args: ["status", "--porcelain=v1"], timeout: 15))
@@ -523,7 +523,7 @@ public struct WorkspaceEngine: Sendable {
                     cwd: URL(fileURLWithPath: src), args: ["rev-parse", "--verify", "HEAD^{commit}"]),
                 rev.exitCode == 0
             {
-                resolvedCommit = rev.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                resolvedCommit = rev.stdoutString.trimmed
             }
             return (sourceRepo, resolvedCommit, workDir, [])
         }
@@ -589,7 +589,7 @@ public struct WorkspaceEngine: Sendable {
         if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
             throw SecurityError.invalidControlCharacter("as_name")
         }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw.trimmed
         guard !trimmed.isEmpty,
             !trimmed.contains("/"),
             !trimmed.contains("\\"),
@@ -608,7 +608,7 @@ public struct WorkspaceEngine: Sendable {
         _ item: ContextFileSpec, validatedPath: String, validateFallback: Bool = false
     ) throws -> String {
         if let rawAlias = item.asName,
-            !validateFallback || !rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !validateFallback || !rawAlias.trimmed.isEmpty
         {
             return try validateSafeInputAlias(rawAlias)
         }

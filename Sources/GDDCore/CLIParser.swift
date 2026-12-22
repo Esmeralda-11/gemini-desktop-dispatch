@@ -1,6 +1,6 @@
 import Foundation
 
-extension String {
+extension StringProtocol {
     public var trimmed: String {
         trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -14,9 +14,20 @@ extension String {
         trimmed.lowercased()
     }
 
+    public var trimmedLower: String { lowerTrimmed }
+    public var trimmedNonEmpty: String? { nonEmptyTrimmed }
+
     public var expandedTildePath: String {
-        NSString(string: self).expandingTildeInPath
+        NSString(string: String(self)).expandingTildeInPath
     }
+}
+
+extension Date {
+    public static var nowUnix: Double { Date().timeIntervalSince1970 }
+}
+
+extension DispatchTime {
+    public static var nowNs: UInt64 { DispatchTime.now().uptimeNanoseconds }
 }
 
 /// Lightweight, single-source CLI option parser shared across `main.swift`, `DaemonCLIParser`,

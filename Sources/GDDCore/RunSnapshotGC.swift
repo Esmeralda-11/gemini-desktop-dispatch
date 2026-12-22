@@ -186,7 +186,7 @@ public enum RunSnapshotGC {
     private static let snapshotNamePrefixes: [String] = ["partial-", "rework-", "review-"]
 
     public static func isManagedHeavySnapshotSubdirName(_ name: String) -> Bool {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = name.trimmed
         guard !clean.isEmpty, clean != "outputs", !clean.hasPrefix(".") else { return false }
         if exactStageSnapshotNames.contains(clean) { return true }
         return snapshotNamePrefixes.contains(where: { clean.hasPrefix($0) })
@@ -230,8 +230,13 @@ public enum RunSnapshotGC {
     }
 
     private struct ScannedEntry {
-        let runId, subdirName: String, url: URL, bucket: RunSnapshotBucket, sizeBytes: UInt64,
-            effectiveTimestamp, ageSeconds: Double
+        let runId: String
+        let subdirName: String
+        let url: URL
+        let bucket: RunSnapshotBucket
+        let sizeBytes: UInt64
+        let effectiveTimestamp: Double
+        let ageSeconds: Double
 
         func candidate(reason: RunSnapshotEvictionReason) -> RunSnapshotCandidate {
             RunSnapshotCandidate(
@@ -245,7 +250,7 @@ public enum RunSnapshotGC {
         runsById: [String: RunRecord],
         activeLeasedRunIds: Set<String> = [],
         inFlightHarvestRunIds: Set<String> = [],
-        now: Double = Date().timeIntervalSince1970,
+        now: Double = Date.nowUnix,
         config: RunSnapshotGCConfig = RunSnapshotGCConfig(),
         isCancelled: @Sendable () -> Bool = { false }
     ) -> RunSnapshotGCPlan {
@@ -356,7 +361,7 @@ public enum RunSnapshotGC {
         runsById: [String: RunRecord],
         activeLeasedRunIds: Set<String> = [],
         inFlightHarvestRunIds: Set<String> = [],
-        now: Double = Date().timeIntervalSince1970,
+        now: Double = Date.nowUnix,
         config: RunSnapshotGCConfig = RunSnapshotGCConfig(),
         dryRun: Bool = false,
         shouldPreserveRunNow: (@Sendable (String) -> Bool)? = nil,

@@ -72,20 +72,12 @@ public final class GDDDaemon: Sendable {
     private let eventQueue = DispatchQueue(label: "com.gdd.daemon.events", qos: .userInitiated)
 
     public init(
-        stateDir: URL? = nil,
-        slotsRoot: URL? = nil,
-        socketPath: String? = nil,
-        lockPath: String? = nil,
-        manager: VirtualStageManager? = nil,
-        engine: GDDEngine? = nil,
-        driver: (any GeminiDriving)? = nil,
-        automationState: StageAutomationState = .shared,
-        powerController: PowerAssertionController? = nil,
+        stateDir: URL? = nil, slotsRoot: URL? = nil, socketPath: String? = nil, lockPath: String? = nil,
+        manager: VirtualStageManager? = nil, engine: GDDEngine? = nil, driver: (any GeminiDriving)? = nil,
+        automationState: StageAutomationState = .shared, powerController: PowerAssertionController? = nil,
         upgradeWatcher: DaemonUpgradeWatcher? = DaemonUpgradeWatcher.liveForCurrentProcess(),
-        enableBackgroundKeeper: Bool = true,
-        keeperIntervalSeconds: TimeInterval = 5.0,
-        autoEnsureOnStart: Bool = false,
-        recoverOnStart: Bool = true,
+        enableBackgroundKeeper: Bool = true, keeperIntervalSeconds: TimeInterval = 5.0,
+        autoEnsureOnStart: Bool = false, recoverOnStart: Bool = true,
         upgradeCheckIntervalNanoseconds: UInt64 = GDDDaemon.defaultUpgradeCheckIntervalNanoseconds,
         upgradeDrainTimeoutNanoseconds: UInt64 = 15_000_000_000
     ) throws {
@@ -97,10 +89,8 @@ public final class GDDDaemon: Sendable {
         let mgr =
             manager
             ?? VirtualStageManager(
-                prefsStore: StageWindowPrefsStore(stateDir: stateDir),
-                stagePrefsStore: stagePrefsStore,
-                automationState: automationState,
-                daemonPID: Darwin.getpid())
+                prefsStore: StageWindowPrefsStore(stateDir: stateDir), stagePrefsStore: stagePrefsStore,
+                automationState: automationState, daemonPID: Darwin.getpid())
         self.manager = mgr
         self.powerController = powerController ?? PowerAssertionController()
         let resolvedEngine: GDDEngine
@@ -109,25 +99,16 @@ public final class GDDDaemon: Sendable {
         } else {
             let ledger = try LedgerStore.persistent(stateDir: stateDir)
             let ws = WorkspaceEngine(
-                ledger: ledger,
-                slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL,
+                ledger: ledger, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL,
                 runsRoot: stateDir?.appendingPathComponent("runs", isDirectory: true)
                     ?? GDDPaths.defaultRunsDirectoryURL)
             resolvedEngine = try GDDEngine(
                 driver: driver
                     ?? GeminiDriver(
-                        stageController: mgr,
-                        stagePrefsStore: stagePrefsStore,
-                        automationState: automationState),
-                ledger: ledger,
-                workspace: ws,
-                stageController: mgr,
-                uiActor: UIActor(),
-                automationState: automationState,
-                upgradeWatcher: upgradeWatcher,
-                profileStateDir: stateDir,
-                slotsRoot: slotsRoot,
-                daemonPID: Darwin.getpid())
+                        stageController: mgr, stagePrefsStore: stagePrefsStore, automationState: automationState),
+                ledger: ledger, workspace: ws, stageController: mgr, uiActor: UIActor(),
+                automationState: automationState, upgradeWatcher: upgradeWatcher,
+                profileStateDir: stateDir, slotsRoot: slotsRoot, daemonPID: Darwin.getpid())
         }
         self.engine = resolvedEngine
         self.enableBackgroundKeeper = enableBackgroundKeeper
@@ -137,9 +118,7 @@ public final class GDDDaemon: Sendable {
         self.upgradeCheckIntervalNanoseconds = max(5_000_000, upgradeCheckIntervalNanoseconds)
         self.upgradeDrainTimeoutNanoseconds = max(50_000_000, upgradeDrainTimeoutNanoseconds)
         let pwr = self.powerController
-        mgr.setOnSystemSleepFrozenChanged { frozen in
-            pwr.setSystemSleepFrozen(frozen)
-        }
+        mgr.setOnSystemSleepFrozenChanged { pwr.setSystemSleepFrozen($0) }
         mgr.setHasPendingApprovalProvider { [weak resolvedEngine] in
             resolvedEngine?.executor.pipeline.ledger.hasPendingApprovalRuns() ?? false
         }
@@ -148,9 +127,7 @@ public final class GDDDaemon: Sendable {
             let counts = resolvedEngine.executor.pipeline.ledger.activeRunningAndQueuedCounts()
             return (counts.running + counts.queued + resolvedEngine.activeWaiterCount) > 0
         }
-        mgr.setOnWakeHeadlessSettled { [weak self] in
-            self?.wakeKeeperImmediately()
-        }
+        mgr.setOnWakeHeadlessSettled { [weak self] in self?.wakeKeeperImmediately() }
         self.engine.executor.pipeline.setOnQueueEnqueued { [weak self] in
             self?.syncPowerAndWorkloadAssertions()
             self?.wakeKeeperImmediately()
@@ -165,23 +142,29 @@ public final class GDDDaemon: Sendable {
     public var activeClientConnectionCount: Int { state.withLock { $0.activeClientConnections } }
     internal var unreapedServeTaskCountForTesting: Int { state.withLock { $0.unreapedServeTasks } }
 
-    private static func isWorkloadBearingRPCFrame(_ slice: Data) -> Bool {
-        guard !slice.isEmpty, let req = try? JSONDecoder().decode(DaemonRPCRequest.self, from: slice)
-        else {
-            return false
+    private static func classifyRPCRequest(_ req: DaemonRPCRequest?) -> (isLongWait: Bool, isWorkload: Bool) {
+        guard let req else { return (false, false) }
+        let isWorkload: Bool =
+            switch req.method {
+            case .dispatch, .continueTool, .gc: true
+            case .ping, .health, .stage, .inspect, .shutdown: false
+            }
+        let obj = req.arguments?.objectValue ?? [:]
+        let isLongWait: Bool
+        if obj["detach"]?.boolValue == true {
+            isLongWait = false
+        } else {
+            let actionRaw = (obj["action"]?.stringValue ?? "wait").lowerTrimmed
+            isLongWait =
+                req.method == .dispatch
+                || (req.method == .continueTool && ["wait", "reply", "approve", "resume"].contains(actionRaw))
         }
-        switch req.method {
-        case .dispatch, .continueTool, .gc:
-            return true
-        case .ping, .health, .stage, .inspect, .shutdown:
-            return false
-        }
+        return (isLongWait, isWorkload)
     }
 
     internal func currentInFlightWorkloadCount() -> Int {
         let counts = engine.executor.pipeline.ledger.activeRunningAndQueuedCounts()
-        let rpcLoad = state.withLock { $0.activeWorkloadRPCs }
-        return counts.running + counts.queued + engine.activeWaiterCount + rpcLoad
+        return counts.running + counts.queued + engine.activeWaiterCount + state.withLock { $0.activeWorkloadRPCs }
     }
 
     internal func syncPowerAndWorkloadAssertions() {
@@ -191,46 +174,22 @@ public final class GDDDaemon: Sendable {
     }
 
     public func requestStop() {
-        let (wake, watch, keeper, sleeper, serve) = state.withLock {
-            s -> (
-                Bool,
-                Task<Void, Never>?,
-                Task<Void, Never>?,
-                Task<Void, Never>?,
-                Task<Void, Never>?
-            ) in
+        let (wake, tasks) = state.withLock { s -> (Bool, [Task<Void, Never>]) in
             s.stopRequested = true
-            defer {
-                s.upgradeWatchTask = nil
-                s.keeperTask = nil
-                s.keeperSleepTask = nil
-            }
-            return (
-                s.appKitRunLoopActive,
-                s.upgradeWatchTask,
-                s.keeperTask,
-                s.keeperSleepTask,
-                s.serveTask
-            )
+            let list = [s.upgradeWatchTask, s.keeperSleepTask, s.keeperTask, s.serveTask].compactMap { $0 }
+            s.upgradeWatchTask = nil
+            s.keeperTask = nil
+            s.keeperSleepTask = nil
+            return (s.appKitRunLoopActive, list)
         }
-        watch?.cancel()
-        sleeper?.cancel()
-        keeper?.cancel()
-        serve?.cancel()
+        tasks.forEach { $0.cancel() }
         guard wake else { return }
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 NSApplication.shared.stop(nil)
                 if let ev = NSEvent.otherEvent(
-                    with: .applicationDefined,
-                    location: .zero,
-                    modifierFlags: [],
-                    timestamp: 0,
-                    windowNumber: 0,
-                    context: nil,
-                    subtype: 0,
-                    data1: 0,
-                    data2: 0)
+                    with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
                 {
                     NSApplication.shared.postEvent(ev, atStart: true)
                 }
@@ -239,24 +198,21 @@ public final class GDDDaemon: Sendable {
     }
 
     public func wakeKeeperImmediately() {
-        let sleeper = state.withLock { s -> Task<Void, Never>? in
+        state.withLock { s -> Task<Void, Never>? in
             if let active = s.keeperSleepTask {
                 s.keeperSleepTask = nil
                 return active
             }
             s.keeperWakePending = true
             return nil
-        }
-        sleeper?.cancel()
+        }?.cancel()
     }
 
     private func sleepOrWakeKeeper(nanoseconds: UInt64) async {
         let alreadyPending = state.withLock { s -> Bool in
-            if s.keeperWakePending {
-                s.keeperWakePending = false
-                return true
-            }
-            return false
+            guard s.keeperWakePending else { return false }
+            s.keeperWakePending = false
+            return true
         }
         if alreadyPending { return }
         let sleeper = Task<Void, Never> { _ = try? await Task.sleep(nanoseconds: nanoseconds) }
@@ -272,27 +228,20 @@ public final class GDDDaemon: Sendable {
             sleeper.cancel()
             return
         }
-        await withTaskCancellationHandler {
-            await sleeper.value
-        } onCancel: {
-            sleeper.cancel()
-        }
-        state.withLock { s in
-            s.keeperSleepTask = nil
-            s.keeperWakePending = false
+        await withTaskCancellationHandler { await sleeper.value } onCancel: { sleeper.cancel() }
+        state.withLock {
+            $0.keeperSleepTask = nil
+            $0.keeperWakePending = false
         }
     }
 
     private func spawnPeriodicTask(
-        intervalNs: UInt64,
-        step: @escaping @Sendable (GDDDaemon) async -> Bool
+        intervalNs: UInt64, step: @escaping @Sendable (GDDDaemon) async -> Bool
     ) -> Task<Void, Never> {
         Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: intervalNs)
-                guard !Task.isCancelled, let self, !self.state.withLock({ $0.stopRequested }) else {
-                    return
-                }
+                guard !Task.isCancelled, let self, !self.state.withLock({ $0.stopRequested }) else { return }
                 if await step(self) { return }
             }
         }
@@ -308,8 +257,7 @@ public final class GDDDaemon: Sendable {
                 _ = await self.engine.tickBackgroundKeeper()
                 self.syncPowerAndWorkloadAssertions()
                 _ = await self.manager.reclaimHeadlessCanvasIfIdle()
-                _ = await self.manager.summonIfFrontmostAndParkedWhileIdle(
-                    source: "foreground_parked_keeper")
+                _ = await self.manager.summonIfFrontmostAndParkedWhileIdle(source: "foreground_parked_keeper")
             }
         }
     }
@@ -318,35 +266,27 @@ public final class GDDDaemon: Sendable {
         signals: [any DispatchSourceSignal], startup: Task<Void, Never>?
     ) {
         try acquireSingleInstanceLock()
-        if recoverOnStart {
-            engine.seedInFlightStateBeforeServing()
-        }
-        do {
-            try bindPrivateSocket()
-        } catch {
+        if recoverOnStart { engine.seedInFlightStateBeforeServing() }
+        do { try bindPrivateSocket() } catch {
             cleanupDescriptors()
             throw error
         }
         syncPowerAndWorkloadAssertions()
         let signals = installSignalHandlers ? installTerminationSignalSources() : []
-        let keeper: Task<Void, Never>? =
-            enableBackgroundKeeper ? spawnWakeableKeeperTask(intervalNs: keeperIntervalNanoseconds) : nil
+        let keeper = enableBackgroundKeeper ? spawnWakeableKeeperTask(intervalNs: keeperIntervalNanoseconds) : nil
         let drainNs = upgradeDrainTimeoutNanoseconds
-        let watch: Task<Void, Never>? =
+        let watch =
             (engine.upgradeWatcher != nil)
             ? spawnPeriodicTask(intervalNs: upgradeCheckIntervalNanoseconds) { d in
                 guard let up = d.engine.evaluateBinaryUpgrade() else { return false }
-                StderrLog.write(
-                    "Detected upgraded gdd binary (ino=\(up.ino), size=\(up.size)), draining.")
+                StderrLog.write("Detected upgraded gdd binary (ino=\(up.ino), size=\(up.size)), draining.")
                 await d.drainAndStopDaemon(
-                    forUpgrade: true,
-                    reason: "draining_for_upgrade",
-                    timeoutNanoseconds: drainNs)
+                    forUpgrade: true, reason: "draining_for_upgrade", timeoutNanoseconds: drainNs)
                 return true
             } : nil
-        state.withLock { s in
-            s.keeperTask = keeper
-            s.upgradeWatchTask = watch
+        state.withLock {
+            $0.keeperTask = keeper
+            $0.upgradeWatchTask = watch
         }
         let startup: Task<Void, Never>? =
             (recoverOnStart || autoEnsureOnStart)
@@ -355,69 +295,55 @@ public final class GDDDaemon: Sendable {
                     _ = await self.engine.recoverInFlightRunsOnStartup(triggerContinuation: true)
                     self.syncPowerAndWorkloadAssertions()
                 }
-                if self.autoEnsureOnStart, !(await self.manager.isBackendDisabledByPrefs()) {
-                    for attempt in 0..<5
-                    where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
-                        if await self.manager.isBackendDisabledByPrefs() { break }
-                        let readiness = await self.manager.sessionReadiness()
-                        let cap = SessionExecutionCapability(readiness: readiness)
-                        if !cap.allowsDisplayTopologyMutation { break }
-                        let displays = self.manager.displayController.onlineDisplays()
-                        let isHeadless = StageTopologyPlanner.isHeadlessEnvironment(
-                            displays: displays,
-                            ownedStageIDs: self.manager.currentOwnedStageDisplayIDs)
-                        if isHeadless && self.currentInFlightWorkloadCount() == 0 {
-                            break
+                guard self.autoEnsureOnStart, !(await self.manager.isBackendDisabledByPrefs()) else { return }
+                for attempt in 0..<5
+                where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
+                    if await self.manager.isBackendDisabledByPrefs() { break }
+                    let cap = SessionExecutionCapability(readiness: await self.manager.sessionReadiness())
+                    if !cap.allowsDisplayTopologyMutation { break }
+                    let isHeadless = StageTopologyPlanner.isHeadlessEnvironment(
+                        displays: self.manager.displayController.onlineDisplays(),
+                        ownedStageIDs: self.manager.currentOwnedStageDisplayIDs)
+                    if isHeadless && self.currentInFlightWorkloadCount() == 0 { break }
+                    let resp = await self.manager.ensureStage(requestedWindowSize: nil)
+                    if resp.ok, resp.status?.activeMode == .virtualStage {
+                        if resp.status?.geminiWindowFrame != nil {
+                            _ = await self.manager.parkGeminiWindow(respectRecallHold: true)
                         }
-                        let resp = await self.manager.ensureStage(requestedWindowSize: nil)
-                        if resp.ok, resp.status?.activeMode == .virtualStage {
-                            if resp.status?.geminiWindowFrame != nil {
-                                _ = await self.manager.parkGeminiWindow(respectRecallHold: true)
-                            }
-                            break
-                        }
-                        if attempt < 4 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                        break
                     }
+                    if attempt < 4 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
                 }
             } : nil
         return (signals, startup)
     }
 
     private func teardownServices(_ signals: [any DispatchSourceSignal]) {
-        let (w, k) = state.withLock { s -> (Task<Void, Never>?, Task<Void, Never>?) in
-            defer {
-                s.upgradeWatchTask = nil
-                s.keeperTask = nil
-                s.serveTask = nil
-            }
-            return (s.upgradeWatchTask, s.keeperTask)
-        }
-        w?.cancel()
-        k?.cancel()
+        state.withLock { s -> [Task<Void, Never>] in
+            let tasks = [s.upgradeWatchTask, s.keeperTask].compactMap { $0 }
+            s.upgradeWatchTask = nil
+            s.keeperTask = nil
+            s.serveTask = nil
+            return tasks
+        }.forEach { $0.cancel() }
         signals.forEach { $0.cancel() }
         powerController.shutdown()
         cleanupDescriptors()
     }
 
-    private func finishDaemonServices(
-        startup: Task<Void, Never>?, serveTask: Task<Void, Never>? = nil
-    ) async {
+    private func finishDaemonServices(startup: Task<Void, Never>?, serveTask: Task<Void, Never>? = nil) async {
         startup?.cancel()
         let upg = engine.isDrainingForUpgrade
         await drainAndStopDaemon(
-            forUpgrade: upg,
-            reason: upg ? "draining_for_upgrade" : "daemon_exit",
-            timeoutNanoseconds: min(
-                Self.defaultSignalDrainTimeoutNanoseconds, upgradeDrainTimeoutNanoseconds))
+            forUpgrade: upg, reason: upg ? "draining_for_upgrade" : "daemon_exit",
+            timeoutNanoseconds: min(Self.defaultSignalDrainTimeoutNanoseconds, upgradeDrainTimeoutNanoseconds))
         serveTask?.cancel()
         await startup?.value
         await serveTask?.value
     }
 
     public func runSynchronouslyOnMainThread(installSignalHandlers: Bool = true) throws {
-        precondition(
-            Thread.isMainThread,
-            "GDDDaemon.runSynchronouslyOnMainThread must run on the OS main thread")
+        precondition(Thread.isMainThread, "GDDDaemon.runSynchronouslyOnMainThread must run on the OS main thread")
         let svc = try startDaemonServices(installSignalHandlers: installSignalHandlers)
         defer { teardownServices(svc.signals) }
         let serveTask = Task.detached(priority: .userInitiated) { [self] in
@@ -433,12 +359,8 @@ public final class GDDDaemon: Sendable {
             LiveGeminiWindowPositioner.refreshCachedVisibleMainFrameOnMainThread()
             LiveSystemDisplayController.refreshCachedScreenNamesOnMainThread()
             let monitor = StageEventMonitor(
-                manager: mgr,
-                automationState: autoState,
-                onSessionWakeOrUnlock: { [weak self] _ in
-                    self?.wakeKeeperImmediately()
-                }
-            )
+                manager: mgr, automationState: autoState,
+                onSessionWakeOrUnlock: { [weak self] _ in self?.wakeKeeperImmediately() })
             monitor.start()
             DispatchQueue.main.async { [self] in
                 if self.state.withLock({ $0.stopRequested }) { self.requestStop() }
@@ -459,8 +381,8 @@ public final class GDDDaemon: Sendable {
             finished.withLock { $0 = true }
             CFRunLoopWakeUp(CFRunLoopGetMain())
         }
-        let dl = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
-        while !finished.withLock({ $0 }) && DispatchTime.now().uptimeNanoseconds < dl {
+        let dl = DispatchTime.nowNs + 10_000_000_000
+        while !finished.withLock({ $0 }) && DispatchTime.nowNs < dl {
             _ = CFRunLoopRunInMode(.defaultMode, 0.02, true)
         }
     }
@@ -477,9 +399,7 @@ public final class GDDDaemon: Sendable {
         await finishDaemonServices(startup: svc.startup)
     }
 
-    private func drainAndStopDaemon(forUpgrade: Bool, reason: String, timeoutNanoseconds: UInt64)
-        async
-    {
+    private func drainAndStopDaemon(forUpgrade: Bool, reason: String, timeoutNanoseconds: UInt64) async {
         engine.beginDraining(forUpgrade: forUpgrade)
         let keeper = state.withLock { s -> Task<Void, Never>? in
             defer { s.keeperTask = nil }
@@ -498,14 +418,12 @@ public final class GDDDaemon: Sendable {
         try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: lockPath).deletingLastPathComponent())
         let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
-            throw GDDDaemonError.daemonAlreadyRunning(
-                "Unable to open lock '\(lockPath)' (errno=\(errno)).")
+            throw GDDDaemonError.daemonAlreadyRunning("Unable to open lock '\(lockPath)' (errno=\(errno)).")
         }
         var locked = false
         defer { if !locked { _ = Darwin.close(fd) } }
         guard Darwin.fchmod(fd, 0o600) == 0 else {
-            throw GDDDaemonError.daemonSocketBindFailed(
-                "fchmod(0600) failed on '\(lockPath)' (errno=\(errno)).")
+            throw GDDDaemonError.daemonSocketBindFailed("fchmod(0600) failed on '\(lockPath)' (errno=\(errno)).")
         }
         guard daemonPosixFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
             throw GDDDaemonError.daemonAlreadyRunning(
@@ -518,8 +436,7 @@ public final class GDDDaemon: Sendable {
     }
 
     private func bindPrivateSocket() throws {
-        try GDDPaths.ensurePrivateDirectory(
-            URL(fileURLWithPath: socketPath).deletingLastPathComponent())
+        try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: socketPath).deletingLastPathComponent())
         var existing = Darwin.stat()
         if Darwin.lstat(socketPath, &existing) == 0 {
             guard (existing.st_mode & S_IFMT) == S_IFSOCK else {
@@ -543,23 +460,19 @@ public final class GDDDaemon: Sendable {
             }
         }
         _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
-        guard
-            withUnsafePointer(
-                to: &addr,
-                {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-                    }
-                }) == 0
-        else {
+        let bindRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRC == 0 else {
             throw GDDDaemonError.daemonSocketBindFailed("bind('\(socketPath)') failed (errno=\(errno)).")
         }
         bound = true
         guard Darwin.chmod(socketPath, 0o600) == 0,
             Darwin.listen(fd, Int32(Self.maxConcurrentClientConnections)) == 0
         else {
-            throw GDDDaemonError.daemonSocketBindFailed(
-                "chmod/listen failed on '\(socketPath)' (errno=\(errno)).")
+            throw GDDDaemonError.daemonSocketBindFailed("chmod/listen failed on '\(socketPath)' (errno=\(errno)).")
         }
         UnixSocketIO.setNonBlocking(fd)
         ok = true
@@ -579,8 +492,7 @@ public final class GDDDaemon: Sendable {
             while Darwin.kevent64(kq, nil, 0, &ev, 1, 0, &ts) > 0 {
                 if ev.filter == Int16(EVFILT_WRITE), (ev.flags & UInt16(EV_EOF)) != 0 {
                     self?.cancelDisconnectTaskIfMatching(
-                        fd: Int32(truncatingIfNeeded: ev.ident),
-                        generation: ev.udata)
+                        fd: Int32(truncatingIfNeeded: ev.ident), generation: ev.udata)
                 }
             }
         }
@@ -604,9 +516,7 @@ public final class GDDDaemon: Sendable {
     }
 
     internal func registerDisconnectWatch(
-        clientFD: Int32,
-        rpcTask: Task<(Data, Bool), Never>,
-        installKevent: Bool = true
+        clientFD: Int32, rpcTask: Task<(Data, Bool), Never>, installKevent: Bool = true
     ) -> UInt64 {
         guard !state.withLock({ $0.stopRequested }) else { return 0 }
         let kq = installKevent ? ensureDisconnectMultiplexer() : -1
@@ -619,13 +529,8 @@ public final class GDDDaemon: Sendable {
         }
         if installKevent {
             var addEv = Darwin.kevent64_s(
-                ident: UInt64(UInt(clientFD)),
-                filter: Int16(EVFILT_WRITE),
-                flags: UInt16(EV_ADD | EV_CLEAR),
-                fflags: 0,
-                data: 0,
-                udata: gen,
-                ext: (0, 0))
+                ident: UInt64(UInt(clientFD)), filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD | EV_CLEAR),
+                fflags: 0, data: 0, udata: gen, ext: (0, 0))
             var ts = Darwin.timespec(tv_sec: 0, tv_nsec: 0)
             _ = Darwin.kevent64(kq, &addEv, 1, nil, 0, 0, &ts)
         }
@@ -633,17 +538,14 @@ public final class GDDDaemon: Sendable {
     }
 
     internal func handleTerminationSignal(_ sig: Int32) async {
-        if state.withLock({ s -> Bool in
+        guard state.withLock({ s -> Bool in
             guard !s.signalDrainStarted else { return false }
             s.signalDrainStarted = true
             return true
-        }) {
-            await drainAndStopDaemon(
-                forUpgrade: false,
-                reason: "signal_\(sig)",
-                timeoutNanoseconds: min(
-                    Self.defaultSignalDrainTimeoutNanoseconds, upgradeDrainTimeoutNanoseconds))
-        }
+        }) else { return }
+        await drainAndStopDaemon(
+            forUpgrade: false, reason: "signal_\(sig)",
+            timeoutNanoseconds: min(Self.defaultSignalDrainTimeoutNanoseconds, upgradeDrainTimeoutNanoseconds))
     }
 
     private func installTerminationSignalSources() -> [any DispatchSourceSignal] {
@@ -653,45 +555,23 @@ public final class GDDDaemon: Sendable {
             Darwin.signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: q)
             src.setEventHandler { [weak self] in
-                if let self {
-                    Task.detached(priority: .userInitiated) {
-                        await self.handleTerminationSignal(sig)
-                    }
-                }
+                if let self { Task.detached(priority: .userInitiated) { await self.handleTerminationSignal(sig) } }
             }
             src.resume()
             return src
         }
     }
 
-    private static func isLongBlockingWaitFrame(_ slice: Data) -> Bool {
-        guard !slice.isEmpty, let req = try? JSONDecoder().decode(DaemonRPCRequest.self, from: slice)
-        else {
-            return false
-        }
-        let obj = req.arguments?.objectValue ?? [:]
-        if obj["detach"]?.boolValue == true { return false }
-        let actionRaw = (obj["action"]?.stringValue ?? "wait")
-            .trimmed
-            .lowercased()
-        return req.method == .dispatch
-            || (req.method == .continueTool
-                && ["wait", "reply", "approve", "resume"].contains(actionRaw))
-    }
-
     private func acceptNextClient(listenFD: Int32) async -> Int32 {
         while !Task.isCancelled
             && !state.withLock({
-                $0.stopRequested || $0.listenFD < 0
-                    || $0.unreapedServeTasks > $0.activeClientConnections
+                $0.stopRequested || $0.listenFD < 0 || $0.unreapedServeTasks > $0.activeClientConnections
             })
         {
             var storage = sockaddr_storage()
             var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let acc = withUnsafeMutablePointer(to: &storage) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.accept(listenFD, $0, &len)
-                }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listenFD, $0, &len) }
             }
             if acc >= 0 {
                 _ = Darwin.fcntl(acc, F_SETFD, FD_CLOEXEC)
@@ -700,12 +580,8 @@ public final class GDDDaemon: Sendable {
             if errno == EINTR { continue }
             guard errno == EAGAIN || errno == EWOULDBLOCK else { return -1 }
             let waited = await UnixSocketIO.waitForReadableAsync(
-                fd: listenFD,
-                deadlineNs: DispatchTime.now().uptimeNanoseconds + 50_000_000,
-                queue: eventQueue)
-            if waited.cancelled {
-                return -1
-            }
+                fd: listenFD, deadlineNs: DispatchTime.nowNs + 50_000_000, queue: eventQueue)
+            if waited.cancelled { return -1 }
         }
         return -1
     }
@@ -727,16 +603,13 @@ public final class GDDDaemon: Sendable {
                 }
                 let snap = state.withLock { (stop: $0.stopRequested, fd: $0.listenFD) }
                 if snap.stop || (acceptOverride == nil && snap.fd < 0) || Task.isCancelled { break }
-                let clientFD: Int32
-                if let acceptOverride {
-                    clientFD = await acceptOverride()
-                } else {
-                    clientFD = await acceptNextClient(listenFD: snap.fd)
-                }
+                let clientFD =
+                    if let acceptOverride { await acceptOverride() }
+                    else { await acceptNextClient(listenFD: snap.fd) }
                 if clientFD >= 0 {
                     unreapedTasks += 1
                     state.withLock { [unreapedTasks] in
-                        $0.activeClientConnections = $0.activeClientConnections + 1
+                        $0.activeClientConnections += 1
                         $0.unreapedServeTasks = unreapedTasks
                     }
                     group.addTask { [self] in
@@ -762,52 +635,41 @@ public final class GDDDaemon: Sendable {
             return
         }
         UnixSocketIO.setNonBlocking(clientFD)
-        let readMs = Int32(
-            min(UInt64(Int32.max), Self.clientRequestReadTimeoutNanoseconds / 1_000_000))
+        let readMs = Int32(min(UInt64(Int32.max), Self.clientRequestReadTimeoutNanoseconds / 1_000_000))
         guard
             case .frame(let lineSlice) = await UnixSocketIO.readLineFrameAsync(
-                from: clientFD,
-                maxBytes: DaemonClient.maxPayloadBytes,
-                timeoutMilliseconds: readMs,
-                queue: eventQueue),
+                from: clientFD, maxBytes: DaemonClient.maxPayloadBytes,
+                timeoutMilliseconds: readMs, queue: eventQueue),
             !lineSlice.isEmpty
-        else {
-            return
-        }
-        let isLongWait = Self.isLongBlockingWaitFrame(lineSlice)
-        if isLongWait,
+        else { return }
+        let decodedReq = try? JSONDecoder().decode(DaemonRPCRequest.self, from: lineSlice)
+        let rpcKind = Self.classifyRPCRequest(decodedReq)
+        if rpcKind.isLongWait,
             !state.withLock({ s -> Bool in
                 guard s.activeBlockingWaits < Self.maxConcurrentBlockingWaits else { return false }
                 s.activeBlockingWaits += 1
                 return true
             })
         {
-            if let req = try? JSONDecoder().decode(DaemonRPCRequest.self, from: lineSlice),
+            if let req = decodedReq,
                 let busy = try? JSONEncoder().encode(
                     DaemonRPCResponse(
-                        requestId: req.requestId,
-                        ok: false,
-                        lifecycleState: engine.lifecycleState,
-                        errorCode: "DAEMON_WAIT_POOL_SATURATED",
-                        errorMessage: "Too many concurrent blocking waits."))
+                        requestId: req.requestId, ok: false, lifecycleState: engine.lifecycleState,
+                        errorCode: "DAEMON_WAIT_POOL_SATURATED", errorMessage: "Too many concurrent blocking waits."))
             {
                 _ = await UnixSocketIO.writeLineFrameAsync(
-                    busy,
-                    to: clientFD,
-                    deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000,
-                    queue: eventQueue)
+                    busy, to: clientFD, deadlineNs: DispatchTime.nowNs + 2_000_000_000, queue: eventQueue)
             }
             return
         }
         defer {
-            if isLongWait {
+            if rpcKind.isLongWait {
                 state.withLock { $0.activeBlockingWaits = max(0, $0.activeBlockingWaits - 1) }
             }
         }
 
-        let isWorkloadRPC = Self.isWorkloadBearingRPCFrame(lineSlice)
-        let powerLease = isWorkloadRPC ? powerController.acquireExecutionLease() : nil
-        if isWorkloadRPC {
+        let powerLease = rpcKind.isWorkload ? powerController.acquireExecutionLease() : nil
+        if rpcKind.isWorkload {
             state.withLock { $0.activeWorkloadRPCs += 1 }
             syncPowerAndWorkloadAssertions()
         }
@@ -816,20 +678,14 @@ public final class GDDDaemon: Sendable {
         let connGen = registerDisconnectWatch(clientFD: clientFD, rpcTask: rpcTask)
         let (responseData, shouldStop) = await withTaskCancellationHandler {
             await rpcTask.value
-        } onCancel: {
-            rpcTask.cancel()
-        }
+        } onCancel: { rpcTask.cancel() }
 
-        if isWorkloadRPC {
+        if rpcKind.isWorkload {
             state.withLock { $0.activeWorkloadRPCs = max(0, $0.activeWorkloadRPCs - 1) }
         }
-        if let powerLease {
-            powerController.releaseExecutionLease(powerLease)
-        }
+        if let powerLease { powerController.releaseExecutionLease(powerLease) }
         syncPowerAndWorkloadAssertions()
-        if !shouldStop {
-            _ = await manager.reclaimHeadlessCanvasIfIdle()
-        }
+        if !shouldStop { _ = await manager.reclaimHeadlessCanvasIfIdle() }
 
         if connGen != 0 {
             state.withLock {
@@ -849,13 +705,8 @@ public final class GDDDaemon: Sendable {
             powerController.shutdown()
         }
         _ = await UnixSocketIO.writeLineFrameAsync(
-            responseData,
-            to: clientFD,
-            deadlineNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000,
-            queue: eventQueue)
-        if shouldStop {
-            requestStop()
-        }
+            responseData, to: clientFD, deadlineNs: DispatchTime.nowNs + 5_000_000_000, queue: eventQueue)
+        if shouldStop { requestStop() }
     }
 
     @discardableResult
@@ -868,8 +719,7 @@ public final class GDDDaemon: Sendable {
         powerController.shutdown()
         return alreadyDone
             ? StageOutcome(
-                ok: true,
-                status: await manager.statusSnapshot(daemonRunning: false),
+                ok: true, status: await manager.statusSnapshot(daemonRunning: false),
                 message: "Virtual stage already shut down.")
             : await manager.shutdown(reason: reason)
     }

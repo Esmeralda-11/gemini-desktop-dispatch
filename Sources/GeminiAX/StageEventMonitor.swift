@@ -127,7 +127,7 @@ public final class StageEventMonitor {
             CGEvent(source: nil).map { StagePoint($0.location) }
         },
         cursorWarpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
-        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.nowNs },
         cursorFenceDebounceNanoseconds: UInt64 = StageEventMonitor.defaultCursorFenceDebounceNanoseconds,
         topologyDebounceNanoseconds: UInt64 = StageEventMonitor.defaultTopologyDebounceNanoseconds,
         dockReclickSettleNanoseconds: UInt64 = StageEventMonitor.defaultDockReclickSettleNanoseconds,

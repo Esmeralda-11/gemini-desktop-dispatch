@@ -17,7 +17,7 @@ public enum HookEngine {
         let inputObj =
             (!stdinData.isEmpty ? (try? JSONDecoder().decode(JSONValue.self, from: stdinData))?.objectValue : nil)
             ?? [:]
-        let rawArg = eventName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawArg = eventName.lowerTrimmed
         let isCodex =
             rawArg.hasPrefix("codex") || inputObj["hook_event_name"] != nil || inputObj["stop_hook_active"] != nil
             || (inputObj["session_id"] != nil && inputObj["conversationId"] == nil)
@@ -25,7 +25,7 @@ public enum HookEngine {
             rawArg.hasPrefix("codex")
             ? rawArg
             : (inputObj["hookEventName"]?.stringValue ?? inputObj["hook_event_name"]?.stringValue ?? eventName)
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .lowerTrimmed
         switch ev {
         case "pretooluse", "pre_tool_use": return decisionJSON("ask")
         case "codex-prompt", "codex_prompt", "userpromptsubmit", "user_prompt_submit":
@@ -33,7 +33,7 @@ public enum HookEngine {
         case "preinvocation", "pre_invocation":
             let (invNum, userInput) = (
                 inputObj["invocationNum"]?.intValue ?? 0,
-                (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                (inputObj["lastUserInput"]?.stringValue ?? "").trimmed
             )
             guard invNum == 0 || invNum == 4, !userInput.isEmpty else { return emptyJSON }
             let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
@@ -56,7 +56,7 @@ public enum HookEngine {
     internal static func classifyUserPrompt(_ userInput: String) -> (
         hasAtG: Bool, hasSwarm: Bool, hasGrillMe: Bool, isFinalize: Bool, isQuickExempt: Bool, isHeavy: Bool
     ) {
-        let trimmed = userInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = userInput.trimmed
         let lower = trimmed.lowercased()
         let hasAtG = RouteCompiler.containsStandaloneAtG(trimmed)
         let (directHit, compositeHit) = (
@@ -103,11 +103,11 @@ public enum HookEngine {
     }
 
     private static func handleCodexPrompt(_ inputObj: [String: JSONValue], stateDir: URL?) -> Data {
-        let now = Date().timeIntervalSince1970
+        let now = Date.nowUnix
         let sid = (inputObj["session_id"]?.stringValue ?? inputObj["conversationId"]?.stringValue ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmed
         let prompt = (inputObj["prompt"]?.stringValue ?? inputObj["lastUserInput"]?.stringValue ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmed
         if !sid.isEmpty, let writer = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50) {
             saveTurnAndSticky(convId: sid, prompt: prompt, ttl: 1800, sticky: nil, writer: writer, now: now)
         }
@@ -125,8 +125,8 @@ public enum HookEngine {
     private static func handlePreInvocation(
         _ input: [String: JSONValue], invNum: Int, userInput: String, ledger: LedgerStore?, stateDir: URL?
     ) -> Data {
-        let rawConv = (input["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let now = Date().timeIntervalSince1970
+        let rawConv = (input["conversationId"]?.stringValue ?? "").trimmed
+        let now = Date.nowUnix
         let convId = rawConv.isEmpty ? "default" : rawConv
         let config = GDDConfigStore.load(stateDir: stateDir)
         let profile = config.profile
@@ -160,16 +160,20 @@ public enum HookEngine {
         let attention =
             ledger?.quickAttentionSummary(sessionId: convId, now: now)
             ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
-        var (globalHint, globalDigest, hint, digestKey, stickyDirty) = (String?.none, "", String?.none, "", cls.hasAtG)
+        var globalHint: String?
+        var globalDigest = ""
+        var hint: String?
+        var digestKey = ""
+        var stickyDirty = cls.hasAtG
+        var gParts: [String] = []
+        var dParts: [String] = []
         if !attention.approvalRuns.isEmpty || attention.pendingDeliveryRuns > 0 {
-            var (gParts, dParts) = ([String](), [String]())
             if let appr = attention.approvalRuns.first {
                 dParts.append("approval:\(appr.runId):\(Int(appr.updatedAt))")
                 gParts.append(approvalNotice("桌面端任务", appr))
-            } else if let ro = ledger,
-                let gAppr = ro.pendingAttentionRuns(sessionId: nil, sinceEpoch: now - 86_400, limit: 5).approvalRuns
-                    .first
-            {
+            } else if let gAppr = ledger?.pendingAttentionRuns(
+                sessionId: nil, sinceEpoch: now - 86_400, limit: 5
+            ).approvalRuns.first {
                 dParts.append("global-approval:\(gAppr.runId):\(Int(gAppr.updatedAt))")
                 gParts.append(approvalNotice("后台任务", gAppr))
             }
@@ -180,11 +184,8 @@ public enum HookEngine {
                     "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，"
                         + "请调用 continue(action: \"harvest\") 验收读取结果。")
             }
-            globalDigest = dParts.joined(separator: "+")
-            globalHint = gParts.joined(separator: " ")
         } else if let ro = ledger {
             let global = ro.pendingAttentionRuns(sessionId: nil, sinceEpoch: now - 86_400, limit: 5)
-            var (gParts, dParts) = ([String](), [String]())
             if let appr = global.approvalRuns.first {
                 dParts.append("global-approval:\(global.approvalRuns.map(\.runId).joined(separator: ","))")
                 gParts.append(approvalNotice("后台任务", appr))
@@ -196,10 +197,10 @@ public enum HookEngine {
                     "[gdd] 离线期间后台已完成 \(ids.count) 个任务（\(ids.joined(separator: ", "))）待交付验收，"
                         + "请调用 continue(action: \"harvest\") 验收读取结果。")
             }
-            if !gParts.isEmpty {
-                globalDigest = dParts.joined(separator: "+")
-                globalHint = gParts.joined(separator: " ")
-            }
+        }
+        if !gParts.isEmpty {
+            globalDigest = dParts.joined(separator: "+")
+            globalHint = gParts.joined(separator: " ")
         }
         let slotTag = "\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
         if cls.hasAtG {
@@ -386,11 +387,11 @@ public enum HookEngine {
 
     private static func dispatchCodexStop(_ input: [String: JSONValue], stateDir: URL?, slotsRoot: URL?) -> Data {
         guard input["stop_hook_active"]?.boolValue != true else { return emptyJSON }
-        let sid = (input["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sid = (input["session_id"]?.stringValue ?? "").trimmed
         guard !sid.isEmpty, let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
             return emptyJSON
         }
-        let now = Date().timeIntervalSince1970
+        let now = Date.nowUnix
         let ws = WorkspaceEngine(ledger: ro, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
         if let blockReason = resolveCodexStopBlockReason(sid: sid, ro: ro, ws: ws, stateDir: stateDir, now: now) {
             return decisionJSON("block", reason: blockReason)
@@ -401,8 +402,8 @@ public enum HookEngine {
     private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, stateDir: URL?, slotsRoot: URL?)
         -> Data
     {
-        let now = Date().timeIntervalSince1970
-        let convId = (input["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date.nowUnix
+        let convId = (input["conversationId"]?.stringValue ?? "").trimmed
         guard !convId.isEmpty, convId != "default" else { return decisionJSON("stop") }
         let attn = ledger.pendingAttentionRuns(
             sessionId: convId, includeUnscopedNullSession: true, sinceEpoch: now - 3600, limit: 10)

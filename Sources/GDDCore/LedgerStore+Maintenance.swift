@@ -13,7 +13,7 @@ extension LedgerStore {
         safe.title = safe.title.map(Security.scrubSecrets)
         safe.roleLabel = safe.roleLabel.map(Security.scrubSecrets)
         safe.note = safe.note.map(Security.scrubSecrets)
-        let trimmedErr = safe.errorReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedErr = safe.errorReason?.trimmed
         safe.errorReason =
             (safe.status == .failed || (trimmedErr?.isEmpty == false))
             ? Security.scrubSecrets(
@@ -37,7 +37,7 @@ extension LedgerStore {
     /// `liveRunIds` protects only active or `< 7d` rows so expired `runs/<id>/` disk directories still reclaim.
     /// Returns `nil` when the database cannot be queried or mutated so callers fail closed.
     @discardableResult
-    public func pruneExpiredDatabaseRecords(now: Double = Date().timeIntervalSince1970) -> (
+    public func pruneExpiredDatabaseRecords(now: Double = Date.nowUnix) -> (
         prunedRunIds: [String], liveRunIds: Set<String>
     )? {
         let sevenDaysAgo = now - (7 * 86_400)
@@ -107,7 +107,7 @@ extension LedgerStore {
     @discardableResult
     public func pruneExpiredRunDirectories(
         runsRoot: URL? = nil,
-        now: Double = Date().timeIntervalSince1970,
+        now: Double = Date.nowUnix,
         protectedRunIds: Set<String> = [],
         isCancelled: @Sendable () -> Bool = { false }
     ) -> Int {
@@ -146,7 +146,7 @@ extension LedgerStore {
     public func isManagedConversationSafeForGC(
         _ convId: String, inFlightHarvestRunIds: Set<String> = []
     ) -> Bool {
-        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = convId.trimmed
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return false }
         let snapshot: ([RunRecord], [SlotLeaseRecord])? =
             (try? withDB { handle -> ([RunRecord], [SlotLeaseRecord])? in
@@ -176,15 +176,15 @@ extension LedgerStore {
         return rows.allSatisfy { row in
             row.status.isTerminal
                 && !(row.strategy == .askImage && row.status == .done && row.imageGenerated == true
-                    && (row.savedTo?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+                    && (row.savedTo?.trimmed.isEmpty ?? true))
         }
     }
 
     @discardableResult
     public func markConversationSidebarCleaned(
-        _ convId: String, state: String, at timestamp: Double = Date().timeIntervalSince1970
+        _ convId: String, state: String, at timestamp: Double = Date.nowUnix
     ) -> Int {
-        let clean = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = convId.trimmed
         guard SidebarGCPlanner.isManagedSidebarConversationId(clean) else { return 0 }
         return (try? withTransaction { handle in
             let rows: [RunRecord] = queryJSONUnlocked(
@@ -204,7 +204,7 @@ extension LedgerStore {
     /// Fail-closed upgrade idle gate: inside a single `withDB` read-only critical section, checks for any
     /// running/queued/needs-approval runs or non-claimable slot leases, propagating `SQLITE_BUSY` or any
     /// SQLite/decode failure instead of silently falling back to idle defaults.
-    public func assertIdleForUpgrade(now: Double = Date().timeIntervalSince1970) throws {
+    public func assertIdleForUpgrade(now: Double = Date.nowUnix) throws {
         try withDB { handle in
             let verStmt = try prepareUnlocked(handle, "PRAGMA user_version")
             defer { sqlite3_finalize(verStmt) }

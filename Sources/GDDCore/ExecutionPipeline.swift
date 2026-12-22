@@ -117,7 +117,7 @@ public struct ExecutionPipeline: Sendable {
         environmentProvider: @escaping @Sendable () -> [String: String] = {
             ProcessInfo.processInfo.environment
         },
-        nowProvider: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
+        nowProvider: @escaping @Sendable () -> Double = { Date.nowUnix },
         shouldAutoDrainProvider: @escaping @Sendable () -> Bool = { true }
     ) {
         self.driver = driver

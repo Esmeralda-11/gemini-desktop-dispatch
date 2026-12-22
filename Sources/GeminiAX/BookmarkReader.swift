@@ -50,7 +50,7 @@ public enum BookmarkReader {
                 requireExistingDirectory: requireExistingDirectory)
         }
         let useLiveCache = (appSupportDir == nil && cachesDir == nil && requireExistingDirectory)
-        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let nowNs = DispatchTime.nowNs
         let curMtimes: (plist: TimeInterval?, accountConfig: TimeInterval?) =
             useLiveCache ? defaultLiveCacheMtimes() : (nil, nil)
         if useLiveCache,

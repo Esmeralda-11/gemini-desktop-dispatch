@@ -91,8 +91,8 @@ public struct RunRecord: Sendable, Equatable {
     public var verifyJSON: String?
     public var reviewJSON: String?
     public var harvestJSON: String?
-    public var createdAt: Double = Date().timeIntervalSince1970
-    public var updatedAt: Double = Date().timeIntervalSince1970
+    public var createdAt: Double = Date.nowUnix
+    public var updatedAt: Double = Date.nowUnix
     public var elapsedSeconds: Double = 0
     public var queuedSpecJSON: String?
     public var autoResumeCount: Int = 0
@@ -141,8 +141,8 @@ extension RunRecord {
         note: String? = nil,
         requestedVerifyProfile: String? = nil,
         verifyJSON: String? = nil,
-        createdAt: Double = Date().timeIntervalSince1970,
-        updatedAt: Double = Date().timeIntervalSince1970,
+        createdAt: Double = Date.nowUnix,
+        updatedAt: Double = Date.nowUnix,
         queuedSpecJSON: String? = nil,
         lastProgressAt: Double? = nil,
         ownerClientKind: String? = nil,
@@ -337,11 +337,11 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
         self.accumulatedActiveSeconds = accumulatedActiveSeconds
     }
 
-    public func isExpired(at now: Double = Date().timeIntervalSince1970) -> Bool {
+    public func isExpired(at now: Double = Date.nowUnix) -> Bool {
         status != "idle" && expiresAt.map { $0 <= now } ?? false
     }
 
-    public func isClaimable(at now: Double = Date().timeIntervalSince1970) -> Bool {
+    public func isClaimable(at now: Double = Date.nowUnix) -> Bool {
         if status == "idle" { return true }
         if status == "quarantined" {
             let qStart = quarantinedAt ?? acquiredAt ?? now
@@ -350,7 +350,7 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
         return isExpired(at: now)
     }
 
-    public func effectiveState(at now: Double = Date().timeIntervalSince1970) -> String {
+    public func effectiveState(at now: Double = Date.nowUnix) -> String {
         if status == "idle" { return "idle" }
         if status == "quarantined" {
             return isClaimable(at: now) ? "expired" : "quarantined"

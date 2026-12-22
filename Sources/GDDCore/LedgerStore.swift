@@ -373,7 +373,7 @@ public final class LedgerStore: @unchecked Sendable {
                 ).first
             else { return nil }
             transform(&rec)
-            rec.updatedAt = Date().timeIntervalSince1970
+            rec.updatedAt = Date.nowUnix
             rec = Self.sanitizedForPersistence(rec)
             try writeRunUnlocked(handle, rec)
             return rec
@@ -446,7 +446,7 @@ public final class LedgerStore: @unchecked Sendable {
                 let decoded = try? JSONDecoder().decode(QueuedTaskSpec.self, from: data)
             else { return nil }
             rec.slotId = "claiming"
-            rec.updatedAt = Date().timeIntervalSince1970
+            rec.updatedAt = Date.nowUnix
             try writeRunUnlocked(handle, Self.sanitizedForPersistence(rec))
             return decoded
         }) ?? nil
@@ -470,7 +470,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {
-        let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sid = sessionId?.trimmed
         let scoped = (sid?.isEmpty == false) ? sid : nil
         let sidClause = scoped != nil ? " AND session_id = ?" : ""
         return queryRuns(
@@ -496,7 +496,7 @@ public final class LedgerStore: @unchecked Sendable {
     public func listRuns(
         limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil
     ) -> [RunRecord] {
-        let trimmedSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSid = sessionId?.trimmed
         let nonEmptySid = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
         let clauses = [
             nonEmptySid != nil ? "session_id = ?" : "",
@@ -513,7 +513,7 @@ public final class LedgerStore: @unchecked Sendable {
     private func queryScopedStatusRuns(
         status: String, extra: String = "", sessionId: String?, includeNull: Bool, since: Double, limit: Int
     ) -> [RunRecord] {
-        let trimmed = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sessionId?.trimmed
         let scoped = (trimmed?.isEmpty == false && trimmed != "default") ? trimmed : nil
         let sidClause =
             scoped != nil ? " AND \(includeNull ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?")" : ""
@@ -535,7 +535,7 @@ public final class LedgerStore: @unchecked Sendable {
 
     public func pendingAttentionRuns(
         sessionId: String? = nil, includeUnscopedNullSession: Bool = false,
-        sinceEpoch: Double = Date().timeIntervalSince1970 - 86_400, limit: Int = 12
+        sinceEpoch: Double = Date.nowUnix - 86_400, limit: Int = 12
     ) -> (approvalRuns: [RunRecord], pendingDeliveryRuns: [RunRecord]) {
         (
             queryScopedStatusRuns(
@@ -548,7 +548,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func summary(limit: Int = 20, sessionId: String? = nil) -> LedgerSummary {
-        let scoped = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scoped = sessionId?.trimmed
         let effSid: String? = (scoped?.isEmpty == false) ? scoped : nil
         let recent = listRuns(limit: limit, activeOnly: false, sessionId: effSid)
         let whereScope = effSid != nil ? " WHERE session_id = ?" : ""
@@ -580,7 +580,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func quickAttentionSummary(
-        sessionId: String?, now: Double = Date().timeIntervalSince1970
+        sessionId: String?, now: Double = Date.nowUnix
     ) -> QuickAttentionSummary {
         (try? withDB { handle in
             let scopedSid: String? =
@@ -616,7 +616,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func recentSessionRuns(
-        sessionId: String, sinceEpoch: Double = Date().timeIntervalSince1970 - 2700, limit: Int = 24
+        sessionId: String, sinceEpoch: Double = Date.nowUnix - 2700, limit: Int = 24
     ) -> [RunRecord] {
         guard !sessionId.isEmpty, sessionId != "default" else { return [] }
         return queryRuns(
@@ -659,7 +659,7 @@ public final class LedgerStore: @unchecked Sendable {
             var map = Dictionary(uniqueKeysWithValues: rows.map { ($0.slotId, $0) })
             let initialKeys = Set(map.keys)
             let result = try body(&map)
-            let now = Date().timeIntervalSince1970
+            let now = Date.nowUnix
             for removed in initialKeys.subtracting(map.keys) {
                 try stepDoneUnlocked(handle, "DELETE FROM slot_leases WHERE slot_id = ?", [removed])
             }
@@ -688,7 +688,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func latestActiveTurnIntent(
-        conversationId: String? = nil, now: Double = Date().timeIntervalSince1970
+        conversationId: String? = nil, now: Double = Date.nowUnix
     ) -> TurnIntentRecord? {
         let sql =
             conversationId != nil
@@ -706,7 +706,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func latestActiveHumanConversationId(
-        withinSeconds: Double = 1800, now: Double = Date().timeIntervalSince1970
+        withinSeconds: Double = 1800, now: Double = Date.nowUnix
     ) -> String? {
         let cutoff = now - max(60, withinSeconds)
         return (try? withDB {
@@ -760,10 +760,10 @@ public final class LedgerStore: @unchecked Sendable {
             + "ON CONFLICT(tier) DO UPDATE SET until_epoch=excluded.until_epoch, reason=excluded.reason"
         try? writeStep(
             sql,
-            [tier.lowercased(), Date().timeIntervalSince1970 + max(1, durationSeconds), Security.scrubSecrets(reason)])
+            [tier.lowercased(), Date.nowUnix + max(1, durationSeconds), Security.scrubSecrets(reason)])
     }
 
-    public func isTierCoolingDown(_ tier: String, now: Double = Date().timeIntervalSince1970) -> Bool {
+    public func isTierCoolingDown(_ tier: String, now: Double = Date.nowUnix) -> Bool {
         ((try? withDB {
             queryUnlocked($0, "SELECT until_epoch FROM tier_cooldowns WHERE tier = ? LIMIT 1", [tier.lowercased()]) {
                 $0.double(0)
@@ -771,7 +771,7 @@ public final class LedgerStore: @unchecked Sendable {
         }) ?? nil).map { $0 > now } ?? false
     }
 
-    public func activeCooldowns(now: Double = Date().timeIntervalSince1970) -> [String: String] {
+    public func activeCooldowns(now: Double = Date.nowUnix) -> [String: String] {
         (try? withDB {
             Dictionary(
                 uniqueKeysWithValues: queryUnlocked(

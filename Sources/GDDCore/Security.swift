@@ -51,7 +51,7 @@ public enum Security {
     }
 
     private static func hitTrimmed(_ r: NSRegularExpression?, _ s: String) -> Bool {
-        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = s.trimmed
         return !t.isEmpty && hit(r, t, defaultIfNil: true)
     }
     private static let gitRefRegex = rx(#"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$"#),
@@ -76,7 +76,7 @@ public enum Security {
     private static func cleanSafe(_ rawPath: String, emptyMsg: String, label: String) throws -> String {
         if rawPath.contains("\0") { throw SecurityError.nulByteDetected(label) }
         if rawPath.contains("\n") || rawPath.contains("\r") { throw SecurityError.invalidControlCharacter(label) }
-        let raw = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = rawPath.trimmed
         guard !raw.isEmpty else { throw SecurityError.invalidPath(emptyMsg) }
         return raw
     }
@@ -98,7 +98,7 @@ public enum Security {
     }
 
     public static func validateJobId(_ jobId: String) throws -> String {
-        let cleaned = jobId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = jobId.trimmed
         try validateNoNul(cleaned, label: "job_id")
         guard !cleaned.isEmpty, hit(jobIdRegex, cleaned) else {
             throw SecurityError.invalidPath("Invalid job_id: '\(jobId)'.")
@@ -111,9 +111,9 @@ public enum Security {
         if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
             throw SecurityError.invalidControlCharacter("connected_app")
         }
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = raw.trimmed
         while cleaned.hasPrefix("@") {
-            cleaned = String(cleaned.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            cleaned = String(cleaned.dropFirst()).trimmed
         }
         guard !cleaned.isEmpty else {
             throw SecurityError.invalidPath("Parameter 'connected_app' cannot be empty.")
@@ -125,7 +125,7 @@ public enum Security {
     }
 
     public static func isExternalBrowserHandoffButton(_ rawLabel: String) -> Bool {
-        let lower = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = rawLabel.lowerTrimmed
         let exact: Set<String> = [
             "open in browser", "open in default browser", "open externally",
             "在浏览器中打开", "在默认浏览器中打开", "前往网页版",
@@ -149,7 +149,7 @@ public enum Security {
     }
 
     private static func stdURL(_ rawPath: String) -> URL {
-        URL(fileURLWithPath: NSString(string: rawPath).expandingTildeInPath).standardizedFileURL
+        URL(fileURLWithPath: rawPath.expandedTildePath).standardizedFileURL
     }
 
     public static func canonicalizePath(_ rawPath: String) -> String {
@@ -186,7 +186,7 @@ public enum Security {
     }
 
     public static func isIsolatedSlotPath(_ rawPath: String) -> Bool {
-        let t = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = rawPath.trimmed
         return !t.isEmpty && normMac(canonicalizePath(t)).contains("/gemini-slots/slot-")
     }
 
@@ -416,10 +416,10 @@ public enum Security {
 public enum GDDPaths {
     private static func envDir(_ keys: [String], fallback: String) -> URL {
         for key in keys {
-            if let raw = ProcessInfo.processInfo.environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let raw = ProcessInfo.processInfo.environment[key]?.trimmed,
                 !raw.isEmpty
             {
-                return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
+                return URL(fileURLWithPath: raw.expandedTildePath, isDirectory: true)
             }
         }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(fallback, isDirectory: true)

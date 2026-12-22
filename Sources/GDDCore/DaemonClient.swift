@@ -41,7 +41,7 @@ public enum UnixSocketIO {
     private static func waitForIOAsync<S: DispatchSourceProtocol & Sendable>(
         makeSource: @escaping @Sendable () -> S, deadlineNs: UInt64, queue: DispatchQueue
     ) async -> (ready: Bool, cancelled: Bool) {
-        guard DispatchTime.now().uptimeNanoseconds < deadlineNs else { return (false, false) }
+        guard DispatchTime.nowNs < deadlineNs else { return (false, false) }
         let box = OSAllocatedUnfairLock<(cancel: (@Sendable () -> Void)?, ready: Bool, cancelled: Bool)>(
             initialState: (nil, false, false))
         return await withTaskCancellationHandler {
@@ -163,7 +163,7 @@ public enum UnixSocketIO {
     public static func readLineFrameAsync(
         from fd: Int32, maxBytes: Int, timeoutMilliseconds: Int32, queue: DispatchQueue
     ) async -> FrameReadOutcome {
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(50, timeoutMilliseconds)) * 1_000_000
+        let deadlineNs = DispatchTime.nowNs + UInt64(max(50, timeoutMilliseconds)) * 1_000_000
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 65_536)
         while !Task.isCancelled {
@@ -172,7 +172,7 @@ public enum UnixSocketIO {
             }
             let waited = await waitForReadableAsync(fd: fd, deadlineNs: deadlineNs, queue: queue)
             if waited.cancelled || Task.isCancelled { return .ioError(ECANCELED) }
-            if !waited.ready && DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+            if !waited.ready && DispatchTime.nowNs >= deadlineNs {
                 return drainAvailableBytes(from: fd, into: &buffer, chunk: &chunk, maxBytes: maxBytes) ?? .timedOut
             }
         }
@@ -312,7 +312,7 @@ public struct DaemonClient: Sendable {
         if let stateDir {
             out["GDD_STATE_DIR"] = stateDir.standardizedFileURL.path
         }
-        if out["PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+        if out["PATH"]?.trimmed.isEmpty ?? true {
             out["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         }
         return out
@@ -450,7 +450,7 @@ public struct DaemonClient: Sendable {
         guard let val = arguments.objectValue?["wait_seconds"] else { return nil }
         if let i = val.intValue { return min(max(i, 1), 86_400) }
         if case .double(let d) = val, d.isFinite { return Int(min(max(d, 1.0), 86_400.0).rounded()) }
-        if let s = val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), let d = Double(s), d.isFinite {
+        if let s = val.stringValue?.trimmed, let d = Double(s), d.isFinite {
             return Int(min(max(d, 1.0), 86_400.0).rounded())
         }
         return nil
@@ -568,9 +568,9 @@ public struct DaemonClient: Sendable {
         var firstAttempt = true
         while true {
             if !firstAttempt {
-                guard let dl = deadline, DispatchTime.now().uptimeNanoseconds < dl else { break }
+                guard let dl = deadline, DispatchTime.nowNs < dl else { break }
                 try Task.checkCancellation()
-                let now = DispatchTime.now().uptimeNanoseconds
+                let now = DispatchTime.nowNs
                 try await Task.sleep(
                     nanoseconds: max(1_000_000, min(sleepNs, dl > now ? dl - now : bootstrapIntervalNanoseconds)))
             }
@@ -611,12 +611,12 @@ public struct DaemonClient: Sendable {
                     let budget =
                         (didBootstrap && !(request.isIdempotent || zeroSideEffects))
                         ? bootstrapBudgetNanoseconds : max(bootstrapBudgetNanoseconds, reconnectBudgetNanoseconds)
-                    deadline = DispatchTime.now().uptimeNanoseconds + budget
+                    deadline = DispatchTime.nowNs + budget
                 } else if !didBootstrap || !err.isBootstrapEligible {
                     sleepNs = min(150_000_000, sleepNs * 2)
                 }
                 firstAttempt = false
-                if let dl = deadline, DispatchTime.now().uptimeNanoseconds >= dl { throw err }
+                if let dl = deadline, DispatchTime.nowNs >= dl { throw err }
             }
         }
         throw DaemonTransportError.timeout("Daemon call retry budget exhausted.")
@@ -716,14 +716,14 @@ public struct DaemonClient: Sendable {
             return .failure(.invalidResponse("Encode failed."))
         }
         let effMs = max(50, timeoutMilliseconds)
-        let writeDl = DispatchTime.now().uptimeNanoseconds + UInt64(min(effMs, 5_000)) * 1_000_000
+        let writeDl = DispatchTime.nowNs + UInt64(min(effMs, 5_000)) * 1_000_000
         guard cancelBox?.withLock({ $0.cancelled }) != true,
             await UnixSocketIO.writeLineFrameAsync(payload, to: fd, deadlineNs: writeDl, queue: eventQueue)
         else {
             return .failure(
                 cancelBox?.withLock({ $0.cancelled }) == true
                     ? .transientDisconnect("Cancelled.")
-                    : (DispatchTime.now().uptimeNanoseconds >= writeDl
+                    : (DispatchTime.nowNs >= writeDl
                         ? .timeout("Write timeout.") : .transientDisconnect("Write failed.")))
         }
         _ = Darwin.shutdown(fd, SHUT_WR)
@@ -743,7 +743,7 @@ public struct DaemonClient: Sendable {
             case .failure(let err): connRes = .failure(err)
             case .success(let pair):
                 let dl =
-                    DispatchTime.now().uptimeNanoseconds + UInt64(min(max(50, timeoutMilliseconds), 1_500)) * 1_000_000
+                    DispatchTime.nowNs + UInt64(min(max(50, timeoutMilliseconds), 1_500)) * 1_000_000
                 let w: (ready: Bool, cancelled: Bool) =
                     pair.inProgress
                     ? await UnixSocketIO.waitForWritableAsync(fd: pair.fd, deadlineNs: dl, queue: eventQueue)

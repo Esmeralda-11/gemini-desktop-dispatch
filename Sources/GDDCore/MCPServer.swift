@@ -305,7 +305,7 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     private func classifyAndHandleSync(_ rawLine: String) -> ParsedLineAction {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawLine.trimmed
         guard !trimmed.isEmpty else { return .ignore }
         guard let data = trimmed.data(using: .utf8), let req = try? JSONDecoder().decode(RPCRequest.self, from: data)
         else { return .immediate(rpcError(nil, RPCCode.parseError, "Invalid JSON-RPC request.")) }
@@ -319,7 +319,7 @@ public final class MCPServer: @unchecked Sendable {
             let clientName = req.params?["clientInfo"]?.objectValue?["name"]?.stringValue
             let rawSid =
                 (req.params?["clientInfo"]?.objectValue?["sessionId"]?.stringValue
-                ?? req.params?["sessionId"]?.stringValue)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? req.params?["sessionId"]?.stringValue)?.trimmed
             let explicitSid = (rawSid?.isEmpty == false) ? rawSid : nil
             negotiatedClientIdentity.withLock {
                 if $0 == nil {

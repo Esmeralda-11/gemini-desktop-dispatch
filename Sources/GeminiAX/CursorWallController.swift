@@ -35,18 +35,12 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
     public init() {}
 
     public init(
-        geometry: CursorFenceGeometry?,
-        cursorWallEnabled: Bool,
-        passthroughHotkey: StagePassthroughHotkey,
+        geometry: CursorFenceGeometry?, cursorWallEnabled: Bool, passthroughHotkey: StagePassthroughHotkey,
         automationMagic: Int64 = StageDisplayConstants.gddAutomationEventMagic
     ) {
         self.passthroughHotkey = passthroughHotkey
         self.automationMagic = automationMagic
-        guard cursorWallEnabled,
-            let g = geometry,
-            g.stageFrame.isValidPositive,
-            g.mainFrame.isValidPositive
-        else {
+        guard cursorWallEnabled, let g = geometry, g.stageFrame.isValidPositive, g.mainFrame.isValidPositive else {
             self.isEnabled = false
             self.allowHardwareWarp = false
             return
@@ -66,17 +60,14 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
         if others.count > 3 { self.otherPhysical3 = others[3] }
 
         let allPhys = [g.mainFrame] + others
-        let edgeAndHost: (edge: StageAttachedEdge, host: StageRect) = {
+        let edgeAndHost: (edge: StageAttachedEdge, host: StageRect) =
             if let e = g.attachedEdge, let hf = g.hostFrame, hf.width > 0, hf.height > 0 {
-                return (e, hf)
+                (e, hf)
+            } else if let inf = StageTopologyPlanner.inferAttachedEdge(stageFrame: g.stageFrame, hostFrames: allPhys) {
+                (g.attachedEdge ?? inf.edge, g.hostFrame ?? inf.hostFrame)
+            } else {
+                (g.attachedEdge ?? .diagonalCorner, g.hostFrame ?? g.mainFrame)
             }
-            if let inferred = StageTopologyPlanner.inferAttachedEdge(
-                stageFrame: g.stageFrame, hostFrames: allPhys)
-            {
-                return (g.attachedEdge ?? inferred.edge, g.hostFrame ?? inferred.hostFrame)
-            }
-            return (g.attachedEdge ?? .diagonalCorner, g.hostFrame ?? g.mainFrame)
-        }()
         self.attachedEdge = edgeAndHost.edge
         self.hostMinX = edgeAndHost.host.minX
         self.hostMinY = edgeAndHost.host.minY
@@ -85,50 +76,40 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
     }
 
     @inline(__always)
-    public func evaluatePoint(x: Double, y: Double, flagsRaw: UInt64, userData: Int64) -> StagePoint? {
-        guard isEnabled, x.isFinite, y.isFinite else { return nil }
-        if x < stageMinX || x >= stageMaxX || y < stageMinY || y >= stageMaxY {
-            return nil
-        }
-        if userData == automationMagic { return nil }
-        let flags = CGEventFlags(rawValue: flagsRaw)
-        switch passthroughHotkey {
-        case .ctrlOpt:
-            if flags.contains([.maskControl, .maskAlternate]) { return nil }
-        case .opt:
-            if flags.contains(.maskAlternate) { return nil }
-        case .none:
-            break
-        }
-        let pt = StagePoint(x: x, y: y)
-        if mainFrame.contains(pt) { return nil }
-        if otherPhysicalCount > 0 && otherPhysical0.contains(pt) { return nil }
-        if otherPhysicalCount > 1 && otherPhysical1.contains(pt) { return nil }
-        if otherPhysicalCount > 2 && otherPhysical2.contains(pt) { return nil }
-        if otherPhysicalCount > 3 && otherPhysical3.contains(pt) { return nil }
+    private static func clamp(_ x: Double, _ y: Double, to f: StageRect) -> StagePoint {
+        StagePoint(
+            x: min(max(x, f.minX), max(f.minX, f.maxX - 1.0)),
+            y: min(max(y, f.minY), max(f.minY, f.maxY - 1.0)))
+    }
 
+    @inline(__always)
+    public func evaluatePoint(x: Double, y: Double, flagsRaw: UInt64, userData: Int64) -> StagePoint? {
+        guard isEnabled, x.isFinite, y.isFinite,
+            x >= stageMinX, x < stageMaxX, y >= stageMinY, y < stageMaxY,
+            userData != automationMagic
+        else { return nil }
+        let flags = CGEventFlags(rawValue: flagsRaw)
+        if (passthroughHotkey == .ctrlOpt && flags.contains([.maskControl, .maskAlternate]))
+            || (passthroughHotkey == .opt && flags.contains(.maskAlternate))
+        { return nil }
+        let pt = StagePoint(x: x, y: y)
+        if mainFrame.contains(pt)
+            || (otherPhysicalCount > 0 && otherPhysical0.contains(pt))
+            || (otherPhysicalCount > 1 && otherPhysical1.contains(pt))
+            || (otherPhysicalCount > 2 && otherPhysical2.contains(pt))
+            || (otherPhysicalCount > 3 && otherPhysical3.contains(pt))
+        { return nil }
+
+        let hostY = min(max(y, hostMinY), max(hostMinY, hostMaxY - 1.0))
         switch attachedEdge {
-        case .right:
-            return StagePoint(
-                x: max(hostMinX, hostMaxX - 1.0),
-                y: min(max(y, hostMinY), max(hostMinY, hostMaxY - 1.0)))
-        case .left:
-            return StagePoint(
-                x: hostMinX,
-                y: min(max(y, hostMinY), max(hostMinY, hostMaxY - 1.0)))
-        case .top:
-            return StagePoint(
-                x: min(max(x, hostMinX), max(hostMinX, hostMaxX - 1.0)),
-                y: hostMinY)
+        case .right: return StagePoint(x: max(hostMinX, hostMaxX - 1.0), y: hostY)
+        case .left: return StagePoint(x: hostMinX, y: hostY)
+        case .top: return StagePoint(x: min(max(x, hostMinX), max(hostMinX, hostMaxX - 1.0)), y: hostMinY)
         case .diagonalCorner:
-            var bestPt = StagePoint(
-                x: min(max(x, mainFrame.minX), max(mainFrame.minX, mainFrame.maxX - 1.0)),
-                y: min(max(y, mainFrame.minY), max(mainFrame.minY, mainFrame.maxY - 1.0)))
+            var bestPt = Self.clamp(x, y, to: mainFrame)
             var bestDist = (x - bestPt.x) * (x - bestPt.x) + (y - bestPt.y) * (y - bestPt.y)
             @inline(__always) func consider(_ f: StageRect) {
-                let c = StagePoint(
-                    x: min(max(x, f.minX), max(f.minX, f.maxX - 1.0)),
-                    y: min(max(y, f.minY), max(f.minY, f.maxY - 1.0)))
+                let c = Self.clamp(x, y, to: f)
                 let d = (x - c.x) * (x - c.x) + (y - c.y) * (y - c.y)
                 if d < bestDist {
                     bestDist = d
@@ -149,9 +130,7 @@ public struct CursorWallDiagnosticState: Sendable, Equatable {
     public var isActive: Bool
     public var isTripped: Bool
 
-    public init(
-        backend: CursorWallBackend = .disabled, isActive: Bool = false, isTripped: Bool = false
-    ) {
+    public init(backend: CursorWallBackend = .disabled, isActive: Bool = false, isTripped: Bool = false) {
         self.backend = backend
         self.isActive = isActive
         self.isTripped = isTripped
@@ -159,18 +138,10 @@ public struct CursorWallDiagnosticState: Sendable, Equatable {
 }
 
 public final class CursorWallController: Sendable {
-    public static let subscribedEventMask: CGEventMask =
-        (1 << CGEventType.mouseMoved.rawValue)
-        | (1 << CGEventType.leftMouseDragged.rawValue)
-        | (1 << CGEventType.rightMouseDragged.rawValue)
-        | (1 << CGEventType.otherMouseDragged.rawValue)
-        | (1 << CGEventType.leftMouseDown.rawValue)
-        | (1 << CGEventType.leftMouseUp.rawValue)
-        | (1 << CGEventType.rightMouseDown.rawValue)
-        | (1 << CGEventType.rightMouseUp.rawValue)
-        | (1 << CGEventType.otherMouseDown.rawValue)
-        | (1 << CGEventType.otherMouseUp.rawValue)
-        | (1 << CGEventType.scrollWheel.rawValue)
+    public static let subscribedEventMask: CGEventMask = [
+        CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+        .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel,
+    ].reduce(0) { $0 | (1 << $1.rawValue) }
     public static let circuitWindowNanoseconds: UInt64 = 10_000_000_000
     public static let maxTimeoutsInWindow: Int = 5
     public static let circuitCooldownNanoseconds: UInt64 = 30_000_000_000
@@ -181,54 +152,36 @@ public final class CursorWallController: Sendable {
     public static let tapWarpMinDistancePoints: Double = 2.0
     public static let tapWarpForceResyncNanoseconds: UInt64 = 32_000_000
 
-    public typealias TapCreator =
-        @Sendable (CGEventTapCallBack, UnsafeMutableRawPointer?) -> CFMachPort?
+    public typealias TapCreator = @Sendable (CGEventTapCallBack, UnsafeMutableRawPointer?) -> CFMachPort?
     public typealias TapEnabler = @Sendable (CFMachPort?, Bool) -> Void
     public typealias DiagnosticsSink = @Sendable (CursorWallDiagnosticState) -> Void
 
-    private enum TapEventDisposition: Sendable, Equatable {
-        case passthrough
-        case clampedMove(StagePoint)
-        case swallow
-    }
+    private enum TapEventDisposition: Sendable, Equatable { case passthrough, clampedMove(StagePoint), swallow }
 
     private struct TimeoutRing: Sendable {
-        var t0: UInt64 = 0
-        var t1: UInt64 = 0
-        var t2: UInt64 = 0
-        var t3: UInt64 = 0
-        var t4: UInt64 = 0
-        var t5: UInt64 = 0
+        var times: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0)
         var count: Int = 0
         var writeIdx: Int = 0
         var tripped: Bool = false
         var trippedAtNs: UInt64 = 0
-        var r0: UInt64 = 0
-        var r1: UInt64 = 0
-        var r2: UInt64 = 0
+        var recoveries: (UInt64, UInt64, UInt64) = (0, 0, 0)
         var recoveryCount: Int = 0
         var recoveryWriteIdx: Int = 0
 
+        private static func withinWindow(_ t: UInt64, now: UInt64, win: UInt64) -> Int {
+            (now >= t && (now &- t) <= win) ? 1 : 0
+        }
+
         mutating func recordAndCheckTrip(nowNs: UInt64) -> Bool {
             if tripped { return true }
-            switch writeIdx {
-            case 0: t0 = nowNs
-            case 1: t1 = nowNs
-            case 2: t2 = nowNs
-            case 3: t3 = nowNs
-            case 4: t4 = nowNs
-            default: t5 = nowNs
-            }
+            withUnsafeMutableBytes(of: &times) { $0.bindMemory(to: UInt64.self)[writeIdx] = nowNs }
             writeIdx = (writeIdx + 1) % 6
             if count < 6 { count += 1 }
-            var recent = 0
             let win = CursorWallController.circuitWindowNanoseconds
-            if count > 0 && nowNs >= t0 && (nowNs &- t0) <= win { recent += 1 }
-            if count > 1 && nowNs >= t1 && (nowNs &- t1) <= win { recent += 1 }
-            if count > 2 && nowNs >= t2 && (nowNs &- t2) <= win { recent += 1 }
-            if count > 3 && nowNs >= t3 && (nowNs &- t3) <= win { recent += 1 }
-            if count > 4 && nowNs >= t4 && (nowNs &- t4) <= win { recent += 1 }
-            if count > 5 && nowNs >= t5 && (nowNs &- t5) <= win { recent += 1 }
+            let recent = withUnsafeBytes(of: times) { buf in
+                let ptr = buf.bindMemory(to: UInt64.self)
+                return (0..<count).reduce(0) { $0 + Self.withinWindow(ptr[$1], now: nowNs, win: win) }
+            }
             if recent > CursorWallController.maxTimeoutsInWindow {
                 tripped = true
                 trippedAtNs = nowNs
@@ -239,12 +192,7 @@ public final class CursorWallController: Sendable {
 
         mutating func resetExplicitly() -> Bool {
             let wasTripped = tripped
-            t0 = 0
-            t1 = 0
-            t2 = 0
-            t3 = 0
-            t4 = 0
-            t5 = 0
+            times = (0, 0, 0, 0, 0, 0)
             count = 0
             writeIdx = 0
             tripped = false
@@ -253,23 +201,16 @@ public final class CursorWallController: Sendable {
         }
 
         mutating func tryAutoHeal(nowNs: UInt64, cooldownNs: UInt64) -> Bool {
-            guard tripped, cooldownNs > 0, nowNs >= trippedAtNs, (nowNs &- trippedAtNs) >= cooldownNs
-            else {
+            guard tripped, cooldownNs > 0, nowNs >= trippedAtNs, (nowNs &- trippedAtNs) >= cooldownNs else {
                 return false
             }
-            var recoveriesInLastHour = 0
-            let hourWin = CursorWallController.autoRecoveryWindowNanoseconds
-            if recoveryCount > 0 && nowNs >= r0 && (nowNs &- r0) <= hourWin { recoveriesInLastHour += 1 }
-            if recoveryCount > 1 && nowNs >= r1 && (nowNs &- r1) <= hourWin { recoveriesInLastHour += 1 }
-            if recoveryCount > 2 && nowNs >= r2 && (nowNs &- r2) <= hourWin { recoveriesInLastHour += 1 }
-            guard recoveriesInLastHour < CursorWallController.maxAutoRecoveriesPerHour else {
-                return false
+            let win = CursorWallController.autoRecoveryWindowNanoseconds
+            let recent = withUnsafeBytes(of: recoveries) { buf in
+                let ptr = buf.bindMemory(to: UInt64.self)
+                return (0..<recoveryCount).reduce(0) { $0 + Self.withinWindow(ptr[$1], now: nowNs, win: win) }
             }
-            switch recoveryWriteIdx {
-            case 0: r0 = nowNs
-            case 1: r1 = nowNs
-            default: r2 = nowNs
-            }
+            guard recent < CursorWallController.maxAutoRecoveriesPerHour else { return false }
+            withUnsafeMutableBytes(of: &recoveries) { $0.bindMemory(to: UInt64.self)[recoveryWriteIdx] = nowNs }
             recoveryWriteIdx = (recoveryWriteIdx + 1) % 3
             if recoveryCount < 3 { recoveryCount += 1 }
             _ = resetExplicitly()
@@ -301,14 +242,12 @@ public final class CursorWallController: Sendable {
         var lastY: Double = .nan
     }
 
-    private let fastSnapshotLock = OSAllocatedUnfairLock<CursorWallFastSnapshot>(
-        initialState: CursorWallFastSnapshot()
-    )
+    private struct MonitorTokenBox: @unchecked Sendable { let token: Any }
+
+    private let fastSnapshotLock = OSAllocatedUnfairLock<CursorWallFastSnapshot>(initialState: CursorWallFastSnapshot())
     private let timeoutRingLock = OSAllocatedUnfairLock<TimeoutRing>(initialState: TimeoutRing())
     private let runtimeLock = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
-    private let tapWarpThrottleLock = OSAllocatedUnfairLock<TapWarpThrottleState>(
-        initialState: TapWarpThrottleState()
-    )
+    private let tapWarpThrottleLock = OSAllocatedUnfairLock<TapWarpThrottleState>(initialState: TapWarpThrottleState())
     private let swallowedStageDownMaskLock = OSAllocatedUnfairLock<UInt8>(initialState: 0)
 
     private let allowSessionEventTap: Bool
@@ -325,24 +264,16 @@ public final class CursorWallController: Sendable {
     private let diagnosticsSink: DiagnosticsSink?
 
     public static func liveCreateSessionEventTap(
-        callback: @escaping CGEventTapCallBack,
-        userInfo: UnsafeMutableRawPointer?
+        callback: @escaping CGEventTapCallBack, userInfo: UnsafeMutableRawPointer?
     ) -> CFMachPort? {
         CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: subscribedEventMask,
-            callback: callback,
-            userInfo: userInfo)
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: subscribedEventMask, callback: callback, userInfo: userInfo)
     }
 
     public init(
-        allowSessionEventTap: Bool = true,
-        tapCreator: TapCreator? = nil,
-        tapEnabler: @escaping TapEnabler = { port, en in
-            if let port { CGEvent.tapEnable(tap: port, enable: en) }
-        },
+        allowSessionEventTap: Bool = true, tapCreator: TapCreator? = nil,
+        tapEnabler: @escaping TapEnabler = { if let port = $0 { CGEvent.tapEnable(tap: port, enable: $1) } },
         cursorLocationProvider: @escaping @Sendable () -> StagePoint? = {
             CGEvent(source: nil).map { StagePoint($0.location) }
         },
@@ -350,9 +281,7 @@ public final class CursorWallController: Sendable {
             CGEventSource.flagsState(.combinedSessionState).rawValue
         },
         warpHandler: @escaping @Sendable (StagePoint) -> Void = StageEventMonitor.defaultWarpCursor,
-        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = {
-            DispatchTime.now().uptimeNanoseconds
-        },
+        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.nowNs },
         fallbackDebounceNanoseconds: UInt64 = CursorWallController.fallbackDebounceNanoseconds,
         tapWarpMinIntervalNanoseconds: UInt64 = CursorWallController.tapWarpMinIntervalNanoseconds,
         tapWarpMinDistancePoints: Double = CursorWallController.tapWarpMinDistancePoints,
@@ -373,45 +302,41 @@ public final class CursorWallController: Sendable {
         self.diagnosticsSink = diagnosticsSink
     }
 
-    deinit {
-        stop()
-    }
+    deinit { stop() }
 
     public var diagnosticState: CursorWallDiagnosticState {
-        let tripped = timeoutRingLock.withLock { $0.tripped }
-        let snap = fastSnapshotLock.withLock { $0 }
-        let backend = runtimeLock.withLock { $0.backend }
-        if tripped {
+        if timeoutRingLock.withLock({ $0.tripped }) {
             return CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: true)
         }
-        let canEnforce =
-            (backend == .cgeventtap)
-            || (backend == .nseventFallback && snap.allowHardwareWarp)
-        return CursorWallDiagnosticState(
-            backend: backend,
-            isActive: snap.isEnabled && canEnforce,
-            isTripped: false)
+        let snap = fastSnapshotLock.withLock { $0 }
+        let backend = runtimeLock.withLock { $0.backend }
+        let canEnforce = (backend == .cgeventtap) || (backend == .nseventFallback && snap.allowHardwareWarp)
+        return CursorWallDiagnosticState(backend: backend, isActive: snap.isEnabled && canEnforce, isTripped: false)
+    }
+
+    private func restoreBackendAfterUnTrip() -> (port: CFMachPort?, requestedSnap: CursorWallFastSnapshot) {
+        runtimeLock.withLock { s in
+            if s.tapPort != nil { s.backend = .cgeventtap }
+            else if s.globalMouseMonitorToken != nil { s.backend = .nseventFallback }
+            return (s.tapPort, s.latestRequestedSnapshot)
+        }
+    }
+
+    private static func removeMonitorOnMainThread(_ token: Any) {
+        let box = MonitorTokenBox(token: token)
+        if Thread.isMainThread { NSEvent.removeMonitor(box.token) }
+        else { DispatchQueue.main.async { NSEvent.removeMonitor(box.token) } }
     }
 
     @discardableResult
     public func attemptCooldownSelfHealIfEligible() -> Bool {
         let nowNs = uptimeNanosecondsProvider()
-        let healed = timeoutRingLock.withLock {
-            $0.tryAutoHeal(nowNs: nowNs, cooldownNs: circuitCooldownNs)
+        guard timeoutRingLock.withLock({ $0.tryAutoHeal(nowNs: nowNs, cooldownNs: circuitCooldownNs) }) else {
+            return false
         }
-        guard healed else { return false }
         tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
-        let (port, requestedSnap) = runtimeLock.withLock { s -> (CFMachPort?, CursorWallFastSnapshot) in
-            if s.tapPort != nil {
-                s.backend = .cgeventtap
-            } else if s.globalMouseMonitorToken != nil {
-                s.backend = .nseventFallback
-            }
-            return (s.tapPort, s.latestRequestedSnapshot)
-        }
-        if let port {
-            tapEnabler(port, true)
-        }
+        let (port, requestedSnap) = restoreBackendAfterUnTrip()
+        if let port { tapEnabler(port, true) }
         fastSnapshotLock.withLock { $0 = requestedSnap }
         publishDiagnostics()
         return true
@@ -421,33 +346,17 @@ public final class CursorWallController: Sendable {
         runtimeLock.withLock { $0.latestRequestedSnapshot = snapshot }
         if resetCircuitBreaker {
             tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
-            let wasTripped = timeoutRingLock.withLock { $0.resetExplicitly() }
-            if wasTripped {
-                let port = runtimeLock.withLock { s -> CFMachPort? in
-                    if s.tapPort != nil {
-                        s.backend = .cgeventtap
-                    } else if s.globalMouseMonitorToken != nil {
-                        s.backend = .nseventFallback
-                    }
-                    return s.tapPort
-                }
-                if port != nil {
-                    tapEnabler(port, true)
-                }
+            if timeoutRingLock.withLock({ $0.resetExplicitly() }), let port = restoreBackendAfterUnTrip().port {
+                tapEnabler(port, true)
             }
         } else {
             _ = attemptCooldownSelfHealIfEligible()
         }
-        let isTripped = timeoutRingLock.withLock { $0.tripped }
         var effective = snapshot
-        if isTripped {
-            effective.isEnabled = false
-        }
+        if timeoutRingLock.withLock({ $0.tripped }) { effective.isEnabled = false }
         let resolved = effective
         fastSnapshotLock.withLock { $0 = resolved }
-        if !resolved.isEnabled {
-            swallowedStageDownMaskLock.withLock { $0 = 0 }
-        }
+        if !resolved.isEnabled { swallowedStageDownMaskLock.withLock { $0 = 0 } }
         publishDiagnostics()
     }
 
@@ -456,15 +365,12 @@ public final class CursorWallController: Sendable {
         let registeredPtr = Self.tapCallbackRegistry.register(self)
         let tokenBits = UInt(bitPattern: registeredPtr)
         let attemptGen: UInt64 = runtimeLock.withLockUnchecked { s in
-            if let oldPtr = s.tapCallbackTokenPtr {
-                Self.tapCallbackRegistry.unregister(oldPtr)
-            }
+            if let oldPtr = s.tapCallbackTokenPtr { Self.tapCallbackRegistry.unregister(oldPtr) }
             s.tapCallbackTokenPtr = registeredPtr
             s.tapInstallGeneration &+= 1
             return s.tapInstallGeneration
         }
         let readyGate = DispatchSemaphore(value: 0)
-
         let thread = Thread { [tapCreator, tapEnabler, runtimeLock] in
             guard let rawPtr = UnsafeMutableRawPointer(bitPattern: tokenBits) else {
                 readyGate.signal()
@@ -473,15 +379,11 @@ public final class CursorWallController: Sendable {
             defer { Self.tapCallbackRegistry.unregister(rawPtr) }
             let port = tapCreator(
                 { _, type, event, userInfo in
-                    guard let ctrl = CursorWallController.tapCallbackRegistry.lookup(userInfo) else {
-                        return Unmanaged.passUnretained(event)
-                    }
-                    return ctrl.processTapCallback(type: type, event: event)
+                    CursorWallController.tapCallbackRegistry.lookup(userInfo)?
+                        .processTapCallback(type: type, event: event) ?? Unmanaged.passUnretained(event)
                 },
-                rawPtr
-            )
-            guard let port,
-                let loop = CFRunLoopGetCurrent(),
+                rawPtr)
+            guard let port, let loop = CFRunLoopGetCurrent(),
                 let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
             else {
                 if let port { CFMachPortInvalidate(port) }
@@ -490,11 +392,9 @@ public final class CursorWallController: Sendable {
             }
             CFRunLoopAddSource(loop, source, .commonModes)
             let shouldRun = runtimeLock.withLockUnchecked { s -> Bool in
-                if s.stopRequested || s.sessionGeneration != gen
-                    || s.tapInstallGeneration != attemptGen || s.tapPort != nil
-                {
-                    return false
-                }
+                guard !s.stopRequested, s.sessionGeneration == gen, s.tapInstallGeneration == attemptGen,
+                    s.tapPort == nil
+                else { return false }
                 s.tapPort = port
                 s.tapSource = source
                 s.tapRunLoop = loop
@@ -514,67 +414,50 @@ public final class CursorWallController: Sendable {
         thread.qualityOfService = .userInteractive
         thread.start()
         _ = readyGate.wait(timeout: .now() + .milliseconds(500))
-
         return runtimeLock.withLock { s -> Bool in
             guard s.sessionGeneration == gen else { return false }
             if s.tapPort != nil { return true }
-            if s.tapInstallGeneration == attemptGen {
-                s.tapInstallGeneration &+= 1
-            }
+            if s.tapInstallGeneration == attemptGen { s.tapInstallGeneration &+= 1 }
             return false
         }
     }
 
     public func start(installFallbackMonitorOnMainThread: Bool = true) {
-        let gen: UInt64? = runtimeLock.withLock { s -> UInt64? in
-            if s.started { return nil }
+        guard let gen = runtimeLock.withLock({ s -> UInt64? in
+            guard !s.started else { return nil }
             s.started = true
             s.stopRequested = false
             s.upgradingToTap = false
             s.sessionGeneration &+= 1
             return s.sessionGeneration
-        }
-        guard let gen else { return }
-
+        }) else { return }
         if allowSessionEventTap {
             if installSessionEventTapThread(generation: gen) {
                 publishDiagnostics()
                 return
             }
-            let stillCurrent = runtimeLock.withLock {
-                $0.started && !$0.stopRequested && $0.sessionGeneration == gen
+            guard runtimeLock.withLock({ $0.started && !$0.stopRequested && $0.sessionGeneration == gen }) else {
+                return
             }
-            guard stillCurrent else { return }
         }
-
         if installFallbackMonitorOnMainThread {
             let installBlock: @Sendable () -> Void = { [weak self] in
                 guard let self else { return }
-                let tok = NSEvent.addGlobalMonitorForEvents(matching: [
-                    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-                ]) { [weak self] _ in
-                    _ = self?.evaluateFallbackMonitorTick()
-                }
+                let tok = NSEvent.addGlobalMonitorForEvents(
+                    matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+                ) { [weak self] _ in _ = self?.evaluateFallbackMonitorTick() }
                 self.runtimeLock.withLockUnchecked {
                     if $0.started && !$0.stopRequested && $0.sessionGeneration == gen && $0.tapPort == nil {
                         $0.globalMouseMonitorToken = tok
                         $0.backend = .nseventFallback
-                    } else if let tok {
-                        NSEvent.removeMonitor(tok)
-                    }
+                    } else if let tok { NSEvent.removeMonitor(tok) }
                 }
                 self.publishDiagnostics()
             }
-            if Thread.isMainThread {
-                installBlock()
-            } else {
-                DispatchQueue.main.async(execute: installBlock)
-            }
+            if Thread.isMainThread { installBlock() } else { DispatchQueue.main.async(execute: installBlock) }
         } else {
             runtimeLock.withLockUnchecked {
-                if $0.sessionGeneration == gen && $0.tapPort == nil {
-                    $0.backend = .disabled
-                }
+                if $0.sessionGeneration == gen && $0.tapPort == nil { $0.backend = .disabled }
             }
             publishDiagnostics()
         }
@@ -584,34 +467,22 @@ public final class CursorWallController: Sendable {
     public func tryUpgradeToEventTapIfNeeded() -> Bool {
         _ = attemptCooldownSelfHealIfEligible()
         guard allowSessionEventTap, !timeoutRingLock.withLock({ $0.tripped }) else { return false }
-        let gen: UInt64? = runtimeLock.withLock { s -> UInt64? in
-            guard s.started, !s.stopRequested, !s.upgradingToTap,
-                s.backend == .nseventFallback, s.tapPort == nil
-            else {
-                return nil
-            }
+        guard let gen = runtimeLock.withLock({ s -> UInt64? in
+            guard s.started, !s.stopRequested, !s.upgradingToTap, s.backend == .nseventFallback, s.tapPort == nil
+            else { return nil }
             s.upgradingToTap = true
             s.sessionGeneration &+= 1
             return s.sessionGeneration
-        }
-        guard let gen else { return false }
+        }) else { return false }
         let upgraded = installSessionEventTapThread(generation: gen)
         let oldMonitorToken: Any? = runtimeLock.withLockUnchecked { s -> Any? in
             s.upgradingToTap = false
             guard upgraded, s.sessionGeneration == gen, s.tapPort != nil else { return nil }
-            let old = s.globalMouseMonitorToken
-            s.globalMouseMonitorToken = nil
-            return old
+            defer { s.globalMouseMonitorToken = nil }
+            return s.globalMouseMonitorToken
         }
         guard upgraded else { return false }
-        if let oldMonitorToken {
-            let box = MonitorTokenBox(oldMonitorToken)
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(box.token)
-            } else {
-                DispatchQueue.main.async { NSEvent.removeMonitor(box.token) }
-            }
-        }
+        if let oldMonitorToken { Self.removeMonitorOnMainThread(oldMonitorToken) }
         tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
         publishDiagnostics()
         return true
@@ -638,72 +509,45 @@ public final class CursorWallController: Sendable {
             CFMachPortInvalidate(port)
         }
         if let loop = old.tapRunLoop {
-            if let src = old.tapSource {
-                CFRunLoopRemoveSource(loop, src, .commonModes)
-            }
+            if let src = old.tapSource { CFRunLoopRemoveSource(loop, src, .commonModes) }
             CFRunLoopStop(loop)
             CFRunLoopWakeUp(loop)
         }
-        if let token = old.globalMouseMonitorToken {
-            let box = MonitorTokenBox(token)
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(box.token)
-            } else {
-                DispatchQueue.main.async { NSEvent.removeMonitor(box.token) }
-            }
-        }
+        if let token = old.globalMouseMonitorToken { Self.removeMonitorOnMainThread(token) }
         publishDiagnostics()
-    }
-
-    private struct MonitorTokenBox: @unchecked Sendable {
-        let token: Any
-        init(_ token: Any) { self.token = token }
     }
 
     @inline(__always)
     private static func buttonBit(for type: CGEventType) -> UInt8 {
         switch type {
-        case .leftMouseDown, .leftMouseUp, .leftMouseDragged:
-            return 1 << 0
-        case .rightMouseDown, .rightMouseUp, .rightMouseDragged:
-            return 1 << 1
-        case .otherMouseDown, .otherMouseUp, .otherMouseDragged:
-            return 1 << 2
-        default:
-            return 0
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged: 1 << 0
+        case .rightMouseDown, .rightMouseUp, .rightMouseDragged: 1 << 1
+        case .otherMouseDown, .otherMouseUp, .otherMouseDragged: 1 << 2
+        default: 0
         }
     }
 
     @inline(__always)
-    private static func isMouseDown(_ type: CGEventType) -> Bool {
-        type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+    private static func isMouseDown(_ t: CGEventType) -> Bool {
+        t == .leftMouseDown || t == .rightMouseDown || t == .otherMouseDown
     }
-
     @inline(__always)
-    private static func isMouseUp(_ type: CGEventType) -> Bool {
-        type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp
+    private static func isMouseUp(_ t: CGEventType) -> Bool {
+        t == .leftMouseUp || t == .rightMouseUp || t == .otherMouseUp
     }
-
     @inline(__always)
-    private static func isMouseDragged(_ type: CGEventType) -> Bool {
-        type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
+    private static func isMouseDragged(_ t: CGEventType) -> Bool {
+        t == .leftMouseDragged || t == .rightMouseDragged || t == .otherMouseDragged
     }
 
     @inline(__always)
     internal func processTapCallback(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        switch evaluateTapDisposition(type: type, event: event) {
-        case .swallow:
-            return nil
-        case .passthrough, .clampedMove:
-            return Unmanaged.passUnretained(event)
-        }
+        evaluateTapDisposition(type: type, event: event) == .swallow ? nil : Unmanaged.passUnretained(event)
     }
 
     @discardableResult
     internal func handleSimulatedEvent(type: CGEventType, event: CGEvent) -> StagePoint? {
-        if case .clampedMove(let clamped) = evaluateTapDisposition(type: type, event: event) {
-            return clamped
-        }
+        if case .clampedMove(let clamped) = evaluateTapDisposition(type: type, event: event) { return clamped }
         return nil
     }
 
@@ -713,8 +557,7 @@ public final class CursorWallController: Sendable {
             let port = runtimeLock.withLockUnchecked { $0.tapPort }
             if type == .tapDisabledByTimeout {
                 let nowNs = uptimeNanosecondsProvider()
-                let trippedNow = timeoutRingLock.withLock { $0.recordAndCheckTrip(nowNs: nowNs) }
-                if trippedNow {
+                if timeoutRingLock.withLock({ $0.recordAndCheckTrip(nowNs: nowNs) }) {
                     fastSnapshotLock.withLock { $0.isEnabled = false }
                     swallowedStageDownMaskLock.withLock { $0 = 0 }
                     runtimeLock.withLockUnchecked { $0.backend = .disabled }
@@ -728,39 +571,22 @@ public final class CursorWallController: Sendable {
             tapEnabler(port, true)
             return .passthrough
         }
-
         let snap = fastSnapshotLock.withLock { $0 }
         guard snap.isEnabled else { return .passthrough }
-
         let loc = event.location
-        let flagsRaw = event.flags.rawValue
-        let userData = event.getIntegerValueField(.eventSourceUserData)
-
-        if type == .scrollWheel {
-            guard !snap.allowHardwareWarp else { return .passthrough }
-            let blocked =
-                snap.evaluatePoint(
-                    x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData) != nil
-            return blocked ? .swallow : .passthrough
-        }
-
+        let clampedPoint = snap.evaluatePoint(
+            x: Double(loc.x), y: Double(loc.y), flagsRaw: event.flags.rawValue,
+            userData: event.getIntegerValueField(.eventSourceUserData))
+        if type == .scrollWheel { return (!snap.allowHardwareWarp && clampedPoint != nil) ? .swallow : .passthrough }
         if Self.isMouseDown(type) {
             let bit = Self.buttonBit(for: type)
-            guard !snap.allowHardwareWarp else {
-                swallowedStageDownMaskLock.withLock { $0 &= ~bit }
-                return .passthrough
-            }
-            let blocked =
-                snap.evaluatePoint(
-                    x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData) != nil
-            if blocked {
+            if !snap.allowHardwareWarp && clampedPoint != nil {
                 swallowedStageDownMaskLock.withLock { $0 |= bit }
                 return .swallow
             }
             swallowedStageDownMaskLock.withLock { $0 &= ~bit }
             return .passthrough
         }
-
         if Self.isMouseUp(type) {
             let bit = Self.buttonBit(for: type)
             let wasSwallowed = swallowedStageDownMaskLock.withLock { mask -> Bool in
@@ -768,39 +594,17 @@ public final class CursorWallController: Sendable {
                 mask &= ~bit
                 return hit
             }
-            if wasSwallowed {
-                return .swallow
-            }
-            guard !snap.allowHardwareWarp,
-                let clamped = snap.evaluatePoint(
-                    x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData)
-            else {
-                return .passthrough
-            }
+            if wasSwallowed { return .swallow }
+            guard !snap.allowHardwareWarp, let clamped = clampedPoint else { return .passthrough }
             event.location = clamped.cgPoint
             return .clampedMove(clamped)
         }
-
-        if Self.isMouseDragged(type) && !snap.allowHardwareWarp {
-            let bit = Self.buttonBit(for: type)
-            if (swallowedStageDownMaskLock.withLock { $0 } & bit) != 0 {
-                return .swallow
-            }
-        }
-
-        guard
-            let clamped = snap.evaluatePoint(
-                x: Double(loc.x),
-                y: Double(loc.y),
-                flagsRaw: flagsRaw,
-                userData: userData)
-        else {
-            return .passthrough
-        }
+        if Self.isMouseDragged(type) && !snap.allowHardwareWarp
+            && (swallowedStageDownMaskLock.withLock { $0 } & Self.buttonBit(for: type)) != 0
+        { return .swallow }
+        guard let clamped = clampedPoint else { return .passthrough }
         event.location = clamped.cgPoint
-        if snap.allowHardwareWarp && shouldPerformTapWarp(to: clamped) {
-            warpHandler(clamped)
-        }
+        if snap.allowHardwareWarp && shouldPerformTapWarp(to: clamped) { warpHandler(clamped) }
         return .clampedMove(clamped)
     }
 
@@ -812,23 +616,13 @@ public final class CursorWallController: Sendable {
         let nowNs = uptimeNanosecondsProvider()
         return tapWarpThrottleLock.withLock { st -> Bool in
             let hasPrev = st.lastWarpNs != 0 && !st.lastX.isNaN && !st.lastY.isNaN
-            if !hasPrev {
-                st.lastWarpNs = nowNs
-                st.lastX = clamped.x
-                st.lastY = clamped.y
-                return true
-            }
-            let elapsed = nowNs >= st.lastWarpNs ? (nowNs &- st.lastWarpNs) : minInterval
-            if minInterval > 0 && elapsed < minInterval {
-                return false
-            }
-            if minDistSq > 0 {
-                let dx = clamped.x - st.lastX
-                let dy = clamped.y - st.lastY
-                let distSq = dx * dx + dy * dy
-                let stale = elapsed >= Self.tapWarpForceResyncNanoseconds
-                if distSq < minDistSq && !stale {
-                    return false
+            if hasPrev {
+                let elapsed = nowNs >= st.lastWarpNs ? (nowNs &- st.lastWarpNs) : minInterval
+                if minInterval > 0 && elapsed < minInterval { return false }
+                if minDistSq > 0 {
+                    let dx = clamped.x - st.lastX
+                    let dy = clamped.y - st.lastY
+                    if dx * dx + dy * dy < minDistSq && elapsed < Self.tapWarpForceResyncNanoseconds { return false }
                 }
             }
             st.lastWarpNs = nowNs
@@ -841,34 +635,24 @@ public final class CursorWallController: Sendable {
     @discardableResult
     internal func evaluateFallbackMonitorTick(flagsRaw: UInt64? = nil) -> StagePoint? {
         let snap = fastSnapshotLock.withLock { $0 }
-        guard snap.isEnabled, snap.allowHardwareWarp, let cursor = cursorLocationProvider() else {
-            return nil
-        }
+        guard snap.isEnabled, snap.allowHardwareWarp, let cursor = cursorLocationProvider() else { return nil }
         let nowNs = uptimeNanosecondsProvider()
         let allowed = runtimeLock.withLockUnchecked { s -> Bool in
-            if fallbackDebounceNs > 0 && s.lastFallbackWarpNs != 0
-                && nowNs >= s.lastFallbackWarpNs && (nowNs &- s.lastFallbackWarpNs) < fallbackDebounceNs
-            {
-                return false
-            }
+            if fallbackDebounceNs > 0 && s.lastFallbackWarpNs != 0 && nowNs >= s.lastFallbackWarpNs
+                && (nowNs &- s.lastFallbackWarpNs) < fallbackDebounceNs
+            { return false }
             s.lastFallbackWarpNs = nowNs
             return true
         }
-        let resolvedFlags = flagsRaw ?? modifierFlagsProvider()
         guard allowed,
             let clamped = snap.evaluatePoint(
-                x: cursor.x, y: cursor.y, flagsRaw: resolvedFlags, userData: 0)
-        else {
-            return nil
-        }
+                x: cursor.x, y: cursor.y, flagsRaw: flagsRaw ?? modifierFlagsProvider(), userData: 0)
+        else { return nil }
         warpHandler(clamped)
         return clamped
     }
 
-    private func publishDiagnostics() {
-        diagnosticsSink?(diagnosticState)
-    }
-
+    private func publishDiagnostics() { diagnosticsSink?(diagnosticState) }
     private func publishDiagnosticsAsync() {
         guard let sink = diagnosticsSink else { return }
         let snap = diagnosticState

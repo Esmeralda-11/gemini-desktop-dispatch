@@ -156,7 +156,7 @@ public actor VirtualStageManager: StageControlling {
         headlessIdleGraceNanoseconds: UInt64 = VirtualStageManager.defaultHeadlessIdleGraceNanoseconds,
         reconfigFreezeTimeoutNanoseconds: UInt64 = VirtualStageManager.reconfigFreezeSafetyTimeoutNanoseconds,
         wakeHeadlessSettleNanoseconds: UInt64 = VirtualStageManager.defaultWakeHeadlessSettleNanoseconds,
-        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.nowNs },
         maxMainDisplayCorrections: Int = 2,
         maxWindowMoveAttempts: Int = 3,
         daemonPID: Int32? = nil

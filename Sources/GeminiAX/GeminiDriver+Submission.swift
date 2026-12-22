@@ -421,7 +421,7 @@ extension GeminiDriver {
         timeout: TimeInterval = 2.0,
         pollNanoseconds: UInt64 = 100_000_000,
         repressDelaySeconds: TimeInterval = 0.40,
-        now: () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 },
+        now: () -> TimeInterval = { Double(DispatchTime.nowNs) / 1_000_000_000.0 },
         sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         selectConversation: (String) async -> StopTurnSelectionOutcome,
         hasStopButton: () -> Bool,

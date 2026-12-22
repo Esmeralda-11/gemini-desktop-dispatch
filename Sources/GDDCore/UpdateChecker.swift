@@ -89,7 +89,7 @@ public enum UpdateChecker {
     }
 
     public static func parseVersion(_ raw: String) -> (Int, Int, Int)? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        var s = raw.trimmed[...]
         if s.first == "v" || s.first == "V" { s.removeFirst() }
         let p = s.split(separator: ".", omittingEmptySubsequences: false)
         guard p.count == 3, p.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (0x30...0x39).contains($0) } }),
@@ -104,7 +104,7 @@ public enum UpdateChecker {
     }
 
     public static func isOfficialRemoteOriginURL(_ raw: String) -> Bool {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var s = raw.lowerTrimmed
         while s.hasSuffix("/") { s.removeLast() }
         if s.hasSuffix(".git") { s.removeLast(4) }
         let canonicalHTTPS = String(repoCloneURL.lowercased().dropLast(4))
@@ -193,16 +193,20 @@ public enum UpdateChecker {
         return Darwin.lstat(path, &st) == 0 ? (st.st_mode & S_IFMT) : nil
     }
 
-    private static func resolveNonSymlinkDirectoryPath(_ rawPath: String) -> String? {
-        if rawPath.contains("\0") || rawPath.contains("\n") || rawPath.contains("\r") { return nil }
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func normalizePathParts(_ rawPath: String) -> [String]? {
+        guard !rawPath.contains("\0"), !rawPath.contains("\n"), !rawPath.contains("\r") else { return nil }
+        let trimmed = rawPath.trimmed
         guard !trimmed.isEmpty else { return nil }
-        let expanded = NSString(string: trimmed).expandingTildeInPath
+        let expanded = trimmed.expandedTildePath
         let absPath =
             expanded.hasPrefix("/")
             ? expanded
             : (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(expanded)
-        let parts = absPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        return absPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    private static func resolveNonSymlinkDirectoryPath(_ rawPath: String) -> String? {
+        guard let parts = normalizePathParts(rawPath) else { return nil }
         var stack: [String] = []
         for part in parts {
             if part == "." { continue }
@@ -214,11 +218,10 @@ public enum UpdateChecker {
             stack.append(part)
             let prefix = "/" + stack.joined(separator: "/")
             var st = Darwin.stat()
-            if stack.count == 1 && systemRootSymlinkExemptions.contains(prefix) {
-                guard stat(prefix, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
-            } else {
-                guard Darwin.lstat(prefix, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
-            }
+            let ok =
+                (stack.count == 1 && systemRootSymlinkExemptions.contains(prefix))
+                ? stat(prefix, &st) == 0 : Darwin.lstat(prefix, &st) == 0
+            guard ok, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
         }
         let resolved = "/" + stack.joined(separator: "/")
         guard !stack.isEmpty, !systemRootSymlinkExemptions.contains(resolved) else { return nil }
@@ -227,14 +230,7 @@ public enum UpdateChecker {
 
     private static func hasExistingCheckoutOrTamperedPath(_ rawPath: String) -> Bool {
         if rawPath.contains("\0") || rawPath.contains("\n") || rawPath.contains("\r") { return true }
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let expanded = NSString(string: trimmed).expandingTildeInPath
-        let absPath =
-            expanded.hasPrefix("/")
-            ? expanded
-            : (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(expanded)
-        let parts = absPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let parts = normalizePathParts(rawPath) else { return false }
         var stack: [String] = []
         for (idx, part) in parts.enumerated() {
             if part == "." { continue }
@@ -250,8 +246,7 @@ public enum UpdateChecker {
             }
             var st = Darwin.stat()
             if Darwin.lstat(prefix, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFLNK { return true }
-                if idx == parts.count - 1 { return true }
+                if (st.st_mode & S_IFMT) == S_IFLNK || idx == parts.count - 1 { return true }
             } else {
                 return errno != ENOENT
             }
@@ -338,7 +333,7 @@ public enum UpdateChecker {
 
     public static func checkRemoteVersionStrict(
         stateDir: URL? = nil,
-        now: Double = Date().timeIntervalSince1970,
+        now: Double = Date.nowUnix,
         currentVersion: String = Tools.version,
         fetcher: (@Sendable (URL) async throws -> Data)? = nil
     ) async throws -> UpdateStatusSnapshot {
@@ -408,7 +403,7 @@ public enum UpdateChecker {
     @discardableResult
     public static func refreshIfDue(
         stateDir: URL? = nil,
-        now: Double = Date().timeIntervalSince1970,
+        now: Double = Date.nowUnix,
         force: Bool = false,
         currentVersion: String = Tools.version,
         fetcher: (@Sendable (URL) async throws -> Data)? = nil
@@ -479,9 +474,9 @@ public enum UpdateChecker {
                     "源码目录远端 origin 非官方仓库 Esmeralda-11/gemini-desktop-dispatch，已拒绝自动升级。")
             }
             let branch = (try await step("/usr/bin/git", ["symbolic-ref", "--short", "-q", "HEAD"], cwd))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmed
             let dirty = (try await step("/usr/bin/git", ["--no-optional-locks", "status", "--porcelain=v1"], cwd))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmed
             guard branch == "main", dirty.isEmpty else {
                 throw CommandParseError.invalidInput("本地源码目录必须位于干净的 main 分支才能自动升级。")
             }

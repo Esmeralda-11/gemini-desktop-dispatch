@@ -10,20 +10,6 @@ internal func cfSafeCast<T>(_ raw: CFTypeRef?, expectedTypeID: CFTypeID, as type
     return unsafeBitCast(ref, to: type)
 }
 
-extension StringProtocol {
-    @inline(__always)
-    internal var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    @inline(__always)
-    internal var trimmedLower: String { trimmed.lowercased() }
-
-    @inline(__always)
-    internal var trimmedNonEmpty: String? {
-        let value = trimmed
-        return value.isEmpty ? nil : value
-    }
-}
-
 @inline(__always)
 internal func sleepMs(_ ms: UInt64) async {
     if ms > 0 { try? await Task.sleep(nanoseconds: ms * 1_000_000) }

@@ -57,14 +57,14 @@ public struct StatusBeacon: Codable, Sendable, Equatable {
         runNonce = try c.decodeIfPresent(String.self, forKey: .runNonce)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
         let rawStatus = (try c.decodeIfPresent(String.self, forKey: .status))?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .lowerTrimmed
         status = (rawStatus == "completed") ? "done" : rawStatus
         outputs = try c.decodeIfPresent([String].self, forKey: .outputs)
         blockingIssues = try c.decodeIfPresent([String].self, forKey: .blockingIssues)
     }
 
     public static func normalizeNonce(_ raw: String?) -> String {
-        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        raw?.lowerTrimmed ?? ""
     }
 
     public static func matchesNormalizedNonce(_ expected: String?, candidate: String?) -> Bool {
@@ -269,7 +269,7 @@ extension WorkspaceEngine {
                     if kind == .ok, let norm {
                         safePaths.append(norm)
                     } else {
-                        let candidate = norm ?? p.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let candidate = norm ?? p.trimmed
                         if !candidate.isEmpty && !candidate.contains("\0") {
                             blockedStagingPaths.append(candidate)
                         }
@@ -310,11 +310,11 @@ extension WorkspaceEngine {
                 }
             }
             let head = (try await Self.runGitAsync(cwd: ws, args: ["rev-parse", "HEAD"])).stdoutString
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmed
             aheadCommits =
                 Int(
                     (try await Self.runGitAsync(cwd: ws, args: ["rev-list", "--count", "\(base)..\(head)"]))
-                        .stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                        .stdoutString.trimmed) ?? 0
             if aheadCommits > 0 {
                 changedFiles = Self.parseNulPaths(
                     (try await Self.runGitAsync(
@@ -474,7 +474,7 @@ extension WorkspaceEngine {
         spec: String, scrubbed: String
     )? {
         guard let repoPath, !repoPath.isEmpty,
-            let trimmed = rawDiff?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let trimmed = rawDiff?.trimmed,
             !trimmed.isEmpty,
             FileManager.default.fileExists(atPath: (repoPath as NSString).appendingPathComponent(".git"))
         else { return nil }
@@ -543,7 +543,7 @@ extension WorkspaceEngine {
                     outputFiles.append(dst.path)
                     if primaryMarkdown == nil, ["md", "txt"].contains(item.pathExtension.lowercased()),
                         let txt = try? String(contentsOf: dst, encoding: .utf8),
-                        !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        !txt.trimmed.isEmpty
                     {
                         primaryMarkdown = Security.scrubSecrets(txt)
                     }

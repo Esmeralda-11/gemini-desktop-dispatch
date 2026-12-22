@@ -465,7 +465,7 @@ public enum UnreadSidebarInspector {
             in: .whitespacesAndNewlines)
         for marker in ["，键盘快捷键为", ", 键盘快捷键为", ", keyboard shortcut", "，keyboard shortcut"] {
             if let r = cleaned.range(of: marker, options: [.caseInsensitive, .backwards]) {
-                cleaned = String(cleaned[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                cleaned = String(cleaned[..<r.lowerBound]).trimmed
             }
         }
         return cleaned
@@ -696,8 +696,8 @@ public enum FailureReasonSanitizer {
             raw?.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(
                 in: .whitespacesAndNewlines) ?? ""
         if !cleaned.isEmpty && !isVagueOrIconOnly(cleaned) { return cleaned }
-        let st = stage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ex = extraContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let st = stage.trimmed
+        let ex = extraContext?.trimmed ?? ""
         let fields = [
             st.isEmpty ? nil : "stage=\(st)",
             slotId.flatMap { (!$0.isEmpty && $0 != "claiming") ? "slot=\($0)" : nil },
