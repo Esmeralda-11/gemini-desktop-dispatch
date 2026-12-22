@@ -477,6 +477,11 @@ public struct DaemonClient: Sendable {
             let limit = max(1, obj["limit"]?.intValue ?? 100)
             let dynamicMs = min(2_100_000, max(180_000, limit * 8_000 + 30_000))
             return Int32(max(Int(baseTimeoutMs), dynamicMs))
+        case .inspect:
+            if obj["live_smoke"]?.boolValue == true {
+                return Int32(max(Int(baseTimeoutMs), 60_000))
+            }
+            return Int32(max(50, Int(baseTimeoutMs)))
         default: return Int32(max(50, Int(baseTimeoutMs)))
         }
     }

@@ -75,6 +75,7 @@ extension GeminiDriver {
         recentMouseClickAgeSeconds: () -> Double,
         clampBeforeAttempt: (Bool) async -> Bool,
         refreshButton: () -> Button?,
+        shouldFinishBeforeAttempt: ((_ attempt: Int, _ button: Button) async -> Output?)? = nil,
         openMenu: (Button) -> AXAsyncPressToken,
         pollMenu: (Button) -> (menuCount: Int, matchedItem: Item?),
         cleanupAttempt: (Button, AXAsyncPressToken) -> Void,
@@ -91,6 +92,9 @@ extension GeminiDriver {
         var attempt = 0
         while attempt < attemptLimit {
             try Task.checkCancellation()
+            if let earlyOut = await shouldFinishBeforeAttempt?(attempt, activeButton) {
+                return earlyOut
+            }
             let token = openMenu(activeButton)
             var sawAnyMenu = false
             var lastMenuCount = 0
@@ -166,10 +170,18 @@ extension GeminiDriver {
             recentMouseClickAgeSeconds: recentMouseClickAgeSeconds,
             clampBeforeAttempt: clampBeforeAttempt,
             refreshButton: refreshButton,
+            shouldFinishBeforeAttempt: { attempt, button in
+                guard attempt > 0, let verifyEffect, await verifyEffect() else { return nil }
+                return (button, nil)
+            },
             openMenu: openMenu,
             pollMenu: pollMenu,
             cleanupAttempt: { btn, tok in cleanupAttempt(btn, tok) }
         ) { attempt, budget, button, token, sawAnyMenu, lastMenuCount, matchedItem in
+            if attempt > 0, let verifyEffect, await verifyEffect() {
+                cleanupAttempt(button, token)
+                return .finish((button, nil))
+            }
             guard let item = matchedItem else {
                 if (sawAnyMenu && lastMenuCount > 0) || attempt + 1 >= budget {
                     cleanupAttempt(button, token)
@@ -214,6 +226,8 @@ extension GeminiDriver {
         notFoundError: @autoclosure () -> Error,
         pressFailedMessage: (AXError) -> String,
         settleNanoseconds: UInt64 = 20_000_000,
+        verifyTimeoutSeconds: TimeInterval = 0.45,
+        finalVerifyTimeoutSeconds: TimeInterval = 1.5,
         verifySinglePass: Bool = false,
         verifyEffect: (() async -> Bool)? = nil,
         in window: AXUIElement,
@@ -235,6 +249,8 @@ extension GeminiDriver {
             initialButton: activeBtn,
             maxAttempts: 3,
             settleNanoseconds: settleNanoseconds,
+            verifyTimeoutSeconds: verifyTimeoutSeconds,
+            finalVerifyTimeoutSeconds: finalVerifyTimeoutSeconds,
             verifySinglePass: verifySinglePass,
             clampBeforeAttempt: { force in
                 await self.clampWindowForPopupMenuIfNeeded(
@@ -368,6 +384,8 @@ extension GeminiDriver {
                         "Failed to enable Generate image tool (AXError \($0.rawValue))."
                     },
                     settleNanoseconds: 25_000_000,
+                    verifyTimeoutSeconds: 1.8,
+                    finalVerifyTimeoutSeconds: 2.2,
                     verifyEffect: isChipActiveNow,
                     in: window, appEl: appEl, pid: pid)
             },
@@ -508,6 +526,56 @@ extension GeminiDriver {
 
     internal func countComposerAttachments(in window: AXUIElement) async -> Int {
         await snapshotComposerPane(in: window).map(GeminiSelectors.countComposerImageAttachments) ?? 0
+    }
+
+    internal func removeComposerAttachmentsIfPresent(in window: AXUIElement) async {
+        for _ in 0..<8 {
+            let beforeCount = await countComposerAttachments(in: window)
+            guard beforeCount > 0 else { return }
+            let pane = ax.findRightPaneElement(in: window) ?? window
+            let folderChipName =
+                (await snapshotComposerPane(in: window))
+                .flatMap(GeminiSelectors.detectAttachedFolderName)?.lowercased()
+            let buttons = ax.findAllElements(
+                in: pane, maxDepth: 10, outlineRowLimit: 1, skipMessageListRows: true,
+                skipRoles: Self.nonControlRoles
+            ) { $0.role == "AXButton" }
+            var triggered = false
+            for btn in buttons {
+                let node = ax.readShallowNode(btn)
+                guard GeminiSelectors.isPreviewAttachmentButton(node) else { continue }
+                if let action = GeminiSelectors.matchingRemoveAttachmentActionName(
+                    in: ax.copyActionNames(btn))
+                {
+                    if Self.isPressAccepted(ax.performAction(btn, action)) {
+                        triggered = true
+                        break
+                    }
+                }
+            }
+            if !triggered {
+                for (idx, btn) in buttons.enumerated() {
+                    let node = ax.readShallowNode(btn)
+                    guard GeminiSelectors.isRemoveAttachmentButton(node) else { continue }
+                    if let folderChipName, idx + 1 < buttons.count {
+                        let nextLabel =
+                            (ax.readShallowNode(buttons[idx + 1]).primaryLabel ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if nextLabel == folderChipName { continue }
+                    }
+                    if Self.isPressAccepted(ax.press(btn)) {
+                        triggered = true
+                        break
+                    }
+                }
+            }
+            guard triggered else { return }
+            _ = try? await Self.awaitCondition(
+                timeout: 0.8, pollNanoseconds: 50_000_000, evaluateFirst: false
+            ) { () -> Bool? in
+                await self.countComposerAttachments(in: window) < beforeCount ? true : nil
+            }
+        }
     }
 
     internal func hasComposerAttachmentUploading(in window: AXUIElement) async -> Bool {

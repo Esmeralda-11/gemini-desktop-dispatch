@@ -765,4 +765,135 @@ struct V582BlindReviewClosureAXTests {
                 promptTail: tailB
             ) == false)
     }
+
+    @Test(
+        "Live-smoke Step 2 & 3: anti-double-toggle retry guard, Tools help match & custom remove-attachment action"
+    )
+    func liveSmokeAntiDoubleToggleAndCustomRemoveAttachmentAction() async throws {
+        // 1. Delayed SwiftUI remount landing after attempt 0 verify timeout MUST finish before attempt 1
+        //    opens the menu or presses a toggle menu item a second time (prevents ON -> OFF double toggle).
+        let openCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let pressCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let toggledOn = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let delayedLanded = OSAllocatedUnfairLock<Bool>(initialState: false)
+        _ = try await GeminiDriver.driveVerifiedPopupMenuSelection(
+            initialButton: "tools-btn",
+            maxAttempts: 3,
+            pollIntervalsNanoseconds: [0],
+            settleNanoseconds: 0,
+            verifyTimeoutSeconds: 0.01,
+            finalVerifyTimeoutSeconds: 0.05,
+            verifyPollNanoseconds: 5_000_000,
+            mouseClickBackoffNanoseconds: 0,
+            recentMouseClickAgeSeconds: { 10.0 },
+            refreshButton: { "tools-btn" },
+            openMenu: { _ in
+                openCount.withLock { $0 += 1 }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in (1, "生成图片") },
+            pressItem: { _ in
+                pressCount.withLock { $0 += 1 }
+                toggledOn.withLock { $0.toggle() }
+                return .success
+            },
+            verifyEffect: {
+                delayedLanded.withLock { $0 } && toggledOn.withLock { $0 }
+            },
+            cleanupAttempt: { _, _ in
+                // Delayed SwiftUI remount completes during cleanup before attempt 1 begins.
+                delayedLanded.withLock { $0 = true }
+            },
+            notFoundError: { DriverError.unavailable("missing") },
+            pressFailedMessage: { "failed \($0.rawValue)" }
+        )
+        #expect(openCount.withLock { $0 } == 1)
+        #expect(pressCount.withLock { $0 } == 1)
+        #expect(toggledOn.withLock { $0 } == true)
+
+        // 2. If the delayed remount completes WHILE attempt 1's popup menu is opening,
+        //    `driveVerifiedPopupMenuSelection` cancels the menu without pressing the toggle again.
+        let openCount2 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let pressCount2 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cleanupCount2 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let effectDuringMenu2 = OSAllocatedUnfairLock<Bool>(initialState: false)
+        _ = try await GeminiDriver.driveVerifiedPopupMenuSelection(
+            initialButton: "tools-btn",
+            maxAttempts: 3,
+            pollIntervalsNanoseconds: [0],
+            settleNanoseconds: 0,
+            verifyTimeoutSeconds: 0.01,
+            finalVerifyTimeoutSeconds: 0.05,
+            verifyPollNanoseconds: 5_000_000,
+            mouseClickBackoffNanoseconds: 0,
+            recentMouseClickAgeSeconds: { 10.0 },
+            refreshButton: { "tools-btn" },
+            openMenu: { _ in
+                let n = openCount2.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if n == 2 { effectDuringMenu2.withLock { $0 = true } }
+                let tok = AXAsyncPressToken()
+                tok.complete(with: .success)
+                return tok
+            },
+            pollMenu: { _ in (1, "生成图片") },
+            pressItem: { _ in
+                pressCount2.withLock { $0 += 1 }
+                return .success
+            },
+            verifyEffect: { effectDuringMenu2.withLock { $0 } },
+            cleanupAttempt: { _, _ in cleanupCount2.withLock { $0 += 1 } },
+            notFoundError: { DriverError.unavailable("missing") },
+            pressFailedMessage: { "failed \($0.rawValue)" }
+        )
+        #expect(openCount2.withLock { $0 } == 2)
+        #expect(pressCount2.withLock { $0 } == 1)
+        #expect(cleanupCount2.withLock { $0 } == 2)
+
+        // 3. Real live Gemini.app Tools button (`d="附加", h="添加文件和工具 (⌘U)"`) matches Tier-1 explicit Tools,
+        //    while bare `d="附加"` without Tools help stays Tier-2 fallback.
+        let liveToolsBtn = AXNode(
+            role: "AXButton", description: "附加", enabled: true, help: "添加文件和工具 (⌘U)")
+        let bareAttachBtn = AXNode(role: "AXButton", description: "附加", enabled: true)
+        #expect(GeminiSelectors.isExplicitToolsMenuButton(liveToolsBtn) == true)
+        #expect(GeminiSelectors.isExplicitToolsMenuButton(bareAttachBtn) == false)
+        #expect(GeminiSelectors.isFallbackAttachToolsMenuButton(bareAttachBtn) == true)
+
+        // 4. Custom AX action matching for SwiftUI attachment preview chips (`Name:移除附件\nTarget:...`).
+        let zhActions = [
+            "AXPress",
+            "Name:移除附件\nTarget:0x0\nSelector:(null)",
+            "Name:编辑图片\nTarget:0x0\nSelector:(null)",
+        ]
+        #expect(
+            GeminiSelectors.matchingRemoveAttachmentActionName(in: zhActions)
+                == "Name:移除附件\nTarget:0x0\nSelector:(null)")
+        let enActions = [
+            "AXPress",
+            "Name:Edit image\nTarget:0x0\nSelector:(null)",
+            "Name:Remove attachment\nTarget:0x0\nSelector:(null)",
+        ]
+        #expect(
+            GeminiSelectors.matchingRemoveAttachmentActionName(in: enActions)
+                == "Name:Remove attachment\nTarget:0x0\nSelector:(null)")
+        let nonRemoveActions = [
+            "AXPress",
+            "AXShowMenu",
+            "Name:编辑图片\nTarget:0x0\nSelector:(null)",
+            "Name:移除工具\nTarget:0x0\nSelector:(null)",
+        ]
+        #expect(GeminiSelectors.matchingRemoveAttachmentActionName(in: nonRemoveActions) == nil)
+
+        // 5. `DaemonClient.resolveEffectiveTimeoutMilliseconds` grants `live_smoke` >= 60s budget.
+        let smokeTimeoutMs = DaemonClient.resolveEffectiveTimeoutMilliseconds(
+            method: .inspect,
+            toolName: "inspect",
+            arguments: .object(["scope": .string("doctor"), "live_smoke": .bool(true)]),
+            baseTimeoutMs: 30_000)
+        #expect(smokeTimeoutMs >= 60_000)
+    }
 }

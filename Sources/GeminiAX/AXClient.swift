@@ -791,11 +791,13 @@ public struct AXClient: Sendable {
             in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
             matching: { $0.role == kAXOutlineRole })
         {
-            collectUnique(
-                findAllElements(
-                    in: outline, maxDepth: 5, outlineRowLimit: 250, skipMessageListRows: true,
-                    skipRoles: skipInAnchor
-                ) { $0.role == "AXMenu" }, into: &found)
+            for row in visibleRowElements(of: outline, fallbackRowLimit: 40) {
+                collectUnique(
+                    findAllElements(
+                        in: row, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true,
+                        skipRoles: skipInAnchor
+                    ) { $0.role == "AXMenu" }, into: &found)
+            }
         }
         collectUnique(
             findAllElements(
@@ -1173,7 +1175,15 @@ public struct AXClient: Sendable {
         AXUIElementSetAttributeValue(element, attribute as CFString, value)
     }
 
-    private func performAction(_ element: AXUIElement, _ action: String) -> AXError {
+    public func copyActionNames(_ element: AXUIElement) -> [String] {
+        var raw: CFArray?
+        guard AXUIElementCopyActionNames(element, &raw) == .success,
+            let names = raw as? [String]
+        else { return [] }
+        return names
+    }
+
+    @discardableResult public func performAction(_ element: AXUIElement, _ action: String) -> AXError {
         AXUIElementPerformAction(element, action as CFString)
     }
 

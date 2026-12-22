@@ -162,7 +162,8 @@ extension GeminiSelectors {
         {
             return true
         }
-        return node.textCandidates.contains { cand in
+        let candidates = node.textCandidates + [node.help].compactMap { $0 }
+        return candidates.contains { cand in
             let norm = normalizeControlLabel(cand)
             return explicitToolsMenuLabels.contains(norm)
                 || norm.hasPrefix("添加文件和工具")
@@ -404,7 +405,7 @@ extension GeminiSelectors {
         return attachmentImageExtensions.contains { low.hasSuffix($0) }
     }
 
-    private static func isPreviewAttachmentButton(_ node: AXNode) -> Bool {
+    internal static func isPreviewAttachmentButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton", !isRemoveImageToolLabel(node), !isGenerateImageActiveChip(node) else {
             return false
         }
@@ -413,7 +414,26 @@ extension GeminiSelectors {
             || hasAttachmentImageExtension(node.help)
     }
 
-    private static func isRemoveAttachmentButton(_ node: AXNode) -> Bool {
+    private static let removeAttachmentActionLabels: Set<String> = [
+        "移除附件", "删除附件", "移除图片", "移除圖片",
+        "remove attachment", "delete attachment", "remove image",
+        "移除", "remove",
+    ]
+
+    /// Matches SwiftUI custom accessibility actions such as
+    /// `"Name:移除附件\nTarget:0x0\nSelector:(null)"` or `"Remove attachment"` on attachment preview chips.
+    public static func matchingRemoveAttachmentActionName(in actionNames: [String]) -> String? {
+        actionNames.first { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("AX") else { return false }
+            let firstLine =
+                trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
+            let label = firstLine.hasPrefix("Name:") ? String(firstLine.dropFirst(5)) : firstLine
+            return removeAttachmentActionLabels.contains(normalizeControlLabel(label))
+        }
+    }
+
+    internal static func isRemoveAttachmentButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton", !isRemoveImageToolLabel(node), !isGenerateImageActiveChip(node) else {
             return false
         }

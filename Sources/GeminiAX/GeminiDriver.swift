@@ -1015,6 +1015,7 @@ public struct GeminiDriver: GeminiDriving {
             return !self.hasActiveMessageRows(in: pane, window: window) ? true : nil
         }
         await clearActiveImageGenToolIfPresent(in: window)
+        await removeComposerAttachmentsIfPresent(in: window)
         let pane = ax.findRightPaneElement(in: window) ?? window
         if let comp = findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window) {
             _ = ax.setFocused(comp)
@@ -1162,11 +1163,11 @@ public struct GeminiDriver: GeminiDriving {
                         throw DriverError.submissionFailed(
                             "Blank draft cleanup incomplete (attachments=\(remAtt), draft=\(hasDraft)).")
                     }
-                    let snap = await self.readSidebarReadySnapshot()
                     let rows = self.readSidebarConversations(
                         in: winHandle.element, rowLimit: Self.sidebarOutlineRowLimit)
+                    let readyCount = rows.filter { $0.ready || $0.needsAttention }.count
                     return "Blank draft clean; scanned \(rows.count) sidebar row(s) "
-                        + "(ready=\(snap.readyIds.count))"
+                        + "(ready=\(readyCount))"
                 },
                 step4StageAndSessionHealth: {
                     await self.parkWindowOnStageIfEnabled()
