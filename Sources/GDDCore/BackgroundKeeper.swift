@@ -310,350 +310,438 @@ extension ExecutionPipeline {
     {
         let counts = Task.isCancelled ? (running: 0, queued: 0) : ledger.activeRunningAndQueuedCounts()
         if Task.isCancelled { return BackgroundKeeperTickReport(shortCircuited: true) }
-        let sessionState = await driver.sessionInteractiveState()
-        let isSessionActive = (sessionState == .active)
-        let cfg = loadConfig()
+        let cap = await driver.sessionExecutionCapability()
         let reconciledQuarantine =
-            isSessionActive ? await reconcileExpiredQuarantinedSlots(now: now) : false
-        var diskDeletedCount = 0
-        var diskReclaimedBytes: UInt64 = 0
-        if cfg.snapshotGC.enabled,
-            await uiActor.canRunDiskSnapshotGC(
-                now: now, intervalSeconds: cfg.snapshotGC.backgroundIntervalSeconds)
-        {
-            await uiActor.recordDiskSnapshotGCCompleted(at: now)
-            if let snapRes = await runDiskSnapshotGC(now: now, dryRun: false) {
-                diskDeletedCount = snapRes.deletedCount
-                diskReclaimedBytes = snapRes.reclaimedBytes
-            }
-        }
+            cap.allowsUIAutomation ? await reconcileExpiredQuarantinedSlots(now: now) : false
+        let diskStats = await runPeriodicDiskSnapshotGCIfDue(now: now)
         let hasPendingApprovals = hasPendingApprovalRuns()
         let hasLeasedSlots =
-            !isSessionActive
+            !cap.allowsUIAutomation
             && ledger.loadAllSlots().contains { $0.status == "leased" || $0.status == "acquiring" }
         if counts.running == 0 && counts.queued == 0 && !hasPendingApprovals && !hasLeasedSlots
             && (!reconciledQuarantine || ledger.queuedRunCount() == 0)
         {
-            let didWork = reconciledQuarantine || diskDeletedCount > 0
+            let didWork = reconciledQuarantine || diskStats.deletedCount > 0
             return BackgroundKeeperTickReport(
                 shortCircuited: !didWork,
-                diskSnapshotDeletedCount: diskDeletedCount,
-                diskSnapshotReclaimedBytes: diskReclaimedBytes
+                diskSnapshotDeletedCount: diskStats.deletedCount,
+                diskSnapshotReclaimedBytes: diskStats.reclaimedBytes
             )
         }
         var report = BackgroundKeeperTickReport(
-            diskSnapshotDeletedCount: diskDeletedCount,
-            diskSnapshotReclaimedBytes: diskReclaimedBytes
+            diskSnapshotDeletedCount: diskStats.deletedCount,
+            diskSnapshotReclaimedBytes: diskStats.reclaimedBytes
         )
-        func recordPollOutcome(_ updated: RunRecord) {
-            if updated.status == .done && updated.deliveryState == .pendingDelivery {
-                report.harvestedIds.append(updated.runId)
-            } else if updated.status == .needsApproval {
-                report.approvalIds.append(updated.runId)
-            } else if updated.status == .failed {
-                report.failedIds.append(updated.runId)
+        guard cap.allowsUIAutomation else {
+            if cap.allowsFileBusHarvest {
+                await harvestFileBusOnlyRuns(hasPendingApprovals: hasPendingApprovals, report: &report)
             }
-        }
-        func cancelOrphanedSlotRun(
-            _ run: RunRecord, sid: String, reason: String, partialSnapshot: String? = nil
-        ) -> Bool {
-            guard
-                let c = try? ledger.mutateRun(
-                    run.runId,
-                    {
-                        if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId {
-                            $0.status = .cancelled
-                            if let partialSnapshot { $0.partialSnapshotPath = partialSnapshot }
-                            $0.errorReason = reason
-                        }
-                    }),
-                c.status == .cancelled
-            else { return false }
-            report.reapedOrphanIds.append(run.runId)
-            return true
-        }
-        if !isSessionActive {
-            if hasPendingApprovals {
-                for approvalRun in ledger.listPendingApprovalRuns(limit: 16) {
-                    if Task.isCancelled { break }
-                    guard approvalRun.status == .needsApproval,
-                        !(await uiActor.isHarvestInFlight(approvalRun.runId)),
-                        approvalRun.strategy.usesSlot, let slotPath = approvalRun.folder,
-                        let st = workspace.readValidBeacon(
-                            slotPath: slotPath, expectedNonce: approvalRun.runNonce)?
-                            .status?.lowercased(),
-                        ["done", "failed"].contains(st)
-                    else { continue }
-                    if let u = try? await pollSingleRunOnce(
-                        approvalRun, verifyProfile: .none, checkAXNow: false, autoDrain: false)
-                    {
-                        recordPollOutcome(u)
-                    }
-                }
-            }
-            for run in ledger.listActiveSlotRuns(limit: 24) {
-                if Task.isCancelled { break }
-                guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)),
-                    !Self.isDeferredVerifyReworkPending(run)
-                else { continue }
-                if let slotPath = run.folder,
-                    let st = workspace.readValidBeacon(
-                        slotPath: slotPath, expectedNonce: run.runNonce)?.status?.lowercased(),
-                    ["done", "failed", "needs_approval", "blocked"].contains(st)
-                {
-                    if let u = try? await pollSingleRunOnce(
-                        run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
-                    {
-                        recordPollOutcome(u)
-                    }
-                }
-            }
-            for slot in ledger.loadAllSlots()
-            where ["leased", "acquiring", "harvested"].contains(slot.status) {
-                guard let rid = slot.runId, let liveRun = ledger.getRun(rid),
-                    liveRun.status == .running || liveRun.status == .needsApproval,
-                    Self.slotOwnsRun(slot, liveRun)
-                else { continue }
-                let deferred = Self.isDeferredVerifyReworkPending(liveRun)
-                guard slot.status != "harvested" || deferred else { continue }
-                renewInactiveSlotLease(
-                    slotId: slot.slotId, expectedLeaseId: slot.leaseId,
-                    restoreLeased: deferred, now: now)
-            }
-            for activeRun in ledger.listRuns(limit: 64, activeOnly: true)
-            where activeRun.status == .running {
-                if activeRun.conversationId.hasPrefix("pending-") {
-                    _ = observePendingBindElapsed(
-                        runId: activeRun.runId, createdAt: activeRun.createdAt, now: now, isActive: false)
-                }
-                if !activeRun.strategy.usesSlot,
-                    (now - (activeRun.lastProgressAt ?? activeRun.updatedAt)) >= 15.0
-                {
-                    _ = try? ledger.mutateRun(activeRun.runId) {
-                        if $0.status == .running { $0.lastProgressAt = now }
-                    }
-                }
-            }
+            freezeInactiveLeasesAndTimers(now: now)
             return report
         }
+
         if hasPendingApprovals {
-            let frontmostForApproval = await driver.isGeminiWindowFrontmost()
+            await pollPendingApprovalsWithUI(now: now, report: &report)
+        }
+        await pollActiveSlotsAndOrphansWithUI(now: now, report: &report)
+        await drainQueuedRunsIntoReport(&report)
+        if !Task.isCancelled {
+            await pollBackgroundSidebarRunsWithUI(now: now, report: &report)
+        }
+        if !Task.isCancelled && cap.allowsStaleReap {
+            report.reapedOrphanIds.append(
+                contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
+        }
+        await drainQueuedRunsIntoReport(&report)
+        return report
+    }
+
+    private func runPeriodicDiskSnapshotGCIfDue(
+        now: Double
+    ) async -> (deletedCount: Int, reclaimedBytes: UInt64) {
+        let cfg = loadConfig()
+        guard cfg.snapshotGC.enabled,
+            await uiActor.canRunDiskSnapshotGC(
+                now: now, intervalSeconds: cfg.snapshotGC.backgroundIntervalSeconds)
+        else { return (0, 0) }
+        await uiActor.recordDiskSnapshotGCCompleted(at: now)
+        guard let snapRes = await runDiskSnapshotGC(now: now, dryRun: false) else { return (0, 0) }
+        return (snapRes.deletedCount, snapRes.reclaimedBytes)
+    }
+
+    private static func recordKeeperPollOutcome(
+        _ updated: RunRecord, into report: inout BackgroundKeeperTickReport
+    ) {
+        if updated.status == .done && updated.deliveryState == .pendingDelivery {
+            report.harvestedIds.append(updated.runId)
+        } else if updated.status == .needsApproval {
+            report.approvalIds.append(updated.runId)
+        } else if updated.status == .failed {
+            report.failedIds.append(updated.runId)
+        }
+    }
+
+    private func cancelOrphanedSlotRun(
+        _ run: RunRecord,
+        sid: String,
+        reason: String,
+        partialSnapshot: String? = nil,
+        report: inout BackgroundKeeperTickReport
+    ) -> Bool {
+        guard
+            let cancelled = try? ledger.mutateRun(
+                run.runId,
+                {
+                    if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId {
+                        $0.status = .cancelled
+                        if let partialSnapshot { $0.partialSnapshotPath = partialSnapshot }
+                        $0.errorReason = reason
+                    }
+                }),
+            cancelled.status == .cancelled
+        else { return false }
+        clearAsleepOrphanNotGenerating(runId: run.runId)
+        report.reapedOrphanIds.append(run.runId)
+        return true
+    }
+
+    private func harvestPendingApprovalBeaconIfReady(
+        _ approvalRun: RunRecord, report: inout BackgroundKeeperTickReport
+    ) async -> Bool {
+        guard approvalRun.strategy.usesSlot,
+            let slotPath = approvalRun.folder,
+            let st = workspace.readValidBeacon(
+                slotPath: slotPath, expectedNonce: approvalRun.runNonce)?.status?.lowercased(),
+            st == "done" || st == "failed"
+        else { return false }
+        if let updated = try? await pollSingleRunOnce(
+            approvalRun, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+        {
+            Self.recordKeeperPollOutcome(updated, into: &report)
+        }
+        return true
+    }
+
+    private func harvestActiveSlotBeaconIfReady(
+        _ run: RunRecord,
+        allowDeferredRework: Bool,
+        report: inout BackgroundKeeperTickReport
+    ) async -> Bool {
+        if !allowDeferredRework && Self.isDeferredVerifyReworkPending(run) { return false }
+        guard let slotPath = run.folder,
+            let st = workspace.readValidBeacon(
+                slotPath: slotPath, expectedNonce: run.runNonce)?.status?.lowercased(),
+            ["done", "failed", "needs_approval", "blocked"].contains(st)
+        else { return false }
+        if let updated = try? await pollSingleRunOnce(
+            run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
+        {
+            Self.recordKeeperPollOutcome(updated, into: &report)
+        }
+        return true
+    }
+
+    private func harvestFileBusOnlyRuns(
+        hasPendingApprovals: Bool, report: inout BackgroundKeeperTickReport
+    ) async {
+        if hasPendingApprovals {
             for approvalRun in ledger.listPendingApprovalRuns(limit: 16) {
                 if Task.isCancelled { break }
                 guard approvalRun.status == .needsApproval,
                     !(await uiActor.isHarvestInFlight(approvalRun.runId))
                 else { continue }
-                if approvalRun.strategy.usesSlot, let slotPath = approvalRun.folder,
-                    let st = workspace.readValidBeacon(
-                        slotPath: slotPath, expectedNonce: approvalRun.runNonce)?
-                        .status?.lowercased(),
-                    ["done", "failed"].contains(st)
-                {
-                    if let u = try? await pollSingleRunOnce(
-                        approvalRun, verifyProfile: .none, checkAXNow: false, autoDrain: false)
-                    {
-                        recordPollOutcome(u)
-                    }
-                    continue
-                }
-                guard !frontmostForApproval,
-                    (now - (approvalRun.lastProgressAt ?? approvalRun.updatedAt)) >= 30.0
-                else { continue }
-                if let u = try? await pollSingleRunOnce(
-                    approvalRun, verifyProfile: .none, checkAXNow: true, autoDrain: false)
-                {
-                    if u.status == .needsApproval {
-                        _ = try? ledger.mutateRun(approvalRun.runId) { $0.lastProgressAt = now }
-                    }
-                    recordPollOutcome(u)
-                }
+                _ = await harvestPendingApprovalBeaconIfReady(approvalRun, report: &report)
             }
         }
         for run in ledger.listActiveSlotRuns(limit: 24) {
             if Task.isCancelled { break }
             guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
-            if let slotPath = run.folder,
-                let st = workspace.readValidBeacon(slotPath: slotPath, expectedNonce: run.runNonce)?.status?
-                    .lowercased(),
-                ["done", "failed", "needs_approval", "blocked"].contains(st)
+            _ = await harvestActiveSlotBeaconIfReady(run, allowDeferredRework: false, report: &report)
+        }
+    }
+
+    private func freezeInactiveLeasesAndTimers(now: Double) {
+        for slot in ledger.loadAllSlots() where ["leased", "acquiring", "harvested"].contains(slot.status) {
+            guard let rid = slot.runId, let liveRun = ledger.getRun(rid),
+                liveRun.status == .running || liveRun.status == .needsApproval,
+                Self.slotOwnsRun(slot, liveRun)
+            else { continue }
+            let deferred = Self.isDeferredVerifyReworkPending(liveRun)
+            guard slot.status != "harvested" || deferred else { continue }
+            renewInactiveSlotLease(
+                slotId: slot.slotId, expectedLeaseId: slot.leaseId, restoreLeased: deferred, now: now)
+        }
+        for activeRun in ledger.listRuns(limit: 64, activeOnly: true) where activeRun.status == .running {
+            if activeRun.conversationId.hasPrefix("pending-") {
+                _ = observePendingBindElapsed(
+                    runId: activeRun.runId, createdAt: activeRun.createdAt, now: now, isActive: false)
+            }
+            if !activeRun.strategy.usesSlot,
+                (now - (activeRun.lastProgressAt ?? activeRun.updatedAt)) >= 15.0
             {
-                if let u = try? await pollSingleRunOnce(
-                    run, verifyProfile: .none, checkAXNow: false, autoDrain: false)
-                {
-                    recordPollOutcome(u)
+                _ = try? ledger.mutateRun(activeRun.runId) {
+                    if $0.status == .running { $0.lastProgressAt = now }
                 }
+            }
+        }
+    }
+
+    private func pollPendingApprovalsWithUI(
+        now: Double, report: inout BackgroundKeeperTickReport
+    ) async {
+        let frontmostForApproval = await driver.isGeminiWindowFrontmost()
+        for approvalRun in ledger.listPendingApprovalRuns(limit: 16) {
+            if Task.isCancelled { break }
+            guard approvalRun.status == .needsApproval,
+                !(await uiActor.isHarvestInFlight(approvalRun.runId))
+            else { continue }
+            if await harvestPendingApprovalBeaconIfReady(approvalRun, report: &report) { continue }
+            guard !frontmostForApproval,
+                (now - (approvalRun.lastProgressAt ?? approvalRun.updatedAt)) >= 30.0
+            else { continue }
+            if let updated = try? await pollSingleRunOnce(
+                approvalRun, verifyProfile: .none, checkAXNow: true, autoDrain: false)
+            {
+                if updated.status == .needsApproval {
+                    _ = try? ledger.mutateRun(approvalRun.runId) { $0.lastProgressAt = now }
+                }
+                Self.recordKeeperPollOutcome(updated, into: &report)
+            }
+        }
+    }
+
+    private func pollActiveSlotsAndOrphansWithUI(
+        now: Double, report: inout BackgroundKeeperTickReport
+    ) async {
+        for run in ledger.listActiveSlotRuns(limit: 24) {
+            if Task.isCancelled { break }
+            guard run.status == .running, !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
+            if await harvestActiveSlotBeaconIfReady(run, allowDeferredRework: true, report: &report) {
+                clearAsleepOrphanNotGenerating(runId: run.runId)
                 continue
             }
             guard let sid = run.slotId,
                 let rawSlot = ledger.loadAllSlots().first(where: { $0.slotId == sid })
-            else {
-                continue
-            }
-            func verifyOwned(_ candidate: SlotLeaseRecord?) -> Bool {
-                if let candidate, Self.slotOwnsRun(candidate, run) { return true }
-                _ = cancelOrphanedSlotRun(
-                    run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).")
-                return false
-            }
-            guard verifyOwned(rawSlot) else { continue }
-            let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
-            guard let expiresAt = slot.expiresAt else { continue }
-            if workspace.isMonotonicLeaseActive(for: slot, at: now) {
-                continue
-            }
-            let slotPath = run.folder ?? slot.path
-            let hasDiskActivity = Self.hasRecentSlotDiskActivity(
-                slotPath: slotPath, withinSeconds: 600, now: now)
-            if hasDiskActivity {
-                if expiresAt - now < 300 {
-                    workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, now: now)
-                    _ = try? ledger.mutateRun(run.runId) {
-                        if !$0.status.isTerminal { $0.lastProgressAt = now }
-                    }
+            else { continue }
+            await inspectExpiredSlotOrphanIfDue(
+                run: run, sid: sid, rawSlot: rawSlot, now: now, report: &report)
+        }
+    }
+
+    private func verifySlotOwnedOrCancelOrphan(
+        _ candidate: SlotLeaseRecord?,
+        run: RunRecord,
+        sid: String,
+        report: inout BackgroundKeeperTickReport
+    ) -> Bool {
+        if let candidate, Self.slotOwnsRun(candidate, run) { return true }
+        _ = cancelOrphanedSlotRun(
+            run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).", report: &report)
+        return false
+    }
+
+    private func inspectExpiredSlotOrphanIfDue(
+        run: RunRecord,
+        sid: String,
+        rawSlot: SlotLeaseRecord,
+        now: Double,
+        report: inout BackgroundKeeperTickReport
+    ) async {
+        guard verifySlotOwnedOrCancelOrphan(rawSlot, run: run, sid: sid, report: &report) else { return }
+        let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
+        guard let expiresAt = slot.expiresAt else { return }
+        if workspace.isMonotonicLeaseActive(for: slot, at: now) {
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            return
+        }
+        let slotPath = run.folder ?? slot.path
+        if Self.hasRecentSlotDiskActivity(slotPath: slotPath, withinSeconds: 600, now: now) {
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            if expiresAt - now < 300 {
+                workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, now: now)
+                _ = try? ledger.mutateRun(run.runId) {
+                    if !$0.status.isTerminal { $0.lastProgressAt = now }
                 }
-                continue
             }
-            if now <= expiresAt + 600 {
-                continue
+            return
+        }
+        guard now > expiresAt + 600 else { return }
+
+        let liveCap = await driver.sessionExecutionCapability()
+        guard liveCap.allowsUIAutomation else {
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+            return
+        }
+        let activeElapsed = workspace.activeLeaseElapsedSeconds(
+            for: slot, wallNow: now, fallbackCreatedAt: run.createdAt)
+        let activeConvId = !run.conversationId.isEmpty ? run.conversationId : (slot.convId ?? "")
+        if activeElapsed < 10_800, !activeConvId.isEmpty {
+            let shouldProceedToReap = await probeOrphanConversationBeforeReap(
+                run: run, sid: sid, slot: slot, activeConvId: activeConvId,
+                liveCap: liveCap, now: now)
+            guard shouldProceedToReap else { return }
+        }
+        let frontmostForReap = await driver.isGeminiWindowFrontmost()
+        if frontmostForReap && activeElapsed < 10_800 { return }
+        await reapConfirmedOrphanSlotRun(
+            run: run, sid: sid, slotPath: slotPath, frontmostForReap: frontmostForReap,
+            now: now, report: &report)
+    }
+
+    private func probeOrphanConversationBeforeReap(
+        run: RunRecord,
+        sid: String,
+        slot: SlotLeaseRecord,
+        activeConvId: String,
+        liveCap: SessionExecutionCapability,
+        now: Double
+    ) async -> Bool {
+        if activeConvId.hasPrefix("pending-") {
+            _ = try? await uiActor.withSerialUI { await driver.dismissOrphanSidebarDeleteModals() }
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+            return false
+        }
+        let probe =
+            (try? await uiActor.withSerialUI { await driver.probeConversationGeneration(activeConvId) })
+            ?? .indeterminate(reason: "serial_ui_interrupted")
+        switch probe {
+        case .generating:
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            workspace.renewSlotLease(
+                slotId: sid, expectedLeaseId: slot.leaseId,
+                ttlSec: WorkspaceEngine.defaultTTLSeconds, now: now)
+            _ = try? ledger.mutateRun(run.runId) {
+                if !$0.status.isTerminal { $0.lastProgressAt = now }
             }
-            let activeElapsed = workspace.activeLeaseElapsedSeconds(
-                for: slot, wallNow: now, fallbackCreatedAt: run.createdAt)
-            let activeConvId = !run.conversationId.isEmpty ? run.conversationId : (slot.convId ?? "")
-            if activeElapsed < 10_800, !activeConvId.isEmpty {
-                if activeConvId.hasPrefix("pending-") {
-                    _ = try? await uiActor.withSerialUI {
-                        await driver.dismissOrphanSidebarDeleteModals()
-                    }
+            return false
+        case .deferredForeground:
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+            return false
+        case .indeterminate:
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            _ = try? await uiActor.withSerialUI { await driver.dismissOrphanSidebarDeleteModals() }
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+            return false
+        case .notGenerating:
+            if liveCap.interactiveState == .displayAsleepUnlocked {
+                let consecutive = recordAsleepOrphanNotGenerating(runId: run.runId)
+                if consecutive < 2 {
                     workspace.renewSlotLease(
                         slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
-                    continue
+                    return false
                 }
-                let probe =
-                    (try? await uiActor.withSerialUI {
-                        await driver.probeConversationGeneration(activeConvId)
-                    })
-                    ?? .indeterminate(reason: "serial_ui_interrupted")
-                switch probe {
-                case .generating:
-                    workspace.renewSlotLease(
-                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: WorkspaceEngine.defaultTTLSeconds,
-                        now: now)
-                    _ = try? ledger.mutateRun(run.runId) {
-                        if !$0.status.isTerminal { $0.lastProgressAt = now }
-                    }
-                    continue
-                case .deferredForeground:
-                    workspace.renewSlotLease(
-                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
-                    continue
-                case .indeterminate:
-                    _ = try? await uiActor.withSerialUI {
-                        await driver.dismissOrphanSidebarDeleteModals()
-                    }
-                    workspace.renewSlotLease(
-                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
-                    continue
-                case .notGenerating:
-                    break
-                }
+            } else {
+                clearAsleepOrphanNotGenerating(runId: run.runId)
             }
-            let frontmostForReap = await driver.isGeminiWindowFrontmost()
-            if frontmostForReap && activeElapsed < 10_800 {
+            return true
+        }
+    }
+
+    private func reapConfirmedOrphanSlotRun(
+        run: RunRecord,
+        sid: String,
+        slotPath: String,
+        frontmostForReap: Bool,
+        now: Double,
+        report: inout BackgroundKeeperTickReport
+    ) async {
+        guard await uiActor.tryClaimHarvest(run.runId) else { return }
+        defer { uiActor.releaseHarvestSync(run.runId) }
+        guard verifySlotOwnedOrCancelOrphan(
+            ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            run: run, sid: sid, report: &report)
+        else { return }
+        if let lateStatus = workspace.readValidBeacon(
+            slotPath: slotPath, expectedNonce: run.runNonce)?.status?.lowercased(),
+            ["done", "failed", "needs_approval", "blocked"].contains(lateStatus)
+        {
+            return
+        }
+        let liveSlotBeforeReap = ledger.loadAllSlots().first(where: { $0.slotId == sid })
+        let initialReapConvId =
+            !run.conversationId.isEmpty ? run.conversationId : (liveSlotBeforeReap?.convId ?? "")
+        let stopOutcome: (stopped: Bool, convId: String) =
+            if frontmostForReap {
+                (false, initialReapConvId)
+            } else {
+                (try? await uiActor.withSerialUI {
+                    let resolvedId = await self.resolvePendingSlotConversationLocked(run, slotId: sid)
+                    return (await self.driver.stopTurn(resolvedId, allowUnminimize: false), resolvedId)
+                }) ?? (false, initialReapConvId)
+            }
+        let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
+            .appendingPathComponent("workspace", isDirectory: true).path
+        let hasWork =
+            (run.strategy == .slotGit && FileManager.default.fileExists(atPath: wsPath))
+            || Self.slotOutputsContainAnyFile(slotPath: slotPath)
+        let snap =
+            hasWork
+            ? ((try? await workspace.snapshotPartial(
+                slotPath: slotPath, runId: run.runId, tag: "orphan")) ?? run.partialSnapshotPath)
+            : run.partialSnapshotPath
+        guard
+            cancelOrphanedSlotRun(
+                run,
+                sid: sid,
+                reason: "Reaped orphaned slot run (lease expired & inactive).",
+                partialSnapshot: snap,
+                report: &report),
+            let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            Self.slotOwnsRun(rechecked, run)
+        else { return }
+        if stopOutcome.stopped {
+            if let releaseKey = rechecked.leaseId ?? run.leaseId {
+                _ = try? workspace.releaseSlot(releaseKey, force: true)
+            }
+        } else {
+            _ = workspace.quarantineSlot(
+                sid, expectedLeaseId: rechecked.leaseId, runId: run.runId,
+                convId: stopOutcome.convId, now: now, ttlSec: WorkspaceEngine.quarantineRetrySeconds)
+        }
+    }
+
+    private func drainQueuedRunsIntoReport(_ report: inout BackgroundKeeperTickReport) async {
+        if !Task.isCancelled && ledger.queuedRunCount() > 0 && shouldAutoDrainProvider() {
+            report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
+        }
+    }
+
+    private func pollBackgroundSidebarRunsWithUI(
+        now: Double, report: inout BackgroundKeeperTickReport
+    ) async {
+        let sidebarRuns =
+            ledger.listActiveRuns(strategy: .askImage)
+            + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
+        guard !sidebarRuns.isEmpty else { return }
+        let snap =
+            (try? await uiActor.withSerialUI { await driver.readSidebarReadySnapshot() })
+            ?? SidebarReadySnapshot()
+        for run in sidebarRuns {
+            if Task.isCancelled { break }
+            guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
+            let convId = run.conversationId
+            let isPending = convId.isEmpty || convId.hasPrefix("pending-")
+            let lastTouch = run.lastProgressAt ?? run.updatedAt
+            let isStale = (now - lastTouch) >= 30.0
+            guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStale else {
                 continue
             }
-            guard await uiActor.tryClaimHarvest(run.runId) else { continue }
-            defer { uiActor.releaseHarvestSync(run.runId) }
-            guard verifyOwned(ledger.loadAllSlots().first(where: { $0.slotId == sid })) else { continue }
-            if let lateStatus = workspace.readValidBeacon(
-                slotPath: slotPath, expectedNonce: run.runNonce)?.status?
-                .lowercased(),
-                ["done", "failed", "needs_approval", "blocked"].contains(lateStatus)
-            {
-                continue
+            guard
+                let updated = try? await pollSingleRunOnce(
+                    run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
+            else { continue }
+            if isStale && updated.status == .running && (now - run.createdAt) < 3600.0 {
+                _ = try? ledger.mutateRun(run.runId) { $0.lastProgressAt = now }
             }
-            let liveSlotBeforeReap = ledger.loadAllSlots().first(where: { $0.slotId == sid })
-            let initialReapConvId =
-                !run.conversationId.isEmpty ? run.conversationId : (liveSlotBeforeReap?.convId ?? "")
-            let stopOutcome: (stopped: Bool, convId: String) =
-                if frontmostForReap {
-                    (false, initialReapConvId)
-                } else {
-                    (try? await uiActor.withSerialUI {
-                        let resolvedId = await self.resolvePendingSlotConversationLocked(run, slotId: sid)
-                        return (await self.driver.stopTurn(resolvedId, allowUnminimize: false), resolvedId)
-                    }) ?? (false, initialReapConvId)
-                }
-            let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
-                .appendingPathComponent("workspace", isDirectory: true).path
-            let hasWork = (run.strategy == .slotGit && FileManager.default.fileExists(atPath: wsPath))
-                || Self.slotOutputsContainAnyFile(slotPath: slotPath)
-            let snap = hasWork
-                ? ((try? await workspace.snapshotPartial(
-                    slotPath: slotPath, runId: run.runId, tag: "orphan")) ?? run.partialSnapshotPath)
-                : run.partialSnapshotPath
-            if cancelOrphanedSlotRun(
-                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).",
-                partialSnapshot: snap),
-                let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
-                Self.slotOwnsRun(rechecked, run)
-            {
-                if stopOutcome.stopped {
-                    if let releaseKey = rechecked.leaseId ?? run.leaseId {
-                        _ = try? workspace.releaseSlot(releaseKey, force: true)
-                    }
-                } else {
-                    _ = workspace.quarantineSlot(
-                        sid, expectedLeaseId: rechecked.leaseId, runId: run.runId,
-                        convId: stopOutcome.convId, now: now, ttlSec: WorkspaceEngine.quarantineRetrySeconds)
+            if updated.status.isTerminal {
+                if updated.strategy == .askImage {
+                    _ = writeImageBatchManifestIfReady(runs: [updated], outputDir: updated.batchOutputDir)
+                } else if updated.strategy == .ask {
+                    writeAskBatchOutputIfReady(for: updated)
                 }
             }
+            Self.recordKeeperPollOutcome(updated, into: &report)
         }
-        func drainQueuedIfReady() async {
-            if !Task.isCancelled && ledger.queuedRunCount() > 0 && shouldAutoDrainProvider() {
-                report.dequeuedIds.append(contentsOf: (await drainQueueIfPossible()).map(\.runId))
-            }
-        }
-        await drainQueuedIfReady()
-        if !Task.isCancelled {
-            let sidebarRuns =
-                ledger.listActiveRuns(strategy: .askImage)
-                + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
-            if !sidebarRuns.isEmpty {
-                let snap =
-                    (try? await uiActor.withSerialUI { await driver.readSidebarReadySnapshot() })
-                    ?? SidebarReadySnapshot()
-                for run in sidebarRuns {
-                    if Task.isCancelled { break }
-                    guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
-                    let convId = run.conversationId
-                    let isPending = convId.isEmpty || convId.hasPrefix("pending-")
-                    let lastTouch = run.lastProgressAt ?? run.updatedAt
-                    let isStale = (now - lastTouch) >= 30.0
-                    guard isPending || snap.readyIds.contains(convId) || snap.selectedId == convId || isStale
-                    else { continue }
-                    if let u = try? await pollSingleRunOnce(
-                        run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
-                    {
-                        if isStale && u.status == .running && (now - run.createdAt) < 3600.0 {
-                            _ = try? ledger.mutateRun(run.runId) { $0.lastProgressAt = now }
-                        }
-                        if u.status.isTerminal {
-                            if u.strategy == .askImage {
-                                _ = writeImageBatchManifestIfReady(runs: [u], outputDir: u.batchOutputDir)
-                            } else if u.strategy == .ask {
-                                writeAskBatchOutputIfReady(for: u)
-                            }
-                        }
-                        recordPollOutcome(u)
-                    }
-                }
-            }
-        }
-        if !Task.isCancelled {
-            report.reapedOrphanIds.append(
-                contentsOf: reapStaleRuns(staleAskSeconds: 3600, now: now).map(\.runId))
-        }
-        await drainQueuedIfReady()
-        return report
     }
 }

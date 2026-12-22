@@ -5,11 +5,18 @@ import os
 /// Core execution orchestrator managing serial UI submissions (`UIActor`), parallel 6-slot execution,
 /// SQLite FIFO auto-queueing, `kqueue` File Bus waiting, 2x tiered auto-resume, and approval hard-stops.
 public struct ExecutionPipeline: Sendable {
-    public let driver: any GeminiDriving, uiActor: UIActor, ledger: LedgerStore, workspace: WorkspaceEngine,
-        automationState: StageAutomationState
-    public let pollIntervalNanoseconds, relayRetryDelayNanoseconds: UInt64
-    public let deadlineOverrideSeconds, progressHeartbeatSeconds: TimeInterval?, maxIgnoredDomDoneChecks: Int,
-        maxConsecutiveTransientFailures: Int, pendingConversationTimeoutSeconds: TimeInterval
+    public let driver: any GeminiDriving
+    public let uiActor: UIActor
+    public let ledger: LedgerStore
+    public let workspace: WorkspaceEngine
+    public let automationState: StageAutomationState
+    public let pollIntervalNanoseconds: UInt64
+    public let relayRetryDelayNanoseconds: UInt64
+    public let deadlineOverrideSeconds: TimeInterval?
+    public let progressHeartbeatSeconds: TimeInterval?
+    public let maxIgnoredDomDoneChecks: Int
+    public let maxConsecutiveTransientFailures: Int
+    public let pendingConversationTimeoutSeconds: TimeInterval
     public let environmentProvider: @Sendable () -> [String: String]
     public let nowProvider: @Sendable () -> Double
     public static let maxConcurrentDesktopImageRuns = 6
@@ -23,6 +30,7 @@ public struct ExecutionPipeline: Sendable {
         var provider: @Sendable () -> Bool
         var onQueueEnqueued: (@Sendable () -> Void)? = nil
         var pendingBindPauses: [String: PendingBindPauseEntry] = [:]
+        var asleepOrphanNotGeneratingCounts: [String: Int] = [:]
     }
     internal let autoDrainGate: OSAllocatedUnfairLock<AutoDrainGateState>
     internal static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
@@ -72,7 +80,27 @@ public struct ExecutionPipeline: Sendable {
     }
 
     internal func clearPendingBindTracking(runId: String) {
-        autoDrainGate.withLock { _ = $0.pendingBindPauses.removeValue(forKey: runId) }
+        autoDrainGate.withLock {
+            _ = $0.pendingBindPauses.removeValue(forKey: runId)
+            _ = $0.asleepOrphanNotGeneratingCounts.removeValue(forKey: runId)
+        }
+    }
+
+    internal func recordAsleepOrphanNotGenerating(runId: String) -> Int {
+        autoDrainGate.withLock { state in
+            if state.asleepOrphanNotGeneratingCounts.count > 256,
+                state.asleepOrphanNotGeneratingCounts[runId] == nil
+            {
+                state.asleepOrphanNotGeneratingCounts.removeAll()
+            }
+            let next = (state.asleepOrphanNotGeneratingCounts[runId] ?? 0) + 1
+            state.asleepOrphanNotGeneratingCounts[runId] = next
+            return next
+        }
+    }
+
+    internal func clearAsleepOrphanNotGenerating(runId: String) {
+        autoDrainGate.withLock { _ = $0.asleepOrphanNotGeneratingCounts.removeValue(forKey: runId) }
     }
 
     public init(
@@ -209,13 +237,15 @@ public struct ExecutionPipeline: Sendable {
             return
         }
         await driver.releaseRecallHold(reason: "needs_approval")
-        if await driver.sessionInteractiveState() == .active {
+        if (await driver.sessionExecutionCapability()).allowsDisplayTopologyMutation {
             await driver.parkWindowOnStageIfEnabled()
         }
     }
 
     internal func parkStageUnlessApprovalPending() async {
-        guard !hasPendingApprovalRuns(), await driver.sessionInteractiveState() == .active else {
+        guard !hasPendingApprovalRuns(),
+            (await driver.sessionExecutionCapability()).allowsDisplayTopologyMutation
+        else {
             return
         }
         await driver.parkWindowOnStageIfEnabled()
@@ -226,7 +256,7 @@ public struct ExecutionPipeline: Sendable {
         let sum = ledger.summary(limit: 10, sessionId: nil)
         let leasedBusy = workspace.slotStatus().filter { !workspace.isSlotClaimable($0, at: now) }.count
         let busySlots = leasedBusy + uiActor.inFlightHarvestRunIds().count
-        let sessionState = await driver.sessionInteractiveState()
+        let cap = await driver.sessionExecutionCapability()
         let isWinFront = await driver.isGeminiWindowFrontmost()
         let frontmost =
             isWinFront ? true : await driver.isUserActivelyUsingGeminiForeground()
@@ -236,16 +266,17 @@ public struct ExecutionPipeline: Sendable {
             needsApprovalRuns: sum.needsApprovalRuns,
             busySlots: busySlots,
             isGeminiFrontmost: frontmost,
-            sessionState: sessionState)
+            sessionState: cap.interactiveState,
+            allowsLiveSmoke: cap.allowsLiveSmoke)
     }
 
     public func runDoctorLiveSmoke() async -> LiveSmokeReport {
         if let gated = await evaluateLiveSmokeGateNow() { return gated }
         if await uiActor.hasPendingSerialWaiters() {
-            let state = await driver.sessionInteractiveState()
+            let cap = await driver.sessionExecutionCapability()
             return LiveSmokeReport(
                 ok: false, skipped: true, skipReason: .skippedBusySlots,
-                exitCode: LiveSmokeReport.skippedExitCode, sessionState: state,
+                exitCode: LiveSmokeReport.skippedExitCode, sessionState: cap.interactiveState,
                 notes: ["Skipped live-smoke due to pending serial UI waiters."])
         }
         do {
@@ -254,9 +285,9 @@ public struct ExecutionPipeline: Sendable {
                 return await self.driver.runLiveSmoke()
             }
         } catch {
-            let state = await driver.sessionInteractiveState()
+            let cap = await driver.sessionExecutionCapability()
             return LiveSmokeReport(
-                ok: false, exitCode: 1, sessionState: state,
+                ok: false, exitCode: 1, sessionState: cap.interactiveState,
                 notes: ["Live smoke aborted: \(Security.scrubSecrets(error.localizedDescription))"])
         }
     }

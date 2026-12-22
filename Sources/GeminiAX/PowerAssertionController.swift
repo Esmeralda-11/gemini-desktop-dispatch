@@ -6,7 +6,6 @@ import os
 
 public enum PowerAssertionKind: String, Codable, Sendable, Equatable {
     case preventUserIdleSystemSleep = "PreventUserIdleSystemSleep"
-    case preventUserIdleDisplaySleep = "PreventUserIdleDisplaySleep"
 }
 
 public struct PowerAssertionSnapshot: Codable, Sendable, Equatable {
@@ -50,7 +49,7 @@ public struct LivePowerAssertionDriver: PowerAssertionDriving, Sendable {
     public init() {}
 
     public func createAssertion(kind: PowerAssertionKind, reason: String) -> UInt32? {
-        var assertionID: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
+        var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
         let rc = IOPMAssertionCreateWithName(
             kind.rawValue as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -83,10 +82,11 @@ public struct LivePowerAssertionDriver: PowerAssertionDriving, Sendable {
 }
 
 /// Reference-counted macOS power & App-Nap assertion controller:
-/// - Holds `PreventUserIdleSystemSleep` + `ProcessInfo.beginActivity` while in-flight workload > 0.
-/// - Never creates display-wake assertions (`PreventUserIdleDisplaySleep` permanently disabled so
-///   human monitor sleep / screen lock are never interrupted).
-/// - Releases 100% of assertions immediately when idle or shut down (0 assertions, 0 power overhead).
+/// - Holds `PreventUserIdleSystemSleep` + `ProcessInfo.beginActivity` while in-flight workload > 0
+///   and system sleep / DarkWake freeze is not active.
+/// - Never creates display-wake assertions so human monitor sleep / screen lock are never interrupted.
+/// - Immediately releases both `systemAssertionID` and `processActivityToken` on system sleep / DarkWake
+///   (`setSystemSleepFrozen(true)`), idle, or shutdown.
 public final class PowerAssertionController: Sendable {
     public static let systemSleepReason = "gdd.active-in-flight-workload"
 
@@ -95,7 +95,17 @@ public final class PowerAssertionController: Sendable {
         var observedWorkloadCount: Int = 0
         var systemAssertionID: UInt32?
         var processActivityToken: (any Sendable)?
+        var isSystemSleepFrozen = false
         var isShutdown = false
+
+        var shouldHoldAssertions: Bool {
+            !isShutdown && !isSystemSleepFrozen && (!executionLeases.isEmpty || observedWorkloadCount > 0)
+        }
+    }
+
+    private struct ReleasedHandles: @unchecked Sendable {
+        let systemID: UInt32?
+        let activityToken: (any Sendable)?
     }
 
     private let driver: any PowerAssertionDriving
@@ -109,13 +119,12 @@ public final class PowerAssertionController: Sendable {
         shutdown()
     }
 
-    public static func evaluateHeadlessOrDisplayAsleep(displays: [DisplayInfo]) -> Bool {
-        let viewers = displays.filter { $0.role.isHumanViewer }
-        return viewers.isEmpty || viewers.allSatisfy(\.isAsleep)
-    }
-
     public var isShutdown: Bool {
         state.withLockUnchecked { $0.isShutdown }
+    }
+
+    public var isSystemSleepFrozen: Bool {
+        state.withLockUnchecked { $0.isSystemSleepFrozen }
     }
 
     public var snapshot: PowerAssertionSnapshot {
@@ -125,8 +134,20 @@ public final class PowerAssertionController: Sendable {
                 observedWorkloadCount: s.observedWorkloadCount,
                 holdingSystemSleepAssertion: s.systemAssertionID != nil,
                 holdingProcessActivity: s.processActivityToken != nil,
+                // Permanently disabled: display-sleep assertions are never held so monitors sleep freely.
                 holdingDisplaySleepAssertion: false
             )
+        }
+    }
+
+    public func setSystemSleepFrozen(_ frozen: Bool) {
+        let changed = state.withLockUnchecked { s -> Bool in
+            guard !s.isShutdown, s.isSystemSleepFrozen != frozen else { return false }
+            s.isSystemSleepFrozen = frozen
+            return true
+        }
+        if changed {
+            reconcileSystemSleepAssertion()
         }
     }
 
@@ -170,44 +191,43 @@ public final class PowerAssertionController: Sendable {
     }
 
     public func releaseAll() {
-        let (sysID, actTok) = state.withLockUnchecked { s -> (UInt32?, (any Sendable)?) in
+        let released = state.withLockUnchecked { s -> ReleasedHandles in
             s.executionLeases.removeAll()
             s.observedWorkloadCount = 0
-            let captured = (s.systemAssertionID, s.processActivityToken)
+            let out = ReleasedHandles(systemID: s.systemAssertionID, activityToken: s.processActivityToken)
             s.systemAssertionID = nil
             s.processActivityToken = nil
-            return captured
+            return out
         }
-        if let sysID {
+        releaseDriverHandles(released)
+    }
+
+    private func releaseDriverHandles(_ handles: ReleasedHandles) {
+        if let sysID = handles.systemID {
             driver.releaseAssertion(id: sysID)
         }
-        if let actTok {
+        if let actTok = handles.activityToken {
             driver.endProcessActivity(actTok)
         }
     }
 
     private func reconcileSystemSleepAssertion() {
-        let (shouldHold, needSys, needAct) = state.withLockUnchecked { s -> (Bool, Bool, Bool) in
-            let active = !s.isShutdown && (!s.executionLeases.isEmpty || s.observedWorkloadCount > 0)
-            guard active else { return (false, false, false) }
+        let demand = state.withLockUnchecked { s -> (hold: Bool, needSys: Bool, needAct: Bool) in
+            guard s.shouldHoldAssertions else { return (false, false, false) }
             return (true, s.systemAssertionID == nil, s.processActivityToken == nil)
         }
-        if shouldHold {
-            guard needSys || needAct else { return }
+        if demand.hold {
+            guard demand.needSys || demand.needAct else { return }
             let createdSys =
-                needSys
-                ? driver.createAssertion(
-                    kind: .preventUserIdleSystemSleep,
-                    reason: Self.systemSleepReason
-                )
+                demand.needSys
+                ? driver.createAssertion(kind: .preventUserIdleSystemSleep, reason: Self.systemSleepReason)
                 : nil
             let createdAct =
-                needAct ? driver.beginProcessActivity(reason: Self.systemSleepReason) : nil
-            let (redundantSys, redundantAct) = state.withLockUnchecked {
-                s -> (UInt32?, (any Sendable)?) in
-                let stillNeeded =
-                    !s.isShutdown && (!s.executionLeases.isEmpty || s.observedWorkloadCount > 0)
-                guard stillNeeded else { return (createdSys, createdAct) }
+                demand.needAct ? driver.beginProcessActivity(reason: Self.systemSleepReason) : nil
+            let redundant = state.withLockUnchecked { s -> ReleasedHandles in
+                guard s.shouldHoldAssertions else {
+                    return ReleasedHandles(systemID: createdSys, activityToken: createdAct)
+                }
                 var unusedSys: UInt32?
                 var unusedAct: (any Sendable)?
                 if let createdSys {
@@ -224,31 +244,21 @@ public final class PowerAssertionController: Sendable {
                         unusedAct = createdAct
                     }
                 }
-                return (unusedSys, unusedAct)
+                return ReleasedHandles(systemID: unusedSys, activityToken: unusedAct)
             }
-            if let redundantSys {
-                driver.releaseAssertion(id: redundantSys)
-            }
-            if let redundantAct {
-                driver.endProcessActivity(redundantAct)
-            }
-        } else {
-            let (oldSys, oldAct) = state.withLockUnchecked { s -> (UInt32?, (any Sendable)?) in
-                guard s.isShutdown || (s.executionLeases.isEmpty && s.observedWorkloadCount == 0)
-                else {
-                    return (nil, nil)
-                }
-                let out = (s.systemAssertionID, s.processActivityToken)
-                s.systemAssertionID = nil
-                s.processActivityToken = nil
-                return out
-            }
-            if let oldSys {
-                driver.releaseAssertion(id: oldSys)
-            }
-            if let oldAct {
-                driver.endProcessActivity(oldAct)
-            }
+            releaseDriverHandles(redundant)
+            return
         }
+
+        let released = state.withLockUnchecked { s -> ReleasedHandles in
+            guard !s.shouldHoldAssertions else {
+                return ReleasedHandles(systemID: nil, activityToken: nil)
+            }
+            let out = ReleasedHandles(systemID: s.systemAssertionID, activityToken: s.processActivityToken)
+            s.systemAssertionID = nil
+            s.processActivityToken = nil
+            return out
+        }
+        releaseDriverHandles(released)
     }
 }

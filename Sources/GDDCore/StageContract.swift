@@ -757,14 +757,40 @@ public struct StageOutcome: Codable, Sendable, Equatable {
     }
 }
 
+public struct StageSessionReadiness: Codable, Sendable, Equatable {
+    public var interactiveState: SessionInteractiveState
+    public var isSystemSleepingOrDarkWake: Bool
+    public var isStageParkedForHeadlessOrAsleepUI: Bool
+
+    public init(
+        interactiveState: SessionInteractiveState = .active,
+        isSystemSleepingOrDarkWake: Bool = false,
+        isStageParkedForHeadlessOrAsleepUI: Bool = false
+    ) {
+        self.interactiveState = interactiveState
+        self.isSystemSleepingOrDarkWake = isSystemSleepingOrDarkWake
+        self.isStageParkedForHeadlessOrAsleepUI = isStageParkedForHeadlessOrAsleepUI
+    }
+}
+
 public protocol StageControlling: Sendable {
     func handle(_ directive: StageDirective) async -> StageOutcome
     func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot
     func sessionInteractiveState() async -> SessionInteractiveState
+    func sessionReadiness() async -> StageSessionReadiness
 }
 
 extension StageControlling {
     public func sessionInteractiveState() async -> SessionInteractiveState { .active }
+
+    public func sessionReadiness() async -> StageSessionReadiness {
+        let state = await sessionInteractiveState()
+        return StageSessionReadiness(
+            interactiveState: state,
+            isSystemSleepingOrDarkWake: false,
+            isStageParkedForHeadlessOrAsleepUI: state == .active
+        )
+    }
 }
 
 // MARK: - Top-Level `gdd stage` CLI Contract & Pure Parser

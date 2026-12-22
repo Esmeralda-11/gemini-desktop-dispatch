@@ -166,6 +166,72 @@ public enum StageSystemEnvironmentResolver {
     }
 }
 
+public enum SystemPowerWakeProbe {
+    public static let systemCapabilitiesKey = "System Capabilities"
+    public static let userIsActiveKey = "IOPMUserIsActive"
+    public static let clamshellStateKey = "AppleClamshellState"
+    /// `kIOPMCapabilityCPU (0x01) | kIOPMCapabilityVideo (0x02)` required for full interactive/headless wake.
+    public static let fullWakeCapabilitiesMask: UInt32 = 0x03
+
+    public static func evaluateFullWake(
+        systemCapabilities: UInt32?,
+        userIsActive: Bool? = nil
+    ) -> Bool? {
+        if let caps = systemCapabilities {
+            return (caps & fullWakeCapabilitiesMask) == fullWakeCapabilitiesMask
+        }
+        return userIsActive
+    }
+
+    public static func liveFullWakeCapability() -> Bool? {
+        withRootDomainService { service in
+            let rawCaps = IORegistryEntryCreateCFProperty(
+                service, systemCapabilitiesKey as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue()
+            let caps = (rawCaps as? NSNumber)?.uint32Value
+            let rawActive = IORegistryEntryCreateCFProperty(
+                service, userIsActiveKey as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue()
+            let userActive = cfPropertyBoolValue(rawActive)
+            return evaluateFullWake(systemCapabilities: caps, userIsActive: userActive)
+        } ?? nil
+    }
+
+    public static func readClamshellClosed() -> Bool {
+        withRootDomainService { service in
+            let prop = IORegistryEntryCreateCFProperty(
+                service, clamshellStateKey as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue()
+            return cfPropertyBoolValue(prop) ?? false
+        } ?? false
+    }
+
+    public static func defaultFullWakeCapabilityReader(forLiveDisplay: Bool) -> (@Sendable () -> Bool?) {
+        if forLiveDisplay { return { SystemPowerWakeProbe.liveFullWakeCapability() } }
+        return { nil }
+    }
+
+    public static func defaultClamshellClosedReader(forLiveDisplay: Bool) -> (@Sendable () -> Bool) {
+        if forLiveDisplay { return { SystemPowerWakeProbe.readClamshellClosed() } }
+        return { false }
+    }
+
+    internal static func cfPropertyBoolValue(_ value: CFTypeRef?) -> Bool? {
+        guard let value else { return nil }
+        if let cfBool = cfSafeCast(value, expectedTypeID: CFBooleanGetTypeID(), as: CFBoolean.self) {
+            return CFBooleanGetValue(cfBool)
+        }
+        return (value as? NSNumber)?.boolValue
+    }
+
+    private static func withRootDomainService<T>(_ body: (io_service_t) -> T) -> T? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        return body(service)
+    }
+}
+
 public enum SystemSessionProbe {
     public static let screenIsLockedKey = "CGSSessionScreenIsLocked"
     public static let onConsoleKey = kCGSessionOnConsoleKey
@@ -317,12 +383,7 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     }
 
     public static func readAppleClamshellClosed() -> Bool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        guard service != IO_OBJECT_NULL else { return false }
-        defer { IOObjectRelease(service) }
-        let prop = IORegistryEntryCreateCFProperty(
-            service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-        return cfPropertyBool(prop) ?? false
+        SystemPowerWakeProbe.readClamshellClosed()
     }
 
     public static func liveProbe() -> KernelPhysicalFramebufferTruth {
@@ -343,11 +404,7 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     }
 
     private static func cfPropertyBool(_ value: CFTypeRef?) -> Bool? {
-        guard let value else { return nil }
-        if let cfBool = cfSafeCast(value, expectedTypeID: CFBooleanGetTypeID(), as: CFBoolean.self) {
-            return CFBooleanGetValue(cfBool)
-        }
-        return (value as? NSNumber)?.boolValue
+        SystemPowerWakeProbe.cfPropertyBoolValue(value)
     }
 
     private static func isBuiltInIOServiceEntry(

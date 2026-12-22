@@ -24,85 +24,53 @@ public enum RunStrategyKind: String, Codable, Sendable, Equatable {
 
 public struct QueuedTaskSpec: Codable, Sendable, Equatable {
     public var prompt: String
-    public var slotMode: String
-    public var verifyProfile: String
-    public var model: String
-    public var files: [ContextFileSpec]
-    public var reviewGate: Bool
-    public var attachDiff: Bool
+    public var files: [ContextFileSpec] = []
     public var repoDir: String?
     public var sourceRepo: String?
     public var diff: String?
+    public var slotMode: String = "pack"
+    public var verifyProfile: String = "none"
+    public var reviewGate: Bool = false
     public var roleLabel: String?
+    public var attachDiff: Bool = false
+    public var model: String = "carbon"
+    public var mode: GeminiMode = .task
+    public var strategy: RunStrategyKind = .slotPack
     public var outputFile: String?
     public var note: String?
     public var restoreSnapshotPath: String?
     public var level: String?
     public var folder: String?
     public var aspectRatio: String?
+    public var inputFiles: [String]?
     public var batchOutputDir: String?
+    public var trackIndex: Int?
     public var batchId: String?
     public var batchOutputFile: String?
     public var connectedApp: String?
-    public var inputFiles: [String]?
-    public var trackIndex: Int?
-    public var mode: GeminiMode
-    public var strategy: RunStrategyKind
-
-    public init(
-        prompt: String, files: [ContextFileSpec] = [], repoDir: String? = nil, sourceRepo: String? = nil,
-        diff: String? = nil, slotMode: String = "pack", verifyProfile: String = "none", reviewGate: Bool = false,
-        roleLabel: String? = nil, attachDiff: Bool = false, model: String = "carbon", mode: GeminiMode = .task,
-        strategy: RunStrategyKind = .slotPack, outputFile: String? = nil, note: String? = nil,
-        restoreSnapshotPath: String? = nil, level: String? = nil, folder: String? = nil,
-        aspectRatio: String? = nil, inputFiles: [String]? = nil, batchOutputDir: String? = nil,
-        trackIndex: Int? = nil, batchId: String? = nil, batchOutputFile: String? = nil,
-        connectedApp: String? = nil
-    ) {
-        self.prompt = prompt
-        self.files = files
-        self.repoDir = repoDir
-        self.sourceRepo = sourceRepo
-        self.diff = diff
-        self.slotMode = slotMode
-        self.verifyProfile = verifyProfile
-        self.reviewGate = reviewGate
-        self.roleLabel = roleLabel
-        self.attachDiff = attachDiff
-        self.model = model
-        self.mode = mode
-        self.strategy = strategy
-        self.outputFile = outputFile
-        self.note = note
-        self.restoreSnapshotPath = restoreSnapshotPath
-        self.level = level
-        self.folder = folder
-        self.aspectRatio = aspectRatio
-        self.inputFiles = inputFiles
-        self.batchOutputDir = batchOutputDir
-        self.trackIndex = trackIndex
-        self.batchId = batchId
-        self.batchOutputFile = batchOutputFile
-        self.connectedApp = connectedApp
-    }
 }
 
-public struct RunRecord: Codable, Sendable, Equatable {
-    public var runId: String
-    public var conversationId: String
-    public var model: String
-    public var stage: String
-    public var runNonce: String
-    public var mode: GeminiMode
-    public var strategy: RunStrategyKind
-    public var status: RunStatus
-    public var deliveryState: DeliveryState
+public struct RunRecord: Sendable, Equatable {
+    public var runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())"
+    public var conversationId: String = ""
     public var sessionId: String?
     public var batchId: String?
     public var batchOutputFile: String?
+    public var batchOutputDir: String?
+    public var trackIndex: Int?
     public var title: String?
     public var roleLabel: String?
+    public var mode: GeminiMode = .ask
+    public var strategy: RunStrategyKind = .ask
+    public var model: String = "carbon"
     public var level: String?
+    public var status: RunStatus = .running
+    public var deliveryState: DeliveryState = .running
+    public var stage: String = "primary"
+    public var reworkCount: Int = 0
+    public var maxRework: Int = 1
+    public var reviewGate: Bool = false
+    public var detach: Bool = false
     public var slotId: String?
     public var leaseId: String?
     public var branch: String?
@@ -112,34 +80,29 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var workDir: String?
     public var outputFile: String?
     public var savedTo: String?
+    public var runNonce: String = UUID().uuidString.lowercased()
     public var approvalPrompt: String?
+    public var approvalButtons: [String] = []
     public var markdown: String?
+    public var steps: [String] = []
     public var errorReason: String?
     public var note: String?
     public var requestedVerifyProfile: String?
     public var verifyJSON: String?
     public var reviewJSON: String?
     public var harvestJSON: String?
+    public var createdAt: Double = Date().timeIntervalSince1970
+    public var updatedAt: Double = Date().timeIntervalSince1970
+    public var elapsedSeconds: Double = 0
     public var queuedSpecJSON: String?
+    public var autoResumeCount: Int = 0
+    public var maxAutoResume: Int = 2
     public var partialSnapshotPath: String?
-    public var ownerClientKind: String?
-    public var reworkCount: Int
-    public var maxRework: Int
-    public var autoResumeCount: Int
-    public var maxAutoResume: Int
-    public var ignoredDomDoneCount: Int
-    public var consecutiveTransientCount: Int
-    public var reviewGate: Bool
-    public var detach: Bool
-    public var approvalButtons: [String]
-    public var steps: [String]
-    public var createdAt: Double
-    public var updatedAt: Double
-    public var elapsedSeconds: Double
     public var lastProgressAt: Double?
+    public var ownerClientKind: String?
     public var ownerClientPID: Int32?
-    public var batchOutputDir: String?
-    public var trackIndex: Int?
+    public var ignoredDomDoneCount: Int = 0
+    public var consecutiveTransientCount: Int = 0
     public var imageGenerated: Bool?
     public var imageWidth: Int?
     public var imageHeight: Int?
@@ -154,37 +117,45 @@ public struct RunRecord: Codable, Sendable, Equatable {
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title)
     }
+}
 
+extension RunRecord {
     public init(
-        runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())", conversationId: String = "",
-        sessionId: String? = nil, batchId: String? = nil, batchOutputFile: String? = nil,
-        batchOutputDir: String? = nil, trackIndex: Int? = nil, title: String? = nil,
-        roleLabel: String? = nil, mode: GeminiMode = .ask, strategy: RunStrategyKind = .ask,
-        model: String = "carbon", level: String? = nil, status: RunStatus = .running,
-        deliveryState: DeliveryState? = nil, stage: String = "primary", reworkCount: Int = 0, maxRework: Int = 1,
-        reviewGate: Bool = false, detach: Bool = false,
-        slotId: String? = nil, leaseId: String? = nil, branch: String? = nil, baseCommit: String? = nil,
-        folder: String? = nil, sourceRepo: String? = nil, workDir: String? = nil, outputFile: String? = nil,
-        savedTo: String? = nil, runNonce: String = UUID().uuidString.lowercased(), approvalPrompt: String? = nil,
-        approvalButtons: [String] = [], markdown: String? = nil, steps: [String] = [], errorReason: String? = nil,
-        note: String? = nil, requestedVerifyProfile: String? = nil, verifyJSON: String? = nil,
-        reviewJSON: String? = nil, harvestJSON: String? = nil, createdAt: Double = Date().timeIntervalSince1970,
-        updatedAt: Double = Date().timeIntervalSince1970, elapsedSeconds: Double = 0, queuedSpecJSON: String? = nil,
-        autoResumeCount: Int = 0, maxAutoResume: Int = 2, partialSnapshotPath: String? = nil,
-        lastProgressAt: Double? = nil, ownerClientKind: String? = nil, ownerClientPID: Int32? = nil,
-        ignoredDomDoneCount: Int = 0, consecutiveTransientCount: Int = 0, imageGenerated: Bool? = nil,
-        imageWidth: Int? = nil, imageHeight: Int? = nil, imageByteCount: Int? = nil, imageSha256Prefix: String? = nil,
-        aspectRatio: String? = nil, beforeImageCardCount: Int? = nil,
-        connectedApp: String? = nil,
-        sidebarCleanedAt: Double? = nil, sidebarCleanupState: String? = nil
+        runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())",
+        conversationId: String = "",
+        sessionId: String? = nil,
+        batchId: String? = nil,
+        batchOutputFile: String? = nil,
+        title: String? = nil,
+        roleLabel: String? = nil,
+        mode: GeminiMode = .ask,
+        strategy: RunStrategyKind = .ask,
+        model: String = "carbon",
+        level: String? = nil,
+        status: RunStatus = .running,
+        deliveryState: DeliveryState? = nil,
+        stage: String = "primary",
+        detach: Bool = false,
+        outputFile: String? = nil,
+        runNonce: String = UUID().uuidString.lowercased(),
+        note: String? = nil,
+        requestedVerifyProfile: String? = nil,
+        verifyJSON: String? = nil,
+        createdAt: Double = Date().timeIntervalSince1970,
+        updatedAt: Double = Date().timeIntervalSince1970,
+        queuedSpecJSON: String? = nil,
+        lastProgressAt: Double? = nil,
+        ownerClientKind: String? = nil,
+        ownerClientPID: Int32? = nil,
+        aspectRatio: String? = nil,
+        beforeImageCardCount: Int? = nil,
+        connectedApp: String? = nil
     ) {
         self.runId = runId
         self.conversationId = conversationId
         self.sessionId = sessionId
         self.batchId = batchId
         self.batchOutputFile = batchOutputFile
-        self.batchOutputDir = batchOutputDir
-        self.trackIndex = trackIndex
         self.title = title
         self.roleLabel = roleLabel
         self.mode = mode
@@ -194,54 +165,25 @@ public struct RunRecord: Codable, Sendable, Equatable {
         self.status = status
         self.deliveryState = deliveryState ?? (status == .done ? .pendingDelivery : .running)
         self.stage = stage
-        self.reworkCount = reworkCount
-        self.maxRework = maxRework
-        self.reviewGate = reviewGate
         self.detach = detach
-        self.slotId = slotId
-        self.leaseId = leaseId
-        self.branch = branch
-        self.baseCommit = baseCommit
-        self.folder = folder
-        self.sourceRepo = sourceRepo
-        self.workDir = workDir
         self.outputFile = outputFile
-        self.savedTo = savedTo
         self.runNonce = runNonce
-        self.approvalPrompt = approvalPrompt
-        self.approvalButtons = approvalButtons
-        self.markdown = markdown
-        self.steps = steps
-        self.errorReason = errorReason
         self.note = note
         self.requestedVerifyProfile = requestedVerifyProfile
         self.verifyJSON = verifyJSON
-        self.reviewJSON = reviewJSON
-        self.harvestJSON = harvestJSON
         self.createdAt = createdAt
         self.updatedAt = updatedAt
-        self.elapsedSeconds = elapsedSeconds
         self.queuedSpecJSON = queuedSpecJSON
-        self.autoResumeCount = autoResumeCount
-        self.maxAutoResume = maxAutoResume
-        self.partialSnapshotPath = partialSnapshotPath
         self.lastProgressAt = lastProgressAt
         self.ownerClientKind = ownerClientKind
         self.ownerClientPID = ownerClientPID
-        self.ignoredDomDoneCount = ignoredDomDoneCount
-        self.consecutiveTransientCount = consecutiveTransientCount
-        self.imageGenerated = imageGenerated
-        self.imageWidth = imageWidth
-        self.imageHeight = imageHeight
-        self.imageByteCount = imageByteCount
-        self.imageSha256Prefix = imageSha256Prefix
         self.aspectRatio = aspectRatio
         self.beforeImageCardCount = beforeImageCardCount
         self.connectedApp = connectedApp
-        self.sidebarCleanedAt = sidebarCleanedAt
-        self.sidebarCleanupState = sidebarCleanupState
     }
+}
 
+extension RunRecord: Codable {
     enum CodingKeys: String, CodingKey {
         case runId, conversationId, sessionId, batchId, batchOutputFile, batchOutputDir, trackIndex, title,
             roleLabel, mode, strategy, model, level, status, deliveryState, stage, reworkCount, maxRework,
@@ -369,11 +311,11 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
     public var accumulatedActiveSeconds: Double?
 
     public init(
-        slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil, mode: String? = nil,
-        owner: String? = nil, runId: String? = nil, convId: String? = nil, sourceRepo: String? = nil,
-        baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil, workDir: String? = nil,
-        acquiredAt: Double? = nil, expiresAt: Double? = nil, quarantinedAt: Double? = nil,
-        accumulatedActiveSeconds: Double? = nil
+        slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil,
+        mode: String? = nil, owner: String? = nil, runId: String? = nil, convId: String? = nil,
+        sourceRepo: String? = nil, baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil,
+        workDir: String? = nil, acquiredAt: Double? = nil, expiresAt: Double? = nil,
+        quarantinedAt: Double? = nil, accumulatedActiveSeconds: Double? = nil
     ) {
         self.slotId = slotId
         self.path = path
@@ -426,8 +368,8 @@ public struct TurnIntentRecord: Codable, Sendable, Equatable {
     public var expiresAt: Double
 
     public init(
-        conversationId: String, allowDowngrade: Bool, explicitModel: String? = nil, explicitLevel: String? = nil,
-        updatedAt: Double, expiresAt: Double
+        conversationId: String, allowDowngrade: Bool, explicitModel: String? = nil,
+        explicitLevel: String? = nil, updatedAt: Double, expiresAt: Double
     ) {
         self.conversationId = conversationId
         self.allowDowngrade = allowDowngrade
@@ -452,8 +394,8 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
 
     public init(
         conversationId: String, stickyActive: Bool, lastRunId: String? = nil, lastSlotId: String? = nil,
-        lastDigest: String? = nil, lastGlobalDigest: String? = nil, lastStopDigest: String? = nil, phase: String? = nil,
-        midTurnKey: String? = nil, updatedAt: Double
+        lastDigest: String? = nil, lastGlobalDigest: String? = nil, lastStopDigest: String? = nil,
+        phase: String? = nil, midTurnKey: String? = nil, updatedAt: Double
     ) {
         self.conversationId = conversationId
         self.stickyActive = stickyActive
@@ -470,35 +412,16 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
 
 public struct LedgerSummary: Sendable, Equatable {
     public var totalRuns: Int
-    public var queuedRuns: Int
+    public var queuedRuns: Int = 0
     public var runningRuns: Int
     public var needsApprovalRuns: Int
     public var pendingDeliveryRuns: Int
     public var recentRuns: [RunRecord]
     public var approvalRuns: [RunRecord]
-
-    public init(
-        totalRuns: Int, queuedRuns: Int = 0, runningRuns: Int, needsApprovalRuns: Int, pendingDeliveryRuns: Int,
-        recentRuns: [RunRecord], approvalRuns: [RunRecord]
-    ) {
-        self.totalRuns = totalRuns
-        self.queuedRuns = queuedRuns
-        self.runningRuns = runningRuns
-        self.needsApprovalRuns = needsApprovalRuns
-        self.pendingDeliveryRuns = pendingDeliveryRuns
-        self.recentRuns = recentRuns
-        self.approvalRuns = approvalRuns
-    }
 }
 
 public struct QuickAttentionSummary: Sendable, Equatable {
     public var approvalRuns: [RunRecord]
     public var pendingDeliveryRuns: Int
-    public var pendingDeliveryRunIds: [String]
-
-    public init(approvalRuns: [RunRecord], pendingDeliveryRuns: Int, pendingDeliveryRunIds: [String] = []) {
-        self.approvalRuns = approvalRuns
-        self.pendingDeliveryRuns = pendingDeliveryRuns
-        self.pendingDeliveryRunIds = pendingDeliveryRunIds
-    }
+    public var pendingDeliveryRunIds: [String] = []
 }

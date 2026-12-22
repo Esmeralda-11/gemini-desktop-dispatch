@@ -81,10 +81,12 @@ extension ExecutionPipeline {
             try ledger.mutateRun(current.runId) { rec in
                 guard Self.isSameActiveSlotGeneration(rec, as: current) else { return }
                 didFail = true
-                (
-                    rec.status, rec.errorReason, rec.elapsedSeconds, rec.partialSnapshotPath, rec.approvalPrompt,
-                    rec.approvalButtons
-                ) = (.failed, safeReason, wallElapsed, snap ?? rec.partialSnapshotPath, nil, [])
+                rec.status = .failed
+                rec.errorReason = safeReason
+                rec.elapsedSeconds = wallElapsed
+                rec.partialSnapshotPath = snap ?? rec.partialSnapshotPath
+                rec.approvalPrompt = nil
+                rec.approvalButtons = []
                 if let note { rec.note = note }
                 extraMutation?(&rec)
             } ?? current
@@ -124,7 +126,7 @@ extension ExecutionPipeline {
             return try await failNonSlotRun(
                 current, reason: normalizedReason, wallElapsed: wallElapsed, autoDrain: autoDrain)
         }
-        if await driver.sessionInteractiveState() != .active {
+        if !(await driver.sessionExecutionCapability()).allowsUIAutomation {
             renewInactiveSlotLease(slotId: slotId, expectedLeaseId: current.leaseId)
             return current
         }
@@ -369,9 +371,8 @@ extension ExecutionPipeline {
             let deferredVerify = VerifyOutcome.fromJSONString(current.verifyJSON),
             !deferredVerify.passed && !deferredVerify.nonReworkable && current.reworkCount < current.maxRework
         {
-            if await driver.sessionInteractiveState() != .active {
-                renewInactiveSlotLease(
-                    slotId: slotId, expectedLeaseId: current.leaseId, restoreLeased: true)
+            if !(await driver.sessionExecutionCapability()).allowsUIAutomation {
+                renewInactiveSlotLease(slotId: slotId, expectedLeaseId: current.leaseId, restoreLeased: true)
                 return Self.withElapsed(current, wallElapsed)
             }
             primaryMd = current.markdown ?? beaconMarkdown ?? "Completed in \(slotId)."
@@ -441,9 +442,8 @@ extension ExecutionPipeline {
             verifyStr = verifyOut.toJSON().prettyPrintedJSONString()
         }
         if !verifyOut.passed && !verifyOut.nonReworkable && current.reworkCount < current.maxRework {
-            if await driver.sessionInteractiveState() != .active {
-                renewInactiveSlotLease(
-                    slotId: slotId, expectedLeaseId: current.leaseId, restoreLeased: true)
+            if !(await driver.sessionExecutionCapability()).allowsUIAutomation {
+                renewInactiveSlotLease(slotId: slotId, expectedLeaseId: current.leaseId, restoreLeased: true)
                 return try ledger.mutateRun(current.runId) {
                     guard Self.isSameActiveSlotGeneration($0, as: current) else { return }
                     $0.stage = previousStage
@@ -493,12 +493,11 @@ extension ExecutionPipeline {
                     $0.savedTo = nil
                     $0.ignoredDomDoneCount = 0
                     $0.consecutiveTransientCount = 0
-                    ($0.requestedVerifyProfile, $0.verifyJSON, $0.note, $0.elapsedSeconds, $0.lastProgressAt) =
-                        (
-                            effVerify.rawValue, verifyStr,
-                            "auto_rework_verify round \(nextRound)/\(current.maxRework)", wallElapsed,
-                            reworkNow
-                        )
+                    $0.requestedVerifyProfile = effVerify.rawValue
+                    $0.verifyJSON = verifyStr
+                    $0.note = "auto_rework_verify round \(nextRound)/\(current.maxRework)"
+                    $0.elapsedSeconds = wallElapsed
+                    $0.lastProgressAt = reworkNow
                 } ?? current
             } catch is CancellationError {
                 workspace.updateBriefNonce(slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
@@ -576,7 +575,10 @@ extension ExecutionPipeline {
                 $0.lastProgressAt = Date().timeIntervalSince1970
                 $0.approvalPrompt = nil
                 $0.approvalButtons = []
-                if let writeErr { ($0.errorReason, $0.note) = (writeErr, Self.joinNotes($0.note, writeErr)) }
+                if let writeErr {
+                    $0.errorReason = writeErr
+                    $0.note = Self.joinNotes($0.note, writeErr)
+                }
             } ?? current
         guard didCommitDone else { return committed }
         releaseOwnedSlotLease(for: current, slotId: slotId)
@@ -597,10 +599,19 @@ extension ExecutionPipeline {
                 + "（仅命名或风格建议勿列入 blocking_issues）。\n\n"
                 + "### 宿主机验证结果\n\(verifyOut.summary)\n\n"
                 + "### 代码变更补丁\n```diff\n\(diffBody)\n```"
-            let reviewSummaryJSON: String
             let reviewTitle = "Independent Blind Review (\(current.runId))"
+            func reviewSummary(_ revId: String, _ st: String) -> String {
+                JSONValue.object([
+                    "review_run_id": .string(revId), "review_model": .string(reviewModel),
+                    "status": .string(st),
+                    "next_action": .string(
+                        "Call continue(wait, job_id: \"\(revId)\") or "
+                            + "gdd wait --job-id \(revId) to collect blind review verdict."),
+                ]).prettyPrintedJSONString()
+            }
+            let reviewSummaryJSON: String
             do {
-                if await driver.sessionInteractiveState() != .active {
+                if !(await driver.sessionExecutionCapability()).allowsUIAutomation {
                     let specJSON = try Self.encodeSpec(
                         QueuedTaskSpec(
                             prompt: Security.scrubSecrets(reviewPrompt), slotMode: "none",
@@ -615,37 +626,21 @@ extension ExecutionPipeline {
                             queuedSpecJSON: specJSON, ownerClientKind: current.ownerClientKind,
                             ownerClientPID: current.ownerClientPID))
                     notifyQueueEnqueued()
-                    reviewSummaryJSON = JSONValue.object([
-                        "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
-                        "status": .string("queued"),
-                        "next_action": .string(
-                            "Call continue(wait, job_id: \"\(revRec.runId)\") or "
-                                + "gdd wait --job-id \(revRec.runId) to collect blind review verdict."
-                        ),
-                    ]).prettyPrintedJSONString()
+                    reviewSummaryJSON = reviewSummary(revRec.runId, "queued")
                 } else {
                     let sub = try await uiActor.withSerialUI {
                         try await driver.submit(
-                            SubmitRequest(
-                                prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
+                            SubmitRequest(prompt: reviewPrompt, mode: .ask, model: reviewModel, level: "high"))
                     }
                     let revRec = try upsertAndReturn(
                         RunRecord(
                             conversationId: sub.conversation.id, sessionId: current.sessionId,
-                            title: reviewTitle, mode: .ask,
-                            strategy: .ask, model: sub.appliedModel, level: sub.appliedLevel,
+                            title: reviewTitle, mode: .ask, strategy: .ask,
+                            model: sub.appliedModel, level: sub.appliedLevel,
                             status: .running, deliveryState: .running, stage: "blind_review",
-                            detach: true,
-                            ownerClientKind: current.ownerClientKind,
+                            detach: true, ownerClientKind: current.ownerClientKind,
                             ownerClientPID: current.ownerClientPID))
-                    reviewSummaryJSON = JSONValue.object([
-                        "review_run_id": .string(revRec.runId), "review_model": .string(reviewModel),
-                        "status": .string("dispatched"),
-                        "next_action": .string(
-                            "Call continue(wait, job_id: \"\(revRec.runId)\") or "
-                                + "gdd wait --job-id \(revRec.runId) to collect blind review verdict."
-                        ),
-                    ]).prettyPrintedJSONString()
+                    reviewSummaryJSON = reviewSummary(revRec.runId, "dispatched")
                 }
             } catch {
                 reviewSummaryJSON = JSONValue.object([
@@ -691,20 +686,24 @@ extension ExecutionPipeline {
             let extraInstruction = prompt.map {
                 Security.scrubSecrets($0.trimmingCharacters(in: .whitespacesAndNewlines))
             }
-            let authFolders = await currentAuthorizedFolders()
+            let canAutomateUI = (await driver.sessionExecutionCapability()).allowsUIAutomation
+            let authFolders = canAutomateUI ? await currentAuthorizedFolders() : []
             refreshGraceProtectedLeases(now: nowProvider())
             let newNonce = UUID().uuidString.lowercased()
-            if let acq = try await tryAcquireIfIdle(
-                sessionId: existing.sessionId, authorizedFolders: authFolders,
-                { pref in
-                    try await workspace.acquireSlotFromPartialSnapshot(
-                        snapshotPath: snapPath, mode: slotMode, runId: existing.runId, oldNonce: existing.runNonce,
-                        newNonce: newNonce,
-                        fallbackBrief: extraInstruction ?? "Continue interrupted task from restored files.",
-                        sourceRepo: existing.sourceRepo, baseCommit: existing.baseCommit, branch: existing.branch,
-                        preferredSlot: pref, authorizedFolders: authFolders)
-                })
-            {
+            let acquired: AcquiredWorkspace? =
+                canAutomateUI
+                ? try await tryAcquireIfIdle(
+                    sessionId: existing.sessionId, authorizedFolders: authFolders,
+                    { pref in
+                        try await workspace.acquireSlotFromPartialSnapshot(
+                            snapshotPath: snapPath, mode: slotMode, runId: existing.runId,
+                            oldNonce: existing.runNonce, newNonce: newNonce,
+                            fallbackBrief: extraInstruction ?? "Continue interrupted task from restored files.",
+                            sourceRepo: existing.sourceRepo, baseCommit: existing.baseCommit,
+                            branch: existing.branch, preferredSlot: pref, authorizedFolders: authFolders)
+                    })
+                : nil
+            if let acq = acquired {
                 let req = SubmitRequest(
                     prompt: Self.buildPartialRestoreIgnitionPrompt(nonce: newNonce, extraPrompt: extraInstruction),
                     mode: .task, model: existing.model, level: nil, folder: acq.slotPath)
@@ -751,7 +750,10 @@ extension ExecutionPipeline {
                         rec.createdAt = now
                         rec.lastProgressAt = now
                         rec.elapsedSeconds = 0
-                        rec.note = "manual_resume_queued (waiting for idle slot)"
+                        rec.note =
+                            canAutomateUI
+                            ? "manual_resume_queued (waiting for idle slot)"
+                            : "manual_resume_queued (waiting for active UI session)"
                         rec.savedTo = nil
                         rec.sidebarCleanedAt = nil
                         rec.sidebarCleanupState = nil

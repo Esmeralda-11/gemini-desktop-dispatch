@@ -807,11 +807,9 @@ struct HeadlessAndUURemoteLifecycleTests {
         let sysCount = driver.state.withLock {
             $0.activeAssertions.values.filter { $0 == .preventUserIdleSystemSleep }.count
         }
-        let dispCount = driver.state.withLock {
-            $0.activeAssertions.values.filter { $0 == .preventUserIdleDisplaySleep }.count
-        }
+        let totalCount = driver.state.withLock { $0.activeAssertions.count }
         #expect(sysCount == 1)
-        #expect(dispCount == 0)
+        #expect(totalCount == 1)
 
         power.releaseExecutionLease(lease1)
         #expect(power.snapshot.holdingSystemSleepAssertion == true)
@@ -1180,8 +1178,6 @@ struct HeadlessAndUURemoteLifecycleTests {
                         failNextSystemSleepCreate = false
                         return nil
                     }
-                } else if kind == .preventUserIdleDisplaySleep {
-                    displayCreateCalls += 1
                 }
                 let id = nextID
                 nextID += 1

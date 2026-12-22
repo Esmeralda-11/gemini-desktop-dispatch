@@ -12,6 +12,41 @@ public enum OwnedStageLeaseMode: String, Codable, Sendable, Equatable {
     case isolatedStage = "isolated_stage"
 }
 
+public struct SessionLatchMask: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let systemSleep = SessionLatchMask(rawValue: 1 << 0)
+    public static let displaySleep = SessionLatchMask(rawValue: 1 << 1)
+    public static let screenLocked = SessionLatchMask(rawValue: 1 << 2)
+}
+
+internal struct WakeIntentMask: OptionSet, Sendable, Equatable {
+    let rawValue: UInt8
+
+    init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    static let explicitWake = WakeIntentMask(rawValue: 1 << 0)
+    static let explicitUnlock = WakeIntentMask(rawValue: 1 << 1)
+}
+
+internal struct WakeHealWindow: Sendable, Equatable {
+    var deadlineNs: UInt64
+    var intents: WakeIntentMask
+}
+
+internal struct TopologyFreezeState: Sendable {
+    var sequence: UInt64 = 0
+    var generation: UInt64 = 0
+    var expiresAtNs: UInt64 = 0
+    var timeoutTask: Task<Void, Never>?
+}
+
 /// Manages the single fixed-identity virtual display (`0x4744:0x4402:0x4744_0002`, `"GDD Virtual Stage"`):
 /// - Pure headless idle: holds `0` virtual displays so remote clients (such as NetEase UU Remote)
 ///   detect true 0-display headless and create their native client-resolution virtual display.
@@ -23,11 +58,13 @@ public actor VirtualStageManager: StageControlling {
     public nonisolated static let defaultHeadlessIdleGraceNanoseconds: UInt64 = 15_000_000_000
     public nonisolated static let reconfigFreezeSafetyTimeoutNanoseconds: UInt64 = 5_000_000_000
     public nonisolated static let wakeHealLateDisplayWindowNanoseconds: UInt64 = 15_000_000_000
+    public nonisolated static let defaultWakeHeadlessSettleNanoseconds: UInt64 = 2_800_000_000
 
-    internal struct CursorFenceSyncState: Sendable {
+    internal struct StageSyncBridgeState: Sendable {
         var activeMode: StageMode = .keepBehind
         var leaseMode: OwnedStageLeaseMode = .none
         var stageDisplayID: UInt32?
+        var ownedAllocatedDisplayID: UInt32?
         var expectedMainDisplayID: UInt32?
         var generation: UInt64 = 0
         var geometry: CursorFenceGeometry?
@@ -36,24 +73,24 @@ public actor VirtualStageManager: StageControlling {
         var hostDisplayID: UInt32?
         var cornerMargins: StageCornerMargins?
         var stagePrefs = StageUserPrefs(updatedAtMs: 0)
-        var sleepPaused = false
-        var displaySleepLatched = false
-        var screenLockLatched = false
-        var pendingWakeHealUntilNs: UInt64 = 0
-        var pendingExplicitWakeIntent = false
-        var pendingExplicitUnlockIntent = false
+        var sessionLatches: SessionLatchMask = []
+        var sleepEpoch: UInt64 = 0
+        var hadPhysicalViewerBeforeDisplaySleep = false
+        var hadPhysicalViewerBeforeSleep = false
+        var wakeHealWindow: WakeHealWindow?
+        var wakeHeadlessSettleTask: Task<Void, Never>?
         var internalTopologyMutationDepth: Int = 0
-        var reconfigFreezeSequence: UInt64 = 0
-        var reconfigFreezeGeneration: UInt64 = 0
-        var reconfigFreezeExpiresAtNs: UInt64 = 0
-        var reconfigFreezeTimeoutTask: Task<Void, Never>?
+        var topologyFreeze = TopologyFreezeState()
         var observedWorkloadCount: Int = 0
         var activeRenderDemandProvider: (@Sendable () -> Bool)?
+        var hasPendingApprovalProvider: (@Sendable () -> Bool)?
+        var onSystemSleepFrozenChanged: (@Sendable (Bool) -> Void)?
+        var onWakeHeadlessSettled: (@Sendable () -> Void)?
         var wallDiagnostics = CursorWallDiagnosticState()
         var fastSnapshotSink: (@Sendable (CursorWallFastSnapshot, Bool) -> Void)?
         var upgradeWallIfNeeded: (@Sendable () -> Void)?
 
-        var isSessionPausedForWall: Bool { sleepPaused || displaySleepLatched || screenLockLatched }
+        var isSessionPausedForWall: Bool { !sessionLatches.isEmpty }
     }
 
     internal nonisolated let displayController: any SystemDisplayControlling
@@ -62,22 +99,29 @@ public actor VirtualStageManager: StageControlling {
     internal nonisolated let stagePrefsStore: StageUserPrefsStore?
     internal nonisolated let systemEnvironmentReader: StageSystemEnvironmentReader
     internal nonisolated let screenLockReader: @Sendable () -> Bool
+    internal nonisolated let fullWakeCapabilityReader: @Sendable () -> Bool?
+    internal nonisolated let clamshellClosedReader: @Sendable () -> Bool
     internal nonisolated let automationState: StageAutomationState
     internal nonisolated let daemonPID: Int32?
     internal nonisolated let moveVerifyDelayNanoseconds: UInt64
     internal nonisolated let topologySettleDelayNanoseconds: UInt64
     internal nonisolated let headlessIdleGraceNanoseconds: UInt64
     internal nonisolated let reconfigFreezeTimeoutNanoseconds: UInt64
+    internal nonisolated let wakeHeadlessSettleNanoseconds: UInt64
     internal nonisolated let uptimeNanosecondsProvider: @Sendable () -> UInt64
     internal nonisolated let maxMainDisplayCorrections: Int
     internal nonisolated let maxWindowMoveAttempts: Int
-    internal nonisolated let cursorFenceSync = OSAllocatedUnfairLock<CursorFenceSyncState>(
-        initialState: CursorFenceSyncState())
+    internal nonisolated let syncBridge = OSAllocatedUnfairLock<StageSyncBridgeState>(
+        initialState: StageSyncBridgeState())
 
-    private var isStageTransactionActive = false
-    private var stageTransactionWaiters: [CheckedContinuation<Void, Never>] = []
+    private let stageTransactionGate = AsyncSerialGate()
 
-    internal var ownedStageAllocation: VirtualDisplayAllocation?
+    internal var ownedStageAllocation: VirtualDisplayAllocation? {
+        didSet {
+            let dispID = ownedStageAllocation?.displayID
+            syncBridge.withLock { $0.ownedAllocatedDisplayID = dispID }
+        }
+    }
     internal var lastHeadlessActivityUptimeNs: UInt64 = 0
     internal var isWindowTransactionInFlight = false
     internal var windowState: StageWindowState = .backgroundMain
@@ -86,27 +130,36 @@ public actor VirtualStageManager: StageControlling {
     internal var lastWindowTransactionEndedAtUptimeNs: UInt64?
     internal var recallHoldReason: String?
     internal var degradedReason: String?
+    internal var pendingApprovalRecallOnWake = false
 
-    internal var leaseMode: OwnedStageLeaseMode { cursorFenceSync.withLock { $0.leaseMode } }
-    internal var activeStageDisplayID: UInt32? { cursorFenceSync.withLock { $0.stageDisplayID } }
-    internal var expectedMainDisplayID: UInt32? { cursorFenceSync.withLock { $0.expectedMainDisplayID } }
-    internal var activeMode: StageMode { cursorFenceSync.withLock { $0.activeMode } }
+    internal var leaseMode: OwnedStageLeaseMode { syncBridge.withLock { $0.leaseMode } }
+    internal var activeStageDisplayID: UInt32? { syncBridge.withLock { $0.stageDisplayID } }
+    internal var expectedMainDisplayID: UInt32? { syncBridge.withLock { $0.expectedMainDisplayID } }
+    internal var activeMode: StageMode { syncBridge.withLock { $0.activeMode } }
     internal var stagePrefs: StageUserPrefs {
-        get { cursorFenceSync.withLock { $0.stagePrefs } }
-        set { cursorFenceSync.withLock { $0.stagePrefs = newValue } }
+        get { syncBridge.withLock { $0.stagePrefs } }
+        set { syncBridge.withLock { $0.stagePrefs = newValue } }
     }
 
     public init(
         displayController: any SystemDisplayControlling = LiveSystemDisplayController(),
         windowPositioner: any GeminiWindowPositioning = LiveGeminiWindowPositioner(),
-        prefsStore: StageWindowPrefsStore? = nil, stagePrefsStore: StageUserPrefsStore? = nil,
+        prefsStore: StageWindowPrefsStore? = nil,
+        stagePrefsStore: StageUserPrefsStore? = nil,
         systemEnvironmentReader: StageSystemEnvironmentReader? = nil,
-        screenLockReader: (@Sendable () -> Bool)? = nil, automationState: StageAutomationState = .shared,
-        moveVerifyDelayNanoseconds: UInt64 = 30_000_000, topologySettleDelayNanoseconds: UInt64 = 30_000_000,
+        screenLockReader: (@Sendable () -> Bool)? = nil,
+        fullWakeCapabilityReader: (@Sendable () -> Bool?)? = nil,
+        clamshellClosedReader: (@Sendable () -> Bool)? = nil,
+        automationState: StageAutomationState = .shared,
+        moveVerifyDelayNanoseconds: UInt64 = 30_000_000,
+        topologySettleDelayNanoseconds: UInt64 = 30_000_000,
         headlessIdleGraceNanoseconds: UInt64 = VirtualStageManager.defaultHeadlessIdleGraceNanoseconds,
         reconfigFreezeTimeoutNanoseconds: UInt64 = VirtualStageManager.reconfigFreezeSafetyTimeoutNanoseconds,
+        wakeHeadlessSettleNanoseconds: UInt64 = VirtualStageManager.defaultWakeHeadlessSettleNanoseconds,
         uptimeNanosecondsProvider: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-        maxMainDisplayCorrections: Int = 2, maxWindowMoveAttempts: Int = 3, daemonPID: Int32? = nil
+        maxMainDisplayCorrections: Int = 2,
+        maxWindowMoveAttempts: Int = 3,
+        daemonPID: Int32? = nil
     ) {
         let isLiveDisplay = (displayController is LiveSystemDisplayController)
         self.displayController = displayController
@@ -121,44 +174,41 @@ public actor VirtualStageManager: StageControlling {
                 ? StageSystemEnvironmentResolver.liveRead : StageSystemEnvironmentResolver.deterministicDefault)
         self.screenLockReader =
             screenLockReader ?? SystemSessionProbe.defaultScreenLockReader(forLiveDisplay: isLiveDisplay)
+        self.fullWakeCapabilityReader =
+            fullWakeCapabilityReader
+            ?? SystemPowerWakeProbe.defaultFullWakeCapabilityReader(forLiveDisplay: isLiveDisplay)
+        self.clamshellClosedReader =
+            clamshellClosedReader
+            ?? SystemPowerWakeProbe.defaultClamshellClosedReader(forLiveDisplay: isLiveDisplay)
         self.lastMainScreenFrame = prefsStore?.loadLastMainScreenFrame()
         self.moveVerifyDelayNanoseconds = moveVerifyDelayNanoseconds
         self.topologySettleDelayNanoseconds = topologySettleDelayNanoseconds
         self.headlessIdleGraceNanoseconds = headlessIdleGraceNanoseconds
         self.reconfigFreezeTimeoutNanoseconds = reconfigFreezeTimeoutNanoseconds
+        self.wakeHeadlessSettleNanoseconds = wakeHeadlessSettleNanoseconds
         self.uptimeNanosecondsProvider = uptimeNanosecondsProvider
         self.maxMainDisplayCorrections = max(0, maxMainDisplayCorrections)
         self.maxWindowMoveAttempts = max(1, maxWindowMoveAttempts)
         self.daemonPID = daemonPID
         if loadedPrefs.backend == .none { self.degradedReason = "manual_stage_off" }
-        self.cursorFenceSync.withLock { $0.stagePrefs = loadedPrefs }
+        self.syncBridge.withLock { $0.stagePrefs = loadedPrefs }
     }
 
     deinit {
-        cursorFenceSync.withLock { s -> Task<Void, Never>? in
-            let t = s.reconfigFreezeTimeoutTask
-            s.reconfigFreezeTimeoutTask = nil
-            return t
-        }?.cancel()
+        let tasks = syncBridge.withLock { s -> (freeze: Task<Void, Never>?, settle: Task<Void, Never>?) in
+            let freezeTask = s.topologyFreeze.timeoutTask
+            let settleTask = s.wakeHeadlessSettleTask
+            s.topologyFreeze.timeoutTask = nil
+            s.wakeHeadlessSettleTask = nil
+            return (freezeTask, settleTask)
+        }
+        tasks.freeze?.cancel()
+        tasks.settle?.cancel()
     }
 
     /// Non-reentrant FIFO async transaction gate serializing all multi-step stage mutations across `await`s.
     internal func withStageTransaction<T: Sendable>(_ operation: () async throws -> T) async rethrows -> T {
-        if isStageTransactionActive {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                stageTransactionWaiters.append(continuation)
-            }
-        } else {
-            isStageTransactionActive = true
-        }
-        defer {
-            if stageTransactionWaiters.isEmpty {
-                isStageTransactionActive = false
-            } else {
-                stageTransactionWaiters.removeFirst().resume()
-            }
-        }
-        return try await operation()
+        try await stageTransactionGate.withUninterruptibleLock(operation)
     }
 
     public var currentLeaseMode: OwnedStageLeaseMode { leaseMode }
@@ -167,18 +217,44 @@ public actor VirtualStageManager: StageControlling {
         sessionInteractiveState(for: displayController.onlineDisplays())
     }
 
+    public func sessionReadiness() -> StageSessionReadiness {
+        let displays = displayController.onlineDisplays()
+        let state = sessionInteractiveState(for: displays)
+        let isSysSleep = syncBridge.withLock { $0.sessionLatches.contains(.systemSleep) }
+        let stageDisp = effectiveStageDisplay(in: displays)
+        let winFrame = windowPositioner.readGeminiWindowFrame()
+        let parked =
+            !isSysSleep
+            && recallHoldReason == nil
+            && stageDisp != nil
+            && Self.isParked(winFrame, on: stageDisp)
+        return StageSessionReadiness(
+            interactiveState: state,
+            isSystemSleepingOrDarkWake: isSysSleep,
+            isStageParkedForHeadlessOrAsleepUI: parked
+        )
+    }
+
     internal nonisolated func resolveSessionInteractiveState(
         displays: [DisplayInfo], ownedIDs: Set<UInt32>
     ) -> SessionInteractiveState {
-        let latches = cursorFenceSync.withLock { ($0.screenLockLatched, $0.displaySleepLatched, $0.sleepPaused) }
+        let latches = syncBridge.withLock { $0.sessionLatches }
         return SystemSessionProbe.resolveInteractiveState(
-            isScreenLocked: screenLockReader(), screenLockLatched: latches.0,
-            displaySleepLatched: latches.1, sleepPaused: latches.2,
-            displays: displays, ownedStageIDs: ownedIDs)
+            isScreenLocked: screenLockReader(),
+            screenLockLatched: latches.contains(.screenLocked),
+            displaySleepLatched: latches.contains(.displaySleep),
+            sleepPaused: latches.contains(.systemSleep),
+            displays: displays,
+            ownedStageIDs: ownedIDs)
     }
 
     internal func sessionInteractiveState(for displays: [DisplayInfo]) -> SessionInteractiveState {
         resolveSessionInteractiveState(displays: displays, ownedIDs: ownedDisplayIDSet())
+    }
+
+    internal func allowsDisplayTopologyMutation(for displays: [DisplayInfo]) -> Bool {
+        let isSysSleep = syncBridge.withLock { $0.sessionLatches.contains(.systemSleep) }
+        return !isSysSleep && sessionInteractiveState(for: displays) == .active
     }
 
     public func isBackendDisabledByPrefs() -> Bool { reloadStagePrefsIfStored().backend == .none }
@@ -217,7 +293,7 @@ public actor VirtualStageManager: StageControlling {
     internal func reclaimHeadlessCanvasIfIdleLocked(force: Bool) async -> Bool {
         guard ownedStageAllocation != nil else { return false }
         let displays = displayController.onlineDisplays()
-        guard sessionInteractiveState(for: displays) == .active,
+        guard allowsDisplayTopologyMutation(for: displays),
             leaseMode == .headlessCanvas || viewerDisplays(in: displays).isEmpty,
             !(leaseMode == .isolatedStage && hasPendingWakeHealWindow)
         else { return false }
@@ -267,7 +343,7 @@ public actor VirtualStageManager: StageControlling {
         case .ensure: return await ensureStage(requestedWindowSize: directive.windowSize)
         case .park: return await parkGeminiWindow(respectRecallHold: directive.respectRecallHold ?? false)
         case .recall: return await recallGeminiWindow(reason: directive.reason)
-        case .releaseHold: return releaseRecallHold(reason: directive.reason)
+        case .releaseHold: return await releaseRecallHold(reason: directive.reason)
         case .summon: return await summonToMainDisplay(source: directive.source ?? directive.reason ?? "ipc_summon")
         case .configure: return await configureStage(directive)
         case .stop:
@@ -364,7 +440,7 @@ public actor VirtualStageManager: StageControlling {
         let effectiveWindowState: StageWindowState =
             (stageDisp == nil && windowState == .cloakedOnStage) ? .degradedKeepBehind : windowState
         let env = readEnvironment(for: displays)
-        let syncHints = cursorFenceSync.withLock {
+        let syncHints = syncBridge.withLock {
             ($0.attachedEdge, $0.cornerMargins, $0.hostDisplayID, $0.wallDiagnostics, $0.isSessionPausedForWall)
         }
         let inferred =
@@ -402,11 +478,11 @@ public actor VirtualStageManager: StageControlling {
     @discardableResult
     public func recordMainScreenWindowFrameIfValid(_ frame: StageRect) -> Bool {
         guard !isWindowTransactionInFlight, !isTopologyReconfigurationFrozen,
-            !isPerformingInternalTopologyMutation, !cursorFenceSync.withLock({ $0.isSessionPausedForWall }),
+            !isPerformingInternalTopologyMutation, !syncBridge.withLock({ $0.isSessionPausedForWall }),
             leaseMode != .headlessCanvas, StageWindowPrefsStore.isValidMainScreenFrame(frame)
         else { return false }
         let displays = displayController.onlineDisplays()
-        guard sessionInteractiveState(for: displays) == .active else { return false }
+        guard allowsDisplayTopologyMutation(for: displays) else { return false }
         let ownedIDs = ownedDisplayIDSet()
         guard let mainDisp = primaryOrRecallMain(in: displays),
             mainDisp.reclassified(ownedStageIDs: ownedIDs).role.isHumanViewer,
@@ -432,7 +508,7 @@ public actor VirtualStageManager: StageControlling {
         _ placement: StageResolvedPlacement, fallbackHostID: UInt32? = nil, keepExistingIfNil: Bool = false
     ) {
         let resolvedHost = placement.hostDisplay?.id ?? fallbackHostID
-        cursorFenceSync.withLock { s in
+        syncBridge.withLock { s in
             s.attachedEdge = keepExistingIfNil ? (placement.attachedEdge ?? s.attachedEdge) : placement.attachedEdge
             s.hostDisplayID = keepExistingIfNil ? (resolvedHost ?? s.hostDisplayID) : resolvedHost
             s.cornerMargins = keepExistingIfNil ? (placement.cornerMargins ?? s.cornerMargins) : placement.cornerMargins
@@ -446,8 +522,8 @@ public actor VirtualStageManager: StageControlling {
     internal func ensureStageLocked(requestedWindowSize: StageSize? = nil) async -> StageOutcome {
         var prefs = reloadStagePrefsIfStored()
         let displays = displayController.onlineDisplays()
-        let sessionState = sessionInteractiveState(for: displays)
-        guard sessionState == .active else {
+        guard allowsDisplayTopologyMutation(for: displays) else {
+            let sessionState = sessionInteractiveState(for: displays)
             return outcome("Deferred stage provisioning while session is '\(sessionState.rawValue)'.")
         }
         if prefs.backend == .none {
@@ -531,7 +607,8 @@ public actor VirtualStageManager: StageControlling {
                         Self.makeStageDisplaySpec(size: canvasSize))
                     ownedStageAllocation = created
                     try displayController.configureDisplayTopology(
-                        origins: [(created.displayID, StagePoint(x: 0, y: 0))], unmirrorDisplayIDs: [created.displayID])
+                        origins: [(created.displayID, StagePoint(x: 0, y: 0))],
+                        unmirrorDisplayIDs: [created.displayID])
                     await sleepIfNeeded(topologySettleDelayNanoseconds)
                     return created
                 }
@@ -754,7 +831,9 @@ public actor VirtualStageManager: StageControlling {
                 msg: "Virtual stage unavailable (\(reason.rawValue)), degraded to keep_behind.")
             return (out, "destroyed_unrelocatable_stage")
         case .createSingleStage(let main, let size, let origin):
-            (targetMain, stageSize, stageOrigin) = (main, size, origin)
+            targetMain = main
+            stageSize = size
+            stageOrigin = origin
         case .leaseHeadlessCanvas, .teardownStage:
             return await provisionHeadlessCanvasLocked(in: refreshed)
         }
@@ -800,6 +879,8 @@ public actor VirtualStageManager: StageControlling {
     internal func shutdownLocked(
         reason: String = "daemon_shutdown", manualStageOff: Bool = false
     ) async -> StageOutcome {
+        cancelWakeHeadlessSettleTask()
+        pendingApprovalRecallOnWake = false
         let displays = displayController.onlineDisplays()
         let viewers = viewerDisplays(in: displays)
         let ownedStageID = ownedStageAllocation?.displayID

@@ -7,6 +7,7 @@ import GDDCore
 extension GeminiDriver {
     public struct LiveSmokeExecutionHooks: Sendable {
         public var sessionState: @Sendable () async -> SessionInteractiveState
+        public var allowsLiveSmoke: @Sendable () async -> Bool
         public var isGeminiFrontmost: @Sendable () -> Bool
         public var frontmostPID: @Sendable () -> Int32?
         public var geminiPID: @Sendable () -> Int32?
@@ -18,6 +19,7 @@ extension GeminiDriver {
 
         public init(
             sessionState: @escaping @Sendable () async -> SessionInteractiveState,
+            allowsLiveSmoke: (@Sendable () async -> Bool)? = nil,
             isGeminiFrontmost: @escaping @Sendable () -> Bool,
             frontmostPID: @escaping @Sendable () -> Int32?,
             geminiPID: @escaping @Sendable () -> Int32?,
@@ -31,6 +33,7 @@ extension GeminiDriver {
                 )
         ) {
             self.sessionState = sessionState
+            self.allowsLiveSmoke = allowsLiveSmoke ?? { await sessionState() == .active }
             self.isGeminiFrontmost = isGeminiFrontmost
             self.frontmostPID = frontmostPID
             self.geminiPID = geminiPID
@@ -45,9 +48,12 @@ extension GeminiDriver {
         hooks: LiveSmokeExecutionHooks
     ) async -> LiveSmokeReport {
         let preSession = await hooks.sessionState()
+        let preAllows = await hooks.allowsLiveSmoke()
         if let gated = LiveSmokeReport.evaluatePreflightGate(
             runningRuns: 0, queuedRuns: 0, needsApprovalRuns: 0, busySlots: 0,
-            isGeminiFrontmost: hooks.isGeminiFrontmost(), sessionState: preSession)
+            isGeminiFrontmost: hooks.isGeminiFrontmost(),
+            sessionState: preSession,
+            allowsLiveSmoke: preAllows)
         {
             return gated
         }
@@ -109,6 +115,7 @@ extension GeminiDriver {
         let finalPID = hooks.frontmostPID()
         _ = probeFocusIntact()
         let postSession = await hooks.sessionState()
+        let postAllows = await hooks.allowsLiveSmoke()
         if focusStolen {
             notes.append("Focus steal detected during live-smoke.")
         }
@@ -118,6 +125,7 @@ extension GeminiDriver {
             && !focusStolen
             && clipboardRestored
             && postSession == .active
+            && postAllows
         return LiveSmokeReport(
             ok: allOK,
             skipped: false,
@@ -204,16 +212,18 @@ extension GeminiDriver {
     }
 
     public func runLiveSmoke() async -> LiveSmokeReport {
-        let preSession = await sessionInteractiveState()
+        let preCap = await sessionExecutionCapability()
         if let gated = LiveSmokeReport.evaluatePreflightGate(
             runningRuns: 0, queuedRuns: 0, needsApprovalRuns: 0, busySlots: 0,
-            isGeminiFrontmost: windowPositioner.isGeminiFrontmost(), sessionState: preSession)
+            isGeminiFrontmost: windowPositioner.isGeminiFrontmost(),
+            sessionState: preCap.interactiveState,
+            allowsLiveSmoke: preCap.allowsLiveSmoke)
         {
             return gated
         }
         guard ax.isAXTrusted() else {
             return LiveSmokeReport(
-                ok: false, exitCode: 1, sessionState: preSession,
+                ok: false, exitCode: 1, sessionState: preCap.interactiveState,
                 notes: ["Accessibility trust is missing for live-smoke."])
         }
         return await withAutomationCriticalSection {
@@ -231,8 +241,9 @@ extension GeminiDriver {
                 await state.setCachedWindow(AXElementHandle(window), pid: pid)
                 if !windowPositioner.isGeminiFrontmost() { await parkWindowOnStageIfEnabled() }
             } catch {
+                let errCap = await sessionExecutionCapability()
                 return LiveSmokeReport(
-                    ok: false, exitCode: 1, sessionState: await sessionInteractiveState(),
+                    ok: false, exitCode: 1, sessionState: errCap.interactiveState,
                     notes: ["Failed to prepare Gemini.app window: \(error.localizedDescription)"])
             }
             let winHandle = AXElementHandle(window)
@@ -242,7 +253,8 @@ extension GeminiDriver {
                     in: winHandle.element, appEl: appHandle.element, pid: pid)
             }
             let hooks = LiveSmokeExecutionHooks(
-                sessionState: { await self.sessionInteractiveState() },
+                sessionState: { (await self.sessionExecutionCapability()).interactiveState },
+                allowsLiveSmoke: { (await self.sessionExecutionCapability()).allowsLiveSmoke },
                 isGeminiFrontmost: { self.windowPositioner.isGeminiFrontmost() },
                 frontmostPID: { FocusGuard.liveFrontmostApp()?.processIdentifier },
                 geminiPID: { self.ax.runningApp()?.processIdentifier },
@@ -308,13 +320,14 @@ extension GeminiDriver {
                 },
                 step4StageAndSessionHealth: {
                     await self.parkWindowOnStageIfEnabled()
-                    let liveSession = await self.sessionInteractiveState()
+                    let liveCap = await self.sessionExecutionCapability()
                     let persistedPrefs =
                         self.stagePrefsStore?.loadPrefs() ?? StageUserPrefs(updatedAtMs: 0)
                     return try await Self.validateLiveSmokeStageHealth(
                         stageController: self.stageController,
                         persistedPrefs: persistedPrefs,
-                        liveSession: liveSession)
+                        liveSession: liveCap.interactiveState,
+                        allowsLiveSmoke: liveCap.allowsLiveSmoke)
                 }
             )
             return await Self.executeLiveSmokeSteps(hooks: hooks)
@@ -324,9 +337,10 @@ extension GeminiDriver {
     internal static func validateLiveSmokeStageHealth(
         stageController: (any StageControlling)?,
         persistedPrefs: StageUserPrefs,
-        liveSession: SessionInteractiveState
+        liveSession: SessionInteractiveState,
+        allowsLiveSmoke: Bool = true
     ) async throws -> (snapshot: StageStatusSnapshot?, detail: String) {
-        guard liveSession == .active else {
+        guard allowsLiveSmoke, liveSession == .active else {
             throw DriverError.unavailable(
                 "Session became '\(liveSession.rawValue)' during live-smoke.")
         }

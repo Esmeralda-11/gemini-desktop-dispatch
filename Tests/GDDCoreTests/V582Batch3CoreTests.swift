@@ -386,10 +386,18 @@ struct V582Batch3CoreTests {
                 .appendingPathComponent("STATUS.json")
         )
 
+        // 0. While `.screenLocked`, even pure-disk STATUS.json harvest is frozen; leases renew with 0 UI calls:
+        let lockedTick = await pipeline.tickBackgroundKeeper(now: clock.withLock { $0.wall })
+        #expect(lockedTick.harvestedIds.isEmpty)
+        #expect(ledger.getRun("job-done2")?.status == .running)
+        #expect(lockedTick.reapedOrphanIds.isEmpty)
+        #expect(lockedTick.dequeuedIds.isEmpty)
+
+        // 1. Under `.displayAsleepUnlocked` (unparked), Slot-2 pure-disk STATUS.json harvests zero-UI,
+        //    slot-2 releases, and reviewGate queues instead of bare UI submit!
+        driver.state.withLock { $0.sessionState = .displayAsleepUnlocked }
         let tickReport = await pipeline.tickBackgroundKeeper(now: clock.withLock { $0.wall })
 
-        // 1. Slot-2 pure-disk STATUS.json harvested zero-UI, slot-2 released, and reviewGate queued instead of bare
-        // UI submit!
         #expect(tickReport.harvestedIds == ["job-done2"])
         let harvested2 = try #require(ledger.getRun("job-done2"))
         #expect(harvested2.status == .done)

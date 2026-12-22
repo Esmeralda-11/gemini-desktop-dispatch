@@ -176,6 +176,56 @@ public enum SessionInteractiveState: String, Codable, Sendable, Equatable {
     case screenLocked = "screen_locked"
 }
 
+public struct SessionExecutionCapability: Codable, Sendable, Equatable {
+    public var readiness: StageSessionReadiness
+
+    public init(readiness: StageSessionReadiness = StageSessionReadiness()) {
+        self.readiness = readiness
+    }
+
+    public init(
+        interactiveState: SessionInteractiveState,
+        isSystemSleepingOrDarkWake: Bool = false,
+        isStageParkedForHeadlessOrAsleepUI: Bool = false
+    ) {
+        self.readiness = StageSessionReadiness(
+            interactiveState: interactiveState,
+            isSystemSleepingOrDarkWake: isSystemSleepingOrDarkWake,
+            isStageParkedForHeadlessOrAsleepUI: isStageParkedForHeadlessOrAsleepUI
+        )
+    }
+
+    public var interactiveState: SessionInteractiveState { readiness.interactiveState }
+
+    public var allowsFileBusHarvest: Bool {
+        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState != .screenLocked
+    }
+
+    public var allowsUIAutomation: Bool {
+        guard !readiness.isSystemSleepingOrDarkWake else { return false }
+        switch readiness.interactiveState {
+        case .active:
+            return true
+        case .displayAsleepUnlocked:
+            return readiness.isStageParkedForHeadlessOrAsleepUI
+        case .screenLocked:
+            return false
+        }
+    }
+
+    public var allowsDisplayTopologyMutation: Bool {
+        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
+    }
+
+    public var allowsStaleReap: Bool {
+        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
+    }
+
+    public var allowsLiveSmoke: Bool {
+        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
+    }
+}
+
 public enum LiveSmokeSkipReason: String, Codable, Sendable, Equatable {
     case skippedBusySlots = "skipped_busy_slots"
     case skippedUserFrontmost = "skipped_user_frontmost"
@@ -246,9 +296,10 @@ public struct LiveSmokeReport: Codable, Sendable, Equatable {
         needsApprovalRuns: Int,
         busySlots: Int,
         isGeminiFrontmost: Bool,
-        sessionState: SessionInteractiveState
+        sessionState: SessionInteractiveState,
+        allowsLiveSmoke: Bool = true
     ) -> LiveSmokeReport? {
-        if sessionState != .active {
+        if !allowsLiveSmoke || sessionState != .active {
             return LiveSmokeReport(
                 ok: false, skipped: true, skipReason: .skippedSessionInactive,
                 exitCode: skippedExitCode, sessionState: sessionState,
@@ -309,9 +360,17 @@ public struct LiveSmokeReport: Codable, Sendable, Equatable {
 }
 
 public struct DoctorReport: Codable, Sendable, Equatable {
-    public var ok: Bool, version: String, appInstalled, appRunning, axTrusted, focusPreserved: Bool
-    public var availableModels: [String], availableLevelsByModel: [String: [String]],
-        authorizedFolders: [AuthorizedFolderEntry], notes: [String]
+    public var ok: Bool
+    public var version: String
+    public var appInstalled: Bool
+    public var appRunning: Bool
+    public var axTrusted: Bool
+    public var focusPreserved: Bool
+    public var availableModels: [String]
+    public var availableLevelsByModel: [String: [String]]
+    public var authorizedFolders: [AuthorizedFolderEntry]
+    public var notes: [String]
+
     public init(
         ok: Bool, version: String = Tools.version, appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [],
@@ -345,12 +404,23 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
     case conversationNotFound(String)
     case emptyResponse(String)
     case connectedAppUnavailable(String)
+    case sessionScreenLocked(String)
+    case sessionDisplayAsleepUnparked(String)
+
     public var isRecoverableTransient: Bool {
         switch self {
         case .transientWindowLost, .windowBlockedByModal: true
         default: false
         }
     }
+
+    public var isRecoverableSessionPause: Bool {
+        switch self {
+        case .sessionScreenLocked, .sessionDisplayAsleepUnparked: true
+        default: false
+        }
+    }
+
     public var isRetryableImageExtract: Bool {
         guard case .submissionFailed(let message) = self else { return false }
         let lower = message.lowercased()
@@ -358,6 +428,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
             || lower.contains("copy image menu item not found")
             || lower.contains("smaller than minimum short edge")
     }
+
     public var errorCode: String {
         switch self {
         case .notImplemented: "NOT_IMPLEMENTED"
@@ -369,14 +440,18 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
         case .conversationNotFound: "CONVERSATION_NOT_FOUND"
         case .emptyResponse: "EMPTY_RESPONSE"
         case .connectedAppUnavailable: "CONNECTED_APP_UNAVAILABLE"
+        case .sessionScreenLocked: "SESSION_SCREEN_LOCKED"
+        case .sessionDisplayAsleepUnparked: "SESSION_DISPLAY_ASLEEP_UNPARKED"
         }
     }
+
     public var errorDescription: String? {
         switch self {
         case .notImplemented(let m), .unavailable(let m), .submissionFailed(let m),
             .transientWindowLost(let m), .windowBlockedByModal(let m),
             .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m),
-            .connectedAppUnavailable(let m):
+            .connectedAppUnavailable(let m), .sessionScreenLocked(let m),
+            .sessionDisplayAsleepUnparked(let m):
             m
         }
     }
@@ -449,6 +524,7 @@ public protocol GeminiDriving: Sendable {
     func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe
     func dismissOrphanSidebarDeleteModals() async -> Int
     func sessionInteractiveState() async -> SessionInteractiveState
+    func sessionExecutionCapability() async -> SessionExecutionCapability
     func runLiveSmoke() async -> LiveSmokeReport
 }
 
@@ -561,6 +637,15 @@ extension GeminiDriving {
     public func dismissOrphanSidebarDeleteModals() async -> Int { 0 }
 
     public func sessionInteractiveState() async -> SessionInteractiveState { .active }
+
+    public func sessionExecutionCapability() async -> SessionExecutionCapability {
+        let state = await sessionInteractiveState()
+        return SessionExecutionCapability(
+            interactiveState: state,
+            isSystemSleepingOrDarkWake: false,
+            isStageParkedForHeadlessOrAsleepUI: false
+        )
+    }
 
     public func runLiveSmoke() async -> LiveSmokeReport {
         LiveSmokeReport(

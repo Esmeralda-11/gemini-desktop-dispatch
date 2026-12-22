@@ -30,7 +30,10 @@ public struct ToolCallOutcome: Sendable, Equatable {
                 "\nRemediation: Omit 'folder' and pass slot_mode='git' with source_repo='<repo>' "
                 + "(or slot_mode='pack' with files/repo) to run inside pre-authorized isolated slots."
         }
-        return .error(msg, errorCode: d.errorCode, recoverable: d.isRecoverableTransient)
+        return .error(
+            msg,
+            errorCode: d.errorCode,
+            recoverable: d.isRecoverableTransient || d.isRecoverableSessionPause)
     }
 }
 
@@ -330,22 +333,20 @@ public struct ToolExecutor: Sendable {
             let intentConvId =
                 explicitScope ?? sessionId ?? (boundIdentity?.isGlobalAdminScope == true ? "global" : nil)
             let plan = try RouteCompiler.compile(
-                prompt: cleanedPrompt, requestedIntent: effIntent,
-                profile: GDDConfigStore.load(stateDir: profileStateDir).profile,
-                explicitMode: explicitMode, explicitModel: effModel, explicitLevel: effLevel,
-                fromBracketOverride: fromBracket, bracketModel: bModel, bracketLevel: bLevel,
-                humanTurnIntent: pipeline.ledger.latestActiveTurnIntent(conversationId: intentConvId),
-                parallel: args["parallel"]?.boolValue, explicitFolder: folder, sourceRepo: sourceRepo, repoDir: repoDir,
-                slotMode: slotMode, hasDiff: effDiff != nil, hasFiles: !files.isEmpty,
-                hasBinaryFiles: hasBinaryFiles, estimatedContextBytes: est.bytes,
-                hasIdleSlot: idleSlots > 0, idleSlotCount: idleSlots, isGitRepoDir: est.isGitRepo,
-                command: desktopCommand, explicitTasks: stringTasks,
-                explicitTrackInputs: explicitTrackInputs,
-                aspectRatio: aspectRatio,
-                imageInputFiles: topInputFiles,
-                connectedApp: topConnectedApp,
-                availableModels: textCools.isEmpty
-                    ? [] : textModels.filter { !textCools.contains($0) })
+                RouteCompileRequest(
+                    prompt: cleanedPrompt, requestedIntent: effIntent,
+                    profile: GDDConfigStore.load(stateDir: profileStateDir).profile,
+                    explicitMode: explicitMode, explicitModel: effModel, explicitLevel: effLevel,
+                    fromBracketOverride: fromBracket, bracketModel: bModel, bracketLevel: bLevel,
+                    humanTurnIntent: pipeline.ledger.latestActiveTurnIntent(conversationId: intentConvId),
+                    parallel: args["parallel"]?.boolValue, explicitFolder: folder, sourceRepo: sourceRepo,
+                    repoDir: repoDir, slotMode: slotMode, hasDiff: effDiff != nil, hasFiles: !files.isEmpty,
+                    hasBinaryFiles: hasBinaryFiles, estimatedContextBytes: est.bytes,
+                    hasIdleSlot: idleSlots > 0, idleSlotCount: idleSlots, isGitRepoDir: est.isGitRepo,
+                    command: desktopCommand, explicitTasks: stringTasks,
+                    explicitTrackInputs: explicitTrackInputs, aspectRatio: aspectRatio,
+                    imageInputFiles: topInputFiles, connectedApp: topConnectedApp,
+                    availableModels: textCools.isEmpty ? [] : textModels.filter { !textCools.contains($0) }))
             if plan.tracks.contains(where: { $0.strategy == .askImage }),
                 let imgCoolReason = activeCooldowns["ask_image"]
             {
@@ -478,7 +479,7 @@ public struct ToolExecutor: Sendable {
             switch action {
             case "wait", "tick", "harvest":
                 if action == "tick" {
-                    if await pipeline.driver.sessionInteractiveState() == .active {
+                    if (await pipeline.driver.sessionExecutionCapability()).allowsStaleReap {
                         _ = pipeline.reapStaleRuns(now: pipeline.nowProvider())
                     }
                     _ = await pipeline.drainQueueIfPossible()

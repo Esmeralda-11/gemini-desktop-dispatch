@@ -44,9 +44,9 @@ extension ExecutionPipeline {
             try Task.checkCancellation()
             await autoDrainIfAllowed()
             try Task.checkCancellation()
-            let sessionActive = (await driver.sessionInteractiveState() == .active)
+            let canAutomateUI = (await driver.sessionExecutionCapability()).allowsUIAutomation
             let multiAsk =
-                sessionActive && runIds.count > 1
+                canAutomateUI && runIds.count > 1
                 && runIds.contains {
                     guard let r = states[$0] else { return false }
                     return (r.strategy == .ask || r.strategy == .askImage) && !r.status.isTerminal
@@ -58,10 +58,13 @@ extension ExecutionPipeline {
                     ?? SidebarReadySnapshot())
                 : SidebarReadySnapshot()
             try Task.checkCancellation()
-            var (anyTerminalOrApproval, allSettled, didProgress) = (false, true, false)
+            var anyTerminalOrApproval = false
+            var allSettled = true
+            var didProgress = false
             var liveSelectedId = sidebarSnap.selectedId
             for (idx, id) in runIds.enumerated() {
-                let (prevStatus, prevNonce) = (states[id]?.status, states[id]?.runNonce)
+                let prevStatus = states[id]?.status
+                let prevNonce = states[id]?.runNonce
                 if let latest = ledger.getRun(id) { states[id] = latest }
                 guard let current = states[id] else { continue }
                 if current.status.isTerminal {
@@ -219,7 +222,8 @@ extension ExecutionPipeline {
         _ current: RunRecord, prompt: String, buttons: [String], wallElapsed: Double, now: Double,
         requiresMainDisplayRecall: Bool = false, allowAutoRecall: Bool = true
     ) async throws -> RunRecord {
-        let (scrubbed, scrubbedButtons) = (Security.scrubSecrets(prompt), buttons.map(Security.scrubSecrets))
+        let scrubbed = Security.scrubSecrets(prompt)
+        let scrubbedButtons = buttons.map(Security.scrubSecrets)
         let shouldRecall =
             requiresMainDisplayRecall
             || (allowAutoRecall && Self.approvalRequiresMainDisplayRecall(prompt: scrubbed, buttons: scrubbedButtons))
@@ -244,9 +248,14 @@ extension ExecutionPipeline {
                 return
             }
             didEnterApproval = ($0.status != .needsApproval)
-            ($0.status, $0.deliveryState, $0.elapsedSeconds) = (.needsApproval, .running, wallElapsed)
-            ($0.lastProgressAt, $0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (now, 0, 0)
-            ($0.approvalPrompt, $0.approvalButtons) = (scrubbed, scrubbedButtons)
+            $0.status = .needsApproval
+            $0.deliveryState = .running
+            $0.elapsedSeconds = wallElapsed
+            $0.lastProgressAt = now
+            $0.ignoredDomDoneCount = 0
+            $0.consecutiveTransientCount = 0
+            $0.approvalPrompt = scrubbed
+            $0.approvalButtons = scrubbedButtons
         }
         if (didEnterApproval || !wasAlreadyRecalled) && shouldRecall {
             await driver.recallWindowToMainDisplay(reason: "needs_approval")
@@ -260,7 +269,9 @@ extension ExecutionPipeline {
     ) async throws -> RunRecord {
         let wasNeedsApproval = (run.status == .needsApproval)
         let failed = try mutateActiveGeneration(run) {
-            ($0.status, $0.errorReason, $0.elapsedSeconds) = (.failed, reason, wallElapsed)
+            $0.status = .failed
+            $0.errorReason = reason
+            $0.elapsedSeconds = wallElapsed
         }
         if failed.status == .failed && failed.createdAt == run.createdAt {
             await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
@@ -300,8 +311,11 @@ extension ExecutionPipeline {
                 autoDrain: autoDrain)
         }
         return try mutateActiveGeneration(active) {
-            ($0.status, $0.elapsedSeconds, $0.note) = (.running, wallElapsed, note)
-            ($0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (nextIgnored, 0)
+            $0.status = .running
+            $0.elapsedSeconds = wallElapsed
+            $0.note = note
+            $0.ignoredDomDoneCount = nextIgnored
+            $0.consecutiveTransientCount = 0
         }
     }
 
@@ -334,7 +348,7 @@ extension ExecutionPipeline {
             ["done", "failed", "needs_approval", "blocked"].contains(initialSt)
         else { return nil }
         if initialSt == "done", Self.isDeferredVerifyReworkPending(current),
-            await driver.sessionInteractiveState() != .active
+            !(await driver.sessionExecutionCapability()).allowsUIAutomation
         {
             if let sid = current.slotId {
                 renewInactiveSlotLease(
@@ -355,7 +369,7 @@ extension ExecutionPipeline {
             else { return active }
             if st == "done" {
                 if Self.isDeferredVerifyReworkPending(active),
-                    await driver.sessionInteractiveState() != .active
+                    !(await driver.sessionExecutionCapability()).allowsUIAutomation
                 {
                     if let sid = active.slotId {
                         renewInactiveSlotLease(
@@ -400,7 +414,9 @@ extension ExecutionPipeline {
     ) async throws -> RunRecord {
         let nextCount = active.consecutiveTransientCount + 1
         if nextCount > maxConsecutiveTransientFailures {
-            if active.strategy.usesSlot {
+            if active.strategy.usesSlot,
+                (await driver.sessionExecutionCapability()).allowsFileBusHarvest
+            {
                 let lateProbe = probeSlotBeacon(for: active)
                 if let settled = try await settleSlotRunFromBeacon(
                     active, beacon: lateProbe.validBeacon, ctx: ctx)
@@ -425,7 +441,9 @@ extension ExecutionPipeline {
             workspace.renewSlotLease(slotId: sid, expectedLeaseId: active.leaseId, now: ctx.now)
         }
         return try mutateActiveGeneration(active) {
-            ($0.elapsedSeconds, $0.consecutiveTransientCount, $0.note) = (ctx.wallElapsed, nextCount, nextNote)
+            $0.elapsedSeconds = ctx.wallElapsed
+            $0.consecutiveTransientCount = nextCount
+            $0.note = nextNote
         }
     }
 
@@ -488,11 +506,20 @@ extension ExecutionPipeline {
     private func handleDriverReadFailure(
         _ error: Error, active: RunRecord, refreshedProbe: SlotBeaconProbe, ctx: RunPollContext
     ) async throws -> RunRecord {
-        if active.strategy.usesSlot,
+        let cap = await driver.sessionExecutionCapability()
+        if active.strategy.usesSlot, cap.allowsFileBusHarvest,
             let settled = try await settleSlotRunFromBeacon(
                 active, beacon: refreshedProbe.validBeacon, ctx: ctx)
         {
             return settled
+        }
+        if !cap.allowsUIAutomation || (error as? DriverError)?.isRecoverableSessionPause == true {
+            if active.strategy.usesSlot, let sid = active.slotId {
+                renewInactiveSlotLease(
+                    slotId: sid, expectedLeaseId: active.leaseId,
+                    restoreLeased: Self.isDeferredVerifyReworkPending(active), now: ctx.now)
+            }
+            return Self.withElapsed(active, ctx.wallElapsed)
         }
         if let err = error as? DriverError, err.isRecoverableTransient {
             return try await recordTransientRetry(active, error: err, renewSlotIfDue: true, ctx: ctx)
@@ -575,10 +602,16 @@ extension ExecutionPipeline {
     ) async throws -> RunRecord {
         let wasNeedsApproval = (active.status == .needsApproval)
         let done = try mutateActiveGeneration(active) {
-            ($0.status, $0.deliveryState, $0.markdown, $0.steps) = (.done, .pendingDelivery, cleaned, steps)
-            ($0.elapsedSeconds, $0.lastProgressAt) = (ctx.wallElapsed, ctx.now)
-            ($0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (0, 0)
-            ($0.approvalPrompt, $0.approvalButtons) = (nil, [])
+            $0.status = .done
+            $0.deliveryState = .pendingDelivery
+            $0.markdown = cleaned
+            $0.steps = steps
+            $0.elapsedSeconds = ctx.wallElapsed
+            $0.lastProgressAt = ctx.now
+            $0.ignoredDomDoneCount = 0
+            $0.consecutiveTransientCount = 0
+            $0.approvalPrompt = nil
+            $0.approvalButtons = []
             applySpecific(&$0)
         }
         if done.status == .done && done.createdAt == active.createdAt {
@@ -595,7 +628,8 @@ extension ExecutionPipeline {
         let (textSaved, textErr) = Self.writeExplicitOutputSafely(
             to: textOutputPath, existingSavedTo: active.savedTo, content: cleaned)
         return try await completeNonSlotRun(active, cleaned: cleaned, steps: steps, ctx: ctx) {
-            ($0.savedTo, $0.imageGenerated) = (textSaved, false)
+            $0.savedTo = textSaved
+            $0.imageGenerated = false
             $0.note = Self.joinNotes($0.note, reasonNote, textErr)
         }
     }
@@ -628,7 +662,8 @@ extension ExecutionPipeline {
             targetPath = defaultDir.appendingPathComponent(baseFile).path
         }
         do {
-            let (imgConvRef, beforeCardCount) = (active.conversationRef, active.beforeImageCardCount ?? 0)
+            let imgConvRef = active.conversationRef
+            let beforeCardCount = active.beforeImageCardCount ?? 0
             let minEdge = (active.strategy == .askImage) ? 1024 : 256
             try await driver.prepareForClipboardOperation()
             let extracted = try await uiActor.withSerialUI {
@@ -644,9 +679,12 @@ extension ExecutionPipeline {
                     ?? "explicit_text_output_skipped_image_returned"
             }
             return try await completeNonSlotRun(active, cleaned: cleaned, steps: steps, ctx: ctx) {
-                ($0.savedTo, $0.imageGenerated) = (extracted.savedTo, true)
-                ($0.imageWidth, $0.imageHeight) = (extracted.width, extracted.height)
-                ($0.imageByteCount, $0.imageSha256Prefix) = (extracted.byteCount, extracted.sha256Prefix)
+                $0.savedTo = extracted.savedTo
+                $0.imageGenerated = true
+                $0.imageWidth = extracted.width
+                $0.imageHeight = extracted.height
+                $0.imageByteCount = extracted.byteCount
+                $0.imageSha256Prefix = extracted.sha256Prefix
                 if let textSideNote { $0.note = Self.joinNotes($0.note, textSideNote) }
             }
         } catch is CancellationError {
@@ -659,9 +697,12 @@ extension ExecutionPipeline {
                 let nextAttempt = active.ignoredDomDoneCount + 1
                 let retryNote = "image_extract_retry (\(nextAttempt)/\(maxIgnoredDomDoneChecks)): \(cleanErr)"
                 return try mutateActiveGeneration(active) {
-                    ($0.status, $0.elapsedSeconds, $0.lastProgressAt) = (.running, ctx.wallElapsed, ctx.now)
-                    ($0.ignoredDomDoneCount, $0.consecutiveTransientCount, $0.note) =
-                        (nextAttempt, 0, retryNote)
+                    $0.status = .running
+                    $0.elapsedSeconds = ctx.wallElapsed
+                    $0.lastProgressAt = ctx.now
+                    $0.ignoredDomDoneCount = nextAttempt
+                    $0.consecutiveTransientCount = 0
+                    $0.note = retryNote
                 }
             }
             if active.strategy != .askImage && !cleaned.isEmpty {
@@ -714,7 +755,10 @@ extension ExecutionPipeline {
             to: active.outputFile, existingSavedTo: active.savedTo, content: cleaned)
         return try await completeNonSlotRun(active, cleaned: cleaned, steps: steps, ctx: ctx) {
             $0.savedTo = savedTo
-            if let writeErr { ($0.errorReason, $0.note) = (writeErr, Self.joinNotes($0.note, writeErr)) }
+            if let writeErr {
+                $0.errorReason = writeErr
+                $0.note = Self.joinNotes($0.note, writeErr)
+            }
         }
     }
 
@@ -725,14 +769,17 @@ extension ExecutionPipeline {
         let ctx = RunPollContext(
             verifyProfile: verifyProfile, wallElapsed: max(0, now - current.createdAt), now: now,
             autoDrain: autoDrain)
-        let initialProbe = probeSlotBeacon(for: current)
-        if let settled = try await settleSlotRunFromBeacon(
-            current, beacon: initialProbe.validBeacon, ctx: ctx)
-        {
-            clearPendingBindTracking(runId: current.runId)
-            return settled
+        let cap = await driver.sessionExecutionCapability()
+        if cap.allowsFileBusHarvest {
+            let initialProbe = probeSlotBeacon(for: current)
+            if let settled = try await settleSlotRunFromBeacon(
+                current, beacon: initialProbe.validBeacon, ctx: ctx)
+            {
+                clearPendingBindTracking(runId: current.runId)
+                return settled
+            }
         }
-        if await driver.sessionInteractiveState() != .active {
+        guard cap.allowsUIAutomation else {
             if current.conversationId.hasPrefix("pending-") {
                 _ = observePendingBindElapsed(
                     runId: current.runId, createdAt: current.createdAt, now: now, isActive: false)
@@ -756,7 +803,14 @@ extension ExecutionPipeline {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            let refreshed = active.strategy.usesSlot ? probeSlotBeacon(for: active) : .empty
+            let refreshed: SlotBeaconProbe
+            if active.strategy.usesSlot,
+                (await driver.sessionExecutionCapability()).allowsFileBusHarvest
+            {
+                refreshed = probeSlotBeacon(for: active)
+            } else {
+                refreshed = .empty
+            }
             return try await handleDriverReadFailure(error, active: active, refreshedProbe: refreshed, ctx: ctx)
         }
         switch turn {
@@ -773,9 +827,13 @@ extension ExecutionPipeline {
                 return Self.withElapsed(active, effectiveElapsed)
             }
             return try mutateActiveGeneration(active) {
-                ($0.status, $0.elapsedSeconds, $0.lastProgressAt) = (.running, effectiveElapsed, now)
-                ($0.ignoredDomDoneCount, $0.consecutiveTransientCount) = (0, 0)
-                ($0.approvalPrompt, $0.approvalButtons) = (nil, [])
+                $0.status = .running
+                $0.elapsedSeconds = effectiveElapsed
+                $0.lastProgressAt = now
+                $0.ignoredDomDoneCount = 0
+                $0.consecutiveTransientCount = 0
+                $0.approvalPrompt = nil
+                $0.approvalButtons = []
                 if $0.note?.hasPrefix("transient_retry") == true { $0.note = nil }
             }
         case .needsApproval(let prompt, let buttons):
@@ -791,7 +849,9 @@ extension ExecutionPipeline {
         case .done(let markdown, let steps, let imageCardCount):
             let cleaned = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
             if active.strategy.usesSlot {
-                let refreshed = probeSlotBeacon(for: active)
+                let refreshed =
+                    (await driver.sessionExecutionCapability()).allowsFileBusHarvest
+                    ? probeSlotBeacon(for: active) : .empty
                 return try await handleSlotTurnDone(
                     active, probe: refreshed, markdown: markdown, cleaned: cleaned, steps: steps, ctx: ctx)
             }

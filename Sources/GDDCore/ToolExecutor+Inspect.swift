@@ -11,7 +11,7 @@ extension ToolExecutor {
         let scopedSid = resolveScopedSessionId(for: boundIdentity)
         switch scope {
         case "summary":
-            if await pipeline.driver.sessionInteractiveState() == .active {
+            if (await pipeline.driver.sessionExecutionCapability()).allowsStaleReap {
                 _ = pipeline.reapStaleRuns(now: pipeline.nowProvider())
             }
             let stateDir = profileStateDir ?? pipeline.configStateDir
@@ -66,7 +66,7 @@ extension ToolExecutor {
                     payload: smoke.toJSON(version: Tools.version, executionMode: "daemon"),
                     isError: !smoke.ok && !smoke.skipped)
             }
-            if await pipeline.driver.sessionInteractiveState() == .active {
+            if (await pipeline.driver.sessionExecutionCapability()).allowsStaleReap {
                 _ = pipeline.reapStaleRuns(now: pipeline.nowProvider())
             }
             let incM = args["include_models"]?.boolValue ?? false

@@ -136,10 +136,20 @@ public final class GDDDaemon: Sendable {
         self.keeperIntervalNanoseconds = UInt64(max(0.05, keeperIntervalSeconds) * 1_000_000_000)
         self.upgradeCheckIntervalNanoseconds = max(5_000_000, upgradeCheckIntervalNanoseconds)
         self.upgradeDrainTimeoutNanoseconds = max(50_000_000, upgradeDrainTimeoutNanoseconds)
+        let pwr = self.powerController
+        mgr.setOnSystemSleepFrozenChanged { frozen in
+            pwr.setSystemSleepFrozen(frozen)
+        }
+        mgr.setHasPendingApprovalProvider { [weak resolvedEngine] in
+            resolvedEngine?.executor.pipeline.ledger.hasPendingApprovalRuns() ?? false
+        }
         mgr.setActiveRenderDemandProvider { [weak resolvedEngine] in
             guard let resolvedEngine else { return false }
             let counts = resolvedEngine.executor.pipeline.ledger.activeRunningAndQueuedCounts()
             return (counts.running + counts.queued + resolvedEngine.activeWaiterCount) > 0
+        }
+        mgr.setOnWakeHeadlessSettled { [weak self] in
+            self?.wakeKeeperImmediately()
         }
         self.engine.executor.pipeline.setOnQueueEnqueued { [weak self] in
             self?.syncPowerAndWorkloadAssertions()
@@ -190,7 +200,11 @@ public final class GDDDaemon: Sendable {
                 Task<Void, Never>?
             ) in
             s.stopRequested = true
-            defer { (s.upgradeWatchTask, s.keeperTask, s.keeperSleepTask) = (nil, nil, nil) }
+            defer {
+                s.upgradeWatchTask = nil
+                s.keeperTask = nil
+                s.keeperSleepTask = nil
+            }
             return (
                 s.appKitRunLoopActive,
                 s.upgradeWatchTask,
@@ -330,7 +344,10 @@ public final class GDDDaemon: Sendable {
                     timeoutNanoseconds: drainNs)
                 return true
             } : nil
-        state.withLock { ($0.keeperTask, $0.upgradeWatchTask) = (keeper, watch) }
+        state.withLock { s in
+            s.keeperTask = keeper
+            s.upgradeWatchTask = watch
+        }
         let startup: Task<Void, Never>? =
             (recoverOnStart || autoEnsureOnStart)
             ? Task.detached(priority: .userInitiated) { [self] in
@@ -342,7 +359,9 @@ public final class GDDDaemon: Sendable {
                     for attempt in 0..<5
                     where !Task.isCancelled && !self.state.withLock({ $0.stopRequested }) {
                         if await self.manager.isBackendDisabledByPrefs() { break }
-                        if await self.manager.sessionInteractiveState() != .active { break }
+                        let readiness = await self.manager.sessionReadiness()
+                        let cap = SessionExecutionCapability(readiness: readiness)
+                        if !cap.allowsDisplayTopologyMutation { break }
                         let displays = self.manager.displayController.onlineDisplays()
                         let isHeadless = StageTopologyPlanner.isHeadlessEnvironment(
                             displays: displays,
@@ -366,7 +385,11 @@ public final class GDDDaemon: Sendable {
 
     private func teardownServices(_ signals: [any DispatchSourceSignal]) {
         let (w, k) = state.withLock { s -> (Task<Void, Never>?, Task<Void, Never>?) in
-            defer { (s.upgradeWatchTask, s.keeperTask, s.serveTask) = (nil, nil, nil) }
+            defer {
+                s.upgradeWatchTask = nil
+                s.keeperTask = nil
+                s.serveTask = nil
+            }
             return (s.upgradeWatchTask, s.keeperTask)
         }
         w?.cancel()

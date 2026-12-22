@@ -15,6 +15,68 @@ extension GeminiDriver {
         try await FocusGuard.withBatchScope(geminiApp: ax.runningApp()) { try await body() }
     }
 
+    public func sessionExecutionCapability() async -> SessionExecutionCapability {
+        if screenLockReader() {
+            return SessionExecutionCapability(
+                interactiveState: .screenLocked,
+                isSystemSleepingOrDarkWake: false,
+                isStageParkedForHeadlessOrAsleepUI: false
+            )
+        }
+        var readiness: StageSessionReadiness
+        if let stageController {
+            readiness = await stageController.sessionReadiness()
+            if readiness.interactiveState == .active && !readiness.isSystemSleepingOrDarkWake {
+                let dispState = SystemSessionProbe.resolveInteractiveState(
+                    isScreenLocked: false, displays: displayController.onlineDisplays())
+                if dispState != .active {
+                    readiness.interactiveState = dispState
+                }
+            }
+        } else {
+            let dispState = SystemSessionProbe.resolveInteractiveState(
+                isScreenLocked: false, displays: displayController.onlineDisplays())
+            readiness = StageSessionReadiness(
+                interactiveState: dispState,
+                isSystemSleepingOrDarkWake: false,
+                isStageParkedForHeadlessOrAsleepUI: false
+            )
+        }
+        if readiness.interactiveState == .displayAsleepUnlocked
+            && !readiness.isSystemSleepingOrDarkWake
+        {
+            if let override = isParkedOnVirtualStageOverride {
+                let parked = await override()
+                let held = await hasRecallHold()
+                let modalBlocked = await hasOpenBlockingWindowModal()
+                readiness.isStageParkedForHeadlessOrAsleepUI = parked && !held && !modalBlocked
+            } else if readiness.isStageParkedForHeadlessOrAsleepUI,
+                windowPositioner is LiveGeminiWindowPositioner
+            {
+                if !ax.isAXTrusted() {
+                    readiness.isStageParkedForHeadlessOrAsleepUI = false
+                } else if let running = ax.runningApp(),
+                    !FocusGuard.isAppHidden(running),
+                    !running.isHidden,
+                    let win = await resolveAccessibleWindow(
+                        pid: running.processIdentifier, allowUnminimize: false)
+                {
+                    let appEl = ax.appElement(for: running.processIdentifier)
+                    if await hasNonDeleteOpenModal(appEl: appEl, window: win) {
+                        readiness.isStageParkedForHeadlessOrAsleepUI = false
+                    }
+                } else {
+                    readiness.isStageParkedForHeadlessOrAsleepUI = false
+                }
+            }
+        }
+        return SessionExecutionCapability(readiness: readiness)
+    }
+
+    public func sessionInteractiveState() async -> SessionInteractiveState {
+        (await sessionExecutionCapability()).interactiveState
+    }
+
     // MARK: - Slot Folder Affinity, Stage Directives & Foreground / Unread-Dot Primitives
 
     internal static func resolveUnambiguousAuthorizedPath(
@@ -237,7 +299,7 @@ extension GeminiDriver {
     }
 
     public func parkWindowOnStageIfEnabled() async {
-        guard await sessionInteractiveState() == .active else { return }
+        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation else { return }
         if await isUserActivelyUsingGeminiForeground() { return }
         if stagePrefsStore?.loadSavedPrefs()?.backend == StageBackendPreference.none { return }
         guard let snap = (await stageController?.handle(.status))?.status, snap.daemonRunning,
@@ -251,6 +313,13 @@ extension GeminiDriver {
     }
 
     public func recallWindowToMainDisplay(reason: String) async {
+        let cap = await sessionExecutionCapability()
+        if reason == "needs_approval" && !cap.allowsDisplayTopologyMutation {
+            guard let stageController else { return }
+            _ = await stageController.handle(.recall(reason: reason))
+            return
+        }
+        guard cap.allowsDisplayTopologyMutation else { return }
         if reason == "needs_approval" || reason == "setup", let running = ax.runningApp(),
             running.isHidden
         {
@@ -269,6 +338,7 @@ extension GeminiDriver {
     }
 
     public func rescueWindowIfOffscreen() async {
+        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation else { return }
         guard let winFrame = windowPositioner.readGeminiWindowFrame(), winFrame.width > 0,
             winFrame.height > 0
         else {
@@ -391,6 +461,9 @@ extension GeminiDriver {
     ) async
         -> Bool
     {
+        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation else {
+            return false
+        }
         guard let winFrame = windowPositioner.readGeminiWindowFrame(), winFrame.width > 0,
             winFrame.height > 0
         else {

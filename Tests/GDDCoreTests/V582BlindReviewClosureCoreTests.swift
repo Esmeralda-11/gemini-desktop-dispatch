@@ -144,10 +144,22 @@ struct V582BlindReviewClosureCoreTests {
             """
         try Data(beaconJSON.utf8).write(to: beaconURL)
 
+        // Phase 0: `.screenLocked` freezes even File Bus harvest while keeping slot leased and 0 UI submits.
         driver.state.withLock { $0.sessionState = .screenLocked }
+        clock.withLock {
+            $0.wall += 5
+            $0.up += 5
+        }
+        _ = await pipeline.tickBackgroundKeeper(now: clock.withLock { $0.wall })
+        let afterLockedTick = try #require(ledger.getRun("job-rework-lock"))
+        #expect(afterLockedTick.status == .running)
+        #expect(afterLockedTick.verifyJSON == nil)
+        #expect(afterLockedTick.note == nil)
+        #expect(driver.state.withLock { $0.submitRequests.count } == 0)
 
-        // Tick #1 while locked: harvests & runs VerifyGate ONCE, restores slot to "leased" (not "harvested"!),
-        // and records `note = "verify_rework_deferred:<nonce>"` with 0 UI submit calls.
+        // Phase 1: `.displayAsleepUnlocked` (unparked) allows File Bus harvest & VerifyGate ONCE,
+        // restores slot to "leased" (not "harvested"!), and records `note = "verify_rework_deferred:<nonce>"`.
+        driver.state.withLock { $0.sessionState = .displayAsleepUnlocked }
         clock.withLock {
             $0.wall += 5
             $0.up += 5

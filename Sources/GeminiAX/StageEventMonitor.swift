@@ -226,8 +226,11 @@ public final class StageEventMonitor {
 
     private nonisolated func detachAndTeardown(requireStarted: Bool) {
         var ex: CleanupState?
-        cleanupState.withLockUnchecked {
-            if !requireStarted || $0.isStarted { (ex, $0) = ($0, CleanupState()) }
+        cleanupState.withLockUnchecked { s in
+            if !requireStarted || s.isStarted {
+                ex = s
+                s = CleanupState()
+            }
         }
         guard let ex else { return }
         ex.cursorWallController?.stop()
@@ -263,16 +266,13 @@ public final class StageEventMonitor {
     internal func handleSessionSleepOrLockEvent(reason: String) {
         cleanupState.withLockUnchecked { $0.pendingExplicitTopologyReason = nil }
         TaskKey.allCases.forEach { setTask($0) }
-        switch reason {
-        case "screens_sleep": manager.setDisplaySleepLatched(true)
-        case "screen_locked", "session_resigned": manager.setScreenLockLatched(true)
-        default: manager.setSleepPaused(true)
-        }
+        manager.recordSleepOrLockEvent(reason: reason)
     }
 
     internal func handleSessionWakeOrUnlockEvent(reason: String) {
         refreshMainThreadScreenCaches()
-        manager.armPendingWakeHealWindow(reason: reason)
+        let unfrozen = manager.recordWakeOrUnlockEvent(reason: reason)
+        guard unfrozen else { return }
         cleanupState.withLockUnchecked { s in
             if let cur = s.pendingExplicitTopologyReason,
                 VirtualStageManager.explicitUnlockReasons.contains(cur),
@@ -301,7 +301,10 @@ public final class StageEventMonitor {
 
     public func start() {
         var prev = true
-        cleanupState.withLockUnchecked { (prev, $0.isStarted) = ($0.isStarted, true) }
+        cleanupState.withLockUnchecked { s in
+            prev = s.isStarted
+            s.isStarted = true
+        }
         guard !prev else { return }
         let fenceID: UUID? = cursorFenceEnabled ? UUID() : nil
         refreshMainThreadScreenCaches()
@@ -455,7 +458,10 @@ public final class StageEventMonitor {
 
     private func setTask(_ key: TaskKey, _ newTask: Task<Void, Never>? = nil) {
         var old: Task<Void, Never>?
-        cleanupState.withLockUnchecked { (old, $0.tasks[key]) = ($0.tasks[key], newTask) }
+        cleanupState.withLockUnchecked { s in
+            old = s.tasks[key]
+            s.tasks[key] = newTask
+        }
         old?.cancel()
     }
 

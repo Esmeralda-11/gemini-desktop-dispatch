@@ -47,7 +47,8 @@ enum DaemonCommand {
                     stateDir: stateDir, socketPath: socketPath, timeoutMilliseconds: 2_000, enableAutoBootstrap: false
                 ).ping()
                 if opts.outputJSON, var obj = (try? JSONValue.fromEncodable(h))?.objectValue {
-                    (obj["daemon_running"], obj["socket_path"]) = (.bool(true), .string(socketPath))
+                    obj["daemon_running"] = .bool(true)
+                    obj["socket_path"] = .string(socketPath)
                     print(JSONValue.object(obj).prettyPrintedJSONString())
                 } else {
                     print(

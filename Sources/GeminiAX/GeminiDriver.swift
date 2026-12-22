@@ -286,16 +286,6 @@ public struct GeminiDriver: GeminiDriving {
         self.isParkedOnVirtualStageOverride = isParkedOnVirtualStageOverride
     }
 
-    public func sessionInteractiveState() async -> SessionInteractiveState {
-        if screenLockReader() { return .screenLocked }
-        if let stageController {
-            let stageState = await stageController.sessionInteractiveState()
-            if stageState != .active { return stageState }
-        }
-        return SystemSessionProbe.resolveInteractiveState(
-            isScreenLocked: false, displays: displayController.onlineDisplays())
-    }
-
     public static func effectiveTargetLevel(
         mode: GeminiMode, model: String, requestedLevel: String?
     ) -> (level: String?, note: String?) {
@@ -350,18 +340,43 @@ public struct GeminiDriver: GeminiDriving {
         let installed = ax.isAppInstalled()
         let running = ax.runningApp()
         let trusted = ax.isAXTrusted()
-        let sessionState = await sessionInteractiveState()
+        let cap = await sessionExecutionCapability()
+        let sessionState = cap.interactiveState
         var notes: [String] = []
         var windowHandle: AXElementHandle?
-        if sessionState != .active {
-            notes.append("Session interactive state: \(sessionState.rawValue) (UI automation paused).")
+        if cap.readiness.isSystemSleepingOrDarkWake {
+            notes.append(
+                "Session interactive state: \(sessionState.rawValue) "
+                    + "(system sleep / DarkWake active; UI automation and file-bus harvest paused)."
+            )
+        } else {
+            switch sessionState {
+            case .active:
+                break
+            case .screenLocked:
+                notes.append("Session interactive state: screen_locked (UI automation paused).")
+            case .displayAsleepUnlocked:
+                if cap.allowsUIAutomation {
+                    notes.append(
+                        "Session interactive state: display_asleep_unlocked "
+                            + "(parked on virtual stage; background UI automation and file-bus harvest active; "
+                            + "transient DP HPD disconnect is normal)."
+                    )
+                } else {
+                    notes.append(
+                        "Session interactive state: display_asleep_unlocked "
+                            + "(window not parked on virtual stage; UI automation paused, "
+                            + "file-bus harvest active; transient DP HPD disconnect is normal)."
+                    )
+                }
+            }
         }
         if !installed { notes.append("Gemini.app not found in /Applications or ~/Applications.") }
         if !trusted { notes.append("Accessibility permission is not granted for the current host process.") }
         if installed && running == nil {
             notes.append("Gemini.app is not currently running (will launch in background on demand).")
         }
-        if let running, trusted, sessionState == .active {
+        if let running, trusted, cap.allowsDisplayTopologyMutation {
             await rescueWindowIfOffscreen()
             do {
                 let win = try await ax.findMainWindow(
@@ -438,7 +453,9 @@ public struct GeminiDriver: GeminiDriving {
                 do {
                     window = try await ax.findMainWindow(appEl: appEl)
                 } catch let err as DriverError where err.isRecoverableTransient {
-                    await rescueWindowIfOffscreen()
+                    if (await sessionExecutionCapability()).allowsDisplayTopologyMutation {
+                        await rescueWindowIfOffscreen()
+                    }
                     window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 2)
                 }
                 await state.setCachedWindow(AXElementHandle(window), pid: pid)
@@ -463,7 +480,9 @@ public struct GeminiDriver: GeminiDriving {
                 } catch DriverError.windowBlockedByModal(let message) {
                     throw DriverError.windowBlockedByModal(message)
                 } catch DriverError.transientWindowLost {
-                    await rescueWindowIfOffscreen()
+                    if (await sessionExecutionCapability()).allowsDisplayTopologyMutation {
+                        await rescueWindowIfOffscreen()
+                    }
                     let refreshed =
                         (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
                     await state.setCachedWindow(AXElementHandle(refreshed), pid: pid)

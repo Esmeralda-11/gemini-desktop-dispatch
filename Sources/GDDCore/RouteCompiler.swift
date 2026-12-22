@@ -87,9 +87,16 @@ public enum CommandParseError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public struct ParsedPrompt: Sendable, Equatable {
-    public var isStatusCommand: Bool, includeModels: Bool, cleanedPrompt: String, explicitIntent: DispatchIntent?,
-        bracketModel: String?, bracketLevel: String?, fromBracketOverride: Bool, compareTasks: [String]?,
-        diffSpec: String?
+    public var isStatusCommand: Bool = false
+    public var includeModels: Bool = false
+    public var cleanedPrompt: String
+    public var explicitIntent: DispatchIntent?
+    public var bracketModel: String?
+    public var bracketLevel: String?
+    public var fromBracketOverride: Bool = false
+    public var compareTasks: [String]?
+    public var diffSpec: String?
+
     public init(
         isStatusCommand: Bool = false, includeModels: Bool = false, cleanedPrompt: String,
         explicitIntent: DispatchIntent? = nil, bracketModel: String? = nil, bracketLevel: String? = nil,
@@ -268,6 +275,85 @@ public struct ExplicitTrackInput: Sendable, Equatable {
     }
 }
 
+/// Consolidated value object replacing 30 positional arguments on `RouteCompiler.compile`.
+public struct RouteCompileRequest: Sendable, Equatable {
+    public var prompt: String
+    public var requestedIntent: DispatchIntent = .auto
+    public var profile: RoutingProfile = .power
+    public var explicitMode: GeminiMode?
+    public var explicitModel: String?
+    public var explicitLevel: String?
+    public var fromBracketOverride: Bool = false
+    public var bracketModel: String?
+    public var bracketLevel: String?
+    public var humanTurnIntent: TurnIntentRecord?
+    public var parallel: Bool?
+    public var explicitFolder: String?
+    public var sourceRepo: String?
+    public var repoDir: String?
+    public var slotMode: String?
+    public var hasDiff: Bool = false
+    public var hasFiles: Bool = false
+    public var hasBinaryFiles: Bool = false
+    public var estimatedContextBytes: Int = 0
+    public var hasIdleSlot: Bool = true
+    public var idleSlotCount: Int?
+    public var isGitRepoDir: Bool = false
+    public var command: String?
+    public var explicitTasks: [String]?
+    public var explicitTrackInputs: [ExplicitTrackInput]?
+    public var aspectRatio: String?
+    public var imageInputFiles: [String]?
+    public var connectedApp: String?
+    public var availableModels: [String] = []
+    public var availableLevelsByModel: [String: [String]] = [:]
+
+    public init(
+        prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
+        explicitMode: GeminiMode? = nil, explicitModel: String? = nil, explicitLevel: String? = nil,
+        fromBracketOverride: Bool = false, bracketModel: String? = nil, bracketLevel: String? = nil,
+        humanTurnIntent: TurnIntentRecord? = nil, parallel: Bool? = nil, explicitFolder: String? = nil,
+        sourceRepo: String? = nil, repoDir: String? = nil, slotMode: String? = nil,
+        hasDiff: Bool = false, hasFiles: Bool = false, hasBinaryFiles: Bool = false,
+        estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil,
+        isGitRepoDir: Bool = false, command: String? = nil, explicitTasks: [String]? = nil,
+        explicitTrackInputs: [ExplicitTrackInput]? = nil, aspectRatio: String? = nil,
+        imageInputFiles: [String]? = nil, connectedApp: String? = nil,
+        availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]
+    ) {
+        self.prompt = prompt
+        self.requestedIntent = requestedIntent
+        self.profile = profile
+        self.explicitMode = explicitMode
+        self.explicitModel = explicitModel
+        self.explicitLevel = explicitLevel
+        self.fromBracketOverride = fromBracketOverride
+        self.bracketModel = bracketModel
+        self.bracketLevel = bracketLevel
+        self.humanTurnIntent = humanTurnIntent
+        self.parallel = parallel
+        self.explicitFolder = explicitFolder
+        self.sourceRepo = sourceRepo
+        self.repoDir = repoDir
+        self.slotMode = slotMode
+        self.hasDiff = hasDiff
+        self.hasFiles = hasFiles
+        self.hasBinaryFiles = hasBinaryFiles
+        self.estimatedContextBytes = estimatedContextBytes
+        self.hasIdleSlot = hasIdleSlot
+        self.idleSlotCount = idleSlotCount
+        self.isGitRepoDir = isGitRepoDir
+        self.command = command
+        self.explicitTasks = explicitTasks
+        self.explicitTrackInputs = explicitTrackInputs
+        self.aspectRatio = aspectRatio
+        self.imageInputFiles = imageInputFiles
+        self.connectedApp = connectedApp
+        self.availableModels = availableModels
+        self.availableLevelsByModel = availableLevelsByModel
+    }
+}
+
 public struct CompiledTrack: Sendable, Equatable {
     public var roleLabel: String?
     public var prompt: String
@@ -288,23 +374,11 @@ public struct CompiledTrack: Sendable, Equatable {
     public var connectedApp: String?
 
     public init(
-        roleLabel: String? = nil,
-        prompt: String,
-        strategy: RunStrategyKind,
-        mode: GeminiMode,
-        model: String,
-        level: String? = nil,
-        attachDiff: Bool,
-        sourceRepo: String? = nil,
-        folder: String? = nil,
-        downgradeBlocked: Bool,
-        note: String? = nil,
-        outputFile: String? = nil,
-        batchOutputDir: String? = nil,
-        trackIndex: Int? = nil,
-        aspectRatio: String? = nil,
-        inputFiles: [String]? = nil,
-        connectedApp: String? = nil
+        roleLabel: String? = nil, prompt: String, strategy: RunStrategyKind, mode: GeminiMode,
+        model: String, level: String? = nil, attachDiff: Bool, sourceRepo: String? = nil,
+        folder: String? = nil, downgradeBlocked: Bool, note: String? = nil, outputFile: String? = nil,
+        batchOutputDir: String? = nil, trackIndex: Int? = nil, aspectRatio: String? = nil,
+        inputFiles: [String]? = nil, connectedApp: String? = nil
     ) {
         self.roleLabel = roleLabel
         self.prompt = prompt
@@ -327,8 +401,12 @@ public struct CompiledTrack: Sendable, Equatable {
 }
 
 public struct CompiledPlan: Sendable, Equatable {
-    public var resolvedIntent: DispatchIntent, profile: RoutingProfile,
-        tracks: [CompiledTrack], escalatedToSlot: Bool, escalationReason: String?
+    public var resolvedIntent: DispatchIntent
+    public var profile: RoutingProfile
+    public var tracks: [CompiledTrack]
+    public var escalatedToSlot: Bool
+    public var escalationReason: String?
+
     public init(
         resolvedIntent: DispatchIntent, profile: RoutingProfile, tracks: [CompiledTrack],
         escalatedToSlot: Bool, escalationReason: String? = nil
@@ -343,12 +421,15 @@ public struct CompiledPlan: Sendable, Equatable {
 
 public enum RouteCompiler {
     public static let autoSlotEscalationBytes = 16_384
+    public static let maxDesktopImageTracks = 12
     private static let standaloneAtGRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[\s,，。：:\x3b；(（【])@g2?(?:\[|[\s,，。：:\x3b；)）】]|$)"#)
+
     public static func containsStandaloneAtG(_ text: String) -> Bool {
         standaloneAtGRegex?.firstMatch(
             in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
     }
+
     public static let directHeavyCues = [
         "原型", "单页", "微场景", "插件", "重构", "全仓", "盲审", "头脑风暴", "多方案", "比稿", "长文", "页面改造", "并行做", "槽位", "可视化页", "交互稿",
         "refactor", "prototype", "brainstorm", "blind review", "scaffold",
@@ -423,8 +504,6 @@ public enum RouteCompiler {
         }.0
     }
 
-    public static let maxDesktopImageTracks = 12
-
     public static func validateConnectedAppCompatibility(
         hasConnectedApp: Bool,
         command: String? = nil,
@@ -454,273 +533,354 @@ public enum RouteCompiler {
 
     public static func compile(
         prompt: String, requestedIntent: DispatchIntent = .auto, profile: RoutingProfile = .power,
-        explicitMode: GeminiMode? = nil,
-        explicitModel: String? = nil, explicitLevel: String? = nil, fromBracketOverride: Bool = false,
-        bracketModel: String? = nil, bracketLevel: String? = nil, humanTurnIntent: TurnIntentRecord? = nil,
-        parallel: Bool? = nil, explicitFolder: String? = nil, sourceRepo: String? = nil, repoDir: String? = nil,
-        slotMode: String? = nil, hasDiff: Bool = false, hasFiles: Bool = false, hasBinaryFiles: Bool = false,
-        estimatedContextBytes: Int = 0, hasIdleSlot: Bool = true, idleSlotCount: Int? = nil,
-        isGitRepoDir: Bool = false, command: String? = nil, explicitTasks: [String]? = nil,
+        explicitMode: GeminiMode? = nil, explicitModel: String? = nil, explicitLevel: String? = nil,
+        fromBracketOverride: Bool = false, bracketModel: String? = nil, bracketLevel: String? = nil,
+        humanTurnIntent: TurnIntentRecord? = nil, parallel: Bool? = nil, explicitFolder: String? = nil,
+        sourceRepo: String? = nil, repoDir: String? = nil, slotMode: String? = nil, hasDiff: Bool = false,
+        hasFiles: Bool = false, hasBinaryFiles: Bool = false, estimatedContextBytes: Int = 0,
+        hasIdleSlot: Bool = true, idleSlotCount: Int? = nil, isGitRepoDir: Bool = false,
+        command: String? = nil, explicitTasks: [String]? = nil,
         explicitTrackInputs: [ExplicitTrackInput]? = nil, aspectRatio: String? = nil,
         imageInputFiles: [String]? = nil, connectedApp: String? = nil,
-        availableModels: [String] = [],
-        availableLevelsByModel: [String: [String]] = [:]
+        availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:]
     ) throws -> CompiledPlan {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedTopApp = try connectedApp.map(Security.validateConnectedAppName)
-        let cleanedTrackInputs = try explicitTrackInputs?.compactMap { spec -> ExplicitTrackInput? in
+        try compile(
+            RouteCompileRequest(
+                prompt: prompt, requestedIntent: requestedIntent, profile: profile,
+                explicitMode: explicitMode, explicitModel: explicitModel, explicitLevel: explicitLevel,
+                fromBracketOverride: fromBracketOverride, bracketModel: bracketModel,
+                bracketLevel: bracketLevel, humanTurnIntent: humanTurnIntent, parallel: parallel,
+                explicitFolder: explicitFolder, sourceRepo: sourceRepo, repoDir: repoDir,
+                slotMode: slotMode, hasDiff: hasDiff, hasFiles: hasFiles, hasBinaryFiles: hasBinaryFiles,
+                estimatedContextBytes: estimatedContextBytes, hasIdleSlot: hasIdleSlot,
+                idleSlotCount: idleSlotCount, isGitRepoDir: isGitRepoDir, command: command,
+                explicitTasks: explicitTasks, explicitTrackInputs: explicitTrackInputs,
+                aspectRatio: aspectRatio, imageInputFiles: imageInputFiles, connectedApp: connectedApp,
+                availableModels: availableModels, availableLevelsByModel: availableLevelsByModel))
+    }
+
+    public static func compile(_ req: RouteCompileRequest) throws -> CompiledPlan {
+        let trimmedPrompt = req.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTopApp = try req.connectedApp.map(Security.validateConnectedAppName)
+        let cleanedTrackInputs = try req.explicitTrackInputs?.compactMap { spec -> ExplicitTrackInput? in
             let p = spec.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !p.isEmpty else { return nil }
             let normTrackApp = try spec.connectedApp.map(Security.validateConnectedAppName)
             return ExplicitTrackInput(
                 prompt: p, roleLabel: spec.roleLabel, outputFile: spec.outputFile,
-                aspectRatio: spec.aspectRatio, inputFiles: spec.inputFiles,
-                connectedApp: normTrackApp)
+                aspectRatio: spec.aspectRatio, inputFiles: spec.inputFiles, connectedApp: normTrackApp)
         }
         let cleanedTasks: [String]? =
             if let inputs = cleanedTrackInputs, !inputs.isEmpty {
                 inputs.map(\.prompt)
             } else {
-                explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                req.explicitTasks?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             }
         let sample = trimmedPrompt.isEmpty ? (cleanedTasks?.joined(separator: "\n") ?? "") : trimmedPrompt
-        let lowerCmd = command?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let resolvedIntent: DispatchIntent
-        if requestedIntent != .auto {
-            resolvedIntent = requestedIntent
-        } else if lowerCmd == "image" {
-            resolvedIntent = .quick
-        } else if !hasDiff && (explicitFolder != nil || sourceRepo != nil) {
-            resolvedIntent = .build
-        } else {
-            resolvedIntent = classifyIntent(
-                prompt: sample, hasFolder: explicitFolder != nil, hasSourceRepo: sourceRepo != nil, hasDiff: hasDiff,
-                hasFiles: hasFiles)
-        }
-        let effIdle = idleSlotCount ?? (hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
-        let useGit = repoDir != nil && isGitRepoDir
-        var strategy: RunStrategyKind = .ask
-        var resolvedSourceRepo = sourceRepo
-        var escalated = false
-        var escalationReason: String?
+        let lowerCmd = req.command?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedIntent = resolveIntent(for: req, sample: sample, lowerCmd: lowerCmd)
+        let effIdle = req.idleSlotCount ?? (req.hasIdleSlot ? WorkspaceEngine.defaultSlotCount : 0)
 
         let hasReferenceImages =
-            !(imageInputFiles?.isEmpty ?? true)
+            !(req.imageInputFiles?.isEmpty ?? true)
             || (cleanedTrackInputs?.contains(where: { !($0.inputFiles?.isEmpty ?? true) }) ?? false)
         let hasConnectedApp =
             normalizedTopApp != nil
             || (cleanedTrackInputs?.contains(where: { $0.connectedApp != nil }) ?? false)
         let hasAspectRatio =
-            !(aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            !(req.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || (cleanedTrackInputs?.contains(where: {
                 !($0.aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             }) ?? false)
 
         try validateConnectedAppCompatibility(
             hasConnectedApp: hasConnectedApp, command: lowerCmd, hasAspectRatio: hasAspectRatio,
-            mode: explicitMode, slotMode: slotMode,
-            usesTaskOrSlot: explicitFolder != nil || sourceRepo != nil)
+            mode: req.explicitMode, slotMode: req.slotMode,
+            usesTaskOrSlot: req.explicitFolder != nil || req.sourceRepo != nil)
 
-        if lowerCmd == "image" {
-            let requestedCount = max(1, cleanedTasks?.count ?? 1)
-            if requestedCount > maxDesktopImageTracks {
-                throw CommandParseError.invalidInput(
-                    "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch "
-                        + "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO)."
-                )
-            }
-            strategy = .askImage
-        } else if let sm = slotMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            ["none", "git", "pack"].contains(sm)
-        {
-            if (sm == "pack" || sm == "none") && sourceRepo != nil {
-                throw CommandParseError.invalidInput(
-                    "Parameter 'source_repo' requires slot_mode='git' (got slot_mode='\(sm)').")
-            }
-            if sm == "pack" && repoDir != nil && !hasDiff && !hasFiles {
-                throw CommandParseError.invalidInput(
-                    "slot_mode='pack' with 'repo' requires 'files' or 'diff' "
-                        + "(use slot_mode='git' with 'source_repo' for full-repo access).")
-            }
-            strategy = sm == "none" ? .ask : (sm == "git" ? .slotGit : .slotPack)
-            if strategy == .slotGit && resolvedSourceRepo == nil { resolvedSourceRepo = repoDir }
-        } else if resolvedSourceRepo != nil {
-            strategy = .slotGit
-        } else if explicitFolder == nil {
-            if resolvedIntent == .build && explicitMode != .ask && !hasReferenceImages && !hasConnectedApp {
-                strategy = useGit ? .slotGit : .slotPack
-                resolvedSourceRepo = useGit ? repoDir : nil
-                escalated = true
-                escalationReason =
-                    useGit
-                    ? "build intent auto-routed to isolated git slot"
-                    : "build intent auto-routed to File Bus workpack slot"
-            } else if explicitMode == .task {
-                strategy = useGit ? .slotGit : .slotPack
-                resolvedSourceRepo = useGit ? repoDir : nil
-                escalated = true
-                escalationReason = "task mode auto-routed to isolated slot"
-            } else if explicitMode != .ask && !hasReferenceImages && !hasConnectedApp
-                && estimatedContextBytes > autoSlotEscalationBytes && (repoDir != nil || hasFiles)
-            {
-                (strategy, resolvedSourceRepo, escalated, escalationReason) = (
-                    useGit ? .slotReadOnly : .slotPack, useGit ? repoDir : nil, true,
-                    "context \(estimatedContextBytes / 1024)KB > \(autoSlotEscalationBytes / 1024)KB "
-                        + "auto-escalated to zero-truncation File Bus slot"
-                )
-            }
-        }
-
-        // Full-slot binary fallback fix: never degrade binary files into `.ask` (packSmallContext rejects binaries).
-        if hasBinaryFiles && strategy == .ask {
-            strategy = .slotPack
-            escalated = true
-            escalationReason = "binary input files routed to File Bus slot (zero-copy staging)"
-        }
+        let routing = try resolveStrategyAndEscalation(
+            req: req, resolvedIntent: resolvedIntent, lowerCmd: lowerCmd,
+            cleanedTasksCount: cleanedTasks?.count, hasReferenceImages: hasReferenceImages,
+            hasConnectedApp: hasConnectedApp)
 
         try validateConnectedAppCompatibility(
-            hasConnectedApp: hasConnectedApp, mode: explicitMode,
-            usesTaskOrSlot: strategy.usesSlot || explicitFolder != nil)
+            hasConnectedApp: hasConnectedApp, mode: req.explicitMode,
+            usesTaskOrSlot: routing.strategy.usesSlot || req.explicitFolder != nil)
 
-        if hasReferenceImages && strategy != .askImage
-            && (strategy.usesSlot || explicitFolder != nil || explicitMode == .task)
+        if hasReferenceImages && routing.strategy != .askImage
+            && (routing.strategy.usesSlot || req.explicitFolder != nil || req.explicitMode == .task)
         {
             throw CommandParseError.invalidInput(
                 "Reference images ('input_files') cannot be combined with Task/slot execution; "
                     + "use 'files' for zero-copy binary slot staging.")
         }
 
-        let mode: GeminiMode = (strategy.usesSlot || explicitFolder != nil || explicitMode == .task) ? .task : .ask
-        let reqModel = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let reqLevel = explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normAvail = availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
+        let mode: GeminiMode =
+            (routing.strategy.usesSlot || req.explicitFolder != nil || req.explicitMode == .task) ? .task : .ask
+        let reqModel = req.explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqLevel = req.explicitLevel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normAvail = req.availableModels.map { Presets.normalizeModel($0) ?? $0.lowercased() }
         if let rm = reqModel, !rm.isEmpty, Presets.normalizeModel(rm) == nil,
             normAvail.isEmpty || !normAvail.contains(rm.lowercased())
         {
             throw PresetError.unknownModel(rm)
         }
         if let rl = reqLevel, !rl.isEmpty, Presets.normalizeLevel(rl) == nil { throw PresetError.unknownLevel(rl) }
+
         let seeds = buildSeeds(
             prompt: trimmedPrompt, explicitTasks: (cleanedTasks?.isEmpty == false) ? cleanedTasks : nil,
-            intent: resolvedIntent, profile: profile, mode: mode, strategy: strategy,
-            parallel: hasConnectedApp ? false : parallel,
-            hasFolder: explicitFolder != nil, idleSlotCount: effIdle)
-        let bm = bracketModel.flatMap(Presets.normalizeModel)
-        let bl = bracketLevel.flatMap(Presets.normalizeLevel)
-        let ex = CommandParser.extractHumanBracketOverride(from: prompt)
-        let (effBM, effBL): (String?, String?) =
-            (bm != nil || bl != nil)
-            ? (bm, bl)
-            : (fromBracketOverride
-                ? ((ex.model != nil || ex.level != nil)
-                    ? (ex.model, ex.level)
-                    : (reqModel.flatMap(Presets.normalizeModel), reqLevel.flatMap(Presets.normalizeLevel)))
-                : (nil, nil))
-        let hm = humanTurnIntent?.explicitModel.flatMap(Presets.normalizeModel)
-        let hl = humanTurnIntent?.explicitLevel.flatMap(Presets.normalizeLevel)
-        let (allowModelDowngrade, allowLevelDowngrade): (Bool, Bool) =
-            if let hti = humanTurnIntent {
-                hti.allowDowngrade
-                    ? ((hm == nil && hl == nil) ? (true, true) : (hm == "hydrogen" || hm == "auto", hl == "low"))
-                    : (false, false)
-            } else { fromBracketOverride ? (effBM == "hydrogen" || effBM == "auto", effBL == "low") : (false, false) }
-        let attachDiff = hasDiff || resolvedIntent == .review
+            intent: resolvedIntent, profile: req.profile, mode: mode, strategy: routing.strategy,
+            parallel: hasConnectedApp ? false : req.parallel,
+            hasFolder: req.explicitFolder != nil, idleSlotCount: effIdle)
+        let overrides = resolveDowngradeOverrides(for: req, reqModel: reqModel, reqLevel: reqLevel)
+        let attachDiff = req.hasDiff || resolvedIntent == .review
 
         let tracks = try seeds.enumerated().map { (idx, seed) -> CompiledTrack in
-            let trackSpec: ExplicitTrackInput? =
-                if let inputs = cleanedTrackInputs, idx < inputs.count { inputs[idx] } else { nil }
-            var notes: [String] = []
-            var downgradeBlocked = false
-            var chosenModel: String =
-                if let rm = reqModel, !rm.isEmpty {
-                    Presets.normalizeModel(rm) ?? rm.lowercased()
-                } else {
-                    seed.model
-                }
-            var chosenLevel: String? =
-                if let rl = reqLevel, !rl.isEmpty {
-                    Presets.normalizeLevel(rl) ?? rl.lowercased()
-                } else {
-                    seed.level
-                }
-            if profile != .fast {
-                if !allowModelDowngrade && ["carbon", "neon"].contains(seed.model)
-                    && ["hydrogen", "auto"].contains(chosenModel)
-                {
-                    notes.append(
-                        "Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' "
-                            + "(\(profile.rawValue) profile)"
-                    )
-                    chosenModel = seed.model
-                    downgradeBlocked = true
-                }
-                if !allowLevelDowngrade && mode == .ask && chosenLevel == "low"
-                    && ["medium", "high"].contains(seed.level)
-                {
-                    let floor = seed.level ?? "medium"
-                    notes.append(
-                        "Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' "
-                            + "(\(profile.rawValue) profile)")
-                    chosenLevel = floor
-                    downgradeBlocked = true
-                }
-            }
-            if !normAvail.isEmpty && !normAvail.contains(chosenModel) {
-                if fromBracketOverride && effBM != nil {
-                    throw PresetError.unavailableModel(requested: chosenModel, available: normAvail)
-                }
-                let fb =
-                    ((chosenModel == "carbon"
-                        ? ["neon", "auto"] : (chosenModel == "neon" ? ["carbon", "auto"] : ["auto"])).first(
-                            where: normAvail.contains)) ?? normAvail.first ?? chosenModel
-                notes.append("\(chosenModel) unavailable → \(fb)")
-                chosenModel = fb
-            }
-            let finalLevel: String?
-            if mode == .task {
-                finalLevel = nil
-                if let rl = reqLevel, !rl.isEmpty {
-                    notes.append("Task mode selects model only (thinking level '\(rl)' skipped)")
-                }
-            } else if chosenModel == "auto" {
-                finalLevel = nil
-            } else if let reqL = chosenLevel, !availableLevelsByModel.isEmpty {
-                let avail = (availableLevelsByModel[chosenModel] ?? []).compactMap(Presets.normalizeLevel)
-                if !avail.isEmpty && !avail.contains(reqL) {
-                    if fromBracketOverride && effBL != nil {
-                        throw PresetError.unavailableLevel(requested: reqL, available: avail)
-                    }
-                    let fb = avail.contains("high") ? "high" : (avail.contains("medium") ? "medium" : avail[0])
-                    notes.append("\(reqL) unavailable → \(fb)")
-                    finalLevel = fb
-                } else {
-                    finalLevel = reqL
-                }
-            } else {
-                finalLevel = chosenLevel
-            }
-            let resolvedRole = trackSpec?.roleLabel ?? seed.role
-            let resolvedRatio = trackSpec?.aspectRatio ?? aspectRatio
-            let resolvedInputs = trackSpec?.inputFiles ?? imageInputFiles
-            let resolvedApp = trackSpec?.connectedApp ?? normalizedTopApp
-            return CompiledTrack(
-                roleLabel: resolvedRole, prompt: seed.prompt, strategy: strategy, mode: mode, model: chosenModel,
-                level: finalLevel, attachDiff: attachDiff, sourceRepo: resolvedSourceRepo,
-                folder: explicitFolder, downgradeBlocked: downgradeBlocked,
-                note: notes.isEmpty ? nil : notes.joined(separator: ", "),
-                outputFile: trackSpec?.outputFile, trackIndex: idx + 1,
-                aspectRatio: resolvedRatio, inputFiles: resolvedInputs,
-                connectedApp: resolvedApp)
+            let trackSpec = (cleanedTrackInputs != nil && idx < (cleanedTrackInputs?.count ?? 0))
+                ? cleanedTrackInputs?[idx] : nil
+            return try compileSingleTrack(
+                idx: idx, seed: seed, trackSpec: trackSpec, req: req, mode: mode,
+                strategy: routing.strategy, resolvedSourceRepo: routing.sourceRepo,
+                attachDiff: attachDiff, reqModel: reqModel, reqLevel: reqLevel,
+                normAvail: normAvail, normalizedTopApp: normalizedTopApp, overrides: overrides)
         }
         return CompiledPlan(
-            resolvedIntent: resolvedIntent, profile: profile, tracks: tracks,
-            escalatedToSlot: escalated, escalationReason: escalationReason)
+            resolvedIntent: resolvedIntent, profile: req.profile, tracks: tracks,
+            escalatedToSlot: routing.escalated, escalationReason: routing.escalationReason)
+    }
+
+    private struct StrategyResolution {
+        var strategy: RunStrategyKind
+        var sourceRepo: String?
+        var escalated: Bool
+        var escalationReason: String?
+    }
+
+    private struct DowngradeOverrides {
+        var effBM: String?
+        var effBL: String?
+        var allowModelDowngrade: Bool
+        var allowLevelDowngrade: Bool
+    }
+
+    private static func resolveIntent(
+        for req: RouteCompileRequest, sample: String, lowerCmd: String?
+    ) -> DispatchIntent {
+        if req.requestedIntent != .auto { return req.requestedIntent }
+        if lowerCmd == "image" { return .quick }
+        if !req.hasDiff && (req.explicitFolder != nil || req.sourceRepo != nil) { return .build }
+        return classifyIntent(
+            prompt: sample, hasFolder: req.explicitFolder != nil,
+            hasSourceRepo: req.sourceRepo != nil, hasDiff: req.hasDiff, hasFiles: req.hasFiles)
+    }
+
+    private static func resolveStrategyAndEscalation(
+        req: RouteCompileRequest, resolvedIntent: DispatchIntent, lowerCmd: String?,
+        cleanedTasksCount: Int?, hasReferenceImages: Bool, hasConnectedApp: Bool
+    ) throws -> StrategyResolution {
+        let useGit = req.repoDir != nil && req.isGitRepoDir
+        var out = StrategyResolution(
+            strategy: .ask, sourceRepo: req.sourceRepo, escalated: false, escalationReason: nil)
+
+        if lowerCmd == "image" {
+            let requestedCount = max(1, cleanedTasksCount ?? 1)
+            if requestedCount > maxDesktopImageTracks {
+                throw CommandParseError.invalidInput(
+                    "Desktop image generation supports at most \(maxDesktopImageTracks) tracks per batch "
+                        + "(got \(requestedCount); up to 6 run concurrently and the rest queue FIFO).")
+            }
+            out.strategy = .askImage
+        } else if let sm = req.slotMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            ["none", "git", "pack"].contains(sm)
+        {
+            if (sm == "pack" || sm == "none") && req.sourceRepo != nil {
+                throw CommandParseError.invalidInput(
+                    "Parameter 'source_repo' requires slot_mode='git' (got slot_mode='\(sm)').")
+            }
+            if sm == "pack" && req.repoDir != nil && !req.hasDiff && !req.hasFiles {
+                throw CommandParseError.invalidInput(
+                    "slot_mode='pack' with 'repo' requires 'files' or 'diff' "
+                        + "(use slot_mode='git' with 'source_repo' for full-repo access).")
+            }
+            out.strategy = sm == "none" ? .ask : (sm == "git" ? .slotGit : .slotPack)
+            if out.strategy == .slotGit && out.sourceRepo == nil { out.sourceRepo = req.repoDir }
+        } else if out.sourceRepo != nil {
+            out.strategy = .slotGit
+        } else if req.explicitFolder == nil {
+            if resolvedIntent == .build && req.explicitMode != .ask && !hasReferenceImages && !hasConnectedApp {
+                out.strategy = useGit ? .slotGit : .slotPack
+                out.sourceRepo = useGit ? req.repoDir : nil
+                out.escalated = true
+                out.escalationReason =
+                    useGit
+                    ? "build intent auto-routed to isolated git slot"
+                    : "build intent auto-routed to File Bus workpack slot"
+            } else if req.explicitMode == .task {
+                out.strategy = useGit ? .slotGit : .slotPack
+                out.sourceRepo = useGit ? req.repoDir : nil
+                out.escalated = true
+                out.escalationReason = "task mode auto-routed to isolated slot"
+            } else if req.explicitMode != .ask && !hasReferenceImages && !hasConnectedApp
+                && req.estimatedContextBytes > autoSlotEscalationBytes && (req.repoDir != nil || req.hasFiles)
+            {
+                out.strategy = useGit ? .slotReadOnly : .slotPack
+                out.sourceRepo = useGit ? req.repoDir : nil
+                out.escalated = true
+                out.escalationReason =
+                    "context \(req.estimatedContextBytes / 1024)KB > \(autoSlotEscalationBytes / 1024)KB "
+                    + "auto-escalated to zero-truncation File Bus slot"
+            }
+        }
+
+        // Full-slot binary fallback fix: never degrade binary files into `.ask` (packSmallContext rejects binaries).
+        if req.hasBinaryFiles && out.strategy == .ask {
+            out.strategy = .slotPack
+            out.escalated = true
+            out.escalationReason = "binary input files routed to File Bus slot (zero-copy staging)"
+        }
+        return out
+    }
+
+    private static func resolveDowngradeOverrides(
+        for req: RouteCompileRequest, reqModel: String?, reqLevel: String?
+    ) -> DowngradeOverrides {
+        let bm = req.bracketModel.flatMap(Presets.normalizeModel)
+        let bl = req.bracketLevel.flatMap(Presets.normalizeLevel)
+        let ex = CommandParser.extractHumanBracketOverride(from: req.prompt)
+        let effBM: String?
+        let effBL: String?
+        if bm != nil || bl != nil {
+            effBM = bm
+            effBL = bl
+        } else if req.fromBracketOverride {
+            effBM = (ex.model != nil || ex.level != nil) ? ex.model : reqModel.flatMap(Presets.normalizeModel)
+            effBL = (ex.model != nil || ex.level != nil) ? ex.level : reqLevel.flatMap(Presets.normalizeLevel)
+        } else {
+            effBM = nil
+            effBL = nil
+        }
+        let hm = req.humanTurnIntent?.explicitModel.flatMap(Presets.normalizeModel)
+        let hl = req.humanTurnIntent?.explicitLevel.flatMap(Presets.normalizeLevel)
+        let allowModel: Bool
+        let allowLevel: Bool
+        if let hti = req.humanTurnIntent {
+            if hti.allowDowngrade {
+                allowModel = (hm == nil && hl == nil) ? true : (hm == "hydrogen" || hm == "auto")
+                allowLevel = (hm == nil && hl == nil) ? true : (hl == "low")
+            } else {
+                allowModel = false
+                allowLevel = false
+            }
+        } else if req.fromBracketOverride {
+            allowModel = (effBM == "hydrogen" || effBM == "auto")
+            allowLevel = (effBL == "low")
+        } else {
+            allowModel = false
+            allowLevel = false
+        }
+        return DowngradeOverrides(
+            effBM: effBM, effBL: effBL,
+            allowModelDowngrade: allowModel, allowLevelDowngrade: allowLevel)
+    }
+
+    private static func compileSingleTrack(
+        idx: Int, seed: Seed, trackSpec: ExplicitTrackInput?, req: RouteCompileRequest,
+        mode: GeminiMode, strategy: RunStrategyKind, resolvedSourceRepo: String?, attachDiff: Bool,
+        reqModel: String?, reqLevel: String?, normAvail: [String], normalizedTopApp: String?,
+        overrides: DowngradeOverrides
+    ) throws -> CompiledTrack {
+        var notes: [String] = []
+        var downgradeBlocked = false
+        var chosenModel: String =
+            if let rm = reqModel, !rm.isEmpty {
+                Presets.normalizeModel(rm) ?? rm.lowercased()
+            } else {
+                seed.model
+            }
+        var chosenLevel: String? =
+            if let rl = reqLevel, !rl.isEmpty {
+                Presets.normalizeLevel(rl) ?? rl.lowercased()
+            } else {
+                seed.level
+            }
+        if req.profile != .fast {
+            if !overrides.allowModelDowngrade && ["carbon", "neon"].contains(seed.model)
+                && ["hydrogen", "auto"].contains(chosenModel)
+            {
+                notes.append(
+                    "Anti-downgrade guard: blocked unauthorized '\(chosenModel)' → '\(seed.model)' "
+                        + "(\(req.profile.rawValue) profile)")
+                chosenModel = seed.model
+                downgradeBlocked = true
+            }
+            if !overrides.allowLevelDowngrade && mode == .ask && chosenLevel == "low"
+                && ["medium", "high"].contains(seed.level)
+            {
+                let floor = seed.level ?? "medium"
+                notes.append(
+                    "Anti-downgrade guard: blocked unauthorized 'low' → '\(floor)' "
+                        + "(\(req.profile.rawValue) profile)")
+                chosenLevel = floor
+                downgradeBlocked = true
+            }
+        }
+        if !normAvail.isEmpty && !normAvail.contains(chosenModel) {
+            if req.fromBracketOverride && overrides.effBM != nil {
+                throw PresetError.unavailableModel(requested: chosenModel, available: normAvail)
+            }
+            let candidates =
+                chosenModel == "carbon"
+                ? ["neon", "auto"] : (chosenModel == "neon" ? ["carbon", "auto"] : ["auto"])
+            let fb = candidates.first(where: normAvail.contains) ?? normAvail.first ?? chosenModel
+            notes.append("\(chosenModel) unavailable → \(fb)")
+            chosenModel = fb
+        }
+        let finalLevel: String?
+        if mode == .task {
+            finalLevel = nil
+            if let rl = reqLevel, !rl.isEmpty {
+                notes.append("Task mode selects model only (thinking level '\(rl)' skipped)")
+            }
+        } else if chosenModel == "auto" {
+            finalLevel = nil
+        } else if let reqL = chosenLevel, !req.availableLevelsByModel.isEmpty {
+            let avail = (req.availableLevelsByModel[chosenModel] ?? []).compactMap(Presets.normalizeLevel)
+            if !avail.isEmpty && !avail.contains(reqL) {
+                if req.fromBracketOverride && overrides.effBL != nil {
+                    throw PresetError.unavailableLevel(requested: reqL, available: avail)
+                }
+                let fb = avail.contains("high") ? "high" : (avail.contains("medium") ? "medium" : avail[0])
+                notes.append("\(reqL) unavailable → \(fb)")
+                finalLevel = fb
+            } else {
+                finalLevel = reqL
+            }
+        } else {
+            finalLevel = chosenLevel
+        }
+        return CompiledTrack(
+            roleLabel: trackSpec?.roleLabel ?? seed.role,
+            prompt: seed.prompt,
+            strategy: strategy,
+            mode: mode,
+            model: chosenModel,
+            level: finalLevel,
+            attachDiff: attachDiff,
+            sourceRepo: resolvedSourceRepo,
+            folder: req.explicitFolder,
+            downgradeBlocked: downgradeBlocked,
+            note: notes.isEmpty ? nil : notes.joined(separator: ", "),
+            outputFile: trackSpec?.outputFile,
+            trackIndex: idx + 1,
+            aspectRatio: trackSpec?.aspectRatio ?? req.aspectRatio,
+            inputFiles: trackSpec?.inputFiles ?? req.imageInputFiles,
+            connectedApp: trackSpec?.connectedApp ?? normalizedTopApp)
     }
 
     private typealias Seed = (role: String?, prompt: String, model: String, level: String?)
     private static func buildSeeds(
-        prompt: String, explicitTasks: [String]?, intent: DispatchIntent, profile: RoutingProfile, mode: GeminiMode,
-        strategy: RunStrategyKind, parallel: Bool?, hasFolder: Bool, idleSlotCount: Int
+        prompt: String, explicitTasks: [String]?, intent: DispatchIntent, profile: RoutingProfile,
+        mode: GeminiMode, strategy: RunStrategyKind, parallel: Bool?, hasFolder: Bool, idleSlotCount: Int
     ) -> [Seed] {
         let def = defaultPair(profile: profile, intent: intent)
         if let explicitTasks, !explicitTasks.isEmpty {
