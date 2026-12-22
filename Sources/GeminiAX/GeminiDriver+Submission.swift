@@ -546,43 +546,19 @@ extension GeminiDriver {
         }
     }
 
-    internal struct GenerationProbeContext: Sendable {
-        var conversationId: String
-        var axTrusted: Bool
-        var appRunning: Bool
-        var windowAccessible: Bool
-        var hasBlockingModal: Bool
-        var windowHydrated: Bool
-        var alreadySelectedInMainPane: Bool
-        var deferredForegroundOrDraft: Bool
-    }
-
-    internal static func evaluatePreSelectionGenerationProbe(
-        _ ctx: GenerationProbeContext, paneHydrated: () -> Bool, hasStopButton: () -> Bool
-    ) -> ConversationGenerationProbe? {
-        let cleanId = ctx.conversationId.trimmed
-        if cleanId.isEmpty { return .indeterminate(reason: "empty_conversation_id") }
-        if cleanId.hasPrefix("pending-") { return .indeterminate(reason: "pending_conversation_id") }
-        guard ctx.axTrusted else { return .indeterminate(reason: "ax_untrusted") }
-        guard ctx.appRunning else { return .notGenerating }
-        guard ctx.windowAccessible else { return .indeterminate(reason: "window_unavailable") }
-        if ctx.hasBlockingModal { return .indeterminate(reason: "modal_blocking_window") }
-        guard ctx.windowHydrated else { return .indeterminate(reason: "window_unhydrated") }
-        if ctx.alreadySelectedInMainPane {
-            if hasStopButton() { return .generating }
-            return paneHydrated() ? .notGenerating : .indeterminate(reason: "pane_unhydrated")
-        }
-        if ctx.deferredForegroundOrDraft { return .deferredForeground }
-        return nil
-    }
-
     public func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe {
         let cleanId = conversationId.trimmed
         if cleanId.isEmpty { return .indeterminate(reason: "empty_conversation_id") }
         if cleanId.hasPrefix("pending-") { return .indeterminate(reason: "pending_conversation_id") }
         guard ax.isAXTrusted() else { return .indeterminate(reason: "ax_untrusted") }
+        guard !isSessionHardFrozen, (await sessionExecutionCapability()).allowsUIAutomation else {
+            return .indeterminate(reason: "session_hard_frozen")
+        }
         guard let running = ax.runningApp() else { return .notGenerating }
         return await withFocusedCriticalSection(geminiApp: running) {
+            guard !isSessionHardFrozen, (await sessionExecutionCapability()).allowsUIAutomation else {
+                return .indeterminate(reason: "session_hard_frozen")
+            }
             guard let liveRunning = ax.runningApp() else { return .notGenerating }
             let pid = liveRunning.processIdentifier
             guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false) else {
@@ -623,10 +599,6 @@ extension GeminiDriver {
             if hasStopBtn() { return .generating }
             return isPaneHydrated() ? .notGenerating : .indeterminate(reason: "pane_unhydrated")
         }
-    }
-
-    public func isConversationGenerating(_ conversationId: String) async -> Bool {
-        await probeConversationGeneration(conversationId) == .generating
     }
 
     // MARK: - Mode, Model & Folder Controls

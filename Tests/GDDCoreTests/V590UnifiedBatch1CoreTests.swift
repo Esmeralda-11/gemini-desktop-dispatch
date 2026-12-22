@@ -212,7 +212,7 @@ struct V590UnifiedBatch1CoreTests {
     }
 
     @Test("S1-GitRCE & S1-Paths: git config safety neutralization, allowlist & sensitive path redlines")
-    func s1GitRCEAndSensitivePathHardening() throws {
+    func s1GitRCEAndSensitivePathHardening() async throws {
         // S1-GitRCE base arguments & diff flags
         let defaultArgs = WorkspaceEngine.hardenedGitBaseArguments(allowFileProtocol: false)
         #expect(defaultArgs.contains("--no-pager"))
@@ -249,11 +249,11 @@ struct V590UnifiedBatch1CoreTests {
         try Data(maliciousCfg.utf8).write(to: cfgURL)
 
         // Isolated slot: strict allowlist MUST fail closed
-        #expect(throws: SecurityError.self) {
-            _ = try WorkspaceEngine.inspectGitConfigSafety(repoRoot: tmp, strictIsolatedSlot: true)
+        await #expect(throws: SecurityError.self) {
+            _ = try await WorkspaceEngine.inspectGitConfigSafety(repoRoot: tmp, strictIsolatedSlot: true)
         }
         // User source repo: does NOT reject LFS/GPG, dynamically neutralizes filter/diff/merge subsections
-        let overrides = try WorkspaceEngine.inspectGitConfigSafety(
+        let overrides = try await WorkspaceEngine.inspectGitConfigSafety(
             repoRoot: tmp, strictIsolatedSlot: false)
         #expect(overrides.contains("filter.lfs.clean="))
         #expect(overrides.contains("filter.lfs.smudge="))
@@ -275,15 +275,15 @@ struct V590UnifiedBatch1CoreTests {
             """
         try Data(cleanCfg.utf8).write(to: cfgURL)
         #expect(
-            try WorkspaceEngine.inspectGitConfigSafety(repoRoot: tmp, strictIsolatedSlot: true).isEmpty)
+            try await WorkspaceEngine.inspectGitConfigSafety(repoRoot: tmp, strictIsolatedSlot: true).isEmpty)
 
         // Symlink .git/config rejected in both modes
         let extCfg = tmp.appendingPathComponent("real_cfg")
         try Data(cleanCfg.utf8).write(to: extCfg)
         try FileManager.default.removeItem(at: cfgURL)
         try FileManager.default.createSymbolicLink(at: cfgURL, withDestinationURL: extCfg)
-        #expect(throws: SecurityError.self) {
-            _ = try WorkspaceEngine.inspectGitConfigSafety(repoRoot: tmp, strictIsolatedSlot: false)
+        await #expect(throws: SecurityError.self) {
+            _ = try await WorkspaceEngine.inspectGitConfigSafety(repoRoot: tmp, strictIsolatedSlot: false)
         }
 
         // S1-Paths output & input checks

@@ -407,13 +407,16 @@ public final class GDDDaemon: Sendable {
     public func run(installSignalHandlers: Bool = true) async throws {
         let svc = try startDaemonServices(installSignalHandlers: installSignalHandlers)
         defer { teardownServices(svc.signals) }
+        let serveTask = Task { [self] in await self.serveLoop() }
+        state.withLock { $0.serveTask = serveTask }
         await withTaskCancellationHandler {
-            await serveLoop()
+            await serveTask.value
         } onCancel: {
+            serveTask.cancel()
             self.engine.beginDraining(forUpgrade: false)
             self.requestStop()
         }
-        await finishDaemonServices(startup: svc.startup)
+        await finishDaemonServices(startup: svc.startup, serveTask: serveTask)
     }
 
     private func drainAndStopDaemon(forUpgrade: Bool, reason: String, timeoutNanoseconds: UInt64) async {
@@ -612,9 +615,9 @@ public final class GDDDaemon: Sendable {
             }
             waiter?.resume()
         }
-        src.setCancelHandler { _ = Darwin.close(listenFD) }
         let installed = state.withLock { s -> Bool in
             guard s.listenSource == nil, !s.stopRequested, s.listenFD == listenFD else { return false }
+            src.setCancelHandler { _ = Darwin.close(listenFD) }
             s.listenSource = src
             s.listenSourceSuspended = true
             return true

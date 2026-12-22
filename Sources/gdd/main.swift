@@ -176,7 +176,7 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
                 return emitToolOutcome(rpcOutcome)
             }
             let resolved = await GeminiDriver.resolveCLILiveSmokePayload(
-                rpcOutcome: rpcOutcome, customStateDir: nil)
+                rpcOutcome: rpcOutcome, customStateDir: client.stateDir)
             let skipped = resolved["skipped"]?.boolValue ?? false
             let ok = resolved["ok"]?.boolValue ?? false
             let exitCode = Int32(

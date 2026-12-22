@@ -403,20 +403,9 @@ public enum UpdateChecker {
         let exec: UpdateSubprocessRunner = runner ?? { bin, args, cwd in
             let finalArgs: [String]
             if bin == "/usr/bin/git" {
-                let dyn = try WorkspaceEngine.inspectGitConfigSafety(
+                let dyn = try await WorkspaceEngine.inspectGitConfigSafety(
                     repoRoot: cwd, strictIsolatedSlot: false)
-                let prefix = [
-                    "--no-pager", "--no-optional-locks",
-                    "-c", "core.hooksPath=/dev/null",
-                    "-c", "core.fsmonitor=false",
-                    "-c", "core.pager=/bin/cat",
-                    "-c", "commit.gpgsign=false",
-                    "-c", "tag.gpgSign=false",
-                    "-c", "gpg.program=/usr/bin/false",
-                    "-c", "diff.external=",
-                    "-c", "protocol.file.allow=never",
-                ]
-                finalArgs = prefix + dyn + args
+                finalArgs = WorkspaceEngine.hardenedGitBaseArguments(allowFileProtocol: false) + dyn + args
             } else {
                 finalArgs = args
             }

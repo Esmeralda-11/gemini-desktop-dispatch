@@ -372,14 +372,14 @@ public struct ExecutionPipeline: Sendable {
 
     internal func submitBoundSlotRequest<T: Sendable>(
         _ req: SubmitRequest, workspace acq: AcquiredWorkspace,
-        onSubmitted: @Sendable (SubmitResult) throws -> T
+        onSubmitted: @Sendable (SubmitResult) async throws -> T
     ) async throws -> T {
         do {
             return try await uiActor.withSerialUI {
                 let sub = try await driver.submit(req)
                 workspace.bindConversation(
                     slotId: acq.slotId, convId: sub.conversation.id, expectedLeaseId: acq.leaseId)
-                return try onSubmitted(sub)
+                return try await onSubmitted(sub)
             }
         } catch {
             _ = try? workspace.releaseSlot(acq.leaseId, force: true)

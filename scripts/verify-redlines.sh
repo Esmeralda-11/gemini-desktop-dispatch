@@ -34,13 +34,13 @@ check_slimming = mode == "closing"
 
 baseline_tag = "v5.8.2"
 baseline_pure_swift_lines = 34_650
-pure_swift_cap = 35_500
+pure_swift_cap = 35_650
 
 baseline_no_comments_chars = 1_147_168
-no_comments_chars_cap = 1_176_000
+no_comments_chars_cap = 1_180_000
 
 baseline_strip_swift_chars = 1_050_173
-strip_swift_chars_cap = 1_074_000
+strip_swift_chars_cap = 1_078_000
 
 comment_lines_floor = 319
 

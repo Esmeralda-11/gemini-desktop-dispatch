@@ -268,6 +268,40 @@ extension GeminiDriver {
         }
     }
 
+    internal struct GenerationProbeContext: Sendable {
+        var conversationId: String
+        var axTrusted: Bool
+        var appRunning: Bool
+        var windowAccessible: Bool
+        var hasBlockingModal: Bool
+        var windowHydrated: Bool
+        var alreadySelectedInMainPane: Bool
+        var deferredForegroundOrDraft: Bool
+    }
+
+    internal static func evaluatePreSelectionGenerationProbe(
+        _ ctx: GenerationProbeContext, paneHydrated: () -> Bool, hasStopButton: () -> Bool
+    ) -> ConversationGenerationProbe? {
+        let cleanId = ctx.conversationId.trimmed
+        if cleanId.isEmpty { return .indeterminate(reason: "empty_conversation_id") }
+        if cleanId.hasPrefix("pending-") { return .indeterminate(reason: "pending_conversation_id") }
+        guard ctx.axTrusted else { return .indeterminate(reason: "ax_untrusted") }
+        guard ctx.appRunning else { return .notGenerating }
+        guard ctx.windowAccessible else { return .indeterminate(reason: "window_unavailable") }
+        if ctx.hasBlockingModal { return .indeterminate(reason: "modal_blocking_window") }
+        guard ctx.windowHydrated else { return .indeterminate(reason: "window_unhydrated") }
+        if ctx.alreadySelectedInMainPane {
+            if hasStopButton() { return .generating }
+            return paneHydrated() ? .notGenerating : .indeterminate(reason: "pane_unhydrated")
+        }
+        if ctx.deferredForegroundOrDraft { return .deferredForeground }
+        return nil
+    }
+
+    public func isConversationGenerating(_ conversationId: String) async -> Bool {
+        await probeConversationGeneration(conversationId) == .generating
+    }
+
     public func releaseRecallHold(reason: String?) async {
         _ = await stageController?.handle(.releaseHold(reason: reason))
     }

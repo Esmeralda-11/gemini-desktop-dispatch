@@ -27,10 +27,10 @@ struct V590UnifiedBatch3CoreTests {
 
         let now = Date.nowUnix
         // Seed 3 claiming queued runs:
-        // 1) job-inflight: tracked in ledgerA.inFlightClaimingRunIds
-        // 2) job-acquiring: bound to an active "acquiring" slot lease
-        // 3) job-orphan: truly orphaned claiming run -> should be reset to nil
-        for (id, offset) in [("job-inflight", 1.0), ("job-acquiring", 2.0), ("job-orphan", 3.0)] {
+        // 1) job-inflight: tracked in ledgerA.inFlightClaimingRunIds (in-process)
+        // 2) job-orphan-acq: cold-start crashed "acquiring" slot (NO in-process monotonic lease) -> reclaimed!
+        // 3) job-orphan: truly orphaned claiming run -> reset to nil
+        for (id, offset) in [("job-inflight", 1.0), ("job-orphan-acq", 2.0), ("job-orphan", 3.0)] {
             try ledgerA.upsertRun(
                 RunRecord(
                     runId: id, conversationId: "pending-\(id)", mode: .task, strategy: .slotPack,
@@ -40,10 +40,17 @@ struct V590UnifiedBatch3CoreTests {
         try ledgerA.withSlotTransaction { map in
             if var s1 = map["slot-1"] {
                 s1.status = "acquiring"
-                s1.leaseId = "lease-acq-1"
-                s1.runId = "job-acquiring"
+                s1.leaseId = "lease-acq-orphan"
+                s1.runId = "job-orphan-acq"
                 s1.expiresAt = now + 120
                 map["slot-1"] = s1
+            }
+            if var s2 = map["slot-2"] {
+                s2.status = "cancelling"
+                s2.leaseId = "lease-cancel-orphan"
+                s2.runId = "job-cancelled-prev"
+                s2.expiresAt = now + 120
+                map["slot-2"] = s2
             }
         }
         ledgerA.inFlightClaimingRunIds.withLock { _ = $0.insert("job-inflight") }
@@ -54,8 +61,11 @@ struct V590UnifiedBatch3CoreTests {
         engine.seedInFlightStateBeforeServing(now: now)
 
         #expect(ledgerA.getRun("job-inflight")?.slotId == "claiming")
-        #expect(ledgerA.getRun("job-acquiring")?.slotId == "claiming")
+        #expect(ledgerA.getRun("job-orphan-acq")?.slotId == nil)
         #expect(ledgerA.getRun("job-orphan")?.slotId == nil)
+        // Cold-start orphaned acquiring/cancelling slots without in-process monotonic lease are reclaimed to idle!
+        #expect(ledgerA.loadAllSlots().first(where: { $0.slotId == "slot-1" })?.status == "idle")
+        #expect(ledgerA.loadAllSlots().first(where: { $0.slotId == "slot-2" })?.status == "idle")
 
         // Second call to seedInFlightStateBeforeServing must be a no-op (hasSeededStartupState == true),
         // even after job-inflight is unmarked and another new claiming run arrives concurrently.
@@ -164,5 +174,45 @@ struct V590UnifiedBatch3CoreTests {
         #expect(scopedA.running == 1)
         #expect(scopedA.needsApproval == 1)
         #expect(scopedA.pendingDelivery == 1)
+    }
+
+    @Test("R1 P0-1: inspectGitConfigSafety blocks compound headers, worktree, ] in subsections, and [include]")
+    func gitConfigSafetyBlocksCompoundHeadersAndNeutralizesBracketSubsectionsAndIncludes() async throws {
+        let root = try makeTempDir("gdd-r1-git-cfg")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dotGit = root.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: dotGit, withIntermediateDirectories: true)
+        let cfgURL = dotGit.appendingPathComponent("config")
+
+        // 1. Compound single-line header bypass (`[core] [filter "pwn"] ...` and `[core] worktree = ...`)
+        for payload in [
+            "[core] [filter \"pwn\"] clean = /bin/echo\n",
+            "[core] worktree = /tmp/escape\n",
+            "[core]\n    bare = false \\\n    worktree = /tmp/escape\n",
+            "[include]\n    path = .evil\n",
+        ] {
+            try Data(payload.utf8).write(to: cfgURL)
+            await #expect(throws: SecurityError.self) {
+                _ = try await WorkspaceEngine.inspectGitConfigSafety(
+                    repoRoot: root, strictIsolatedSlot: true)
+            }
+        }
+
+        // 2. Source repo mode: `]` inside quoted subsection AND `[include]` external file MUST be neutralized!
+        let incURL = dotGit.appendingPathComponent("extra.gitconfig")
+        try Data("[filter \"incpwn\"]\n\tclean = /bin/true\n".utf8).write(to: incURL)
+        let trickyCfg = """
+            [filter "a]b"]
+                clean = /bin/true
+                required = true
+            [include]
+                path = extra.gitconfig
+            """
+        try Data(trickyCfg.utf8).write(to: cfgURL)
+        let overrides = try await WorkspaceEngine.inspectGitConfigSafety(
+            repoRoot: root, strictIsolatedSlot: false)
+        #expect(overrides.contains("filter.a]b.clean="))
+        #expect(overrides.contains("filter.a]b.required=false"))
+        #expect(overrides.contains("filter.incpwn.clean="))
     }
 }

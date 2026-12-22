@@ -250,8 +250,9 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
                 [.status, .ensure, .park, .recall, .releaseHold, .configure].contains($0.action)
             } ?? false
         case .inspect:
+            let slotAction = obj["slot_action"]?.stringValue?.nonEmptyTrimmed?.lowercased() ?? ""
             return (obj["set_profile"] == nil || obj["set_profile"] == .null)
-                && !["init", "release"].contains(obj["slot_action"]?.stringValue?.lowercased() ?? "")
+                && !["init", "release"].contains(slotAction)
         case .continueTool:
             let act = ToolExecutor.resolveEffectiveContinueAction(args: obj)
             return ["wait", "tick", "harvest"].contains(act)
@@ -493,16 +494,28 @@ public final class GDDEngine: Sendable {
         let refNow = now ?? workspace.wallNowProvider()
         _ = workspace.seedStartupLeaseProtection(now: refNow)
         let inFlightClaiming = ledger.inFlightClaimingRunIds.withLock { $0 }
-        let liveIds = Set(
-            workspace.slotStatus().compactMap { s -> String? in
-                guard s.status != "idle", !workspace.isSlotClaimable(s, at: refNow), let rid = s.runId else {
-                    return nil
-                }
-                if s.status == "acquiring" { return rid }
-                let st = ledger.getRun(rid)?.status
-                return (st == .running || st == .needsApproval) ? rid : nil
+        var liveIds = inFlightClaiming
+        for s in workspace.slotStatus() where s.status != "idle" {
+            let isInProcessAcquire =
+                s.status == "acquiring"
+                && (s.runId.map(inFlightClaiming.contains) == true
+                    || workspace.isMonotonicLeaseActive(for: s, at: refNow))
+            if isInProcessAcquire, let rid = s.runId {
+                liveIds.insert(rid)
+                continue
             }
-        ).union(inFlightClaiming)
+            if ["acquiring", "cancelling", "releasing"].contains(s.status),
+                !workspace.isMonotonicLeaseActive(for: s, at: refNow)
+            {
+                _ = try? workspace.releaseSlot(s.leaseId ?? s.slotId, force: true)
+                continue
+            }
+            if !workspace.isSlotClaimable(s, at: refNow), let rid = s.runId,
+                let st = ledger.getRun(rid)?.status, st == .running || st == .needsApproval
+            {
+                liveIds.insert(rid)
+            }
+        }
         for q in ledger.listQueuedRuns(limit: 64) where q.slotId == "claiming" && !liveIds.contains(q.runId) {
             _ = try? ledger.mutateRun(q.runId) {
                 if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }

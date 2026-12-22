@@ -174,6 +174,7 @@ extension ExecutionPipeline {
                         backup: backup)
                 }
             }
+            var oldConvMissing = false
             if !forceNewConversation && !current.conversationId.isEmpty {
                 let samePrompt =
                     "上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查已有文件直接从断点继续，"
@@ -185,11 +186,34 @@ extension ExecutionPipeline {
                     resumedSub = try await uiActor.withSerialUI { try await driver.submit(sameReq) }
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch DriverError.conversationNotFound {
+                    oldConvMissing = true
+                    resumedSub = nil
                 } catch {
                     resumedSub = nil
                 }
             }
             if resumedSub == nil {
+                if !oldConvMissing, !current.conversationId.isEmpty {
+                    let prevStopped =
+                        (await driver.sessionExecutionCapability()).allowsUIAutomation
+                        ? ((try? await uiActor.withSerialUI {
+                            let cid = await self.resolvePendingSlotConversationLocked(
+                                current, slotId: slotId)
+                            return await self.driver.stopTurn(cid, allowUnminimize: false)
+                        }) ?? false) : false
+                    if !prevStopped {
+                        workspace.updateBriefNonce(
+                            slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                        nonceSettled = true
+                        return try await failAndReleaseSlot(
+                            current,
+                            reason: "auto_resume_prev_turn_unstopped (cause: \(cleanReason))",
+                            snapshotTag: "final", fallbackSnapshot: snap,
+                            note: "previous conversation could not be stopped before relay; slot quarantined.",
+                            wallElapsed: wallElapsed, autoDrain: autoDrain, requiresTurnStop: true)
+                    }
+                }
                 let relayPrompt =
                     "请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(newNonce)`）。\n"
                     + "上次运行中途停止（原因：\(cleanReason)），槽位内已有进度与文件已保留，请先检查 `outputs/` 与 "
@@ -852,7 +876,10 @@ extension ExecutionPipeline {
         if cancelled.status == .cancelled {
             for acqSlot in acquiringToFence {
                 workspace.mutateSlot(acqSlot.slotId, expectedLeaseId: acqSlot.leaseId) { rec in
-                    if rec.status == "acquiring" { rec.status = "cancelling" }
+                    if rec.status == "acquiring" {
+                        rec.status = "cancelling"
+                        rec.expiresAt = min(rec.expiresAt ?? (now + 120), now + 120)
+                    }
                 }
             }
             if shouldQuarantine && !quarantineTargets.isEmpty {
@@ -877,8 +904,9 @@ extension ExecutionPipeline {
         }
         if pre.status.isTerminal { return pre }
         var stopped = true
-        if pre.strategy.usesSlot && (pre.status == .running || pre.status == .needsApproval)
-            && pre.slotId != "claiming"
+        if pre.strategy.usesSlot
+            && (pre.status == .running || pre.status == .needsApproval
+                || pre.slotId == "claiming" || pre.leaseId != nil)
         {
             stopped =
                 (try? await uiActor.withSerialUI {

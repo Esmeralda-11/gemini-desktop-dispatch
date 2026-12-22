@@ -200,7 +200,7 @@ public struct WorkspaceEngine: Sendable {
         }
         let now = wallNowProvider()
         let nowUptime = effectiveUptime(at: now)
-        let reserveTTL = max(300, ttlSec)
+        let reserveTTL = min(max(120, ttlSec), 300)
         let leaseId = "lease-\(String.lowerUUID(prefix: 10))"
         var pendingRunsById = Dictionary(
             uniqueKeysWithValues: ledger.listPendingApprovalRuns(limit: 256).map { ($0.runId, $0) }
@@ -424,7 +424,7 @@ public struct WorkspaceEngine: Sendable {
                 let ws = reserved.slotDir.appendingPathComponent("workspace", isDirectory: true)
                 let br =
                     reserved.branch ?? "gemini/\(reserved.slotId)-\(String.lowerUUID(prefix: 6))"
-                let srcOverrides = try Self.inspectGitConfigSafety(
+                let srcOverrides = try await Self.inspectGitConfigSafety(
                     repoRoot: repoURL, strictIsolatedSlot: false)
                 let cl = try await Self.runGitAsync(
                     cwd: reserved.slotDir,

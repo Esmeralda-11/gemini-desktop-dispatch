@@ -571,30 +571,31 @@ public final class LedgerStore: @unchecked Sendable {
         let recent = listRuns(limit: limit, activeOnly: false, sessionId: effSid)
         let whereScope = effSid != nil ? " WHERE session_id = ?" : ""
         let sidParams: [any SQLBindable] = effSid.map { [$0 as any SQLBindable] } ?? []
-        let stats: (Int, Int, Int, Int, [RunRecord]) =
+        let stats: (Int, Int, Int, Int, Int, [RunRecord]) =
             (try? withDB { handle in
                 let countSQL =
                     "SELECT COUNT(*), "
                     + "COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0), "
                     + "COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), "
                     + "COALESCE(SUM(CASE WHEN status='done' "
-                    + "AND delivery_state='pending_delivery' THEN 1 ELSE 0 END),0) "
+                    + "AND delivery_state='pending_delivery' THEN 1 ELSE 0 END),0), "
+                    + "COALESCE(SUM(CASE WHEN status='needs_approval' THEN 1 ELSE 0 END),0) "
                     + "FROM runs\(whereScope)"
                 let c =
                     queryUnlocked(handle, countSQL, sidParams) {
-                        ($0.int(0), $0.int(1), $0.int(2), $0.int(3))
-                    }.first ?? (0, 0, 0, 0)
+                        ($0.int(0), $0.int(1), $0.int(2), $0.int(3), $0.int(4))
+                    }.first ?? (0, 0, 0, 0, 0)
                 let approvalSQL =
                     effSid != nil
                     ? "SELECT payload_json FROM runs WHERE session_id = ? AND status = 'needs_approval' "
                         + "ORDER BY updated_at DESC LIMIT 20"
                     : "SELECT payload_json FROM runs WHERE status = 'needs_approval' "
                         + "ORDER BY updated_at DESC LIMIT 20"
-                return (c.0, c.1, c.2, c.3, queryJSONUnlocked(handle, approvalSQL, sidParams))
-            }) ?? (recent.count, 0, 0, 0, [])
+                return (c.0, c.1, c.2, c.3, c.4, queryJSONUnlocked(handle, approvalSQL, sidParams))
+            }) ?? (recent.count, 0, 0, 0, 0, [])
         return LedgerSummary(
-            totalRuns: stats.0, queuedRuns: stats.1, runningRuns: stats.2, needsApprovalRuns: stats.4.count,
-            pendingDeliveryRuns: stats.3, recentRuns: recent, approvalRuns: stats.4)
+            totalRuns: stats.0, queuedRuns: stats.1, runningRuns: stats.2, needsApprovalRuns: stats.4,
+            pendingDeliveryRuns: stats.3, recentRuns: recent, approvalRuns: stats.5)
     }
 
     public func quickAttentionSummary(

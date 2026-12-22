@@ -304,6 +304,8 @@ public final class StageEventMonitor {
     private func scheduleUnlockRetry(reason: String) {
         let ladder = unlockRetryScheduleMilliseconds
         guard !ladder.isEmpty else { return }
+        let expectedGen = cleanupState.withLockUnchecked { $0.generation }
+        let expectedEpoch = manager.currentSleepEpoch
         setTask(
             .unlockRetry,
             Task.detached(priority: .utility) { [weak self] in
@@ -311,7 +313,12 @@ public final class StageEventMonitor {
                     try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
                     guard !Task.isCancelled, let self else { return }
                     let resolved = await MainActor.run { [weak self] () -> Bool in
-                        guard let self else { return true }
+                        guard let self, !Task.isCancelled,
+                            self.cleanupState.withLockUnchecked({
+                                $0.isStarted && $0.generation == expectedGen
+                            }),
+                            self.manager.currentSleepEpoch == expectedEpoch
+                        else { return true }
                         self.refreshMainThreadScreenCaches()
                         let tr = self.manager.evaluateSessionWakeEvent(reason: reason)
                         guard tr.unfrozen else { return !tr.needsUnlockRetry }
@@ -327,17 +334,19 @@ public final class StageEventMonitor {
 
     fileprivate func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
         refreshMainThreadScreenCaches()
-        if fenceID != nil || reconcileReason != nil { manager.refreshCursorFenceGeometry(adding: fenceID) }
         if let reconcileReason {
             let pendingExplicit = cleanupState.withLockUnchecked { $0.pendingExplicitTopologyReason }
             let effectiveReason = pendingExplicit ?? reconcileReason
             let transition = manager.evaluateSessionWakeEvent(
                 reason: reconcileReason, hasPendingExplicitReason: pendingExplicit != nil,
                 armWindowIfExplicit: false)
+            manager.refreshCursorFenceGeometry(adding: fenceID)
             if transition.shouldNotifyWakeCallback {
                 onSessionWakeOrUnlock?(effectiveReason)
             }
             scheduleTopologyConvergence(reason: effectiveReason)
+        } else if fenceID != nil {
+            manager.refreshCursorFenceGeometry(adding: fenceID)
         }
     }
 

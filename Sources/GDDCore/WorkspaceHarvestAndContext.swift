@@ -620,9 +620,92 @@ extension WorkspaceEngine {
         return out
     }
 
+    private static func parseStrictGitConfigSectionHeader(
+        _ line: String
+    ) -> (section: String, hasTrailingNonComment: Bool)? {
+        guard line.hasPrefix("[") else { return nil }
+        var idx = line.index(after: line.startIndex)
+        let end = line.endIndex
+        let secStart = idx
+        while idx < end, !line[idx].isWhitespace, line[idx] != "]", line[idx] != "\"" {
+            idx = line.index(after: idx)
+        }
+        let section = String(line[secStart..<idx]).lowercased()
+        guard !section.isEmpty, idx < end else { return nil }
+        if line[idx].isWhitespace {
+            while idx < end, line[idx].isWhitespace { idx = line.index(after: idx) }
+            guard idx < end, line[idx] == "\"" else { return nil }
+            idx = line.index(after: idx)
+            var escaped = false
+            var closedQuote = false
+            while idx < end {
+                let ch = line[idx]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    closedQuote = true
+                    idx = line.index(after: idx)
+                    break
+                }
+                idx = line.index(after: idx)
+            }
+            guard closedQuote, idx < end, line[idx] == "]" else { return nil }
+        } else {
+            guard line[idx] == "]" else { return nil }
+        }
+        let trailing = String(line[line.index(after: idx)...]).trimmed
+        let hasTrailing = !trailing.isEmpty && !trailing.hasPrefix("#") && !trailing.hasPrefix(";")
+        return (section, hasTrailing)
+    }
+
+    private static func collectDynamicGitOverridesFromNullList(_ stdout: String) -> [String] {
+        var seen: Set<String> = []
+        var overrides: [String] = []
+        let filterValueKeys: Set<String> = ["clean", "smudge", "process"]
+        let diffValueKeys: Set<String> = ["textconv", "command", "external"]
+        for rawEntry in stdout.split(separator: "\0", omittingEmptySubsequences: true) {
+            let entry = String(rawEntry)
+            let key = entry.firstIndex(of: "\n").map { String(entry[..<$0]) } ?? entry
+            guard !key.isEmpty, !key.contains("=") else { continue }
+            let lower = key.lowercased()
+            let overrideVal: String?
+            if lower == "core.gitproxy" {
+                overrideVal = ""
+            } else if lower.hasPrefix("filter.") {
+                let leaf = lower.split(separator: ".").last.map(String.init) ?? ""
+                overrideVal = filterValueKeys.contains(leaf) ? "" : (leaf == "required" ? "false" : nil)
+            } else if lower.hasPrefix("diff.") {
+                let leaf = lower.split(separator: ".").last.map(String.init) ?? ""
+                overrideVal = diffValueKeys.contains(leaf) ? "" : nil
+            } else if lower.hasPrefix("merge.") {
+                let leaf = lower.split(separator: ".").last.map(String.init) ?? ""
+                overrideVal = (leaf == "driver") ? "" : nil
+            } else if lower.hasPrefix("remote.") {
+                let leaf = lower.split(separator: ".").last.map(String.init) ?? ""
+                overrideVal = (leaf == "uploadpack" || leaf == "receivepack") ? "" : nil
+            } else {
+                overrideVal = nil
+            }
+            if let overrideVal, seen.insert(key).inserted {
+                overrides += ["-c", "\(key)=\(overrideVal)"]
+            }
+        }
+        return overrides
+    }
+
+    private static let isolatedGitEnvironment: [String: String] = [
+        "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_LITERAL_PATHSPECS": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    ]
+
     internal static func inspectGitConfigSafety(
         repoRoot: URL, strictIsolatedSlot: Bool
-    ) throws -> [String] {
+    ) async throws -> [String] {
         let dotGit = repoRoot.appendingPathComponent(".git")
         var gitSt = Darwin.stat()
         guard Darwin.lstat(dotGit.path, &gitSt) == 0 else { return [] }
@@ -640,73 +723,84 @@ extension WorkspaceEngine {
             let gitDirURL =
                 rawTarget.hasPrefix("/")
                 ? rawTarget.dirURL : repoRoot.appendingPathComponent(rawTarget, isDirectory: true)
-            configPath = gitDirURL.appendingPathComponent("config").path
+            let commonPathFile = gitDirURL.appendingPathComponent("commondir").path
+            if let commonData = try readRegularFileNoFollow(commonPathFile, maxBytes: 4096),
+                let relCommon = String(data: commonData, encoding: .utf8)?.trimmed, !relCommon.isEmpty
+            {
+                let commonURL =
+                    relCommon.hasPrefix("/")
+                    ? relCommon.dirURL : gitDirURL.appendingPathComponent(relCommon, isDirectory: true)
+                configPath = commonURL.appendingPathComponent("config").path
+            } else {
+                configPath = gitDirURL.appendingPathComponent("config").path
+            }
         } else if strictIsolatedSlot {
             throw SecurityError.symlinkRejected("Isolated slot .git is not a real directory.")
         } else {
             return []
         }
-        guard let data = try readRegularFileNoFollow(configPath) else { return [] }
-        guard let content = String(data: data, encoding: .utf8) else {
-            if strictIsolatedSlot {
-                throw SecurityError.invalidPath("Isolated slot .git/config is not valid UTF-8.")
+        let rawConfigData = try readRegularFileNoFollow(configPath)
+        if !strictIsolatedSlot {
+            let repoArgs =
+                hardenedGitBaseArguments(allowFileProtocol: false)
+                + ["-C", repoRoot.path, "config", "--local", "-z", "--includes", "--list"]
+            if let repoProbe = try? await SubprocessRunner.run(
+                executable: "/usr/bin/git", arguments: repoArgs, currentDirectory: repoRoot,
+                environment: isolatedGitEnvironment, timeoutSeconds: 5.0),
+                repoProbe.exitCode == 0
+            {
+                return collectDynamicGitOverridesFromNullList(
+                    String(decoding: repoProbe.stdout, as: UTF8.self))
+            }
+            if rawConfigData != nil {
+                let fileArgs =
+                    ["--no-pager", "config", "-z", "--includes", "--file", configPath, "--list"]
+                if let fileProbe = try? await SubprocessRunner.run(
+                    executable: "/usr/bin/git", arguments: fileArgs, currentDirectory: repoRoot,
+                    environment: isolatedGitEnvironment, timeoutSeconds: 5.0),
+                    fileProbe.exitCode == 0
+                {
+                    return collectDynamicGitOverridesFromNullList(
+                        String(decoding: fileProbe.stdout, as: UTF8.self))
+                }
             }
             return []
         }
+        guard let data = rawConfigData else { return [] }
+        guard let content = String(data: data, encoding: .utf8) else {
+            throw SecurityError.invalidPath("Isolated slot .git/config is not valid UTF-8.")
+        }
         var currentSection = ""
-        var currentSubsection: String?
-        var neutralizedFilters: Set<String> = []
-        var neutralizedDiffs: Set<String> = []
-        var neutralizedMerges: Set<String> = []
-        var dynamicOverrides: [String] = []
         for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmed
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
-            if line.hasPrefix("["), let closeIdx = line.firstIndex(of: "]") {
-                let header = String(line[line.index(after: line.startIndex)..<closeIdx]).trimmed
-                if let qStart = header.firstIndex(of: "\""), let qEnd = header.lastIndex(of: "\""),
-                    qEnd > qStart
-                {
-                    currentSection = String(header[..<qStart]).lowerTrimmed
-                    currentSubsection = String(header[header.index(after: qStart)..<qEnd])
-                } else {
-                    let parts = header.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-                    currentSection = parts.first.map { String($0).lowercased() } ?? ""
-                    currentSubsection = parts.count > 1 ? String(parts[1]).trimmed : nil
+            if line.hasSuffix("\\") {
+                throw SecurityError.invalidPath(
+                    "Line continuation rejected in isolated slot .git/config.")
+            }
+            if line.hasPrefix("[") {
+                guard let parsed = parseStrictGitConfigSectionHeader(line),
+                    !parsed.hasTrailingNonComment
+                else {
+                    throw SecurityError.invalidPath(
+                        "Malformed or compound git config section header rejected in isolated slot.")
                 }
-                if strictIsolatedSlot {
-                    guard Self.safeIsolatedGitConfigKeysBySection[currentSection] != nil else {
-                        throw SecurityError.invalidPath(
-                            "Unsafe git config section '[\(currentSection)]' rejected in isolated slot.")
-                    }
-                } else if let sub = currentSubsection, !sub.isEmpty, !sub.contains("\0") {
-                    if currentSection == "filter", neutralizedFilters.insert(sub).inserted {
-                        dynamicOverrides += [
-                            "-c", "filter.\(sub).clean=", "-c", "filter.\(sub).smudge=",
-                            "-c", "filter.\(sub).process=",
-                        ]
-                    } else if currentSection == "diff", neutralizedDiffs.insert(sub).inserted {
-                        dynamicOverrides += [
-                            "-c", "diff.\(sub).textconv=", "-c", "diff.\(sub).command=",
-                        ]
-                    } else if currentSection == "merge", neutralizedMerges.insert(sub).inserted {
-                        dynamicOverrides += ["-c", "merge.\(sub).driver="]
-                    }
+                currentSection = parsed.section
+                guard Self.safeIsolatedGitConfigKeysBySection[currentSection] != nil else {
+                    throw SecurityError.invalidPath(
+                        "Unsafe git config section '[\(currentSection)]' rejected in isolated slot.")
                 }
                 continue
             }
-            if strictIsolatedSlot {
-                let key =
-                    (line.firstIndex(of: "=").map { String(line[..<$0]) } ?? line).lowerTrimmed
-                guard let allowedKeys = Self.safeIsolatedGitConfigKeysBySection[currentSection],
-                    allowedKeys.contains(key)
-                else {
-                    throw SecurityError.invalidPath(
-                        "Unsafe git config entry '\(currentSection).\(key)' rejected in isolated slot.")
-                }
+            let key = (line.firstIndex(of: "=").map { String(line[..<$0]) } ?? line).lowerTrimmed
+            guard let allowedKeys = Self.safeIsolatedGitConfigKeysBySection[currentSection],
+                allowedKeys.contains(key)
+            else {
+                throw SecurityError.invalidPath(
+                    "Unsafe git config entry '\(currentSection).\(key)' rejected in isolated slot.")
             }
         }
-        return dynamicOverrides
+        return []
     }
 
     internal static func hardenedGitBaseArguments(allowFileProtocol: Bool) -> [String] {
@@ -732,17 +826,14 @@ extension WorkspaceEngine {
         cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024,
         allowFileProtocol: Bool = false, strictIsolatedSlot: Bool = false
     ) async throws -> SubprocessResult {
-        let dynamicOverrides = try inspectGitConfigSafety(
+        let dynamicOverrides = try await inspectGitConfigSafety(
             repoRoot: cwd, strictIsolatedSlot: strictIsolatedSlot)
         return try await SubprocessRunner.run(
             executable: "/usr/bin/git",
             arguments: hardenedGitBaseArguments(allowFileProtocol: allowFileProtocol)
                 + dynamicOverrides + args,
             currentDirectory: cwd,
-            environment: [
-                "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0",
-                "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-            ], timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
+            environment: isolatedGitEnvironment, timeoutSeconds: timeout, maxStdoutBytes: maxStdoutBytes)
     }
 
     internal func parsePorcelainPaths(_ data: Data) -> [String] {

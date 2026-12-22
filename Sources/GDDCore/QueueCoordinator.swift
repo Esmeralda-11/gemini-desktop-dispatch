@@ -204,7 +204,18 @@ extension ExecutionPipeline {
                     Self.activateSlotRun(&rec, acq: acq, sub: sub, nonce: nonce, startedAt: ts, note: mergedNote)
                 }
                 if !activated {
-                    self.rollbackCancelledSlotClaim(acq: acq)
+                    let stopped =
+                        (await self.driver.sessionExecutionCapability()).allowsUIAutomation
+                        ? await self.driver.stopTurn(sub.conversation.id, allowUnminimize: false)
+                        : false
+                    if stopped {
+                        self.rollbackCancelledSlotClaim(acq: acq)
+                    } else {
+                        _ = self.workspace.quarantineSlot(
+                            acq.slotId, expectedLeaseId: acq.leaseId, runId: runId,
+                            convId: sub.conversation.id, now: self.nowProvider(),
+                            ttlSec: WorkspaceEngine.quarantineRetrySeconds)
+                    }
                     return (false, mutated ?? self.ledger.getRun(runId))
                 }
                 return (true, mutated)
