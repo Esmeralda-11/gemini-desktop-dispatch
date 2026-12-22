@@ -218,10 +218,11 @@ public enum DaemonTransportError: Error, Sendable, Equatable, LocalizedError {
 /// to preserve signed `com.gdd.cli` TCC attribution, and retries `DAEMON_DRAINING_FOR_UPGRADE`
 /// transparently only when zero side effects occurred.
 public struct DaemonClient: Sendable {
-    public static let maxPayloadBytes = 32 * 1024 * 1024, defaultLongWaitSeconds = 1_800
+    public static let maxPayloadBytes = 32 * 1024 * 1024
+    public static let defaultLongWaitSeconds = 1_800
     public static let defaultBootstrapIntervalNanoseconds: UInt64 = 15_000_000
-    public static let defaultBootstrapBudgetNanoseconds: UInt64 = 2_500_000_000,
-        defaultReconnectBudgetNanoseconds: UInt64 = 6_000_000_000
+    public static let defaultBootstrapBudgetNanoseconds: UInt64 = 2_500_000_000
+    public static let defaultReconnectBudgetNanoseconds: UInt64 = 6_000_000_000
     private static let eventQueue = DispatchQueue(label: "com.gdd.daemon-client.events", qos: .userInitiated)
     public typealias BootstrapLauncher = @Sendable () throws -> Void
     public typealias SingleAttemptTransport =
@@ -229,9 +230,15 @@ public struct DaemonClient: Sendable {
             DaemonRPCResponse, DaemonTransportError
         >
 
-    public let stateDir: URL?, socketPath: String, identity: DaemonClientIdentity, timeoutMilliseconds: Int32
-    public let bootstrapIntervalNanoseconds, bootstrapBudgetNanoseconds, reconnectBudgetNanoseconds: UInt64
-    private let bootstrapLauncher: BootstrapLauncher?, transportOverride: SingleAttemptTransport?
+    public let stateDir: URL?
+    public let socketPath: String
+    public let identity: DaemonClientIdentity
+    public let timeoutMilliseconds: Int32
+    public let bootstrapIntervalNanoseconds: UInt64
+    public let bootstrapBudgetNanoseconds: UInt64
+    public let reconnectBudgetNanoseconds: UInt64
+    private let bootstrapLauncher: BootstrapLauncher?
+    private let transportOverride: SingleAttemptTransport?
 
     public init(
         stateDir: URL? = nil, socketPath: String? = nil, identity: DaemonClientIdentity = .resolved(),
@@ -286,7 +293,7 @@ public struct DaemonClient: Sendable {
             if !GDDPaths.isShortSocketFallbackPath(socketPath) {
                 args += [
                     "--lock",
-                    URL(fileURLWithPath: socketPath).deletingLastPathComponent().appendingPathComponent("gdd.lock")
+                    socketPath.fileURL.deletingLastPathComponent().appendingPathComponent("gdd.lock")
                         .path,
                 ]
             }
@@ -356,7 +363,7 @@ public struct DaemonClient: Sendable {
             && !Security.isSymlink(appBundleURL.appendingPathComponent("Contents/MacOS").path)
             && isRegularNonSymlinkExecutable(appExec)
         let curExec = currentExecutablePath.flatMap {
-            URL(fileURLWithPath: $0).lastPathComponent == "gdd" && isRegularNonSymlinkExecutable($0)
+            $0.fileURL.lastPathComponent == "gdd" && isRegularNonSymlinkExecutable($0)
                 ? $0 : nil
         }
         let useApp =

@@ -4,20 +4,14 @@ public struct MCPToolDefinition: Codable, Sendable, Equatable {
     public var name: String
     public var description: String
     public var inputSchema: JSONValue
-
-    public init(name: String, description: String, inputSchema: JSONValue) {
-        self.name = name
-        self.description = description
-        self.inputSchema = inputSchema
-    }
 }
 
 extension Tools {
     private static let strOrObjItems: JSONValue = .object([
-        "anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("object")])])
+        "anyOf": .array([.object(["type": "string"]), .object(["type": "object"])])
     ])
     private static let strOrBoolAnyOf: [JSONValue] = [
-        .object(["type": .string("string")]), .object(["type": .string("boolean")]),
+        .object(["type": "string"]), .object(["type": "boolean"]),
     ]
 
     private static func p(
@@ -26,7 +20,7 @@ extension Tools {
     ) -> JSONValue {
         var d: [String: JSONValue] = ["description": .string(desc)]
         if let type { d["type"] = .string(type) }
-        if let values { d["enum"] = .array(values.map(JSONValue.string)) }
+        if let values { d["enum"] = .strings(values) }
         if let min { d[type == "array" ? "minItems" : "minimum"] = .int(min) }
         if let max { d[type == "array" ? "maxItems" : "maximum"] = .int(max) }
         if let itemsSchema {
@@ -41,7 +35,7 @@ extension Tools {
     private static func tool(_ name: String, _ desc: String, _ props: [String: JSONValue]) -> MCPToolDefinition {
         MCPToolDefinition(
             name: name, description: desc,
-            inputSchema: .object(["type": .string("object"), "properties": .object(props)]))
+            inputSchema: .object(["type": "object", "properties": .object(props)]))
     }
 
     public static let definitions: [MCPToolDefinition] = [

@@ -96,11 +96,14 @@ extension GeminiSelectors {
             "是否", "允许", "确认?", "确认？",
         ]
 
+    internal static func cleanLowerLabel(_ raw: String) -> String {
+        stripShortcutSuffix(raw).lowerTrimmed
+    }
+
     public static func isStopGeneratingButton(_ node: AXNode) -> Bool {
         guard node.enabled != false else { return false }
         if node.identifier == "stop_button" { return true }
-        let label = stripShortcutSuffix(node.primaryLabel ?? "").trimmed
-        return node.role == "AXButton" && stopGeneratingLabels.contains(label.lowercased())
+        return node.role == "AXButton" && stopGeneratingLabels.contains(cleanLowerLabel(node.primaryLabel ?? ""))
     }
 
     public static func findStopButton(in rightPane: AXNode) -> AXNode? {
@@ -109,9 +112,8 @@ extension GeminiSelectors {
 
     internal static func isResponseCopyButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" else { return false }
-        let titleLow = (node.title ?? "").trimmedLower
-        let descLow = (node.description ?? "").trimmed
-            .lowercased()
+        let titleLow = (node.title ?? "").lowerTrimmed
+        let descLow = (node.description ?? "").lowerTrimmed
         if tableCopyLabels.contains(titleLow) || tableCopyLabels.contains(descLow) { return false }
         return node.identifier == "copy-button" || responseCopyLabels.contains(titleLow)
             || responseCopyLabels.contains(descLow)
@@ -208,8 +210,7 @@ extension GeminiSelectors {
             let cleaned = cleanObjectText(raw)
             guard !cleaned.isEmpty, !FailureReasonSanitizer.isVagueOrIconOnly(cleaned) else { return nil }
             let low = cleaned.lowercased()
-            let strippedLow = stripShortcutSuffix(cleaned).trimmed
-                .lowercased()
+            let strippedLow = cleanLowerLabel(cleaned)
             return
                 (!blockedFailureTokens.contains(low) && !blockedFailureTokens.contains(strippedLow)
                 && !hasDisclaimer(low)) ? cleaned : nil
@@ -281,8 +282,7 @@ extension GeminiSelectors {
             if node.role == "AXButton", node.enabled != false {
                 if (node.identifier ?? "").lowercased().contains("retry") { return true }
                 for raw in [node.title, node.description].compactMap({ $0 }) {
-                    let stripped = stripShortcutSuffix(raw).trimmed
-                        .lowercased()
+                    let stripped = cleanLowerLabel(raw)
                     if explicitRetryButtonLabels.contains(stripped)
                         || (!hasCompletedCopy && nowInErr && (stripped == "regenerate" || stripped == "重新生成"))
                     {
@@ -377,19 +377,12 @@ extension GeminiSelectors {
     }
 
     internal static func isSidebarDeleteConfirmationModal(texts: [String], buttons: [String]) -> Bool {
-        let trimmedTexts = texts.map { $0.trimmed }.filter {
-            !$0.isEmpty
-        }
+        let trimmedTexts = texts.compactMap(\.nonEmptyTrimmed)
         let combinedLower = trimmedTexts.joined(separator: "\n").lowercased()
         if sidebarDeleteModalTextCues.contains(where: { combinedLower.contains($0) }) {
             return true
         }
-        let normalizedButtons = Set(
-            buttons.map {
-                stripShortcutSuffix($0).trimmedLower
-            }
-            .filter { !$0.isEmpty }
-        )
+        let normalizedButtons = Set(buttons.map(cleanLowerLabel).filter { !$0.isEmpty })
         guard !normalizedButtons.isEmpty else { return false }
         if !normalizedButtons.isDisjoint(with: sidebarDeleteModalExplicitButtons) {
             return true

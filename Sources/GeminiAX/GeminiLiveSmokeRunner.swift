@@ -120,25 +120,13 @@ extension GeminiDriver {
             notes.append("Focus steal detected during live-smoke.")
         }
         let allOK =
-            steps.count == 4
-            && steps.allSatisfy(\.ok)
-            && !focusStolen
-            && clipboardRestored
-            && postSession == .active
-            && postAllows
+            steps.count == 4 && steps.allSatisfy(\.ok) && !focusStolen
+            && clipboardRestored && postSession == .active && postAllows
         return LiveSmokeReport(
-            ok: allOK,
-            skipped: false,
-            exitCode: allOK ? 0 : 1,
-            sessionState: postSession,
-            initialFrontmostPID: initialPID,
-            finalFrontmostPID: finalPID,
-            focusStolen: focusStolen,
-            clipboardRestored: clipboardRestored,
-            sendClicked: false,
-            steps: steps,
-            stageStatus: stageSnap,
-            notes: notes)
+            ok: allOK, skipped: false, exitCode: allOK ? 0 : 1, sessionState: postSession,
+            initialFrontmostPID: initialPID, finalFrontmostPID: finalPID, focusStolen: focusStolen,
+            clipboardRestored: clipboardRestored, sendClicked: false, steps: steps,
+            stageStatus: stageSnap, notes: notes)
     }
 
     private func resetBlankAskDraftForLiveSmoke(
@@ -149,13 +137,13 @@ extension GeminiDriver {
         _ = try? await Self.awaitCondition(
             timeout: 0.8, pollNanoseconds: 60_000_000, evaluateFirst: true
         ) { () -> Bool? in
-            let pane = self.ax.findRightPaneElement(in: window) ?? window
-            return !self.hasActiveMessageRows(in: pane, window: window) ? true : nil
+            !self.hasActiveMessageRows(in: self.rightPane(in: window), window: window) ? true : nil
         }
         await clearActiveImageGenToolIfPresent(in: window)
         await removeComposerAttachmentsIfPresent(in: window)
-        let pane = ax.findRightPaneElement(in: window) ?? window
-        if let comp = findComposerLiveElement(in: pane) ?? findComposerLiveElement(in: window) {
+        if let comp = findComposerLiveElement(in: rightPane(in: window))
+            ?? findComposerLiveElement(in: window)
+        {
             _ = ax.setFocused(comp)
             _ = try? ax.setValue("", on: comp)
         }
@@ -261,7 +249,7 @@ extension GeminiDriver {
                 step1PasteAndRestore: {
                     try await resetDraft()
                     let tmpURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("gdd-smoke-\(UUID().uuidString.lowercased()).png")
+                        .appendingPathComponent("gdd-smoke-\(String.lowerUUID()).png")
                     defer { try? FileManager.default.removeItem(at: tmpURL) }
                     let pngData = try ImageTranscoder.makeSmokeTestPNGData(width: 64, height: 64)
                     try GDDPaths.atomicWritePrivate(

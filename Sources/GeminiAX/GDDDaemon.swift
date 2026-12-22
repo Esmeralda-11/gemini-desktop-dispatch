@@ -415,7 +415,7 @@ public final class GDDDaemon: Sendable {
     }
 
     internal func acquireSingleInstanceLock() throws {
-        try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: lockPath).deletingLastPathComponent())
+        try GDDPaths.ensurePrivateDirectory(lockPath.fileURL.deletingLastPathComponent())
         let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw GDDDaemonError.daemonAlreadyRunning("Unable to open lock '\(lockPath)' (errno=\(errno)).")
@@ -436,7 +436,7 @@ public final class GDDDaemon: Sendable {
     }
 
     private func bindPrivateSocket() throws {
-        try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: socketPath).deletingLastPathComponent())
+        try GDDPaths.ensurePrivateDirectory(socketPath.fileURL.deletingLastPathComponent())
         var existing = Darwin.stat()
         if Darwin.lstat(socketPath, &existing) == 0 {
             guard (existing.st_mode & S_IFMT) == S_IFSOCK else {

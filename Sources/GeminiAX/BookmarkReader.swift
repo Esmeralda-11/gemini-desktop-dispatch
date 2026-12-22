@@ -264,7 +264,7 @@ public enum BookmarkReader {
             else { return nil }
             let canonical = normalizePath(trimmed)
             guard !canonical.isEmpty, seen.insert(canonical).inserted else { return nil }
-            let last = URL(fileURLWithPath: canonical).lastPathComponent
+            let last = canonical.fileURL.lastPathComponent
             return AuthorizedFolderEntry(path: canonical, name: last.isEmpty ? canonical : last)
         }.sorted { ($0.name.lowercased(), $0.path) < ($1.name.lowercased(), $1.path) }
     }

@@ -54,8 +54,8 @@ public enum Security {
         let t = s.trimmed
         return !t.isEmpty && hit(r, t, defaultIfNil: true)
     }
-    private static let gitRefRegex = rx(#"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$"#),
-        jobIdRegex = rx(#"^[A-Za-z0-9_-]{1,64}$"#)
+    private static let gitRefRegex = rx(#"^[A-Za-z0-9_@][A-Za-z0-9_./~^@-]{0,127}$"#)
+    private static let jobIdRegex = rx(#"^[A-Za-z0-9_-]{1,64}$"#)
     private static let sensitivePathRegex = rx(
         #"(^|[\\/])(\.ssh|\.gnupg|\.aws|\.kube|\.docker[\\/]config\.json|\.gcloud)([\\/]|$)|(^|[\\/])(\.git[\\/]config$|\.gitconfig$|\.env(?=$|[\\/]|\.(?!(?:example|sample|template)$))|\.envrc$|[^\\/]+\.env$|\.npmrc$|\.pypirc$|\.netrc$|\.git-credentials$|auth\.json$|credentials?(\.[^\\/]+)?$|terraform\.tfstate(\.backup)?$|(gh|github cli)[\\/]hosts\.yml$)|(^|[\\/])(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.|$)|\.(pem|key|p12|pfx|kdbx|keystore|jks)$|(^|[\\/])(etc[\\/](passwd|shadow|sudoers))|(^|[\\/_.-])(secret|secrets|api_?key|private_?key|access_?token|auth_?token|refresh_?token|service[_-]?account|keychain)($|[\\/_.-])"#,
         ci: true)
@@ -149,21 +149,23 @@ public enum Security {
     }
 
     private static func stdURL(_ rawPath: String) -> URL {
-        URL(fileURLWithPath: rawPath.expandedTildePath).standardizedFileURL
+        rawPath.expandedTildePath.fileURL.standardizedFileURL
     }
 
     public static func canonicalizePath(_ rawPath: String) -> String {
         let url = stdURL(rawPath)
         if let real = resolveRealPath(url.path) { return real }
-        var (current, tail) = (url, [String]())
+        var current = url
+        var tail: [String] = []
         while current.path != "/" {
-            let (comp, parent) = (current.lastPathComponent, current.deletingLastPathComponent())
+            let comp = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
             if let realParent = resolveRealPath(parent.path) {
-                return ([comp] + tail.reversed()).reduce(URL(fileURLWithPath: realParent)) {
+                return ([comp] + tail.reversed()).reduce(realParent.fileURL) {
                     $0.appendingPathComponent($1)
                 }.standardizedFileURL.path
             }
-            tail = tail + [comp]
+            tail.append(comp)
             current = parent
         }
         return url.path
@@ -203,16 +205,25 @@ public enum Security {
         }
     }
 
+    private static var canonicalHomePath: String {
+        canonicalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
+    }
+
+    private static func rejectSensitive(_ path: String) throws {
+        if isSensitivePath(path) {
+            throw SecurityError.sensitivePathBlocked(path.fileURL.lastPathComponent)
+        }
+    }
+
     private static func isForbiddenWriteTarget(_ resolved: String) -> Bool {
         if isForbiddenSystemTarget(resolved) || isSubpath(resolved, of: "/Applications") { return true }
-        let home = canonicalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
+        let home = canonicalHomePath
         let userApps = (home as NSString).appendingPathComponent("Applications")
         if isSubpath(resolved, of: userApps) || isSubpath(resolved, of: canonicalizePath(userApps)) { return true }
         if hitsForbiddenHomeSubdir(resolved, home: home) { return true }
         let stateRoot = canonicalizePath(GDDPaths.stateDirectoryURL.path)
         if isSubpath(resolved, of: stateRoot) {
-            let runsRoot = canonicalizePath(GDDPaths.defaultRunsDirectoryURL.path)
-            let normRuns = normMac(runsRoot)
+            let normRuns = normMac(canonicalizePath(GDDPaths.defaultRunsDirectoryURL.path))
             let normRes = normMac(resolved)
             guard normRes.hasPrefix(normRuns + "/") else { return true }
             let relParts = String(normRes.dropFirst(normRuns.count + 1)).split(separator: "/")
@@ -228,9 +239,7 @@ public enum Security {
         if checkForbiddenOut && (isSensitivePath(raw) || isForbiddenOutputPath(raw)) {
             throw SecurityError.forbiddenOutputPath(raw)
         }
-        if !checkForbiddenOut && isSensitivePath(raw) {
-            throw SecurityError.sensitivePathBlocked(URL(fileURLWithPath: raw).lastPathComponent)
-        }
+        if !checkForbiddenOut { try rejectSensitive(raw) }
         let std = stdURL(raw).path
         if isSymlink(std) { throw SecurityError.symlinkRejected(raw) }
         return (raw, std)
@@ -239,25 +248,21 @@ public enum Security {
     public static func validateMountFolderPath(_ rawPath: String) throws -> String {
         let (raw, _) = try precheckPath(
             rawPath, emptyMsg: "Mount folder path cannot be empty.", label: "mount folder path")
-        let (resolved, home) = (
-            canonicalizePath(raw), canonicalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
-        )
-        let hitsSub = hitsForbiddenHomeSubdir(resolved, home: home)
-        if normMac(resolved) == normMac(home) || isForbiddenSystemTarget(resolved) || hitsSub {
+        let resolved = canonicalizePath(raw)
+        let home = canonicalHomePath
+        if normMac(resolved) == normMac(home) || isForbiddenSystemTarget(resolved)
+            || hitsForbiddenHomeSubdir(resolved, home: home)
+        {
             throw SecurityError.forbiddenMountPath(resolved)
         }
-        if isSensitivePath(resolved) {
-            throw SecurityError.sensitivePathBlocked(URL(fileURLWithPath: resolved).lastPathComponent)
-        }
+        try rejectSensitive(resolved)
         return resolved
     }
 
     public static func validateInputFile(_ rawPath: String) throws -> String {
         let (raw, std) = try precheckPath(rawPath, emptyMsg: "Context file path cannot be empty.", label: "file path")
         guard let resolved = resolveRealPath(std) else { throw SecurityError.fileNotFound(raw) }
-        if isSensitivePath(resolved) {
-            throw SecurityError.sensitivePathBlocked(URL(fileURLWithPath: resolved).lastPathComponent)
-        }
+        try rejectSensitive(resolved)
         var st = Darwin.stat()
         guard Darwin.lstat(resolved, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             throw SecurityError.fileNotFound(resolved)
@@ -280,7 +285,7 @@ public enum Security {
         validated.reserveCapacity(paths.count)
         for raw in paths {
             let resolved = try validateInputFile(raw)
-            let url = URL(fileURLWithPath: resolved)
+            let url = resolved.fileURL
             let ext = url.pathExtension.lowercased()
             guard allowedReferenceImageExtensions.contains(ext) else {
                 throw SecurityError.invalidPath(
@@ -317,7 +322,8 @@ public enum Security {
         if parts.contains("..") || parts.contains(".") || parts.contains("") { return (nil, .unsafe) }
         if isSensitivePath(rel) { return (rel, .sensitive) }
         let canonRoot = canonicalizePath(repoRootResolved)
-        var (cur, hasSymlink) = (canonRoot, false)
+        var cur = canonRoot
+        var hasSymlink = false
         for part in parts where !hasSymlink {
             cur = (cur as NSString).appendingPathComponent(part)
             hasSymlink = isSymlink(cur)
@@ -326,9 +332,9 @@ public enum Security {
         if hasSymlink || !isSubpath(resolved, of: canonRoot) {
             return isSensitivePath(resolved) ? (rel, .sensitive) : (nil, .unsafe)
         }
-        let (normRoot, normRes, pLen) = (
-            normMac(canonRoot), normMac(resolved), canonRoot.hasSuffix("/") ? canonRoot.count : canonRoot.count + 1
-        )
+        let normRoot = normMac(canonRoot)
+        let normRes = normMac(resolved)
+        let pLen = canonRoot.hasSuffix("/") ? canonRoot.count : canonRoot.count + 1
         let resolvedRel =
             normRes == normRoot
             ? ""
@@ -342,55 +348,42 @@ public enum Security {
     ]
 
     public static func isSupportedDesktopImageOutputExtension(_ path: String) -> Bool {
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-        return supportedDesktopImageOutputExtensions.contains(ext)
+        supportedDesktopImageOutputExtensions.contains(path.fileURL.pathExtension.lowercased())
+    }
+
+    private static func validateOutputTarget(_ rawPath: String, expectDirectory: Bool) throws -> String {
+        let label = expectDirectory ? "output_dir" : "output_file"
+        let (raw, _) = try precheckPath(
+            rawPath, emptyMsg: "\(label) path cannot be empty.", label: label, checkForbiddenOut: true)
+        if expectDirectory && isSymlink(raw) { throw SecurityError.symlinkRejected(raw) }
+        let resolved = canonicalizePath(raw)
+        if expectDirectory && isSymlink(resolved) { throw SecurityError.symlinkRejected(resolved) }
+        if isSensitivePath(resolved) || isForbiddenOutputPath(resolved) || isForbiddenWriteTarget(resolved) {
+            throw SecurityError.forbiddenOutputPath(resolved)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue != expectDirectory {
+            let msg =
+                expectDirectory
+                ? "output_dir points to an existing file instead of a directory: \(resolved)"
+                : "output_file points to a directory instead of a file: \(resolved)"
+            throw SecurityError.invalidPath(msg)
+        }
+        return resolved
     }
 
     public static func validateOutputPath(_ rawPath: String) throws -> String {
-        let (raw, _) = try precheckPath(
-            rawPath, emptyMsg: "output_file path cannot be empty.", label: "output_file", checkForbiddenOut: true)
-        let resolved = canonicalizePath(raw)
-        if isSensitivePath(resolved) || isForbiddenOutputPath(resolved) || isForbiddenWriteTarget(resolved) {
-            throw SecurityError.forbiddenOutputPath(resolved)
-        }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue {
-            throw SecurityError.invalidPath("output_file points to a directory instead of a file: \(resolved)")
-        }
-        return resolved
+        try validateOutputTarget(rawPath, expectDirectory: false)
     }
 
     public static func validateOutputDirectoryPath(_ rawPath: String) throws -> String {
-        let (raw, _) = try precheckPath(
-            rawPath, emptyMsg: "output_dir path cannot be empty.", label: "output_dir", checkForbiddenOut: true)
-        if isSymlink(raw) { throw SecurityError.symlinkRejected(raw) }
-        let resolved = canonicalizePath(raw)
-        if isSymlink(resolved) { throw SecurityError.symlinkRejected(resolved) }
-        if isSensitivePath(resolved) || isForbiddenOutputPath(resolved) || isForbiddenWriteTarget(resolved) {
-            throw SecurityError.forbiddenOutputPath(resolved)
-        }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir) {
-            guard isDir.boolValue else {
-                throw SecurityError.invalidPath(
-                    "output_dir points to an existing file instead of a directory: \(resolved)")
-            }
-        }
-        return resolved
+        try validateOutputTarget(rawPath, expectDirectory: true)
     }
+
     /// Ensures an explicit user-chosen output directory exists without altering permissions of existing directories.
     public static func ensureExplicitOutputDirectory(_ dirURL: URL) throws {
-        var dirSt = Darwin.stat()
-        if Darwin.lstat(dirURL.path, &dirSt) == 0 {
-            if (dirSt.st_mode & S_IFMT) == S_IFLNK { throw SecurityError.symlinkRejected(dirURL.path) }
-            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
-                throw SecurityError.invalidPath("Output parent path is not a directory: \(dirURL.path)")
-            }
-            return
-        }
-        try FileManager.default.createDirectory(
-            at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if isSymlink(dirURL.path) { throw SecurityError.symlinkRejected(dirURL.path) }
+        try GDDPaths.ensureDirectory(
+            dirURL, enforce0700: false, nonDirMessage: "Output parent path is not a directory: \(dirURL.path)")
     }
 
     @discardableResult
@@ -399,8 +392,7 @@ public enum Security {
         guard let data = content.data(using: .utf8) else {
             throw SecurityError.invalidPath("Failed to encode output as UTF-8.")
         }
-        let fileURL = URL(fileURLWithPath: validatedPath)
-        try GDDPaths.atomicWritePrivate(data, to: fileURL, preserveExistingParentPermissions: true)
+        try GDDPaths.atomicWritePrivate(data, to: validatedPath.fileURL, preserveExistingParentPermissions: true)
         return validatedPath
     }
 
@@ -416,10 +408,8 @@ public enum Security {
 public enum GDDPaths {
     private static func envDir(_ keys: [String], fallback: String) -> URL {
         for key in keys {
-            if let raw = ProcessInfo.processInfo.environment[key]?.trimmed,
-                !raw.isEmpty
-            {
-                return URL(fileURLWithPath: raw.expandedTildePath, isDirectory: true)
+            if let raw = ProcessInfo.processInfo.environment[key]?.nonEmptyTrimmed {
+                return raw.expandedTildePath.dirURL
             }
         }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(fallback, isDirectory: true)
@@ -465,11 +455,11 @@ public enum GDDPaths {
     }
 
     public static func isShortSocketFallbackPath(_ socketPath: String) -> Bool {
-        let parent = URL(fileURLWithPath: socketPath).standardizedFileURL.deletingLastPathComponent().path
+        let parent = socketPath.fileURL.standardizedFileURL.deletingLastPathComponent().path
         if parent == "/tmp/gdd-\(Darwin.getuid())" || parent == "/private/tmp/gdd-\(Darwin.getuid())" { return true }
-        let userTmpURL = URL(fileURLWithPath: privateShortSocketDirectoryPath())
+        let userTmpURL = privateShortSocketDirectoryPath().fileURL
         return parent == userTmpURL.standardizedFileURL.path
-            || URL(fileURLWithPath: parent).resolvingSymlinksInPath().standardizedFileURL.path
+            || parent.fileURL.resolvingSymlinksInPath().standardizedFileURL.path
                 == userTmpURL.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
@@ -477,24 +467,67 @@ public enum GDDPaths {
         let base = (stateDir ?? stateDirectoryURL).standardizedFileURL
         let direct = base.appendingPathComponent("gdd.sock").path
         if direct.utf8.count < 104 { return direct }
-        let fnv = base.path.utf8.reduce(14_695_981_039_346_656_037 as UInt64) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
-        return "\(privateShortSocketDirectoryPath())/gdd-\(String(format: "%016llx", fnv).prefix(12)).sock"
+        return "\(privateShortSocketDirectoryPath())/gdd-\(base.path.fnv1a64Hex.prefix(12)).sock"
     }
 
-    public static func ensurePrivateDirectory(_ url: URL) throws {
+    @_silgen_name("flock")
+    private static func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+    private static func posixError(_ code: Int32, _ message: String? = nil) -> NSError {
+        let eff = code != 0 ? code : EIO
+        return NSError(
+            domain: NSPOSIXErrorDomain, code: Int(eff),
+            userInfo: message.map { [NSLocalizedDescriptionKey: "\($0): errno \(eff)"] })
+    }
+
+    internal static func withExclusiveFileLock<T>(
+        at lockURL: URL, processLock: NSLock, strictOpen: Bool, _ body: () throws -> T
+    ) throws -> T {
+        processLock.lock()
+        defer { processLock.unlock() }
+        try ensurePrivateDirectory(lockURL.deletingLastPathComponent())
+        if Security.isSymlink(lockURL.path) { throw SecurityError.symlinkRejected(lockURL.path) }
+        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            guard strictOpen else { return try body() }
+            if errno == ELOOP { throw SecurityError.symlinkRejected(lockURL.path) }
+            throw posixError(errno)
+        }
+        defer { _ = Darwin.close(fd) }
+        if strictOpen {
+            var st = Darwin.stat()
+            guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                throw SecurityError.invalidPath("Lock path is not a regular file: \(lockURL.path)")
+            }
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+        while posixFlock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            if strictOpen { throw posixError(errno) }
+            break
+        }
+        defer { _ = posixFlock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    internal static func ensureDirectory(
+        _ url: URL, enforce0700: Bool, nonDirMessage: String
+    ) throws {
         var st = Darwin.stat()
         if Darwin.lstat(url.path, &st) == 0 {
             if (st.st_mode & S_IFMT) == S_IFLNK { throw SecurityError.symlinkRejected(url.path) }
-            guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw SecurityError.invalidPath("Expected directory at \(url.path)")
-            }
-            if (st.st_mode & 0o777) != 0o700 { _ = Darwin.chmod(url.path, 0o700) }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else { throw SecurityError.invalidPath(nonDirMessage) }
+            if enforce0700 && (st.st_mode & 0o777) != 0o700 { _ = Darwin.chmod(url.path, 0o700) }
             return
         }
         try FileManager.default.createDirectory(
             at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if Security.isSymlink(url.path) { throw SecurityError.symlinkRejected(url.path) }
-        _ = Darwin.chmod(url.path, 0o700)
+        if enforce0700 { _ = Darwin.chmod(url.path, 0o700) }
+    }
+
+    public static func ensurePrivateDirectory(_ url: URL) throws {
+        try ensureDirectory(url, enforce0700: true, nonDirMessage: "Expected directory at \(url.path)")
     }
 
     private static func atomicWriteUsingBody(
@@ -512,12 +545,10 @@ public enum GDDPaths {
         let tmp = parent.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
         func fail(_ code: Int32, _ op: String) -> NSError {
             try? FileManager.default.removeItem(at: tmp)
-            return NSError(
-                domain: NSPOSIXErrorDomain, code: Int(code),
-                userInfo: [NSLocalizedDescriptionKey: "Atomic \(op) failed for \(url.path): errno \(code)"])
+            return posixError(code, "Atomic \(op) failed for \(url.path)")
         }
         let fd = Darwin.open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw fail(errno != 0 ? errno : EIO, "open") }
+        guard fd >= 0 else { throw fail(errno, "open") }
         _ = Darwin.fchmod(fd, 0o600)
         do {
             try writeFD(fd)
@@ -526,14 +557,10 @@ public enum GDDPaths {
             try? FileManager.default.removeItem(at: tmp)
             throw error
         }
-        guard Darwin.close(fd) == 0 else { throw fail(errno != 0 ? errno : EIO, "close") }
-        if Security.isSymlink(parent.path) {
+        guard Darwin.close(fd) == 0 else { throw fail(errno, "close") }
+        for checkPath in [parent.path, url.path] where Security.isSymlink(checkPath) {
             try? FileManager.default.removeItem(at: tmp)
-            throw SecurityError.symlinkRejected(parent.path)
-        }
-        if Security.isSymlink(url.path) {
-            try? FileManager.default.removeItem(at: tmp)
-            throw SecurityError.symlinkRejected(url.path)
+            throw SecurityError.symlinkRejected(checkPath)
         }
         if Darwin.rename(tmp.path, url.path) != 0 { throw fail(errno, "rename") }
     }
@@ -546,10 +573,7 @@ public enum GDDPaths {
             if n > 0 {
                 offset += n
             } else if errno != EINTR {
-                let code = errno != 0 ? errno : EIO
-                throw NSError(
-                    domain: NSPOSIXErrorDomain, code: Int(code),
-                    userInfo: [NSLocalizedDescriptionKey: "Atomic write failed for \(targetPath): errno \(code)"])
+                throw posixError(errno, "Atomic write failed for \(targetPath)")
             }
         }
     }
@@ -557,7 +581,7 @@ public enum GDDPaths {
     /// Reads a regular non-symlink file via `O_RDONLY | O_CLOEXEC | O_NOFOLLOW` + `fstat(S_IFREG)`,
     /// avoiding `lstat` -> `Data(contentsOf:)` TOCTOU windows. Returns `nil` on missing, symlink, or oversized file.
     public static func readPrivateRegularFile(atPath path: String, maxBytes: Int = 2 * 1024 * 1024) -> Data? {
-        let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        let parentPath = path.fileURL.deletingLastPathComponent().path
         if Security.isSymlink(parentPath) { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
@@ -600,11 +624,8 @@ public enum GDDPaths {
         if Security.isSymlink(sourceURL.path) { throw SecurityError.symlinkRejected(sourceURL.path) }
         let srcFD = Darwin.open(sourceURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard srcFD >= 0 else {
-            let code = errno != 0 ? errno : EIO
-            if code == ELOOP { throw SecurityError.symlinkRejected(sourceURL.path) }
-            throw NSError(
-                domain: NSPOSIXErrorDomain, code: Int(code),
-                userInfo: [NSLocalizedDescriptionKey: "Failed opening source '\(sourceURL.path)': errno \(code)"])
+            if errno == ELOOP { throw SecurityError.symlinkRejected(sourceURL.path) }
+            throw posixError(errno, "Failed opening source '\(sourceURL.path)'")
         }
         defer { _ = Darwin.close(srcFD) }
         var srcStat = Darwin.stat()
@@ -619,15 +640,13 @@ public enum GDDPaths {
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(srcFD, $0.baseAddress, $0.count) }
                 if count > 0 {
                     try buffer.withUnsafeBytes { raw in
-                        try writeAll(UnsafeRawBufferPointer(rebasing: raw[0..<count]), to: dstFD, targetPath: targetURL.path)
+                        try writeAll(
+                            UnsafeRawBufferPointer(rebasing: raw[0..<count]), to: dstFD, targetPath: targetURL.path)
                     }
                 } else if count == 0 {
                     break
                 } else if errno != EINTR {
-                    let code = errno != 0 ? errno : EIO
-                    throw NSError(
-                        domain: NSPOSIXErrorDomain, code: Int(code),
-                        userInfo: [NSLocalizedDescriptionKey: "Atomic copy read failed for \(sourceURL.path): errno \(code)"])
+                    throw posixError(errno, "Atomic copy read failed for \(sourceURL.path)")
                 }
             }
         }
@@ -635,16 +654,12 @@ public enum GDDPaths {
 }
 
 public struct SubprocessResult: Sendable, Equatable {
-    public var exitCode: Int32, stdout: Data, stderr: Data, timedOut: Bool
+    public var exitCode: Int32
+    public var stdout: Data
+    public var stderr: Data
+    public var timedOut: Bool = false
     public var stdoutString: String { String(decoding: stdout, as: UTF8.self) }
     public var stderrString: String { String(decoding: stderr, as: UTF8.self) }
-
-    public init(exitCode: Int32, stdout: Data, stderr: Data, timedOut: Bool = false) {
-        self.exitCode = exitCode
-        self.stdout = stdout
-        self.stderr = stderr
-        self.timedOut = timedOut
-    }
 }
 
 /// Cancellation-safe asynchronous subprocess runner with process-group isolation and non-blocking `DispatchSourceRead`.

@@ -170,29 +170,23 @@ public struct GeminiDriver: GeminiDriving {
         return best
     }
 
-    public static func liveKeyboardIdleSeconds() -> Double {
-        minimumIdleAgeSeconds(for: clipboardConflictHIDEventTypes) {
+    private static func liveEventIdleSeconds(for eventTypes: [CGEventType]) -> Double {
+        minimumIdleAgeSeconds(for: eventTypes) {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
         }
+    }
+
+    public static func liveKeyboardIdleSeconds() -> Double {
+        liveEventIdleSeconds(for: clipboardConflictHIDEventTypes)
     }
 
     internal static func recentGlobalMouseClickSeconds() -> Double {
-        minimumIdleAgeSeconds(for: popupClickConflictHIDEventTypes) {
-            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
-        }
+        liveEventIdleSeconds(for: popupClickConflictHIDEventTypes)
     }
 
     internal static func liveHIDIdleSecondsOrNil() -> Double? {
-        var best = Double.greatestFiniteMagnitude
-        if let anyType = CGEventType(rawValue: UInt32.max) {
-            let age = CGEventSource.secondsSinceLastEventType(
-                .combinedSessionState, eventType: anyType)
-            if age.isFinite && age >= 0.0 && age < best { best = age }
-        }
-        let tracked = minimumIdleAgeSeconds(for: trackedHIDEventTypes) {
-            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
-        }
-        if tracked < best { best = tracked }
+        let allTypes = (CGEventType(rawValue: UInt32.max).map { [$0] } ?? []) + trackedHIDEventTypes
+        let best = liveEventIdleSeconds(for: allTypes)
         return best < Double.greatestFiniteMagnitude ? best : nil
     }
 
@@ -402,29 +396,17 @@ public struct GeminiDriver: GeminiDriving {
         if cap.readiness.isSystemSleepingOrDarkWake {
             notes.append(
                 "Session interactive state: \(sessionState.rawValue) "
-                    + "(system sleep / DarkWake active; UI automation and file-bus harvest paused)."
+                    + "(system sleep / DarkWake active; UI automation and file-bus harvest paused).")
+        } else if sessionState == .screenLocked {
+            notes.append("Session interactive state: screen_locked (UI automation paused).")
+        } else if sessionState == .displayAsleepUnlocked {
+            let detail =
+                cap.allowsUIAutomation
+                ? "parked on virtual stage; background UI automation and file-bus harvest active"
+                : "window not parked on virtual stage; UI automation paused, file-bus harvest active"
+            notes.append(
+                "Session interactive state: display_asleep_unlocked (\(detail); transient DP HPD disconnect is normal)."
             )
-        } else {
-            switch sessionState {
-            case .active:
-                break
-            case .screenLocked:
-                notes.append("Session interactive state: screen_locked (UI automation paused).")
-            case .displayAsleepUnlocked:
-                if cap.allowsUIAutomation {
-                    notes.append(
-                        "Session interactive state: display_asleep_unlocked "
-                            + "(parked on virtual stage; background UI automation and file-bus harvest active; "
-                            + "transient DP HPD disconnect is normal)."
-                    )
-                } else {
-                    notes.append(
-                        "Session interactive state: display_asleep_unlocked "
-                            + "(window not parked on virtual stage; UI automation paused, "
-                            + "file-bus harvest active; transient DP HPD disconnect is normal)."
-                    )
-                }
-            }
         }
         if !installed { notes.append("Gemini.app not found in /Applications or ~/Applications.") }
         if !trusted { notes.append("Accessibility permission is not granted for the current host process.") }
@@ -502,13 +484,16 @@ public struct GeminiDriver: GeminiDriving {
             do {
                 let pid = try await ax.ensureRunningInBackground()
                 let appEl = ax.appElement(for: pid)
+                func rescueIfAllowed() async {
+                    if (await sessionExecutionCapability()).allowsDisplayTopologyMutation {
+                        await rescueWindowIfOffscreen()
+                    }
+                }
                 let window: AXUIElement
                 do {
                     window = try await ax.findMainWindow(appEl: appEl)
                 } catch let err as DriverError where err.isRecoverableTransient {
-                    if (await sessionExecutionCapability()).allowsDisplayTopologyMutation {
-                        await rescueWindowIfOffscreen()
-                    }
+                    await rescueIfAllowed()
                     window = try await ax.findMainWindow(appEl: appEl, maxAttempts: 2)
                 }
                 await state.setCachedWindow(AXElementHandle(window), pid: pid)
@@ -533,9 +518,7 @@ public struct GeminiDriver: GeminiDriving {
                 } catch DriverError.windowBlockedByModal(let message) {
                     throw DriverError.windowBlockedByModal(message)
                 } catch DriverError.transientWindowLost {
-                    if (await sessionExecutionCapability()).allowsDisplayTopologyMutation {
-                        await rescueWindowIfOffscreen()
-                    }
+                    await rescueIfAllowed()
                     let refreshed =
                         (try? await ax.findMainWindow(appEl: appEl, maxAttempts: 2)) ?? window
                     await state.setCachedWindow(AXElementHandle(refreshed), pid: pid)
@@ -668,15 +651,11 @@ public struct GeminiDriver: GeminiDriving {
                 children: trailing.trailingRows)
         }
         do {
-            return try await ax.snapshotTree(
-                messageRoot, maxDepth: 16, outlineRowLimit: 1, skipMessageListRows: false,
-                maxAttempts: 1)
+            return try await snap(messageRoot, maxDepth: 16, skipMsg: false)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return try await ax.snapshotTree(
-                window, maxDepth: 16, outlineRowLimit: 4, skipMessageListRows: false,
-                maxAttempts: 1)
+            return try await snap(window, maxDepth: 16, rows: 4, skipMsg: false)
         }
     }
 
@@ -690,12 +669,9 @@ public struct GeminiDriver: GeminiDriving {
         var rowSnaps: [AXNode] = []
         rowSnaps.reserveCapacity(trailingRows.count)
         for rowEl in trailingRows {
-            let snap =
-                (try? await ax.snapshotTree(
-                    rowEl, maxDepth: rowSnapshotDepth, outlineRowLimit: 1,
-                    skipMessageListRows: false, maxAttempts: 1))
-                ?? ax.readShallowNode(rowEl)
-            rowSnaps.append(snap)
+            rowSnaps.append(
+                (try? await snap(rowEl, maxDepth: rowSnapshotDepth, skipMsg: false))
+                    ?? ax.readShallowNode(rowEl))
         }
         let range = GeminiSelectors.sliceTrailingAssistantRowIndices(
             in: rowSnaps, expectedPromptPrefix: expectedPromptPrefix)
@@ -707,9 +683,7 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     internal func findLastScrollArea(in pane: AXUIElement) -> AXUIElement? {
-        findAll(in: pane, maxDepth: 2) {
-            $0.role == "AXScrollArea"
-        }.last
+        findAll(in: pane, maxDepth: 2) { $0.role == "AXScrollArea" }.last
     }
 
     internal func findStopGeneratingButton(in pane: AXUIElement) -> AXUIElement? {
@@ -717,9 +691,7 @@ public struct GeminiDriver: GeminiDriving {
     }
 
     internal func detectPaneMode(in pane: AXUIElement, fallback: GeminiMode) async -> GeminiMode {
-        (try? await ax.snapshotTree(
-            pane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true)
-        ).flatMap(GeminiSelectors.detectMode) ?? fallback
+        (try? await snap(pane, maxDepth: 6)).flatMap(GeminiSelectors.detectMode) ?? fallback
     }
 
     internal func snapshotOpenModals(appEl: AXUIElement, window: AXUIElement) async -> [AXNode] {
@@ -804,26 +776,16 @@ public struct GeminiDriver: GeminiDriving {
         let rightPane = rightPane(in: window)
         let messageRoot = messageRootElement(in: rightPane)
         if findStopGeneratingButton(in: rightPane) != nil,
-            let outerSnap = try? await snap(rightPane, maxDepth: 6)
+            var combined = try? await snap(rightPane, maxDepth: 6)
         {
             let trailingRows = ax.snapshotTrailingMessageRows(
                 in: messageRoot, trailingCount: 8, maxDepth: 20)
-            let combined =
-                trailingRows.isEmpty
-                ? outerSnap
-                : AXNode(
-                    role: outerSnap.role, subrole: outerSnap.subrole,
-                    identifier: outerSnap.identifier, title: outerSnap.title,
-                    description: outerSnap.description, value: outerSnap.value,
-                    enabled: outerSnap.enabled, selected: outerSnap.selected, help: outerSnap.help,
-                    children: (outerSnap.children ?? []) + [
-                        AXNode(
-                            role: "AXGroup", identifier: "gdd.shallowTrailingRows",
-                            children: trailingRows)
-                    ])
-            if GeminiSelectors.quickTurnProbe(in: combined, expectedPromptPrefix: meta?.promptPrefix)
-                == .generating
-            {
+            if !trailingRows.isEmpty {
+                combined.children = (combined.children ?? []) + [
+                    AXNode(role: "AXGroup", identifier: "gdd.shallowTrailingRows", children: trailingRows)
+                ]
+            }
+            if GeminiSelectors.quickTurnProbe(in: combined, expectedPromptPrefix: meta?.promptPrefix) == .generating {
                 return .running(elapsed: elapsed)
             }
         }

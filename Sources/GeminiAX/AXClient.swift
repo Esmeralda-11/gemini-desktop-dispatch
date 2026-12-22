@@ -8,32 +8,15 @@ import os
 
 public struct AXNode: Codable, Sendable, Equatable {
     public var role: String
-    public var subrole: String?
-    public var identifier: String?
-    public var title: String?
-    public var description: String?
-    public var value: String?
-    public var enabled: Bool?
-    public var selected: Bool?
-    public var help: String?
-    public var children: [AXNode]?
-
-    public init(
-        role: String, subrole: String? = nil, identifier: String? = nil, title: String? = nil,
-        description: String? = nil, value: String? = nil, enabled: Bool? = nil,
-        selected: Bool? = nil, help: String? = nil, children: [AXNode]? = nil
-    ) {
-        self.role = role
-        self.subrole = subrole
-        self.identifier = identifier
-        self.title = title
-        self.description = description
-        self.value = value
-        self.enabled = enabled
-        self.selected = selected
-        self.help = help
-        self.children = children
-    }
+    public var subrole: String? = nil
+    public var identifier: String? = nil
+    public var title: String? = nil
+    public var description: String? = nil
+    public var value: String? = nil
+    public var enabled: Bool? = nil
+    public var selected: Bool? = nil
+    public var help: String? = nil
+    public var children: [AXNode]? = nil
 
     public func descendants(where predicate: (AXNode) -> Bool) -> [AXNode] {
         var result: [AXNode] = []
@@ -110,34 +93,20 @@ public struct AXClient: Sendable {
 
     internal struct WindowCandidate: Sendable, Equatable {
         let index: Int
-        let childCount: Int
         let size: CGSize?
         let isMinimized: Bool
-        let hasMainChrome: Bool
-        let subrole: String?
-
-        init(
-            index: Int, size: CGSize?, isMinimized: Bool, subrole: String? = "AXStandardWindow",
-            childCount: Int = 2, hasMainChrome: Bool = false
-        ) {
-            self.index = index
-            self.size = size
-            self.isMinimized = isMinimized
-            self.subrole = subrole
-            self.childCount = childCount
-            self.hasMainChrome = hasMainChrome
-        }
+        var subrole: String? = "AXStandardWindow"
+        var childCount: Int = 2
+        var hasMainChrome: Bool = false
+        var isLarge: Bool { size.map { $0.width >= 400 && $0.height >= 300 } ?? false }
     }
 
     public init() {}
 
     public func installedAppURL() -> URL? {
-        [
-            "/Applications/Gemini.app",
-            NSString(string: "~/Applications/Gemini.app").expandingTildeInPath,
-        ]
-        .first { FileManager.default.fileExists(atPath: $0) }
-        .map { URL(fileURLWithPath: $0) }
+        ["/Applications/Gemini.app", "~/Applications/Gemini.app".expandedTildePath]
+            .first { FileManager.default.fileExists(atPath: $0) }
+            .map(\.fileURL)
     }
 
     public func isAppInstalled() -> Bool { installedAppURL() != nil }
@@ -152,13 +121,15 @@ public struct AXClient: Sendable {
             [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false] as CFDictionary)
     }
 
+    private func restoreFocus(_ snap: FocusSnapshot, app: NSRunningApplication?) {
+        FocusGuard.restoreIfStolen(snap, geminiApp: app, rehideIfWasHidden: false)
+    }
+
     public func ensureRunningInBackground() async throws -> pid_t {
         try Task.checkCancellation()
         if let existing = runningApp() { return try await wakeExistingInBackground(existing) }
         let focusSnap = FocusGuard.capture(geminiApp: nil)
-        defer {
-            FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false)
-        }
+        defer { restoreFocus(focusSnap, app: runningApp()) }
         guard let url = installedAppURL() else {
             throw DriverError.unavailable(Self.notInstalledMessage)
         }
@@ -168,7 +139,7 @@ public struct AXClient: Sendable {
         config.addsToRecentItems = false
         let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         let pid = launched.processIdentifier
-        FocusGuard.restoreIfStolen(focusSnap, geminiApp: launched, rehideIfWasHidden: false)
+        restoreFocus(focusSnap, app: launched)
         _ = try await waitForAccessibleWindow(appElement(for: pid), timeout: 8.0)
         return pid
     }
@@ -178,15 +149,13 @@ public struct AXClient: Sendable {
         let appEl = appElement(for: pid)
         if hasUsableWindow(appEl) { return pid }
         let focusSnap = FocusGuard.capture(geminiApp: existing)
-        defer {
-            FocusGuard.restoreIfStolen(focusSnap, geminiApp: runningApp(), rehideIfWasHidden: false)
-        }
+        defer { restoreFocus(focusSnap, app: runningApp()) }
         var didMutate = false
         if FocusGuard.isAppHidden(existing) {
             didMutate = true
             unhideInBackground(existing, appEl: appEl, focusSnap: focusSnap)
             try await sleepMsThrowing(100)
-            FocusGuard.restoreIfStolen(focusSnap, geminiApp: existing, rehideIfWasHidden: false)
+            restoreFocus(focusSnap, app: existing)
             if hasUsableWindow(appEl) { return pid }
         }
         let unmin = try await tryUnminimizeAndWait(
@@ -205,12 +174,8 @@ public struct AXClient: Sendable {
         let appEl = appElement(for: running.processIdentifier)
         if hasUsableWindow(appEl) { return }
         let focusSnap = FocusGuard.capture(geminiApp: running)
-        defer {
-            FocusGuard.restoreIfStolen(focusSnap, geminiApp: running, rehideIfWasHidden: false)
-        }
-        if try await tryUnminimizeAndWait(running, appEl: appEl, focusSnap: focusSnap, timeout: 0.6)
-            .ready
-        {
+        defer { restoreFocus(focusSnap, app: running) }
+        if try await tryUnminimizeAndWait(running, appEl: appEl, focusSnap: focusSnap, timeout: 0.6).ready {
             return
         }
         if FocusGuard.isAppHidden(running) {
@@ -228,7 +193,7 @@ public struct AXClient: Sendable {
         timeout: TimeInterval
     ) async throws -> (mutated: Bool, ready: Bool) {
         guard unminimizePrimaryWindowIfNeeded(appEl) else { return (false, false) }
-        FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+        restoreFocus(focusSnap, app: app)
         return (true, try await waitForAccessibleWindow(appEl, timeout: timeout))
     }
 
@@ -237,7 +202,7 @@ public struct AXClient: Sendable {
     ) {
         setAttribute(appEl, kAXHiddenAttribute, kCFBooleanFalse)
         _ = app.unhide()
-        FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+        restoreFocus(focusSnap, app: app)
     }
 
     private func reopenAndAwaitWindow(
@@ -249,7 +214,7 @@ public struct AXClient: Sendable {
         }
         try await Self.runProcessAsync(
             executablePath: "/usr/bin/open", arguments: ["-g", "-a", url.path])
-        FocusGuard.restoreIfStolen(focusSnap, geminiApp: app, rehideIfWasHidden: false)
+        restoreFocus(focusSnap, app: app)
         _ = try await waitForAccessibleWindow(appEl, timeout: timeout)
     }
 
@@ -282,13 +247,8 @@ public struct AXClient: Sendable {
         if let idx = Self.selectBestWindowIndex(from: cands) { return windows[idx] }
         guard allowFallback else { return nil }
         let fallbackIdx =
-            cands.first(where: {
-                $0.subrole != "AXUnknown" && $0.childCount > 0
-                    && ($0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false)
-            })?.index
-            ?? cands.first(where: {
-                $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false
-            })?.index
+            cands.first(where: { $0.subrole != "AXUnknown" && $0.childCount > 0 && $0.isLarge })?.index
+            ?? cands.first(where: \.isLarge)?.index
             ?? 0
         return windows[fallbackIdx]
     }
@@ -302,19 +262,13 @@ public struct AXClient: Sendable {
 
     internal static func selectBestWindowIndex(from candidates: [WindowCandidate]) -> Int? {
         let nonMin = candidates.filter { !$0.isMinimized }
-        let isLarge: (WindowCandidate) -> Bool = {
-            $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false
-        }
         let isRealStandard: (WindowCandidate) -> Bool = {
-            isLarge($0) && $0.subrole != "AXUnknown" && $0.childCount > 0
+            $0.isLarge && $0.subrole != "AXUnknown" && $0.childCount > 0
         }
-        if let main = nonMin.first(where: { isRealStandard($0) && $0.hasMainChrome }) {
-            return main.index
-        }
-        if let standard = nonMin.first(where: isRealStandard) {
-            return standard.index
-        }
-        return nonMin.first(where: isLarge)?.index ?? nonMin.first?.index
+        return nonMin.first(where: { isRealStandard($0) && $0.hasMainChrome })?.index
+            ?? nonMin.first(where: isRealStandard)?.index
+            ?? nonMin.first(where: \.isLarge)?.index
+            ?? nonMin.first?.index
     }
 
     private func hasUsableWindow(_ appEl: AXUIElement) -> Bool {
@@ -327,9 +281,7 @@ public struct AXClient: Sendable {
         guard !windows.isEmpty, Self.selectBestWindowIndex(from: candidates) == nil else {
             return false
         }
-        let idx =
-            candidates.first { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false }?.index
-            ?? 0
+        let idx = candidates.first(where: \.isLarge)?.index ?? 0
         return setAttribute(windows[idx], kAXMinimizedAttribute, kCFBooleanFalse) == .success
     }
 
@@ -349,7 +301,7 @@ public struct AXClient: Sendable {
     internal static func runProcessAsync(executablePath: String, arguments: [String]) async throws {
         try Task.checkCancellation()
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.executableURL = executablePath.fileURL
         proc.arguments = arguments
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -602,13 +554,7 @@ public struct AXClient: Sendable {
     public struct TrailingMessageRowsSnapshot: Sendable {
         public let totalRowCount: Int
         public let trailingRows: [AXNode]
-        public let lastUserRowIndex: Int?
-
-        public init(totalRowCount: Int, trailingRows: [AXNode], lastUserRowIndex: Int? = nil) {
-            self.totalRowCount = totalRowCount
-            self.trailingRows = trailingRows
-            self.lastUserRowIndex = lastUserRowIndex
-        }
+        public var lastUserRowIndex: Int? = nil
     }
 
     /// Shallow bounded check for a user-prompt `AXHeading` descendant inside a message `AXRow`.

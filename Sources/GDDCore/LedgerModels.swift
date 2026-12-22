@@ -51,7 +51,7 @@ public struct QueuedTaskSpec: Codable, Sendable, Equatable {
 }
 
 public struct RunRecord: Sendable, Equatable {
-    public var runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())"
+    public var runId: String = "job-\(String.lowerUUID(prefix: 12))"
     public var conversationId: String = ""
     public var sessionId: String?
     public var batchId: String?
@@ -80,7 +80,7 @@ public struct RunRecord: Sendable, Equatable {
     public var workDir: String?
     public var outputFile: String?
     public var savedTo: String?
-    public var runNonce: String = UUID().uuidString.lowercased()
+    public var runNonce: String = String.lowerUUID()
     public var approvalPrompt: String?
     public var approvalButtons: [String] = []
     public var markdown: String?
@@ -117,69 +117,17 @@ public struct RunRecord: Sendable, Equatable {
     public var conversationRef: ConversationRef {
         ConversationRef(id: conversationId, title: title)
     }
-}
 
-extension RunRecord {
-    public init(
-        runId: String = "job-\(UUID().uuidString.prefix(12).lowercased())",
-        conversationId: String = "",
-        sessionId: String? = nil,
-        batchId: String? = nil,
-        batchOutputFile: String? = nil,
-        title: String? = nil,
-        roleLabel: String? = nil,
-        mode: GeminiMode = .ask,
-        strategy: RunStrategyKind = .ask,
-        model: String = "carbon",
-        level: String? = nil,
-        status: RunStatus = .running,
-        deliveryState: DeliveryState? = nil,
-        stage: String = "primary",
-        detach: Bool = false,
-        outputFile: String? = nil,
-        runNonce: String = UUID().uuidString.lowercased(),
-        note: String? = nil,
-        requestedVerifyProfile: String? = nil,
-        verifyJSON: String? = nil,
-        createdAt: Double = Date.nowUnix,
-        updatedAt: Double = Date.nowUnix,
-        queuedSpecJSON: String? = nil,
-        lastProgressAt: Double? = nil,
-        ownerClientKind: String? = nil,
-        ownerClientPID: Int32? = nil,
-        aspectRatio: String? = nil,
-        beforeImageCardCount: Int? = nil,
-        connectedApp: String? = nil
-    ) {
-        self.runId = runId
-        self.conversationId = conversationId
-        self.sessionId = sessionId
-        self.batchId = batchId
-        self.batchOutputFile = batchOutputFile
-        self.title = title
-        self.roleLabel = roleLabel
-        self.mode = mode
-        self.strategy = strategy
-        self.model = model
-        self.level = level
-        self.status = status
-        self.deliveryState = deliveryState ?? (status == .done ? .pendingDelivery : .running)
-        self.stage = stage
-        self.detach = detach
-        self.outputFile = outputFile
-        self.runNonce = runNonce
-        self.note = note
-        self.requestedVerifyProfile = requestedVerifyProfile
-        self.verifyJSON = verifyJSON
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.queuedSpecJSON = queuedSpecJSON
-        self.lastProgressAt = lastProgressAt
-        self.ownerClientKind = ownerClientKind
-        self.ownerClientPID = ownerClientPID
-        self.aspectRatio = aspectRatio
-        self.beforeImageCardCount = beforeImageCardCount
-        self.connectedApp = connectedApp
+    internal mutating func clearApproval() {
+        approvalPrompt = nil
+        approvalButtons = []
+    }
+
+    internal mutating func clearTransientAndApproval(clearError: Bool = false) {
+        clearApproval()
+        ignoredDomDoneCount = 0
+        consecutiveTransientCount = 0
+        if clearError { errorReason = nil }
     }
 }
 
@@ -231,7 +179,7 @@ extension RunRecord: Codable {
         self.workDir = try opt(.workDir)
         self.outputFile = try opt(.outputFile)
         self.savedTo = try opt(.savedTo)
-        self.runNonce = try val(.runNonce, UUID().uuidString.lowercased())
+        self.runNonce = try val(.runNonce, String.lowerUUID())
         self.approvalPrompt = try opt(.approvalPrompt)
         self.approvalButtons = try val(.approvalButtons, [])
         self.markdown = try opt(.markdown)
@@ -310,33 +258,6 @@ public struct SlotLeaseRecord: Codable, Sendable, Equatable {
     public var quarantinedAt: Double?
     public var accumulatedActiveSeconds: Double?
 
-    public init(
-        slotId: String, path: String, inode: UInt64? = nil, status: String, leaseId: String? = nil,
-        mode: String? = nil, owner: String? = nil, runId: String? = nil, convId: String? = nil,
-        sourceRepo: String? = nil, baseRef: String? = nil, baseCommit: String? = nil, branch: String? = nil,
-        workDir: String? = nil, acquiredAt: Double? = nil, expiresAt: Double? = nil,
-        quarantinedAt: Double? = nil, accumulatedActiveSeconds: Double? = nil
-    ) {
-        self.slotId = slotId
-        self.path = path
-        self.inode = inode
-        self.status = status
-        self.leaseId = leaseId
-        self.mode = mode
-        self.owner = owner
-        self.runId = runId
-        self.convId = convId
-        self.sourceRepo = sourceRepo
-        self.baseRef = baseRef
-        self.baseCommit = baseCommit
-        self.branch = branch
-        self.workDir = workDir
-        self.acquiredAt = acquiredAt
-        self.expiresAt = expiresAt
-        self.quarantinedAt = quarantinedAt
-        self.accumulatedActiveSeconds = accumulatedActiveSeconds
-    }
-
     public func isExpired(at now: Double = Date.nowUnix) -> Bool {
         status != "idle" && expiresAt.map { $0 <= now } ?? false
     }
@@ -366,18 +287,6 @@ public struct TurnIntentRecord: Codable, Sendable, Equatable {
     public var explicitLevel: String?
     public var updatedAt: Double
     public var expiresAt: Double
-
-    public init(
-        conversationId: String, allowDowngrade: Bool, explicitModel: String? = nil,
-        explicitLevel: String? = nil, updatedAt: Double, expiresAt: Double
-    ) {
-        self.conversationId = conversationId
-        self.allowDowngrade = allowDowngrade
-        self.explicitModel = explicitModel
-        self.explicitLevel = explicitLevel
-        self.updatedAt = updatedAt
-        self.expiresAt = expiresAt
-    }
 }
 
 public struct SessionStickyRecord: Codable, Sendable, Equatable {
@@ -391,23 +300,6 @@ public struct SessionStickyRecord: Codable, Sendable, Equatable {
     public var phase: String?
     public var midTurnKey: String?
     public var updatedAt: Double
-
-    public init(
-        conversationId: String, stickyActive: Bool, lastRunId: String? = nil, lastSlotId: String? = nil,
-        lastDigest: String? = nil, lastGlobalDigest: String? = nil, lastStopDigest: String? = nil,
-        phase: String? = nil, midTurnKey: String? = nil, updatedAt: Double
-    ) {
-        self.conversationId = conversationId
-        self.stickyActive = stickyActive
-        self.lastRunId = lastRunId
-        self.lastSlotId = lastSlotId
-        self.lastDigest = lastDigest
-        self.lastGlobalDigest = lastGlobalDigest
-        self.lastStopDigest = lastStopDigest
-        self.phase = phase
-        self.midTurnKey = midTurnKey
-        self.updatedAt = updatedAt
-    }
 }
 
 public struct LedgerSummary: Sendable, Equatable {

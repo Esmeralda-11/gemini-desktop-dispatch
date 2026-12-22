@@ -148,7 +148,7 @@ extension ExecutionPipeline {
         now: Double = Date.nowUnix, maxScannedEntries: Int = 2048
     ) -> Bool {
         let cutoff = now - max(1, withinSeconds)
-        let root = URL(fileURLWithPath: slotPath, isDirectory: true)
+        let root = slotPath.dirURL
         let skip = WorkspaceEngine.ignoredDirs
         func statNonSymlink(_ path: String) -> (fmt: mode_t, mtime: Double)? {
             var st = Darwin.stat()
@@ -570,8 +570,7 @@ extension ExecutionPipeline {
                 let cid = await self.resolvePendingSlotConversationLocked(run, slotId: sid)
                 return (await self.driver.stopTurn(cid, allowUnminimize: false), cid)
             }) ?? (false, initialConv))
-        let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
-            .appendingPathComponent("workspace", isDirectory: true).path
+        let wsPath = slotPath.dirURL.appendingPathComponent("workspace", isDirectory: true).path
         let hasWork =
             (run.strategy == .slotGit && FileManager.default.fileExists(atPath: wsPath))
             || Self.slotOutputsContainAnyFile(slotPath: slotPath)

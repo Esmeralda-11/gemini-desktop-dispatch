@@ -6,7 +6,6 @@ import os
 
 public struct PasteboardItemSnapshot: Sendable, Equatable {
     public var typesAndData: [(type: String, data: Data)]
-    public init(typesAndData: [(type: String, data: Data)]) { self.typesAndData = typesAndData }
 
     public static func == (lhs: PasteboardItemSnapshot, rhs: PasteboardItemSnapshot) -> Bool {
         guard lhs.typesAndData.count == rhs.typesAndData.count else { return false }
@@ -15,22 +14,11 @@ public struct PasteboardItemSnapshot: Sendable, Equatable {
 }
 
 public struct PasteboardSnapshot: Sendable, Equatable {
-    public var items: [PasteboardItemSnapshot]
-    public var totalBytes: Int
-    public var truncated: Bool
-    public var hadSkippedLargeOrPromised: Bool
-    public var capturedChangeCount: Int?
-
-    public init(
-        items: [PasteboardItemSnapshot] = [], totalBytes: Int = 0,
-        truncated: Bool = false, hadSkippedLargeOrPromised: Bool = false, capturedChangeCount: Int? = nil
-    ) {
-        self.items = items
-        self.totalBytes = totalBytes
-        self.truncated = truncated
-        self.hadSkippedLargeOrPromised = hadSkippedLargeOrPromised
-        self.capturedChangeCount = capturedChangeCount
-    }
+    public var items: [PasteboardItemSnapshot] = []
+    public var totalBytes: Int = 0
+    public var truncated: Bool = false
+    public var hadSkippedLargeOrPromised: Bool = false
+    public var capturedChangeCount: Int? = nil
 }
 
 public protocol PasteboardAccessing: Sendable {
@@ -51,7 +39,7 @@ extension PasteboardAccessing {
         data: Data, imageUTI: String, fileURL: URL
     ) -> Int {
         writeTransientReferenceImage(
-            data: data, imageUTI: imageUTI, fileURL: fileURL, nonce: UUID().uuidString.lowercased())
+            data: data, imageUTI: imageUTI, fileURL: fileURL, nonce: String.lowerUUID())
     }
     @discardableResult public func writeTransientReferenceImage(
         data: Data, imageUTI: String, fileURL: URL, nonce: String
@@ -67,17 +55,6 @@ public struct ReferenceImagePasteOutcome: Sendable, Equatable {
     public var preemptionRetries: Int
     public var attemptsExecuted: Int
     public var stagedFileURL: URL
-
-    public init(
-        mountedOrUploading: Bool, clipboardRestored: Bool,
-        preemptionRetries: Int, attemptsExecuted: Int, stagedFileURL: URL
-    ) {
-        self.mountedOrUploading = mountedOrUploading
-        self.clipboardRestored = clipboardRestored
-        self.preemptionRetries = preemptionRetries
-        self.attemptsExecuted = attemptsExecuted
-        self.stagedFileURL = stagedFileURL
-    }
 }
 
 public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Sendable {
@@ -204,7 +181,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
     }
 
     @discardableResult public func writeTransientReferenceImage(
-        data: Data, imageUTI: String, fileURL: URL, nonce: String = UUID().uuidString.lowercased()
+        data: Data, imageUTI: String, fileURL: URL, nonce: String = String.lowerUUID()
     ) -> Int {
         let urlData = fileURL.standardizedFileURL.dataRepresentation
         let nonceData = Data(nonce.utf8)
@@ -220,7 +197,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
 
     private static func hasUnsafeSymlinkComponent(in path: String) -> Bool {
         if Security.isSymlink(path) { return true }
-        var cur = URL(fileURLWithPath: path).deletingLastPathComponent()
+        var cur = path.fileURL.deletingLastPathComponent()
         while cur.path.count > 1 {
             let p = cur.path
             if !allowedSystemRootSymlinks.contains(p) && Security.isSymlink(p) { return true }
@@ -293,7 +270,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         let parsedURL: URL? =
             URL(dataRepresentation: rawFileURLData, relativeTo: nil)
             ?? String(data: rawFileURLData, encoding: .utf8)?.trimmedNonEmpty
-            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : URL(string: $0) }
+            .flatMap { $0.hasPrefix("/") ? $0.fileURL : URL(string: $0) }
         guard let url = parsedURL, url.isFileURL else { return nil }
         let nsURL = url as NSURL
         let stdURL = (nsURL.isFileReferenceURL() ? nsURL.filePathURL : nil)?.standardizedFileURL
@@ -315,7 +292,7 @@ public final class SystemPasteboardAccess: PasteboardAccessing, @unchecked Senda
         guard Darwin.fcntl(fd, F_GETPATH, &pathBuf) == 0 else { return nil }
         let kernelPath = String(decoding: pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         guard !kernelPath.isEmpty,
-            supportedFileURLExtensions.contains(URL(fileURLWithPath: kernelPath).pathExtension.lowercased()),
+            supportedFileURLExtensions.contains(kernelPath.fileURL.pathExtension.lowercased()),
             !isUnsafeClipboardFilePath(kernelPath)
         else { return nil }
         let inSharedTmp = [path, Security.canonicalizePath(path), kernelPath, Security.canonicalizePath(kernelPath)]
@@ -489,7 +466,6 @@ public actor ClipboardGuard {
         }
 
         public func currentChangeCount() -> Int { owner.pasteboard.changeCount }
-        public func markUserPreempted() { state.withLock { $0.userPreempted = true } }
         public func writeStagedPayload() -> Int {
             let count = owner.recordSelfChangeCount(
                 owner.pasteboard.writeTransientReferenceImage(
@@ -766,7 +742,7 @@ public actor ClipboardGuard {
         let prepared = try ImageTranscoder.prepareReferenceImage(atPath: imagePath, maxLongEdge: maxLongEdge)
         let stagedURL = try ImageTranscoder.stagePreparedReferenceImage(
             prepared, in: stagingDirectory, pruneOlderThan: stagedReferenceTTLSeconds)
-        let nonce = UUID().uuidString.lowercased()
+        let nonce = String.lowerUUID()
         let spec = StagedPasteOwnershipSpec(
             nonce: nonce, imageData: prepared.data, imageUTI: prepared.utType.identifier, stagedURL: stagedURL)
         let minEchoIdle =

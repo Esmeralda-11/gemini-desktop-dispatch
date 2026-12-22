@@ -29,10 +29,6 @@ public final class MonotonicLeaseStore: Sendable {
     internal init(table: OSAllocatedUnfairLock<[String: MonotonicLeaseEntry]>) {
         self.table = table
     }
-
-    public func resetForTesting() {
-        table.withLock { $0.removeAll() }
-    }
 }
 
 extension WorkspaceEngine {

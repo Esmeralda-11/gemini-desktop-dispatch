@@ -229,8 +229,7 @@ public struct ExecutionPipeline: Sendable {
     internal func rotateSlotBeacon(
         slotPath: String, oldNonce: String, newNonce: String
     ) -> (url: URL, data: Data?) {
-        let beaconURL = URL(fileURLWithPath: slotPath, isDirectory: true)
-            .appendingPathComponent("STATUS.json")
+        let beaconURL = slotPath.dirURL.appendingPathComponent("STATUS.json")
         let backup =
             !Security.isSymlink(beaconURL.path)
             ? GDDPaths.readPrivateRegularFile(atPath: beaconURL.path) : nil
@@ -381,35 +380,31 @@ public struct ExecutionPipeline: Sendable {
     internal static func deriveFollowupImageOutputPath(
         previousOutputFile: String?, batchOutputDir: String?
     ) -> String? {
-        let fm = FileManager.default
+        func firstUnused(in dirURL: URL, name: (Int) -> String) -> String? {
+            for idx in 1...999 {
+                let cand = dirURL.appendingPathComponent(name(idx)).path
+                if !FileManager.default.fileExists(atPath: cand), let valid = try? Security.validateOutputPath(cand) {
+                    return valid
+                }
+            }
+            return nil
+        }
         if let prev = previousOutputFile?.nonEmptyTrimmed {
-            let prevURL = URL(fileURLWithPath: prev)
+            let prevURL = prev.fileURL
             if prevURL.pathExtension.isEmpty || Security.isSupportedDesktopImageOutputExtension(prev) {
-                let dirURL = prevURL.deletingLastPathComponent()
                 let ext = prevURL.pathExtension.isEmpty ? "png" : prevURL.pathExtension
                 let rawStem = prevURL.deletingPathExtension().lastPathComponent
                 let baseStem =
                     rawStem.range(of: #"_edit\d+$"#, options: .regularExpression).map {
                         String(rawStem[..<$0.lowerBound])
                     } ?? rawStem
-                for idx in 1...999 {
-                    let cand = dirURL.appendingPathComponent("\(baseStem)_edit\(idx).\(ext)").path
-                    if !fm.fileExists(atPath: cand), let valid = try? Security.validateOutputPath(cand) {
-                        return valid
-                    }
+                let parentDir = prevURL.deletingLastPathComponent()
+                if let hit = firstUnused(in: parentDir, name: { "\(baseStem)_edit\($0).\(ext)" }) {
+                    return hit
                 }
             }
         }
-        if let dir = batchOutputDir?.nonEmptyTrimmed {
-            let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
-            for idx in 1...999 {
-                let cand = dirURL.appendingPathComponent("edit-\(idx).png").path
-                if !fm.fileExists(atPath: cand), let valid = try? Security.validateOutputPath(cand) {
-                    return valid
-                }
-            }
-        }
-        return nil
+        return batchOutputDir?.nonEmptyTrimmed.flatMap { firstUnused(in: $0.dirURL, name: { "edit-\($0).png" }) }
     }
 
     internal static func validateOptionalOutputFile(_ raw: String?) throws -> String? {
@@ -455,13 +450,13 @@ public struct ExecutionPipeline: Sendable {
         guard !manifestRuns.isEmpty,
             manifestRuns.allSatisfy({ $0.strategy == .askImage && $0.status.isTerminal })
         else { return nil }
-        let dirURL = URL(fileURLWithPath: validDir, isDirectory: true)
+        let dirURL = validDir.dirURL
         guard (try? Security.ensureExplicitOutputDirectory(dirURL)) != nil else { return nil }
         let manifest: JSONValue = .object([
-            "schema": .string("gdd-image-batch/v1"),
+            "schema": "gdd-image-batch/v1",
             "generated_at": .string(ISO8601DateFormatter().string(from: Date())),
             "output_dir": .string(validDir),
-            "all_terminal": .bool(true),
+            "all_terminal": true,
             "artifacts": .array(
                 manifestRuns.enumerated().map { Self.buildImageArtifactJSON($1, index: $0) }),
         ])
@@ -488,7 +483,7 @@ public struct ExecutionPipeline: Sendable {
 
     internal static func writeExplicitOutputSafely(
         to rawPath: String?, existingSavedTo: String?, content: String
-    ) -> (savedTo: String?, writeError: String?) {
+    ) -> (savedTo: String?, error: String?) {
         guard existingSavedTo == nil, let out = rawPath?.nonEmptyTrimmed else {
             return (existingSavedTo, nil)
         }
@@ -506,7 +501,7 @@ public struct ExecutionPipeline: Sendable {
         targetPath: String, harvest: HarvestReport
     ) -> String? {
         guard !harvest.outputFiles.isEmpty else { return nil }
-        let targetURL = URL(fileURLWithPath: targetPath)
+        let targetURL = targetPath.fileURL
         let targetName = targetURL.lastPathComponent.lowercased()
         let targetExt = targetURL.pathExtension.lowercased()
         let declared: [String] = (harvest.beacon?.outputs ?? []).compactMap { raw in
@@ -517,15 +512,11 @@ public struct ExecutionPipeline: Sendable {
         }
         let beaconFiles = harvest.outputFiles.filter { path in
             let lp = path.lowercased()
-            return declared.contains {
-                lp.hasSuffix("/" + $0) || URL(fileURLWithPath: lp).lastPathComponent == $0
-            }
+            return declared.contains { lp.hasSuffix("/" + $0) || lp.fileURL.lastPathComponent == $0 }
         }
         let pool = beaconFiles + harvest.outputFiles
-        let byName = pool.first { URL(fileURLWithPath: $0).lastPathComponent.lowercased() == targetName }
-        let byExt =
-            targetExt.isEmpty
-            ? nil : pool.first { URL(fileURLWithPath: $0).pathExtension.lowercased() == targetExt }
+        let byName = pool.first { $0.fileURL.lastPathComponent.lowercased() == targetName }
+        let byExt = targetExt.isEmpty ? nil : pool.first { $0.fileURL.pathExtension.lowercased() == targetExt }
         let sole =
             beaconFiles.count == 1
             ? beaconFiles[0] : (harvest.outputFiles.count == 1 ? harvest.outputFiles[0] : nil)
@@ -550,7 +541,7 @@ public struct ExecutionPipeline: Sendable {
         do {
             let validTarget = try Security.validateOutputPath(targetPath)
             try GDDPaths.atomicCopyPrivate(
-                from: URL(fileURLWithPath: sourcePath), to: URL(fileURLWithPath: validTarget),
+                from: sourcePath.fileURL, to: validTarget.fileURL,
                 preserveExistingParentPermissions: true)
             return (validTarget, nil)
         } catch {

@@ -9,42 +9,31 @@ extension GeminiDriver {
         try await automationState.withAutomation(body)
     }
 
-    public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws
-        -> T
-    {
+    public func withBatchFocusScope<T: Sendable>(
+        _ body: @Sendable () async throws -> T
+    ) async throws -> T {
         try await FocusGuard.withBatchScope(geminiApp: ax.runningApp()) { try await body() }
     }
 
     public func sessionExecutionCapability() async -> SessionExecutionCapability {
         if screenLockReader() {
-            return SessionExecutionCapability(
-                interactiveState: .screenLocked,
-                isSystemSleepingOrDarkWake: false,
-                isStageParkedForHeadlessOrAsleepUI: false
-            )
+            return SessionExecutionCapability(interactiveState: .screenLocked)
+        }
+        let dispState: () -> SessionInteractiveState = {
+            SystemSessionProbe.resolveInteractiveState(
+                isScreenLocked: false, displays: self.displayController.onlineDisplays())
         }
         var readiness: StageSessionReadiness
         if let stageController {
             readiness = await stageController.sessionReadiness()
             if readiness.interactiveState == .active && !readiness.isSystemSleepingOrDarkWake {
-                let dispState = SystemSessionProbe.resolveInteractiveState(
-                    isScreenLocked: false, displays: displayController.onlineDisplays())
-                if dispState != .active {
-                    readiness.interactiveState = dispState
-                }
+                let probed = dispState()
+                if probed != .active { readiness.interactiveState = probed }
             }
         } else {
-            let dispState = SystemSessionProbe.resolveInteractiveState(
-                isScreenLocked: false, displays: displayController.onlineDisplays())
-            readiness = StageSessionReadiness(
-                interactiveState: dispState,
-                isSystemSleepingOrDarkWake: false,
-                isStageParkedForHeadlessOrAsleepUI: false
-            )
+            readiness = StageSessionReadiness(interactiveState: dispState())
         }
-        if readiness.interactiveState == .displayAsleepUnlocked
-            && !readiness.isSystemSleepingOrDarkWake
-        {
+        if readiness.interactiveState == .displayAsleepUnlocked && !readiness.isSystemSleepingOrDarkWake {
             if let override = isParkedOnVirtualStageOverride {
                 let parked = await override()
                 let held = await hasRecallHold()
@@ -53,16 +42,14 @@ extension GeminiDriver {
             } else if readiness.isStageParkedForHeadlessOrAsleepUI,
                 windowPositioner is LiveGeminiWindowPositioner
             {
-                if !ax.isAXTrusted() {
-                    readiness.isStageParkedForHeadlessOrAsleepUI = false
-                } else if let running = ax.runningApp(),
-                    !FocusGuard.isAppHidden(running),
-                    !running.isHidden,
+                if let running = ax.isAXTrusted() ? ax.runningApp() : nil,
+                    !FocusGuard.isAppHidden(running), !running.isHidden,
                     let win = await resolveAccessibleWindow(
                         pid: running.processIdentifier, allowUnminimize: false)
                 {
-                    let appEl = ax.appElement(for: running.processIdentifier)
-                    if await hasNonDeleteOpenModal(appEl: appEl, window: win) {
+                    if await hasNonDeleteOpenModal(
+                        appEl: ax.appElement(for: running.processIdentifier), window: win)
+                    {
                         readiness.isStageParkedForHeadlessOrAsleepUI = false
                     }
                 } else {
@@ -82,13 +69,8 @@ extension GeminiDriver {
     internal static func resolveUnambiguousAuthorizedPath(
         forAttachedChipName chipName: String?, authorizedFolders: [AuthorizedFolderEntry]
     ) -> String? {
-        guard let trimmed = chipName?.trimmed, !trimmed.isEmpty
-        else {
-            return nil
-        }
-        let matches = authorizedFolders.filter {
-            $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
-        }
+        guard let trimmed = chipName?.nonEmptyTrimmed else { return nil }
+        let matches = authorizedFolders.filter { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
         return matches.count == 1 ? BookmarkReader.normalizePath(matches[0].path) : nil
     }
 
@@ -161,24 +143,17 @@ extension GeminiDriver {
     }
 
     internal func hasNonDeleteOpenModal(appEl: AXUIElement, window: AXUIElement) async -> Bool {
-        let openModals = ax.findOpenModalContainers(appEl: appEl, window: window)
-        guard !openModals.isEmpty else { return false }
-        for modal in openModals {
-            if !(await isLiveSidebarDeleteModal(modal)) {
-                return true
-            }
+        for modal in ax.findOpenModalContainers(appEl: appEl, window: window) {
+            if !(await isLiveSidebarDeleteModal(modal)) { return true }
         }
         return false
     }
 
     public func hasOpenBlockingWindowModal() async -> Bool {
-        guard ax.isAXTrusted(), let running = ax.runningApp() else { return false }
-        let pid = running.processIdentifier
-        guard let window = await resolveAccessibleWindow(pid: pid, allowUnminimize: false) else {
-            return false
-        }
-        let appEl = ax.appElement(for: pid)
-        return await hasNonDeleteOpenModal(appEl: appEl, window: window)
+        guard ax.isAXTrusted(), let running = ax.runningApp(),
+            let window = await resolveAccessibleWindow(pid: running.processIdentifier, allowUnminimize: false)
+        else { return false }
+        return await hasNonDeleteOpenModal(appEl: ax.appElement(for: running.processIdentifier), window: window)
     }
 
     public func isGeminiParkedOnVirtualStage() async -> Bool {
@@ -223,9 +198,7 @@ extension GeminiDriver {
             || currentSidebarDraftDisposition(in: window) == .yieldAllWithoutEscape
     }
 
-    internal func shouldAbortSidebarCleanup(_ shouldAbort: (@Sendable () async -> Bool)?) async
-        -> Bool
-    {
+    internal func shouldAbortSidebarCleanup(_ shouldAbort: (@Sendable () async -> Bool)?) async -> Bool {
         if Task.isCancelled || windowPositioner.isGeminiFrontmost() { return true }
         return (await shouldAbort?()) == true
     }
@@ -259,12 +232,9 @@ extension GeminiDriver {
     }
 
     internal func hasUnsentUserComposerDraft(in window: AXUIElement) -> Bool {
-        let rightPane = rightPane(in: window)
-        guard
-            let composer = findComposerLiveElement(in: rightPane) ?? findComposerLiveElement(in: window)
-        else {
-            return false
-        }
+        guard let composer = findComposerLiveElement(in: rightPane(in: window))
+            ?? findComposerLiveElement(in: window)
+        else { return false }
         return GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(composer))
     }
 
@@ -336,18 +306,12 @@ extension GeminiDriver {
     }
 
     public func rescueWindowIfOffscreen() async {
-        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation else { return }
-        guard let winFrame = windowPositioner.readGeminiWindowFrame(), winFrame.width > 0,
-            winFrame.height > 0
-        else {
-            return
-        }
-        let onlineFrames = displayController.onlineDisplays().map(\.frame).filter {
-            $0.width > 0 && $0.height > 0
-        }
+        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation,
+            let winFrame = windowPositioner.readGeminiWindowFrame(), winFrame.isValidPositive
+        else { return }
+        let onlineFrames = displayController.onlineDisplays().map(\.frame).filter(\.isValidPositive)
         if !onlineFrames.isEmpty
-            && StageTopologyPlanner.isWindowOffscreen(
-                windowFrame: winFrame, onlineDisplayFrames: onlineFrames)
+            && StageTopologyPlanner.isWindowOffscreen(windowFrame: winFrame, onlineDisplayFrames: onlineFrames)
         {
             await recallWindowToMainDisplay(reason: "offscreen_rescue")
         }
@@ -355,9 +319,7 @@ extension GeminiDriver {
 
     internal func ensureTaskFolder(
         _ folder: String?, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
-    )
-        async throws -> String?
-    {
+    ) async throws -> String? {
         let trimmedFolder = folder?.trimmed
         var authorizedFolders = folderProvider()
         let targetEntry: AuthorizedFolderEntry?
@@ -376,8 +338,7 @@ extension GeminiDriver {
         }
         let rightPane = rightPane(in: window)
         let currentAttached = GeminiSelectors.detectAttachedFolderName(
-            in: try await ax.snapshotTree(
-                rightPane, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true))
+            in: try await snap(rightPane, maxDepth: 6))
         if let targetEntry,
             GeminiSelectors.canFastSkipAttachedFolder(
                 currentAttachedName: currentAttached, targetFolder: targetEntry,
@@ -388,12 +349,9 @@ extension GeminiDriver {
         }
         if currentAttached != nil {
             await state.setLastAttachedFolder(nil, for: pid)
-            if let removeBtn = ax.findFirstElement(
-                in: rightPane, maxDepth: 6, skipMessageListRows: true,
-                matching: {
-                    $0.role == "AXButton" && ["remove", "移除"].contains(($0.primaryLabel ?? "").lowercased())
-                })
-            {
+            if let removeBtn = findFirst(in: rightPane, maxDepth: 6, matching: {
+                $0.role == "AXButton" && ["remove", "移除"].contains(($0.primaryLabel ?? "").lowercased())
+            }) {
                 _ = ax.press(removeBtn)
                 _ = await TurnObserver.waitForChange(pid: pid, element: rightPane, timeout: 0.3)
             }
@@ -410,11 +368,8 @@ extension GeminiDriver {
         }
         let normalizedTarget = BookmarkReader.normalizePath(targetEntry.path)
         let isFolderChipMounted: () async -> Bool = {
-            guard
-                let snap = try? await self.ax.snapshotTree(
-                    self.rightPane(in: window), maxDepth: 6, outlineRowLimit: 1,
-                    skipMessageListRows: true),
-                let attachedChip = GeminiSelectors.detectAttachedFolderName(in: snap)
+            guard let paneSnap = try? await self.snap(self.rightPane(in: window), maxDepth: 6),
+                let attachedChip = GeminiSelectors.detectAttachedFolderName(in: paneSnap)
             else { return false }
             return GeminiSelectors.canFastSkipAttachedFolder(
                 currentAttachedName: attachedChip, targetFolder: targetEntry,
@@ -454,52 +409,33 @@ extension GeminiDriver {
     @discardableResult
     internal func clampWindowForPopupMenuIfNeeded(
         force: Bool = false, settleNanoseconds: UInt64 = 40_000_000
-    ) async
-        -> Bool
-    {
-        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation else {
-            return false
-        }
-        guard let winFrame = windowPositioner.readGeminiWindowFrame(), winFrame.width > 0,
-            winFrame.height > 0
-        else {
-            return false
-        }
-        let displays = displayController.onlineDisplays().filter {
-            $0.frame.width > 0 && $0.frame.height > 0
-        }
+    ) async -> Bool {
+        guard (await sessionExecutionCapability()).allowsDisplayTopologyMutation,
+            let winFrame = windowPositioner.readGeminiWindowFrame(), winFrame.isValidPositive
+        else { return false }
+        let displays = displayController.onlineDisplays().filter(\.frame.isValidPositive)
         guard !displays.isEmpty else { return false }
         var lockedStage: DisplayInfo?
         if let stageController {
             let snap = await stageController.statusSnapshot(daemonRunning: true)
             if snap.activeMode == .virtualStage,
                 snap.isGeminiParked || snap.windowState == .cloakedOnStage,
-                snap.recallHoldReason == nil,
-                !windowPositioner.isGeminiFrontmost(),
+                snap.recallHoldReason == nil, !windowPositioner.isGeminiFrontmost(),
                 let sDisp = snap.stageDisplay
             {
-                lockedStage = displays.first(where: { $0.id == sDisp.id })
+                lockedStage = displays.first { $0.id == sDisp.id }
             }
         }
         let visibleMain = windowPositioner.visibleMainDisplayFrame()
         func effectiveBoundsAndInset(for disp: DisplayInfo) -> (bounds: StageRect, inset: Double) {
-            let bounds: StageRect
-            if disp.isMain,
-                let vm = visibleMain,
-                vm.width > 0,
-                vm.height > 0,
-                disp.frame.intersects(vm)
-            {
-                bounds = vm
-            } else {
-                bounds = disp.frame
-            }
+            let bounds =
+                (disp.isMain
+                    ? visibleMain.flatMap { ($0.isValidPositive && disp.frame.intersects($0)) ? $0 : nil } : nil)
+                ?? disp.frame
+            let pad = StageTopologyPlanner.safeWindowInset * 2.0
             let fits =
-                bounds.width >= StageWindowPrefsStore.minimumValidWidth + StageTopologyPlanner
-                .safeWindowInset * 2.0
-                && bounds.height >= StageWindowPrefsStore.minimumValidHeight + StageTopologyPlanner
-                    .safeWindowInset
-                    * 2.0
+                bounds.width >= StageWindowPrefsStore.minimumValidWidth + pad
+                && bounds.height >= StageWindowPrefsStore.minimumValidHeight + pad
             return (bounds, fits ? StageTopologyPlanner.safeWindowInset : 0.0)
         }
         let isContained =

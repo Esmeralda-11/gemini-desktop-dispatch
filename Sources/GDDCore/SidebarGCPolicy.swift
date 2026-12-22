@@ -57,22 +57,10 @@ public struct SidebarGCConfig: Codable, Sendable, Equatable {
 }
 
 public struct SidebarGCRequest: Codable, Sendable, Equatable {
-    public var dryRun: Bool
-    public var olderThanSeconds: TimeInterval?
-    public var includeImages: Bool
-    public var limit: Int?
-
-    public init(
-        dryRun: Bool = false,
-        olderThanSeconds: TimeInterval? = nil,
-        includeImages: Bool = false,
-        limit: Int? = nil
-    ) {
-        self.dryRun = dryRun
-        self.olderThanSeconds = olderThanSeconds
-        self.includeImages = includeImages
-        self.limit = limit
-    }
+    public var dryRun: Bool = false
+    public var olderThanSeconds: TimeInterval? = nil
+    public var includeImages: Bool = false
+    public var limit: Int? = nil
 
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = ["dry_run": .bool(dryRun), "include_images": .bool(includeImages)]
@@ -102,28 +90,12 @@ public struct SidebarGCCandidate: Codable, Sendable, Equatable {
     public var category: String
     public var lastActivityAt: Double
     public var ageSeconds: Double
-    public var title: String?
-
-    public init(
-        conversationId: String,
-        runIds: [String],
-        category: String,
-        lastActivityAt: Double,
-        ageSeconds: Double,
-        title: String? = nil
-    ) {
-        self.conversationId = conversationId
-        self.runIds = runIds
-        self.category = category
-        self.lastActivityAt = lastActivityAt
-        self.ageSeconds = ageSeconds
-        self.title = title
-    }
+    public var title: String? = nil
 
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = [
             "conversation_id": .string(conversationId),
-            "run_ids": .array(runIds.map(JSONValue.string)),
+            "run_ids": .strings(runIds),
             "category": .string(category),
             "last_activity_at": .double((lastActivityAt * 10).rounded() / 10),
             "age_seconds": .int(Int(max(0, ageSeconds.rounded()))),
@@ -134,22 +106,10 @@ public struct SidebarGCCandidate: Codable, Sendable, Equatable {
 }
 
 public struct SidebarGCProtectedCounts: Codable, Sendable, Equatable {
-    public var active: Int
-    public var protectedImages: Int
-    public var withinTTL: Int
-    public var alreadyCleaned: Int
-
-    public init(
-        active: Int = 0,
-        protectedImages: Int = 0,
-        withinTTL: Int = 0,
-        alreadyCleaned: Int = 0
-    ) {
-        self.active = active
-        self.protectedImages = protectedImages
-        self.withinTTL = withinTTL
-        self.alreadyCleaned = alreadyCleaned
-    }
+    public var active: Int = 0
+    public var protectedImages: Int = 0
+    public var withinTTL: Int = 0
+    public var alreadyCleaned: Int = 0
 
     public func toJSON() -> JSONValue {
         .object([
@@ -162,19 +122,9 @@ public struct SidebarGCProtectedCounts: Codable, Sendable, Equatable {
 }
 
 public struct SidebarGCPlan: Sendable, Equatable {
-    public var candidates: [SidebarGCCandidate]
-    public var totalEligibleBeforeLimit: Int
-    public var protectedCounts: SidebarGCProtectedCounts
-
-    public init(
-        candidates: [SidebarGCCandidate] = [],
-        totalEligibleBeforeLimit: Int = 0,
-        protectedCounts: SidebarGCProtectedCounts = SidebarGCProtectedCounts()
-    ) {
-        self.candidates = candidates
-        self.totalEligibleBeforeLimit = totalEligibleBeforeLimit
-        self.protectedCounts = protectedCounts
-    }
+    public var candidates: [SidebarGCCandidate] = []
+    public var totalEligibleBeforeLimit: Int = 0
+    public var protectedCounts: SidebarGCProtectedCounts = SidebarGCProtectedCounts()
 }
 
 public struct SidebarGCResult: Codable, Sendable, Equatable {
@@ -189,7 +139,7 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
     public var personalChatsUntouched: Bool
     public var diskSnapshots: RunSnapshotGCResult?
 
-    public init(
+    internal init(
         dryRun: Bool,
         plan: SidebarGCPlan = SidebarGCPlan(),
         outcome: SidebarSweepOutcome = SidebarSweepOutcome(),
@@ -210,7 +160,7 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
 
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = [
-            "ok": .bool(true), "version": .string(Tools.version), "dry_run": .bool(dryRun),
+            "ok": true, "version": .string(Tools.version), "dry_run": .bool(dryRun),
             "candidate_count": .int(candidates.count), "total_eligible": .int(totalEligibleBeforeLimit),
             "candidates": .array(candidates.map { $0.toJSON() }),
             "skipped_protected": protectedCounts.toJSON(),
@@ -221,7 +171,7 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
             ("not_visible_in_sidebar", notVisibleInSidebarIds), ("failed_or_yielded", failedOrYieldedIds),
         ] {
             obj["\(key)_count"] = .int(ids.count)
-            obj[key] = .array(ids.map(JSONValue.string))
+            obj[key] = .strings(ids)
         }
         if let diskSnapshots { obj["disk_snapshots"] = diskSnapshots.toJSON() }
         return .object(obj)
@@ -440,27 +390,13 @@ public enum SidebarGCPlanner {
 public enum SidebarGCCLIParser {
     public struct ParsedOptions: Sendable, Equatable {
         public var request: SidebarGCRequest
-        public var json: Bool
-        public var help: Bool
-        public var stateDirPath: String?
-        public var socketPath: String?
+        public var json: Bool = false
+        public var help: Bool = false
+        public var stateDirPath: String? = nil
+        public var socketPath: String? = nil
 
         public var resolvedStateDirURL: URL? {
             GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath)
-        }
-
-        public init(
-            request: SidebarGCRequest,
-            json: Bool = false,
-            help: Bool = false,
-            stateDirPath: String? = nil,
-            socketPath: String? = nil
-        ) {
-            self.request = request
-            self.json = json
-            self.help = help
-            self.stateDirPath = stateDirPath
-            self.socketPath = socketPath
         }
     }
 

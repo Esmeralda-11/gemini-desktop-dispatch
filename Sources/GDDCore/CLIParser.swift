@@ -20,6 +20,21 @@ extension StringProtocol {
     public var expandedTildePath: String {
         NSString(string: String(self)).expandingTildeInPath
     }
+
+    public var fileURL: URL { URL(fileURLWithPath: String(self)) }
+    public var dirURL: URL { URL(fileURLWithPath: String(self), isDirectory: true) }
+
+    public var fnv1a64Hex: String {
+        let hash = utf8.reduce(14_695_981_039_346_656_037 as UInt64) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
+        return String(format: "%016llx", hash)
+    }
+}
+
+extension String {
+    public static func lowerUUID(prefix: Int? = nil) -> String {
+        let id = UUID().uuidString.lowercased()
+        return prefix.map { String(id.prefix($0)) } ?? id
+    }
 }
 
 extension Date {
@@ -28,6 +43,7 @@ extension Date {
 
 extension DispatchTime {
     public static var nowNs: UInt64 { DispatchTime.now().uptimeNanoseconds }
+    public static var nowSeconds: TimeInterval { Double(nowNs) / 1_000_000_000.0 }
 }
 
 /// Lightweight, single-source CLI option parser shared across `main.swift`, `DaemonCLIParser`,

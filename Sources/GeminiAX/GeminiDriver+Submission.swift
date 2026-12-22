@@ -176,7 +176,7 @@ extension GeminiDriver {
             timeout: 3.0, pollNanoseconds: 200_000_000, findCreatedSidebarConversation
         ) ?? findCreatedSidebarConversation()
         let convRef = polled.map { ConversationRef(id: $0.id, title: $0.title) }
-            ?? ConversationRef(id: "pending-\(UUID().uuidString.lowercased())", title: nil)
+            ?? ConversationRef(id: "pending-\(String.lowerUUID())", title: nil)
         await recordSubmittedPromptMetadata(
             conversationId: convRef.id, req: req, matchedDisplayName: mentionOutcome?.matchedOption.name,
             folder: appliedFolder, pid: pid, beforeSidebarIDs: beforeSidebarIDs)
@@ -421,7 +421,7 @@ extension GeminiDriver {
         timeout: TimeInterval = 2.0,
         pollNanoseconds: UInt64 = 100_000_000,
         repressDelaySeconds: TimeInterval = 0.40,
-        now: () -> TimeInterval = { Double(DispatchTime.nowNs) / 1_000_000_000.0 },
+        now: () -> TimeInterval = { DispatchTime.nowSeconds },
         sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         selectConversation: (String) async -> StopTurnSelectionOutcome,
         hasStopButton: () -> Bool,
@@ -609,22 +609,11 @@ extension GeminiDriver {
     // MARK: - Mode, Model & Folder Controls
 
     internal struct ModeInspectionSnapshot: Sendable, Equatable {
-        let detectedMode: GeminiMode?
-        let targetButtonAvailable: Bool
-        let anyModeToggleAvailable: Bool
-        let hasExistingMessageRows: Bool
-        let isNonPersistentView: Bool
-
-        init(
-            detectedMode: GeminiMode?, targetButtonAvailable: Bool, anyModeToggleAvailable: Bool,
-            hasExistingMessageRows: Bool, isNonPersistentView: Bool = false
-        ) {
-            self.detectedMode = detectedMode
-            self.targetButtonAvailable = targetButtonAvailable
-            self.anyModeToggleAvailable = anyModeToggleAvailable
-            self.hasExistingMessageRows = hasExistingMessageRows
-            self.isNonPersistentView = isNonPersistentView
-        }
+        var detectedMode: GeminiMode?
+        var targetButtonAvailable: Bool
+        var anyModeToggleAvailable: Bool
+        var hasExistingMessageRows: Bool
+        var isNonPersistentView: Bool = false
     }
 
     internal static func driveModeTransition(
@@ -759,7 +748,15 @@ extension GeminiDriver {
         guard let msBtn = findModelSelectorLiveButton(in: splitGroup) else {
             throw DriverError.unavailable("Could not find Gemini model selector ('tab_stop_model_selector').")
         }
-        let currentParsed = GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn))
+        func parseSelector() -> (model: String?, level: String?) {
+            GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn))
+        }
+        func findOptionButton(in container: AXUIElement, matching desc: String) -> AXUIElement? {
+            ax.findFirstElement(
+                in: container, maxDepth: 4,
+                matching: { $0.role == "AXButton" && ($0.description == desc || $0.title == desc) })
+        }
+        let currentParsed = parseSelector()
         if mode == .task && currentParsed.model == targetModel { return (targetModel, nil, levelSkipNote) }
         if mode != .task && currentParsed.model == targetModel
             && (targetLevel == nil || currentParsed.level == targetLevel)
@@ -769,9 +766,7 @@ extension GeminiDriver {
         let popoverFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         var shouldCleanupPopover = true
         func findPopover() -> AXUIElement? {
-            findFirst(in: splitGroup, maxDepth: 5) {
-                $0.role == "AXPopover"
-            }
+            findFirst(in: splitGroup, maxDepth: 5) { $0.role == "AXPopover" }
         }
         func openPopover() async throws -> AXUIElement? {
             if let existing = findPopover() { return existing }
@@ -800,14 +795,11 @@ extension GeminiDriver {
             guard let popover = try await openPopover() else {
                 throw DriverError.unavailable("Failed to open Gemini model selector popover.")
             }
-            let options = GeminiSelectors.extractModelOptions(
-                from: try await ax.snapshotTree(
-                    popover, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true))
+            let options = GeminiSelectors.extractModelOptions(from: try await snap(popover, maxDepth: 5))
             if mode == .ask, !options.isEmpty, await state.capabilities(for: pid) == nil {
                 var discoveredModels: [String] = []
-                var seen: Set<String> = []
                 var discoveredLevels: [String: [String]] = [:]
-                for opt in options where seen.insert(opt.canonical).inserted {
+                for opt in options where discoveredLevels[opt.canonical] == nil {
                     discoveredModels.append(opt.canonical)
                     discoveredLevels[opt.canonical] = (opt.canonical == "auto")
                         ? [] : (Self.supportedLevelsByModel[opt.canonical] ?? ["low", "medium", "high"])
@@ -819,30 +811,22 @@ extension GeminiDriver {
             guard let targetOpt = options.first(where: { $0.canonical == targetModel }) else {
                 throw PresetError.unavailableModel(requested: targetModel, available: options.map(\.canonical))
             }
-            guard let modelBtnEl = ax.findFirstElement(
-                in: popover, maxDepth: 4,
-                matching: {
-                    $0.role == "AXButton"
-                        && ($0.description == targetOpt.description || $0.title == targetOpt.description)
-                })
-            else {
+            guard let modelBtnEl = findOptionButton(in: popover, matching: targetOpt.description) else {
                 throw DriverError.unavailable("Model option button '\(targetOpt.description)' disappeared.")
             }
             _ = ax.press(modelBtnEl)
             _ = try await Self.awaitCondition(timeout: 2.0, pollNanoseconds: 50_000_000) { () -> Bool? in
-                GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn)).model == targetModel ? true : nil
+                parseSelector().model == targetModel ? true : nil
             }
         }
         if mode == .task {
             await closePopover()
-            return (
-                GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn)).model ?? targetModel, nil,
-                levelSkipNote)
+            return (parseSelector().model ?? targetModel, nil, levelSkipNote)
         }
         var appliedLevel: String?
         var note: String?
         if targetModel != "auto" {
-            let refreshedParsed = GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn))
+            let refreshedParsed = parseSelector()
             appliedLevel = refreshedParsed.level
             if let targetLevel, refreshedParsed.level != targetLevel {
                 guard let popover = try await openPopover() else {
@@ -850,13 +834,11 @@ extension GeminiDriver {
                 }
                 guard let tlBtnEl = ax.findFirstElement(
                     in: popover, maxDepth: 5,
-                    matching: {
-                        $0.role == "AXButton"
-                            && (["thinking level", "思考等级"].contains(
-                                GeminiSelectors.buttonCandidateLabel($0).lowercased())
-                                || ["thinking level", "思考等级"].contains(
-                                    ($0.description ?? "").trimmed
-                                        .lowercased()))
+                    matching: { node in
+                        guard node.role == "AXButton" else { return false }
+                        let labels: Set<String> = ["thinking level", "思考等级"]
+                        return labels.contains(GeminiSelectors.buttonCandidateLabel(node).lowercased())
+                            || labels.contains((node.description ?? "").lowerTrimmed)
                     })
                 else {
                     await closePopover()
@@ -873,20 +855,13 @@ extension GeminiDriver {
                         { findFirst(in: tlBtnEl, maxDepth: 3, matching: { $0.role == "AXPopover" }) })
                     {
                         let levelOptions = GeminiSelectors.extractThinkingLevelOptions(
-                            from: try await ax.snapshotTree(
-                                nestedPop, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true))
+                            from: try await snap(nestedPop, maxDepth: 4))
                         if let match = levelOptions.first(where: { $0.canonical == targetLevel }),
-                            let lvlBtnEl = ax.findFirstElement(
-                                in: nestedPop, maxDepth: 4,
-                                matching: {
-                                    $0.role == "AXButton"
-                                        && ($0.description == match.description || $0.title == match.description)
-                                })
+                            let lvlBtnEl = findOptionButton(in: nestedPop, matching: match.description)
                         {
                             _ = ax.press(lvlBtnEl)
                             _ = try await Self.awaitCondition(timeout: 0.6, pollNanoseconds: 50_000_000) {
-                                GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn)).level
-                                    == match.canonical ? true : nil
+                                parseSelector().level == match.canonical ? true : nil
                             }
                             appliedLevel = match.canonical
                         } else {
@@ -901,7 +876,7 @@ extension GeminiDriver {
             }
         }
         await closePopover()
-        let finalParsed = GeminiSelectors.parseModelSelectorDescription(buttonLabel(msBtn))
+        let finalParsed = parseSelector()
         return (
             finalParsed.model ?? targetModel,
             targetModel == "auto" ? nil : (finalParsed.level ?? appliedLevel), note)

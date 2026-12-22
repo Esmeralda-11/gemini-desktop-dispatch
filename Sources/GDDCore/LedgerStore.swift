@@ -469,9 +469,13 @@ public final class LedgerStore: @unchecked Sendable {
             [max(1, limit)])
     }
 
+    private static func nonDefaultSessionId(_ raw: String?) -> String? {
+        guard let clean = raw?.nonEmptyTrimmed, clean != "default" else { return nil }
+        return clean
+    }
+
     public func listQueuedRuns(limit: Int = 50, sessionId: String? = nil) -> [RunRecord] {
-        let sid = sessionId?.trimmed
-        let scoped = (sid?.isEmpty == false) ? sid : nil
+        let scoped = sessionId?.nonEmptyTrimmed
         let sidClause = scoped != nil ? " AND session_id = ?" : ""
         return queryRuns(
             "SELECT payload_json FROM runs WHERE status = 'queued'\(sidClause) "
@@ -496,8 +500,7 @@ public final class LedgerStore: @unchecked Sendable {
     public func listRuns(
         limit: Int = 50, activeOnly: Bool = false, sessionId: String? = nil
     ) -> [RunRecord] {
-        let trimmedSid = sessionId?.trimmed
-        let nonEmptySid = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
+        let nonEmptySid = sessionId?.nonEmptyTrimmed
         let clauses = [
             nonEmptySid != nil ? "session_id = ?" : "",
             activeOnly ? "status IN ('queued','running','needs_approval')" : "",
@@ -513,8 +516,7 @@ public final class LedgerStore: @unchecked Sendable {
     private func queryScopedStatusRuns(
         status: String, extra: String = "", sessionId: String?, includeNull: Bool, since: Double, limit: Int
     ) -> [RunRecord] {
-        let trimmed = sessionId?.trimmed
-        let scoped = (trimmed?.isEmpty == false && trimmed != "default") ? trimmed : nil
+        let scoped = Self.nonDefaultSessionId(sessionId)
         let sidClause =
             scoped != nil ? " AND \(includeNull ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?")" : ""
         let params: [any SQLBindable] =
@@ -548,8 +550,7 @@ public final class LedgerStore: @unchecked Sendable {
     }
 
     public func summary(limit: Int = 20, sessionId: String? = nil) -> LedgerSummary {
-        let scoped = sessionId?.trimmed
-        let effSid: String? = (scoped?.isEmpty == false) ? scoped : nil
+        let effSid = sessionId?.nonEmptyTrimmed
         let recent = listRuns(limit: limit, activeOnly: false, sessionId: effSid)
         let whereScope = effSid != nil ? " WHERE session_id = ?" : ""
         let sidParams: [any SQLBindable] = effSid.map { [$0 as any SQLBindable] } ?? []
@@ -583,8 +584,7 @@ public final class LedgerStore: @unchecked Sendable {
         sessionId: String?, now: Double = Date.nowUnix
     ) -> QuickAttentionSummary {
         (try? withDB { handle in
-            let scopedSid: String? =
-                if let sid = sessionId, !sid.isEmpty, sid != "default" { sid } else { nil }
+            let scopedSid = Self.nonDefaultSessionId(sessionId)
             let nullCutoff = now - 86_400
             let clause =
                 scopedSid != nil

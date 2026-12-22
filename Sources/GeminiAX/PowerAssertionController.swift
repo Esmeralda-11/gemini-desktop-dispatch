@@ -9,25 +9,11 @@ public enum PowerAssertionKind: String, Codable, Sendable, Equatable {
 }
 
 public struct PowerAssertionSnapshot: Codable, Sendable, Equatable {
-    public var activeExecutionLeaseCount: Int
-    public var observedWorkloadCount: Int
-    public var holdingSystemSleepAssertion: Bool
-    public var holdingProcessActivity: Bool
-    public var holdingDisplaySleepAssertion: Bool
-
-    public init(
-        activeExecutionLeaseCount: Int = 0,
-        observedWorkloadCount: Int = 0,
-        holdingSystemSleepAssertion: Bool = false,
-        holdingProcessActivity: Bool = false,
-        holdingDisplaySleepAssertion: Bool = false
-    ) {
-        self.activeExecutionLeaseCount = activeExecutionLeaseCount
-        self.observedWorkloadCount = observedWorkloadCount
-        self.holdingSystemSleepAssertion = holdingSystemSleepAssertion
-        self.holdingProcessActivity = holdingProcessActivity
-        self.holdingDisplaySleepAssertion = holdingDisplaySleepAssertion
-    }
+    public var activeExecutionLeaseCount: Int = 0
+    public var observedWorkloadCount: Int = 0
+    public var holdingSystemSleepAssertion: Bool = false
+    public var holdingProcessActivity: Bool = false
+    public var holdingDisplaySleepAssertion: Bool = false
 
     public var isCompletelyIdleZeroFootprint: Bool {
         !holdingSystemSleepAssertion && !holdingProcessActivity && !holdingDisplaySleepAssertion
@@ -173,12 +159,6 @@ public final class PowerAssertionController: Sendable {
     public func releaseExecutionLease(_ id: UUID) {
         state.withLockUnchecked { _ = $0.executionLeases.remove(id) }
         reconcileSystemSleepAssertion()
-    }
-
-    public func withExecutionLease<T>(_ operation: () async throws -> T) async rethrows -> T {
-        let token = acquireExecutionLease()
-        defer { releaseExecutionLease(token) }
-        return try await operation()
     }
 
     public func syncInFlightWorkloadCount(_ count: Int) {

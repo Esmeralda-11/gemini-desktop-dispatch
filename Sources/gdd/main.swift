@@ -80,7 +80,7 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
         let out = await client.executeTool(
             name: "inspect",
             arguments: .object([
-                "scope": .string("doctor"), "include_models": .bool(includeModels),
+                "scope": "doctor", "include_models": .bool(includeModels),
                 "list_folders": .bool(includeFolders),
             ]))
         let code = out.payload["error_code"]?.stringValue ?? ""
@@ -142,7 +142,7 @@ func runStdinTool(_ toolName: String, subcommand: String, args: [String], client
             return emitCLIError("Usage: gdd \(subcommand) --stdin-json [--detach]", json: true)
         }
         var payload = try readStdinJSONObject()
-        if parsed.has("--detach") && payload["detach"] == nil { payload["detach"] = .bool(true) }
+        if parsed.has("--detach") && payload["detach"] == nil { payload["detach"] = true }
         return emitToolOutcome(await client.executeTool(name: toolName, arguments: .object(payload)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
@@ -157,14 +157,14 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
                 args, valued: ["--set-profile", "--slot-action", "--slot"],
                 allowedFlags: ["--json", "--models", "--include-models", "--list-folders", "--live-smoke"],
                 commandLabel: "`gdd inspect`")
-            if p.has("--models") || p.has("--include-models") { payload["include_models"] = .bool(true) }
-            if p.has("--list-folders") { payload["list_folders"] = .bool(true) }
-            if p.has("--live-smoke") { payload["live_smoke"] = .bool(true) }
+            if p.has("--models") || p.has("--include-models") { payload["include_models"] = true }
+            if p.has("--list-folders") { payload["list_folders"] = true }
+            if p.has("--live-smoke") { payload["live_smoke"] = true }
             copyValuedFlags(["--set-profile", "--slot-action", "--slot"], from: p, into: &payload)
             if let scope = p.positional.first, !scope.isEmpty {
                 payload["scope"] = .string(scope.lowercased())
             } else if payload["set_profile"] == nil && payload["slot_action"] == nil {
-                payload["scope"] = .string("summary")
+                payload["scope"] = "summary"
             }
         }
         return emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(payload)))
@@ -189,9 +189,8 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
         let waitSec = try (p.last("--timeout") ?? p.last("--wait-seconds"))
             .map { try parseWaitRange($0, flagLabel: "timeout") } ?? 1200
         var toolArgs: [String: JSONValue] = [
-            "action": .string("wait"), "wait_seconds": .int(waitSec),
-            (ids.count == 1 ? "job_id" : "job_ids"):
-                (ids.count == 1 ? .string(ids[0]) : .array(ids.map(JSONValue.string))),
+            "action": "wait", "wait_seconds": .int(waitSec),
+            (ids.count == 1 ? "job_id" : "job_ids"): (ids.count == 1 ? .string(ids[0]) : .strings(ids)),
         ]
         copyValuedFlags(["--wait-mode", "--output-file"], from: p, into: &toolArgs)
         let started = Date()
@@ -212,7 +211,7 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
 
 func runDoctorLiveSmoke(effectiveClient: DaemonClient, customStateDir: URL?, json: Bool) async -> Int32 {
     let out = await effectiveClient.executeTool(
-        name: "inspect", arguments: .object(["scope": .string("doctor"), "live_smoke": .bool(true)]))
+        name: "inspect", arguments: .object(["scope": "doctor", "live_smoke": true]))
     let payload = await GeminiDriver.resolveCLILiveSmokePayload(rpcOutcome: out, customStateDir: customStateDir)
     let skipped = payload["skipped"]?.boolValue ?? false
     let ok = payload["ok"]?.boolValue ?? false
@@ -288,7 +287,7 @@ func runDoctorSelfTest(driver: DaemonBackedDoctorDriver, json: Bool) async -> In
                     "sqlite_wal": .bool(sqliteOK), "hook_engine": .bool(hookOK), "hook_roundtrip_ms": .double(ms),
                     "app_installed": .bool(r.appInstalled), "app_running": .bool(r.appRunning),
                     "ax_trusted": .bool(r.axTrusted), "slots_total": .int(total), "slots_present": .int(present),
-                    "authorized_slots": .array(authed.map(JSONValue.string)),
+                    "authorized_slots": .strings(authed),
                     "mcp_tools_count": .int(Tools.definitions.count),
                 ]),
             ]).prettyPrintedJSONString()
@@ -343,16 +342,15 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         let mode = r.notes.contains("daemon_unreachable_local_readonly_fallback") ? "local_fallback" : "daemon"
         print(
             JSONValue.object([
-                "ok": .bool(r.ok), "version": .string(r.version), "scope": .string("doctor"),
+                "ok": .bool(r.ok), "version": .string(r.version), "scope": "doctor",
                 "execution_mode": .string(mode), "update": updateJSON, "app_installed": .bool(r.appInstalled),
                 "app_running": .bool(r.appRunning), "ax_trusted": .bool(r.axTrusted),
                 "focus_preserved": .bool(r.focusPreserved), "config": cfgJSON,
-                "available_models": .array(r.availableModels.map(JSONValue.string)),
-                "available_levels_by_model": .object(
-                    r.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
+                "available_models": .strings(r.availableModels),
+                "available_levels_by_model": .object(r.availableLevelsByModel.mapValues(JSONValue.strings)),
                 "authorized_folders": .array(
                     shown.map { .object(["name": .string($0.name), "path": .string($0.path)]) }),
-                "notes": .array(r.notes.map { .string(Security.scrubSecrets($0)) }),
+                "notes": .strings(r.notes.map(Security.scrubSecrets)),
             ]).prettyPrintedJSONString())
     } else {
         let cfg = localSnap.config
@@ -484,19 +482,19 @@ enum SetupWizard {
                 "ledger_db": .string(GDDPaths.defaultLedgerDatabaseURL.path), "slots_initialized": .bool(slotsInitOk),
                 "slots_total": .int(slotChecks.count), "usable_slot_concurrency": .int(authedSlots.count),
                 "all_slots_authorized": .bool(!slotChecks.isEmpty && missingSlots.isEmpty),
-                "authorized_slots": .array(authedSlots.map(JSONValue.string)),
-                "pending_slots": .array(missingSlots.map(JSONValue.string)),
-                "missing_slots": .array(missingSlots.map(JSONValue.string)),
+                "authorized_slots": .strings(authedSlots),
+                "pending_slots": .strings(missingSlots),
+                "missing_slots": .strings(missingSlots),
                 "slots": .array(
                     slotChecks.map {
                         .object([
                             "slot": .string($0.id), "path": .string($0.path), "authorized": .bool($0.authed),
                             "status": .string($0.authed ? "authorized" : "pending_authorization"),
-                            "inode_preserved": .bool(true),
+                            "inode_preserved": true,
                         ])
                     }),
                 "authorized_folder_count": .int(report.authorizedFolders.count),
-                "notes": .array(report.notes.map { .string(Security.scrubSecrets($0)) }),
+                "notes": .strings(report.notes.map(Security.scrubSecrets)),
             ]
             if let slotInitError { obj["slot_init_error"] = .string(slotInitError) }
             print(JSONValue.object(obj).prettyPrintedJSONString())
@@ -600,8 +598,8 @@ func runProfile(args: [String], client: DaemonClient) async -> Int32 {
             return 0
         }
         let toolArgs: [String: JSONValue] =
-            p.positional.first.map { ["scope": .string("profile"), "set_profile": .string($0)] }
-            ?? ["scope": .string("profile")]
+            p.positional.first.map { ["scope": "profile", "set_profile": .string($0)] }
+            ?? ["scope": "profile"]
         let out = await client.executeTool(name: "inspect", arguments: .object(toolArgs))
         if p.has("--json") { return emitToolOutcome(out) }
         if out.isError {
@@ -633,8 +631,8 @@ func runAsk(args: [String], client: DaemonClient) async -> Int32 {
         if let ws = p.last("--wait-seconds") {
             map["wait_seconds"] = .int(try parseWaitRange(ws, flagLabel: "--wait-seconds"))
         }
-        if p.has("--detach") { map["detach"] = .bool(true) }
-        if p.has("--review-gate") { map["review_gate"] = .bool(true) }
+        if p.has("--detach") { map["detach"] = true }
+        if p.has("--review-gate") { map["review_gate"] = true }
         return emitToolOutcome(await client.executeTool(name: "dispatch", arguments: .object(map)))
     } catch { return emitCLIError(error.localizedDescription, json: false) }
 }
@@ -648,7 +646,7 @@ func runSlot(args: [String], client: DaemonClient) async -> Int32 {
             return 0
         }
         var map = p.has("--stdin-json") ? try readStdinJSONObject() : [:]
-        map["scope"] = .string("slots")
+        map["scope"] = "slots"
         if !p.has("--stdin-json") {
             map["slot_action"] = .string(p.positional.first ?? "status")
             if p.positional.count > 1 { map["slot"] = .string(p.positional[1]) }
@@ -675,7 +673,7 @@ func runVersion(args: [String]) -> Int32 {
         if p.has("--json") {
             print(
                 JSONValue.object([
-                    "ok": .bool(true), "version": .string(Tools.version), "update": snap.toInspectJSON(),
+                    "ok": true, "version": .string(Tools.version), "update": snap.toInspectJSON(),
                 ]).prettyPrintedJSONString())
         } else {
             print("gdd v\(Tools.version)")

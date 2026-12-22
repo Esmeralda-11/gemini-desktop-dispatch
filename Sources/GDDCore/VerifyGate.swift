@@ -29,18 +29,18 @@ public struct VerifyOutcome: Codable, Sendable, Equatable {
     public var profile: String
     public var passed: Bool
     public var summary: String
-    public var command: String?
-    public var exitCode: Int?
-    public var outputTail: String?
-    public var issues: [String]
-    public var nonReworkable: Bool
-    public var durationSec: Double
+    public var command: String? = nil
+    public var exitCode: Int? = nil
+    public var outputTail: String? = nil
+    public var issues: [String] = []
+    public var nonReworkable: Bool = false
+    public var durationSec: Double = 0
 
     public func toJSON() -> JSONValue {
         let opt: [String: JSONValue?] = [
             "command": command.map(JSONValue.string), "exit_code": exitCode.map(JSONValue.int),
             "output_tail": outputTail.flatMap { $0.isEmpty ? nil : .string($0) },
-            "issues": issues.isEmpty ? nil : .array(issues.map(JSONValue.string)),
+            "issues": issues.isEmpty ? nil : .strings(issues),
         ]
         return .object(
             [
@@ -95,7 +95,7 @@ public enum VerifyGate {
 
     internal static func isProtectedManifestPath(_ rawPath: String) -> Bool {
         let lower = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
-        let base = URL(fileURLWithPath: lower).lastPathComponent
+        let base = lower.fileURL.lastPathComponent
         if manifestFileNames.contains(base) { return true }
         if base.hasPrefix("package@") && base.hasSuffix(".swift") { return true }
         if base.hasSuffix("makefile") || base.hasSuffix(".podspec") || base.hasPrefix(".yarnrc") {
@@ -118,18 +118,14 @@ public enum VerifyGate {
         let start = Date()
         switch profile {
         case .none:
-            return VerifyOutcome(
-                profile: "none", passed: true, summary: "Verification skipped (none).", command: nil,
-                exitCode: nil,
-                outputTail: nil, issues: [], nonReworkable: false, durationSec: 0)
+            return VerifyOutcome(profile: "none", passed: true, summary: "Verification skipped (none).")
         case .auto:
             if allowHostBuildExecution, let wd = workDir, isDirectoryPath(wd),
-                detectSafeCommand(in: URL(fileURLWithPath: wd), buildOnly: false) != nil
+                detectSafeCommand(in: wd.fileURL, buildOnly: false) != nil
             {
                 return await runSafeSubprocess(
                     profile: .test, workDir: wd, buildOnly: false, changedFiles: changedFiles,
-                    timeoutSec: timeoutSec,
-                    start: start)
+                    timeoutSec: timeoutSec, start: start)
             }
             return runHTMLCheck(
                 workDir: workDir, outputFile: outputFile, inlineMarkdown: inlineMarkdown, start: start)
@@ -183,7 +179,7 @@ public enum VerifyGate {
                     + "(\(touched.joined(separator: ", "))); skipped host execution pending human review.",
                 nonReworkable: true, start: start)
         }
-        let wdURL = URL(fileURLWithPath: workDir, isDirectory: true)
+        let wdURL = workDir.dirURL
         guard let cmd = detectSafeCommand(in: wdURL, buildOnly: buildOnly) else {
             return fail(
                 profile.rawValue,
@@ -287,8 +283,7 @@ public enum VerifyGate {
             summary: issues.isEmpty
                 ? "html_check passed (\(max(1, count)) file(s))."
                 : "html_check failed (\(issues.count) issue(s)).",
-            command: nil, exitCode: nil, outputTail: nil, issues: issues, nonReworkable: false,
-            durationSec: Date().timeIntervalSince(start))
+            issues: issues, durationSec: Date().timeIntervalSince(start))
     }
 
     private static func collectHTMLFiles(in root: URL) -> [URL] {
@@ -313,7 +308,7 @@ public enum VerifyGate {
     ) -> VerifyOutcome {
         var files: [URL] = []
         if let wd = workDir {
-            let wdURL = URL(fileURLWithPath: wd, isDirectory: true)
+            let wdURL = wd.dirURL
             let outSub = wdURL.appendingPathComponent("outputs", isDirectory: true)
             let sibOut =
                 wdURL.lastPathComponent == "workspace"
@@ -327,7 +322,7 @@ public enum VerifyGate {
             !Security.isSensitivePath(out),
             FileManager.default.fileExists(atPath: out)
         {
-            files.append(URL(fileURLWithPath: out))
+            files.append(out.fileURL)
         }
         if files.isEmpty {
             if let md = inlineMarkdown,
@@ -340,8 +335,7 @@ public enum VerifyGate {
                     "html_check", "html_check failed: no .html/.htm output file found.", nonReworkable: false,
                     start: start, issues: ["No .html or .htm file generated in outputs/."])
                 : VerifyOutcome(
-                    profile: "html_check", passed: true, summary: "No HTML files to inspect.", command: nil,
-                    exitCode: nil, outputTail: nil, issues: [], nonReworkable: false,
+                    profile: "html_check", passed: true, summary: "No HTML files to inspect.",
                     durationSec: Date().timeIntervalSince(start))
         }
         return htmlResult(
@@ -358,9 +352,8 @@ public enum VerifyGate {
         _ profile: String, _ msg: String, nonReworkable: Bool, start: Date, issues: [String]? = nil
     ) -> VerifyOutcome {
         VerifyOutcome(
-            profile: profile, passed: false, summary: msg, command: nil, exitCode: nil, outputTail: nil,
-            issues: issues ?? [msg], nonReworkable: nonReworkable,
-            durationSec: Date().timeIntervalSince(start))
+            profile: profile, passed: false, summary: msg, issues: issues ?? [msg],
+            nonReworkable: nonReworkable, durationSec: Date().timeIntervalSince(start))
     }
 
     private static func countTag(in lower: String, prefix: String, allowSelfClose: Bool) -> Int {

@@ -104,13 +104,15 @@ public struct WorkspaceEngine: Sendable {
         return matched.isEmpty ? slots : matched
     }
 
+    private static func idleSlotRecord(_ slotId: String, dir: URL) -> SlotLeaseRecord {
+        SlotLeaseRecord(slotId: slotId, path: dir.path, inode: inode(of: dir.path), status: "idle")
+    }
+
     public func slotId(
         matchingFolderHint hint: String?, authorizedFolders: [AuthorizedFolderEntry]?
     ) -> String? {
-        guard let rawHint = hint?.trimmed, !rawHint.isEmpty,
-            !Security.isSymlink(
-                URL(fileURLWithPath: rawHint.expandedTildePath).standardizedFileURL
-                    .path)
+        guard let rawHint = hint?.nonEmptyTrimmed,
+            !Security.isSymlink(rawHint.expandedTildePath.fileURL.standardizedFileURL.path)
         else { return nil }
         let normHint = Self.normalizePathForAuthMatch(rawHint)
         let loaded = ledger.loadAllSlots().filter { Self.standardSlotIds.contains($0.slotId) }
@@ -194,14 +196,12 @@ public struct WorkspaceEngine: Sendable {
             _ = try initSlots()
         } else {
             try GDDPaths.ensurePrivateDirectory(slotsRoot)
-            try existing.forEach {
-                try GDDPaths.ensurePrivateDirectory(URL(fileURLWithPath: $0.path, isDirectory: true))
-            }
+            try existing.forEach { try GDDPaths.ensurePrivateDirectory($0.path.dirURL) }
         }
         let now = wallNowProvider()
         let nowUptime = effectiveUptime(at: now)
         let reserveTTL = max(300, ttlSec)
-        let leaseId = "lease-\(UUID().uuidString.prefix(10).lowercased())"
+        let leaseId = "lease-\(String.lowerUUID(prefix: 10))"
         var pendingRunsById = Dictionary(
             uniqueKeysWithValues: ledger.listPendingApprovalRuns(limit: 256).map { ($0.runId, $0) }
         )
@@ -247,18 +247,17 @@ public struct WorkspaceEngine: Sendable {
                 expiredRuns.append(rid)
             }
             for (k, rec) in map where k != targetId && rec.status != "idle" && isClaimableInTx(k) {
-                let rLease = "reclaim-\(UUID().uuidString.prefix(8).lowercased())"
-                otherExpired.append((k, rLease, URL(fileURLWithPath: rec.path, isDirectory: true)))
+                let rLease = "reclaim-\(String.lowerUUID(prefix: 8))"
+                otherExpired.append((k, rLease, rec.path.dirURL))
                 if let rid = rec.runId { expiredRuns.append(rid) }
                 map[k] = SlotLeaseRecord(
                     slotId: k, path: rec.path, inode: Self.inode(of: rec.path), status: "releasing",
-                    leaseId: rLease,
-                    acquiredAt: now, expiresAt: now + 120)
+                    leaseId: rLease, acquiredAt: now, expiresAt: now + 120)
             }
             let targetPath =
                 map[targetId]?.path
                 ?? slotsRoot.appendingPathComponent(targetId, isDirectory: true).path
-            let dir = URL(fileURLWithPath: targetPath, isDirectory: true)
+            let dir = targetPath.dirURL
             let slug = String(runId.filter { $0.isLetter || $0.isNumber || $0 == "-" }.prefix(24))
             let br =
                 overrideBranch
@@ -282,9 +281,7 @@ public struct WorkspaceEngine: Sendable {
                     if map[item.slotId]?.status == "releasing"
                         && map[item.slotId]?.leaseId == item.reclaimLeaseId
                     {
-                        map[item.slotId] = SlotLeaseRecord(
-                            slotId: item.slotId, path: item.dir.path,
-                            inode: Self.inode(of: item.dir.path), status: "idle")
+                        map[item.slotId] = Self.idleSlotRecord(item.slotId, dir: item.dir)
                     }
                 }
             }
@@ -341,9 +338,7 @@ public struct WorkspaceEngine: Sendable {
             _ = try? Self.cleanChildrenPreservingRoot(res.slotDir)
             try? ledger.withSlotTransaction { map in
                 if map[res.slotId]?.leaseId == res.leaseId {
-                    map[res.slotId] = SlotLeaseRecord(
-                        slotId: res.slotId, path: res.slotDir.path, inode: Self.inode(of: res.slotDir.path),
-                        status: "idle")
+                    map[res.slotId] = Self.idleSlotRecord(res.slotId, dir: res.slotDir)
                 }
             }
             throw error
@@ -373,13 +368,12 @@ public struct WorkspaceEngine: Sendable {
                     throw SecurityError.forbiddenMountPath("Source repo cannot overlap slot directory.")
                 }
                 let top = try await Self.runGitAsync(
-                    cwd: URL(fileURLWithPath: validRepo), args: ["rev-parse", "--show-toplevel"])
+                    cwd: validRepo.fileURL, args: ["rev-parse", "--show-toplevel"])
                 guard top.exitCode == 0 else {
                     throw SecurityError.invalidPath("Not a git repo: \(validRepo)")
                 }
-                let repoRoot = try Security.validateMountFolderPath(
-                    top.stdoutString.trimmed)
-                let repoURL = URL(fileURLWithPath: repoRoot)
+                let repoRoot = try Security.validateMountFolderPath(top.stdoutString.trimmed)
+                let repoURL = repoRoot.fileURL
                 let rev = try await Self.runGitAsync(
                     cwd: repoURL, args: ["rev-parse", "--verify", "\(baseRef)^{commit}"])
                 guard rev.exitCode == 0 else {
@@ -412,7 +406,7 @@ public struct WorkspaceEngine: Sendable {
                 }
                 let ws = reserved.slotDir.appendingPathComponent("workspace", isDirectory: true)
                 let br =
-                    reserved.branch ?? "gemini/\(reserved.slotId)-\(UUID().uuidString.prefix(6).lowercased())"
+                    reserved.branch ?? "gemini/\(reserved.slotId)-\(String.lowerUUID(prefix: 6))"
                 let cl = try await Self.runGitAsync(
                     cwd: reserved.slotDir,
                     args: ["clone", "--local", "--no-hardlinks", "--no-checkout", repoRoot, ws.path],
@@ -428,7 +422,7 @@ public struct WorkspaceEngine: Sendable {
                 baseCommit = commit
                 workDir = ws
             }
-            var usedNames = Set(stagedInputs.map { URL(fileURLWithPath: $0).lastPathComponent })
+            var usedNames = Set(stagedInputs.map { $0.fileURL.lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
                 let valid = try Security.validateInputFile(item.path)
                 let preferredName = try Self.resolveInputFileName(item, validatedPath: valid)
@@ -439,7 +433,7 @@ public struct WorkspaceEngine: Sendable {
                 try? FileManager.default.removeItem(at: dst)
                 if Self.isBinaryFile(atPath: valid) {
                     try Self.copyCoWSync(from: valid, to: dst.path)
-                } else if let rawData = try? Data(contentsOf: URL(fileURLWithPath: valid)),
+                } else if let rawData = try? Data(contentsOf: valid.fileURL),
                     let text = String(data: rawData, encoding: .utf8)
                 {
                     try GDDPaths.atomicWritePrivate(
@@ -488,7 +482,7 @@ public struct WorkspaceEngine: Sendable {
         ) { reserved in
             for item
                 in ((try? FileManager.default.contentsOfDirectory(
-                    at: URL(fileURLWithPath: snapshotPath, isDirectory: true), includingPropertiesForKeys: nil
+                    at: snapshotPath.dirURL, includingPropertiesForKeys: nil
                 )) ?? [])
             where item.lastPathComponent != "STATUS.json" && !Security.isSymlink(item.path) {
                 try Self.copyCoWSync(
@@ -520,7 +514,7 @@ public struct WorkspaceEngine: Sendable {
             if resolvedCommit == nil, let src = sourceRepo,
                 FileManager.default.fileExists(atPath: (src as NSString).appendingPathComponent(".git")),
                 let rev = try? await Self.runGitAsync(
-                    cwd: URL(fileURLWithPath: src), args: ["rev-parse", "--verify", "HEAD^{commit}"]),
+                    cwd: src.fileURL, args: ["rev-parse", "--verify", "HEAD^{commit}"]),
                 rev.exitCode == 0
             {
                 resolvedCommit = rev.stdoutString.trimmed
@@ -534,14 +528,12 @@ public struct WorkspaceEngine: Sendable {
     }
 
     public func removeStaleBeacon(slotPath: String) {
-        let url = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent(
-            "STATUS.json")
+        let url = slotPath.dirURL.appendingPathComponent("STATUS.json")
         if !Security.isSymlink(url.path) { try? FileManager.default.removeItem(at: url) }
     }
 
     public func updateBriefNonce(slotPath: String, oldNonce: String, newNonce: String) {
-        let briefURL = URL(fileURLWithPath: slotPath, isDirectory: true).appendingPathComponent(
-            "BRIEF.md")
+        let briefURL = slotPath.dirURL.appendingPathComponent("BRIEF.md")
         guard !Security.isSymlink(briefURL.path),
             var text = try? String(contentsOf: briefURL, encoding: .utf8)
         else {
@@ -568,8 +560,7 @@ public struct WorkspaceEngine: Sendable {
     ]
 
     public static func isKnownBinaryExtension(_ path: String) -> Bool {
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-        return binaryExtensions.contains(ext)
+        binaryExtensions.contains(path.fileURL.pathExtension.lowercased())
     }
 
     /// Inspects only the first 4096 bytes (plus known binary extensions) so large
@@ -612,7 +603,7 @@ public struct WorkspaceEngine: Sendable {
         {
             return try validateSafeInputAlias(rawAlias)
         }
-        let fallback = URL(fileURLWithPath: validatedPath).lastPathComponent
+        let fallback = validatedPath.fileURL.lastPathComponent
         return validateFallback ? try validateSafeInputAlias(fallback) : fallback
     }
 
@@ -643,19 +634,21 @@ public struct WorkspaceEngine: Sendable {
     }
 
     internal func snapshotPartialSync(slotPath: String, runId: String, tag: String) throws -> String {
-        let dest = try prepareSnapshotDest(runId: runId, subdir: Self.partialSubdir(tag))
+        try snapshotStageSync(slotPath: slotPath, runId: runId, subdir: Self.partialSubdir(tag))
+    }
+
+    private func snapshotStageSync(slotPath: String, runId: String, subdir: String) throws -> String {
+        let dest = try prepareSnapshotDest(runId: runId, subdir: subdir)
         try Self.copyCoWSync(from: slotPath, to: dest.path)
         return dest.path
     }
 
     public func snapshotStage(slotPath: String, runId: String, stage: String) async throws -> String {
-        let dest = try prepareSnapshotDest(runId: runId, subdir: stage)
-        try Self.copyCoWSync(from: slotPath, to: dest.path)
-        return dest.path
+        try snapshotStageSync(slotPath: slotPath, runId: runId, subdir: stage)
     }
 
     public func snapshotPartial(slotPath: String, runId: String, tag: String) async throws -> String {
-        try await snapshotStage(slotPath: slotPath, runId: runId, stage: Self.partialSubdir(tag))
+        try snapshotPartialSync(slotPath: slotPath, runId: runId, tag: tag)
     }
 
     @discardableResult
@@ -673,7 +666,7 @@ public struct WorkspaceEngine: Sendable {
                 rec.status = "quarantined"
                 rec.quarantinedAt = qStart
                 if rec.leaseId == nil {
-                    rec.leaseId = "lease-q-\(UUID().uuidString.prefix(8).lowercased())"
+                    rec.leaseId = "lease-q-\(String.lowerUUID(prefix: 8))"
                 }
                 if let runId, !runId.isEmpty { rec.runId = runId }
                 if let convId, !convId.isEmpty { rec.convId = convId }
@@ -702,10 +695,8 @@ public struct WorkspaceEngine: Sendable {
     public func sanitizeIsolatedGitWorktree(
         at dir: String, expectedParent: String? = nil
     ) async -> Bool {
-        let url = URL(fileURLWithPath: dir, isDirectory: true)
-        let parent =
-            expectedParent.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? url.deletingLastPathComponent()
+        let url = dir.dirURL
+        let parent = expectedParent?.dirURL ?? url.deletingLastPathComponent()
         guard Self.isValidIsolatedGitWorktreeRoot(url, expectedParent: parent) else { return false }
         let rs = try? await Self.runGitAsync(cwd: url, args: ["reset", "--hard", "HEAD"], timeout: 30)
         let cl = try? await Self.runGitAsync(cwd: url, args: ["clean", "-fdx"], timeout: 30)
@@ -715,7 +706,7 @@ public struct WorkspaceEngine: Sendable {
     public func releaseSlot(_ slotOrLease: String, force: Bool = true) throws -> SlotLeaseRecord {
         let isLease = slotOrLease.hasPrefix("lease-")
         let now = wallNowProvider()
-        let relLease = "release-\(UUID().uuidString.prefix(8).lowercased())"
+        let relLease = "release-\(String.lowerUUID(prefix: 8))"
         let target = try ledger.withSlotTransaction { map -> (key: String, dir: URL) in
             guard
                 let key = map.keys.first(where: {
@@ -732,22 +723,17 @@ public struct WorkspaceEngine: Sendable {
             rec.leaseId = relLease
             rec.expiresAt = now + 120
             map[key] = rec
-            return (key, URL(fileURLWithPath: rec.path, isDirectory: true))
+            return (key, rec.path.dirURL)
         }
         clearMonotonicLease(slotId: target.key)
         _ = try Self.cleanChildrenPreservingRoot(target.dir)
         return try ledger.withSlotTransaction { map in
+            let idle = Self.idleSlotRecord(target.key, dir: target.dir)
             if map[target.key]?.status == "releasing" && map[target.key]?.leaseId == relLease {
-                let idle = SlotLeaseRecord(
-                    slotId: target.key, path: target.dir.path, inode: Self.inode(of: target.dir.path),
-                    status: "idle")
                 map[target.key] = idle
                 return idle
             }
-            return map[target.key]
-                ?? SlotLeaseRecord(
-                    slotId: target.key, path: target.dir.path, inode: Self.inode(of: target.dir.path),
-                    status: "idle")
+            return map[target.key] ?? idle
         }
     }
 

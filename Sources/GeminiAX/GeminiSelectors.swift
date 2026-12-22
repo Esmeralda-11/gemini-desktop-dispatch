@@ -3,57 +3,41 @@ import GDDCore
 
 /// Parsed sidebar conversation entry from Gemini's `AXOutline`.
 public struct SidebarConversation: Sendable, Equatable {
-    public let id, title: String
-    public let selected, ready, needsAttention: Bool
-
-    public init(id: String, title: String, selected: Bool, ready: Bool, needsAttention: Bool) {
-        (self.id, self.title, self.selected, self.ready, self.needsAttention) =
-            (id, title, selected, ready, needsAttention)
-    }
+    public let id: String
+    public let title: String
+    public let selected: Bool
+    public let ready: Bool
+    public let needsAttention: Bool
 }
 
 /// Parsed model option inside the `tab_stop_model_selector` popover.
 public struct ModelOption: Sendable, Equatable {
-    public let canonical, description: String
+    public let canonical: String
+    public let description: String
     public let selected: Bool
-
-    public init(canonical: String, description: String, selected: Bool) {
-        (self.canonical, self.description, self.selected) = (canonical, description, selected)
-    }
 }
 
 /// Parsed thinking level option inside the nested `Thinking level` popover.
 public struct ThinkingLevelOption: Sendable, Equatable {
-    public let canonical, description: String
+    public let canonical: String
+    public let description: String
     public let selected: Bool
-
-    public init(canonical: String, description: String, selected: Bool) {
-        (self.canonical, self.description, self.selected) = (canonical, description, selected)
-    }
 }
 
 /// Result of a fast shallow accessibility probe on `rightPane`.
 public enum QuickTurnProbeResult: Sendable, Equatable {
-    case generating, needsFullRead
+    case generating
+    case needsFullRead
 }
 
 /// Pre-send snapshot signature used to prevent `readOnce` from returning a previous turn's
 /// `.done` / `.failed` DOM state before SwiftUI mounts a follow-up turn's message row.
 public struct FollowupMountGate: Sendable, Equatable {
-    public let minRowCount, minUserRowCount: Int
-    public let previousLastUserHeading: String?
-    public let previousTrailingWasAssistant: Bool
-    public let previousLastUserRowIndex: Int?
-
-    public init(
-        minRowCount: Int, minUserRowCount: Int, previousLastUserHeading: String?,
-        previousTrailingWasAssistant: Bool, previousLastUserRowIndex: Int? = nil
-    ) {
-        (self.minRowCount, self.minUserRowCount, self.previousLastUserHeading) =
-            (minRowCount, minUserRowCount, previousLastUserHeading)
-        (self.previousTrailingWasAssistant, self.previousLastUserRowIndex) =
-            (previousTrailingWasAssistant, previousLastUserRowIndex)
-    }
+    public var minRowCount: Int
+    public var minUserRowCount: Int
+    public var previousLastUserHeading: String?
+    public var previousTrailingWasAssistant: Bool
+    public var previousLastUserRowIndex: Int? = nil
 }
 
 /// Pure functions over `AXNode` snapshots encoding `Gemini.app`'s macOS Accessibility tree.

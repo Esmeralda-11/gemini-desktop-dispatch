@@ -8,27 +8,17 @@ public enum MentionPopoverSection: String, Sendable, Equatable {
 
 /// Parsed option inside Gemini.app's `@` mention autocomplete popover.
 public struct MentionPopoverOption: Sendable, Equatable {
-    public let name, rawDescription: String
-    public let section: MentionPopoverSection
-    public let requiresConnection, selected: Bool
-
-    public init(
-        name: String, section: MentionPopoverSection, rawDescription: String,
-        requiresConnection: Bool = false, selected: Bool = false
-    ) {
-        (self.name, self.section, self.rawDescription, self.requiresConnection, self.selected) =
-            (name, section, rawDescription, requiresConnection, selected)
-    }
+    public var name: String
+    public var section: MentionPopoverSection
+    public var rawDescription: String
+    public var requiresConnection: Bool = false
+    public var selected: Bool = false
 }
 
 /// Parsed snapshot of Gemini.app's `@` mention autocomplete popover.
 public struct MentionPopoverParseResult: Sendable, Equatable {
-    public let options: [MentionPopoverOption]
-    public let unsupportedInCurrentModeMessage: String?
-
-    public init(options: [MentionPopoverOption] = [], unsupportedInCurrentModeMessage: String? = nil) {
-        (self.options, self.unsupportedInCurrentModeMessage) = (options, unsupportedInCurrentModeMessage)
-    }
+    public var options: [MentionPopoverOption] = []
+    public var unsupportedInCurrentModeMessage: String? = nil
 }
 
 extension GeminiSelectors {
@@ -521,7 +511,10 @@ extension GeminiSelectors {
     /// unrelated spinners in headers, update banners, toolbars, or message-list scroll areas.
     public static func hasAttachmentUploadingIndicator(in rightPane: AXNode) -> Bool {
         struct SubtreeState {
-            var uploading = false, hasChip = false, hasSpinner = false, hasOtherControl = false
+            var uploading = false
+            var hasChip = false
+            var hasSpinner = false
+            var hasOtherControl = false
         }
         func scan(_ node: AXNode) -> SubtreeState {
             guard !attachmentUploadSkipRoles.contains(node.role) else { return SubtreeState() }

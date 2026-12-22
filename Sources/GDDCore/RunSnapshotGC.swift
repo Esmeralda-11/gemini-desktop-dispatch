@@ -77,20 +77,6 @@ public struct RunSnapshotCandidate: Codable, Sendable, Equatable {
     public var ageSeconds: Int
     public var effectiveTimestamp: Double
 
-    public init(
-        runId: String, subdirName: String, path: String, bucket: RunSnapshotBucket,
-        reason: RunSnapshotEvictionReason, sizeBytes: UInt64, ageSeconds: Int, effectiveTimestamp: Double
-    ) {
-        self.runId = runId
-        self.subdirName = subdirName
-        self.path = path
-        self.bucket = bucket
-        self.reason = reason
-        self.sizeBytes = sizeBytes
-        self.ageSeconds = ageSeconds
-        self.effectiveTimestamp = effectiveTimestamp
-    }
-
     public func toJSON() -> JSONValue {
         .object([
             "run_id": .string(runId),
@@ -104,59 +90,27 @@ public struct RunSnapshotCandidate: Codable, Sendable, Equatable {
 }
 
 public struct RunSnapshotGCPlan: Sendable, Equatable {
-    public var candidates: [RunSnapshotCandidate]
-    public var scannedCount: Int
-    public var protectedActiveCount: Int
-    public var totalBytesBefore: UInt64
-    public var reclaimableBytes: UInt64
-    public var remainingBytesAfter: UInt64
-
-    public init(
-        candidates: [RunSnapshotCandidate] = [], scannedCount: Int = 0, protectedActiveCount: Int = 0,
-        totalBytesBefore: UInt64 = 0, reclaimableBytes: UInt64 = 0, remainingBytesAfter: UInt64 = 0
-    ) {
-        self.candidates = candidates
-        self.scannedCount = scannedCount
-        self.protectedActiveCount = protectedActiveCount
-        self.totalBytesBefore = totalBytesBefore
-        self.reclaimableBytes = reclaimableBytes
-        self.remainingBytesAfter = remainingBytesAfter
-    }
+    public var candidates: [RunSnapshotCandidate] = []
+    public var scannedCount: Int = 0
+    public var protectedActiveCount: Int = 0
+    public var totalBytesBefore: UInt64 = 0
+    public var reclaimableBytes: UInt64 = 0
+    public var remainingBytesAfter: UInt64 = 0
 }
 
 public struct RunSnapshotGCResult: Codable, Sendable, Equatable {
-    public var dryRun: Bool
-    public var scannedCount: Int
-    public var candidateCount: Int
-    public var deletedCount: Int
-    public var failedCount: Int
-    public var ttlExpiredCount: Int
-    public var capacityCapCount: Int
-    public var protectedActiveCount: Int
-    public var reclaimedBytes: UInt64
-    public var remainingBytes: UInt64
-    public var deletedRunIds: [String]
-    public var candidates: [RunSnapshotCandidate]
-
-    public init(
-        dryRun: Bool = false, scannedCount: Int = 0, candidateCount: Int = 0, deletedCount: Int = 0,
-        failedCount: Int = 0, ttlExpiredCount: Int = 0, capacityCapCount: Int = 0, protectedActiveCount: Int = 0,
-        reclaimedBytes: UInt64 = 0, remainingBytes: UInt64 = 0, deletedRunIds: [String] = [],
-        candidates: [RunSnapshotCandidate] = []
-    ) {
-        self.dryRun = dryRun
-        self.scannedCount = scannedCount
-        self.candidateCount = candidateCount
-        self.deletedCount = deletedCount
-        self.failedCount = failedCount
-        self.ttlExpiredCount = ttlExpiredCount
-        self.capacityCapCount = capacityCapCount
-        self.protectedActiveCount = protectedActiveCount
-        self.reclaimedBytes = reclaimedBytes
-        self.remainingBytes = remainingBytes
-        self.deletedRunIds = deletedRunIds
-        self.candidates = candidates
-    }
+    public var dryRun: Bool = false
+    public var scannedCount: Int = 0
+    public var candidateCount: Int = 0
+    public var deletedCount: Int = 0
+    public var failedCount: Int = 0
+    public var ttlExpiredCount: Int = 0
+    public var capacityCapCount: Int = 0
+    public var protectedActiveCount: Int = 0
+    public var reclaimedBytes: UInt64 = 0
+    public var remainingBytes: UInt64 = 0
+    public var deletedRunIds: [String] = []
+    public var candidates: [RunSnapshotCandidate] = []
 
     public func toJSON() -> JSONValue {
         .object([
@@ -170,7 +124,7 @@ public struct RunSnapshotGCResult: Codable, Sendable, Equatable {
             "protected_active_count": .int(protectedActiveCount),
             "reclaimed_bytes": .int(Int(min(reclaimedBytes, UInt64(Int.max)))),
             "remaining_bytes": .int(Int(min(remainingBytes, UInt64(Int.max)))),
-            "outputs_and_patches_preserved": .bool(true),
+            "outputs_and_patches_preserved": true,
             "candidates": .array(candidates.prefix(30).map { $0.toJSON() }),
         ])
     }

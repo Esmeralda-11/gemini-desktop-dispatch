@@ -30,8 +30,8 @@ extension ToolExecutor {
                 stateDir: stateDir, currentVersion: Tools.version)
             let sum = pipeline.ledger.summary(limit: 20, sessionId: scopedSid)
             var obj: [String: JSONValue] = [
-                "ok": .bool(true), "version": .string(Tools.version), "scope": .string(scope),
-                "execution_mode": .string("daemon"), "update": updateSnap.toInspectJSON(),
+                "ok": true, "version": .string(Tools.version), "scope": .string(scope),
+                "execution_mode": "daemon", "update": updateSnap.toInspectJSON(),
                 "profile": .object([
                     "active": .string(profile.rawValue),
                     "default_concurrency": .int(profile.defaultConcurrency),
@@ -88,22 +88,22 @@ extension ToolExecutor {
             return ToolCallOutcome(
                 payload: .object([
                     "ok": .bool(doc.ok), "version": .string(Tools.version),
-                    "scope": .string("doctor"), "execution_mode": .string("daemon"),
+                    "scope": "doctor", "execution_mode": "daemon",
                     "update": updateSnap.toInspectJSON(),
                     "profile": .string(cfgSnap.config.profile.rawValue),
                     "config": cfgSnap.toJSON(), "app_installed": .bool(doc.appInstalled),
                     "app_running": .bool(doc.appRunning), "ax_trusted": .bool(doc.axTrusted),
                     "focus_preserved": .bool(doc.focusPreserved),
-                    "available_models": .array(doc.availableModels.map(JSONValue.string)),
+                    "available_models": .strings(doc.availableModels),
                     "available_levels_by_model": .object(
-                        doc.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
+                        doc.availableLevelsByModel.mapValues(JSONValue.strings)),
                     "authorized_folders": .array(
                         slotFolders.map {
                             .object(["name": .string($0.name), "path": .string($0.path)])
                         }),
                     "other_authorized_folder_count": .int(
                         doc.authorizedFolders.count - slotFolders.count),
-                    "notes": .array(doc.notes.map { .string(Security.scrubSecrets($0)) }),
+                    "notes": .strings(doc.notes.map(Security.scrubSecrets)),
                     "queued_runs": .int(sum.queuedRuns), "running_runs": .int(sum.runningRuns),
                     "needs_approval_runs": .int(sum.needsApprovalRuns),
                     "pending_delivery_runs": .int(sum.pendingDeliveryRuns),
@@ -122,8 +122,8 @@ extension ToolExecutor {
                     }
                     return ToolCallOutcome(
                         payload: .object([
-                            "ok": .bool(true), "version": .string(Tools.version),
-                            "action": .string("init"), "slots": .array(slots),
+                            "ok": true, "version": .string(Tools.version),
+                            "action": "init", "slots": .array(slots),
                         ]))
                 }
                 if act == "release" {
@@ -148,15 +148,15 @@ extension ToolExecutor {
                     _ = await pipeline.drainQueueIfPossible()
                     return ToolCallOutcome(
                         payload: .object([
-                            "ok": .bool(true), "version": .string(Tools.version),
-                            "action": .string("release"),
+                            "ok": true, "version": .string(Tools.version),
+                            "action": "release",
                             "slot": slotToJSON(released, scopedSessionId: scopedSid),
                         ]))
                 }
                 var out = slotSummaryDict(scopedSessionId: scopedSid)
-                out["ok"] = .bool(true)
+                out["ok"] = true
                 out["version"] = .string(Tools.version)
-                out["action"] = .string("status")
+                out["action"] = "status"
                 return ToolCallOutcome(payload: .object(out))
             } catch { return .fromError(error) }
         case "profile":
@@ -175,8 +175,8 @@ extension ToolExecutor {
             }
             return ToolCallOutcome(
                 payload: .object([
-                    "ok": .bool(true), "version": .string(Tools.version),
-                    "scope": .string("profile"), "updated": .bool(updated),
+                    "ok": true, "version": .string(Tools.version),
+                    "scope": "profile", "updated": .bool(updated),
                     "profile": .string(cur.rawValue),
                     "default_concurrency": .int(cur.defaultConcurrency),
                     "default_desktop_model": .string(cur.defaultDesktopModel),
@@ -278,9 +278,9 @@ extension ToolExecutor {
         let batchOK = isImgBatch ? !allImgFailed : !anyFailed
         let batchIsError = isImgBatch ? allImgFailed : (anyFailed && allTerminal)
         var obj: [String: JSONValue] = [
-            "ok": .bool(batchOK), "version": .string(Tools.version), "parallel": .bool(true),
+            "ok": .bool(batchOK), "version": .string(Tools.version), "parallel": true,
             "all_terminal": .bool(allTerminal),
-            "job_ids": .array(runs.map { .string($0.runId) }),
+            "job_ids": .strings(runs.map(\.runId)),
             "results": .array(runs.map { runToJSON($0, summaryOnly: false) }),
         ]
         if let sid = sessionId ?? runs.compactMap(\.sessionId).first {
@@ -292,12 +292,12 @@ extension ToolExecutor {
             obj["succeeded_count"] = .int(succeeded)
             obj["generated_count"] = .int(generated)
             obj["refused_count"] = .int(refused)
-            if anyFailed && succeeded > 0 { obj["partial_failure"] = .bool(true) }
+            if anyFailed && succeeded > 0 { obj["partial_failure"] = true }
             if let mPath = pipeline.writeImageBatchManifestIfReady(runs: runs, outputDir: effOutDir) {
                 obj["manifest_path"] = .string(mPath)
             }
         }
-        if !pendingIds.isEmpty { obj["pending_job_ids"] = .array(pendingIds.map(JSONValue.string)) }
+        if !pendingIds.isEmpty { obj["pending_job_ids"] = .strings(pendingIds) }
         if let routing { obj["routing"] = routing }
         if !approvals.isEmpty { obj["approval_required"] = .array(approvals) }
         if let combinedPath {
@@ -314,12 +314,12 @@ extension ToolExecutor {
             "mode": .string(plan.tracks.first?.mode.rawValue ?? "ask"),
             "strategy": .string(plan.tracks.first?.strategy.rawValue ?? "ask"),
             "track_count": .int(plan.tracks.count),
-            "roles": .array(plan.tracks.compactMap { $0.roleLabel.map(JSONValue.string) }),
+            "roles": .strings(plan.tracks.compactMap(\.roleLabel)),
             "escalated_to_slot": .bool(plan.escalatedToSlot),
             "downgrade_blocked": .bool(plan.tracks.contains(where: \.downgradeBlocked)),
         ]
         if let er = plan.escalationReason { obj["escalation_reason"] = .string(er) }
-        if !warnings.isEmpty { obj["warnings"] = .array(warnings.map(JSONValue.string)) }
+        if !warnings.isEmpty { obj["warnings"] = .strings(warnings) }
         return .object(obj)
     }
 
@@ -346,7 +346,7 @@ extension ToolExecutor {
             if let md = r.markdown { obj["markdown"] = .string(md) }
             if let ap = r.approvalPrompt { obj["approval_prompt"] = .string(ap) }
             if !r.approvalButtons.isEmpty {
-                obj["approval_buttons"] = .array(r.approvalButtons.map(JSONValue.string))
+                obj["approval_buttons"] = .strings(r.approvalButtons)
             }
             for (k, raw) in [
                 ("verify", r.verifyJSON), ("harvest", r.harvestJSON), ("blind_review", r.reviewJSON),

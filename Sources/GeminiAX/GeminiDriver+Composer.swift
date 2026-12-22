@@ -57,7 +57,7 @@ extension GeminiDriver {
         postUploadSettle: TimeInterval = postUploadSettleSeconds,
         activationNudgeDelay: TimeInterval? = nil,
         pollNanoseconds: UInt64 = 80_000_000,
-        now: () -> TimeInterval = { Double(DispatchTime.nowNs) / 1_000_000_000.0 },
+        now: () -> TimeInterval = { DispatchTime.nowSeconds },
         sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         probe: () async -> (
             attachmentCount: Int, uploading: Bool, snapshotFailed: Bool, sendButtonState: SendButtonProbeState
@@ -138,15 +138,12 @@ extension GeminiDriver {
         if !hasUnsentDraft {
             overwriteValue(prompt)
             await sleepNanoseconds(40_000_000)
-            insertAtCaret(" ")
-            await sleepNanoseconds(40_000_000)
-            overwriteValue(prompt)
         } else {
             overwriteValue(prompt + " ")
-            insertAtCaret(" ")
-            await sleepNanoseconds(40_000_000)
-            overwriteValue(prompt)
         }
+        insertAtCaret(" ")
+        await sleepNanoseconds(40_000_000)
+        overwriteValue(prompt)
     }
 
     // MARK: - Connected Apps `@` Mention Popover Driver
@@ -160,7 +157,7 @@ extension GeminiDriver {
     }
 
     internal struct MentionSelectionOps<Popover, Button> {
-        var now: () -> TimeInterval = { Double(DispatchTime.nowNs) / 1_000_000_000.0 }
+        var now: () -> TimeInterval = { DispatchTime.nowSeconds }
         var sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
         var ensureNoPreExistingBlockingModal: () throws -> Void = {}
         var focusAndClearComposer: () throws -> Void
@@ -363,35 +360,14 @@ extension GeminiDriver {
         rawConnectedApp: String, prompt: String, in window: AXUIElement, pid: pid_t
     ) async throws -> ConnectedAppMentionSelectionOutcome {
         let appEl = ax.appElement(for: pid)
-        if !sidebarDeleteTracker.isActive,
-            !ax.findOpenModalContainers(appEl: appEl, window: window).isEmpty
-        {
-            _ = await dismissSidebarDeleteModalsInWindow(appEl: appEl, window: window)
-        }
+        try await ensureNoBlockingWindowModalBeforeSubmit(appEl: appEl, window: window)
         let preExistingModals = ax.findOpenModalContainers(appEl: appEl, window: window)
-        var hasBlockingPreExistingModal = false
-        for modal in preExistingModals {
-            if !(await isLiveSidebarDeleteModal(modal)) {
-                hasBlockingPreExistingModal = true
-                break
-            }
-        }
-        if hasBlockingPreExistingModal {
-            throw DriverError.windowBlockedByModal(
-                "Gemini.app window is blocked by an open modal dialog.")
-        }
         let composer = try await awaitComposerElement(in: window)
         let resolveLiveComposer = { self.liveComposerElement(in: window) ?? composer }
         return try await Self.driveConnectedAppMentionSelection(
             rawConnectedApp: rawConnectedApp,
             prompt: prompt,
             ops: MentionSelectionOps(
-                ensureNoPreExistingBlockingModal: {
-                    if hasBlockingPreExistingModal {
-                        throw DriverError.windowBlockedByModal(
-                            "Gemini.app window is blocked by an open modal dialog.")
-                    }
-                },
                 focusAndClearComposer: {
                     let liveComp = resolveLiveComposer()
                     _ = self.ax.setFocused(liveComp)

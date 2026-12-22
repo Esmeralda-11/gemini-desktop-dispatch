@@ -2,9 +2,6 @@ import Darwin
 import Foundation
 import os
 
-@_silgen_name("flock")
-private func configPosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 /// Source classification reported by `GDDConfigStore` and echoed in `gdd doctor`.
 public enum GDDConfigSource: String, Codable, Sendable, Equatable {
     case configFile = "config.json"
@@ -14,12 +11,10 @@ public enum GDDConfigSource: String, Codable, Sendable, Equatable {
 
 /// Persistent on-demand update check preference nested under `update_check` in `<stateDir>/config.json`.
 public struct UpdateCheckConfig: Codable, Sendable, Equatable {
-    public var enabled: Bool
+    public var enabled: Bool = true
+}
 
-    public init(enabled: Bool = true) {
-        self.enabled = enabled
-    }
-
+extension UpdateCheckConfig {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
@@ -33,34 +28,14 @@ public struct UpdateCheckConfig: Codable, Sendable, Equatable {
 /// resident `gdd daemon` changes take effect immediately without restarts.
 /// High-frequency window geometry (`stage_window_prefs.json`) remains separate to avoid write amplification.
 public struct GDDConfig: Codable, Sendable, Equatable {
-    public var profile: RoutingProfile
-    public var stage: StageUserPrefs
-    public var sidebarGC: SidebarGCConfig
-    public var snapshotGC: RunSnapshotGCConfig
-    public var proactiveHook: Bool?
-    public var previewURL: String?
-    public var updateCheck: UpdateCheckConfig?
-    public var updatedAtMs: Int64
-
-    public init(
-        profile: RoutingProfile = .balanced,
-        stage: StageUserPrefs = StageUserPrefs(updatedAtMs: 0),
-        sidebarGC: SidebarGCConfig = SidebarGCConfig(),
-        snapshotGC: RunSnapshotGCConfig = RunSnapshotGCConfig(),
-        proactiveHook: Bool? = nil,
-        previewURL: String? = nil,
-        updateCheck: UpdateCheckConfig? = nil,
-        updatedAtMs: Int64 = 0
-    ) {
-        self.profile = profile
-        self.stage = stage
-        self.sidebarGC = sidebarGC
-        self.snapshotGC = snapshotGC
-        self.proactiveHook = proactiveHook
-        self.previewURL = previewURL
-        self.updateCheck = updateCheck
-        self.updatedAtMs = updatedAtMs
-    }
+    public var profile: RoutingProfile = .balanced
+    public var stage: StageUserPrefs = StageUserPrefs(updatedAtMs: 0)
+    public var sidebarGC: SidebarGCConfig = SidebarGCConfig()
+    public var snapshotGC: RunSnapshotGCConfig = RunSnapshotGCConfig()
+    public var proactiveHook: Bool? = nil
+    public var previewURL: String? = nil
+    public var updateCheck: UpdateCheckConfig? = nil
+    public var updatedAtMs: Int64 = 0
 
     enum CodingKeys: String, CodingKey {
         case profile
@@ -73,21 +48,6 @@ public struct GDDConfig: Codable, Sendable, Equatable {
         case updatedAtMs = "updated_at_ms"
     }
 
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.profile = (try? c.decodeIfPresent(RoutingProfile.self, forKey: .profile)) ?? .balanced
-        self.stage = (try? c.decodeIfPresent(StageUserPrefs.self, forKey: .stage)) ?? StageUserPrefs(updatedAtMs: 0)
-        self.sidebarGC = (try? c.decodeIfPresent(SidebarGCConfig.self, forKey: .sidebarGC)) ?? SidebarGCConfig()
-        self.snapshotGC =
-            (try? c.decodeIfPresent(RunSnapshotGCConfig.self, forKey: .snapshotGC)) ?? RunSnapshotGCConfig()
-        self.proactiveHook = try? c.decodeIfPresent(Bool.self, forKey: .proactiveHook)
-        let rawPreview = (try? c.decodeIfPresent(String.self, forKey: .previewURL))?
-            .trimmed
-        self.previewURL = (rawPreview?.isEmpty == false) ? rawPreview : nil
-        self.updateCheck = try? c.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck)
-        self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
-    }
-
     public var effectiveProactiveHook: Bool {
         proactiveHook ?? (profile == .power)
     }
@@ -97,16 +57,25 @@ public struct GDDConfig: Codable, Sendable, Equatable {
     }
 }
 
+extension GDDConfig {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.profile = (try? c.decodeIfPresent(RoutingProfile.self, forKey: .profile)) ?? .balanced
+        self.stage = (try? c.decodeIfPresent(StageUserPrefs.self, forKey: .stage)) ?? StageUserPrefs(updatedAtMs: 0)
+        self.sidebarGC = (try? c.decodeIfPresent(SidebarGCConfig.self, forKey: .sidebarGC)) ?? SidebarGCConfig()
+        self.snapshotGC =
+            (try? c.decodeIfPresent(RunSnapshotGCConfig.self, forKey: .snapshotGC)) ?? RunSnapshotGCConfig()
+        self.proactiveHook = try? c.decodeIfPresent(Bool.self, forKey: .proactiveHook)
+        self.previewURL = (try? c.decodeIfPresent(String.self, forKey: .previewURL))?.nonEmptyTrimmed
+        self.updateCheck = try? c.decodeIfPresent(UpdateCheckConfig.self, forKey: .updateCheck)
+        self.updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
+    }
+}
+
 public struct GDDConfigSnapshot: Sendable, Equatable {
     public var config: GDDConfig
     public var fileURL: URL
     public var source: GDDConfigSource
-
-    public init(config: GDDConfig, fileURL: URL, source: GDDConfigSource) {
-        self.config = config
-        self.fileURL = fileURL
-        self.source = source
-    }
 
     public func toJSON() -> JSONValue {
         let uc = config.effectiveUpdateCheck
@@ -166,22 +135,12 @@ public enum GDDConfigStore {
     private static let maxCachedPaths = 32
 
     private static func withConfigWriteLock<T>(stateDir: URL?, _ body: () throws -> T) throws -> T {
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        let lockURL = GDDPaths.itemURL(".config.lock", stateDir)
-        try GDDPaths.ensurePrivateDirectory(lockURL.deletingLastPathComponent())
-        if Security.isSymlink(lockURL.path) { throw SecurityError.symlinkRejected(lockURL.path) }
-        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        if fd >= 0 {
-            _ = Darwin.fchmod(fd, 0o600)
-            _ = configPosixFlock(fd, LOCK_EX)
-            defer {
-                _ = configPosixFlock(fd, LOCK_UN)
-                _ = Darwin.close(fd)
-            }
-            return try body()
-        }
-        return try body()
+        try GDDPaths.withExclusiveFileLock(
+            at: GDDPaths.itemURL(".config.lock", stateDir),
+            processLock: writeLock,
+            strictOpen: false,
+            body
+        )
     }
 
     public static func configFileURL(stateDir: URL? = nil) -> URL {

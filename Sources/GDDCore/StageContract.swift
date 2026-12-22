@@ -147,11 +147,6 @@ public final class StageAutomationState: Sendable {
 public struct StageWindowPrefs: Codable, Sendable, Equatable {
     public var lastMainScreenFrame: StageRect
     public var updatedAtMs: Int64
-
-    public init(lastMainScreenFrame: StageRect, updatedAtMs: Int64) {
-        self.lastMainScreenFrame = lastMainScreenFrame
-        self.updatedAtMs = updatedAtMs
-    }
 }
 
 public struct StageWindowPrefsStore: Sendable {
@@ -160,7 +155,7 @@ public struct StageWindowPrefsStore: Sendable {
     public let fileURL: URL
 
     public init(stateDir: URL? = nil, filePath: String? = nil) {
-        self.fileURL = URL(fileURLWithPath: filePath ?? GDDPaths.stageWindowPrefsPath(stateDir: stateDir))
+        self.fileURL = (filePath ?? GDDPaths.stageWindowPrefsPath(stateDir: stateDir)).fileURL
     }
 
     public static func isValidMainScreenFrame(_ f: StageRect) -> Bool {
@@ -568,28 +563,18 @@ public enum StageTopologyAction: Codable, Sendable, Equatable {
 
 public struct StageResolvedPlacement: Codable, Sendable, Equatable {
     public var action: StageTopologyAction
-    public var attachedEdge: StageAttachedEdge?
-    public var hostDisplay: DisplayInfo?
-    public var stageFrame: StageRect?
-    public var cornerMargins: StageCornerMargins?
-    public var viewerDisplays: [DisplayInfo]
-
-    public init(
-        action: StageTopologyAction, attachedEdge: StageAttachedEdge? = nil, hostDisplay: DisplayInfo? = nil,
-        stageFrame: StageRect? = nil, cornerMargins: StageCornerMargins? = nil, viewerDisplays: [DisplayInfo] = []
-    ) {
-        self.action = action
-        self.attachedEdge = attachedEdge
-        self.hostDisplay = hostDisplay
-        self.stageFrame = stageFrame
-        self.cornerMargins = cornerMargins
-        self.viewerDisplays = viewerDisplays
-    }
+    public var attachedEdge: StageAttachedEdge? = nil
+    public var hostDisplay: DisplayInfo? = nil
+    public var stageFrame: StageRect? = nil
+    public var cornerMargins: StageCornerMargins? = nil
+    public var viewerDisplays: [DisplayInfo] = []
 
     enum CodingKeys: String, CodingKey {
         case action, attachedEdge, hostDisplay, stageFrame, cornerMargins, viewerDisplays
     }
+}
 
+extension StageResolvedPlacement {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.action = try c.decode(StageTopologyAction.self, forKey: .action)
@@ -824,19 +809,9 @@ public enum StageCLISubcommand: Sendable, Equatable {
 
 public struct StageCLIOptions: Sendable, Equatable {
     public var subcommand: StageCLISubcommand = .status
-    public var stateDirPath: String?
-    public var socketPath: String?
+    public var stateDirPath: String? = nil
+    public var socketPath: String? = nil
     public var outputJSON = false
-
-    public init(
-        subcommand: StageCLISubcommand = .status, stateDirPath: String? = nil, socketPath: String? = nil,
-        outputJSON: Bool = false
-    ) {
-        self.subcommand = subcommand
-        self.stateDirPath = stateDirPath
-        self.socketPath = socketPath
-        self.outputJSON = outputJSON
-    }
 
     public var resolvedStateDirURL: URL? {
         GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath)

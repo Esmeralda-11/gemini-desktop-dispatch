@@ -159,7 +159,7 @@ public struct AuthorizedFolderEntry: Codable, Sendable, Hashable, Equatable {
 
     public init(path: String, name: String? = nil) {
         self.path = path
-        self.name = name ?? URL(fileURLWithPath: path).lastPathComponent
+        self.name = name ?? path.fileURL.lastPathComponent
     }
 }
 
@@ -196,34 +196,23 @@ public struct SessionExecutionCapability: Codable, Sendable, Equatable {
     }
 
     public var interactiveState: SessionInteractiveState { readiness.interactiveState }
-
+    private var isInteractiveActive: Bool {
+        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
+    }
     public var allowsFileBusHarvest: Bool {
         !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState != .screenLocked
     }
-
     public var allowsUIAutomation: Bool {
         guard !readiness.isSystemSleepingOrDarkWake else { return false }
-        switch readiness.interactiveState {
-        case .active:
-            return true
-        case .displayAsleepUnlocked:
-            return readiness.isStageParkedForHeadlessOrAsleepUI
-        case .screenLocked:
-            return false
+        return switch readiness.interactiveState {
+        case .active: true
+        case .displayAsleepUnlocked: readiness.isStageParkedForHeadlessOrAsleepUI
+        case .screenLocked: false
         }
     }
-
-    public var allowsDisplayTopologyMutation: Bool {
-        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
-    }
-
-    public var allowsStaleReap: Bool {
-        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
-    }
-
-    public var allowsLiveSmoke: Bool {
-        !readiness.isSystemSleepingOrDarkWake && readiness.interactiveState == .active
-    }
+    public var allowsDisplayTopologyMutation: Bool { isInteractiveActive }
+    public var allowsStaleReap: Bool { isInteractiveActive }
+    public var allowsLiveSmoke: Bool { isInteractiveActive }
 }
 
 public enum LiveSmokeSkipReason: String, Codable, Sendable, Equatable {
@@ -291,34 +280,25 @@ public struct LiveSmokeReport: Codable, Sendable, Equatable {
     }
 
     public static func evaluatePreflightGate(
-        runningRuns: Int,
-        queuedRuns: Int,
-        needsApprovalRuns: Int,
-        busySlots: Int,
-        isGeminiFrontmost: Bool,
-        sessionState: SessionInteractiveState,
-        allowsLiveSmoke: Bool = true
+        runningRuns: Int, queuedRuns: Int, needsApprovalRuns: Int, busySlots: Int,
+        isGeminiFrontmost: Bool, sessionState: SessionInteractiveState, allowsLiveSmoke: Bool = true
     ) -> LiveSmokeReport? {
+        func skip(_ reason: LiveSmokeSkipReason, _ note: String) -> LiveSmokeReport {
+            LiveSmokeReport(
+                ok: false, skipped: true, skipReason: reason, exitCode: skippedExitCode,
+                sessionState: sessionState, notes: [note])
+        }
         if !allowsLiveSmoke || sessionState != .active {
-            return LiveSmokeReport(
-                ok: false, skipped: true, skipReason: .skippedSessionInactive,
-                exitCode: skippedExitCode, sessionState: sessionState,
-                notes: ["Skipped live-smoke: session state is '\(sessionState.rawValue)'."])
+            return skip(.skippedSessionInactive, "Skipped live-smoke: session state is '\(sessionState.rawValue)'.")
         }
         if runningRuns > 0 || queuedRuns > 0 || needsApprovalRuns > 0 || busySlots > 0 {
             let counts =
                 "running=\(runningRuns), queued=\(queuedRuns), "
                 + "needs_approval=\(needsApprovalRuns), busy_slots=\(busySlots)"
-            return LiveSmokeReport(
-                ok: false, skipped: true, skipReason: .skippedBusySlots,
-                exitCode: skippedExitCode, sessionState: sessionState,
-                notes: ["Skipped live-smoke due to active workload or busy slots (\(counts))."])
+            return skip(.skippedBusySlots, "Skipped live-smoke due to active workload or busy slots (\(counts)).")
         }
         if isGeminiFrontmost {
-            return LiveSmokeReport(
-                ok: false, skipped: true, skipReason: .skippedUserFrontmost,
-                exitCode: skippedExitCode, sessionState: sessionState,
-                notes: ["Skipped live-smoke because Gemini.app is frontmost."])
+            return skip(.skippedUserFrontmost, "Skipped live-smoke because Gemini.app is frontmost.")
         }
         return nil
     }
@@ -330,8 +310,8 @@ public struct LiveSmokeReport: Codable, Sendable, Equatable {
             "skip_reason": skipReason.map { .string($0.rawValue) } ?? .null,
             "exit_code": .int(Int(exitCode)),
             "version": .string(version),
-            "scope": .string("doctor"),
-            "live_smoke": .bool(true),
+            "scope": "doctor",
+            "live_smoke": true,
             "execution_mode": .string(executionMode),
             "session_state": .string(sessionState.rawValue),
             "initial_frontmost_pid": initialFrontmostPID.map { .int(Int($0)) } ?? .null,
@@ -347,12 +327,9 @@ public struct LiveSmokeReport: Codable, Sendable, Equatable {
                         "detail": step.detail.map(JSONValue.string) ?? .null,
                     ])
                 }),
-            "notes": .array(notes.map { .string(Security.scrubSecrets($0)) }),
+            "notes": .strings(notes.map(Security.scrubSecrets)),
         ]
-        if let stageStatus,
-            let raw = try? JSONEncoder().encode(stageStatus),
-            let stageJSON = try? JSONDecoder().decode(JSONValue.self, from: raw)
-        {
+        if let stageStatus, let stageJSON = try? JSONValue.fromEncodable(stageStatus) {
             obj["stage_status"] = stageJSON
         }
         return .object(obj)
@@ -461,8 +438,7 @@ public enum UnreadSidebarInspector {
     private static let trailingReadyRegex = try? NSRegularExpression(
         pattern: #"(?:^|[,，]\s*)(?:准备就绪|ready)$"#, options: [.caseInsensitive])
     public static func stripTrailingShortcutSuffix(_ raw: String) -> String {
-        var cleaned = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        var cleaned = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmed
         for marker in ["，键盘快捷键为", ", 键盘快捷键为", ", keyboard shortcut", "，keyboard shortcut"] {
             if let r = cleaned.range(of: marker, options: [.caseInsensitive, .backwards]) {
                 cleaned = String(cleaned[..<r.lowerBound]).trimmed
@@ -546,31 +522,20 @@ extension GeminiDriving {
 
     public func resolvePendingConversation(
         _ conv: ConversationRef, knownExistingConversationIds: Set<String>
-    )
-        async throws
-        -> ConversationRef?
-    { nil }
+    ) async throws -> ConversationRef? { nil }
 
     public func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async {
         try? await Task.sleep(nanoseconds: UInt64(max(0.01, maxWait) * 1_000_000_000))
     }
 
-    public func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws
-        -> T
-    {
-        try await body()
-    }
+    public func withBatchFocusScope<T: Sendable>(
+        _ body: @Sendable () async throws -> T
+    ) async throws -> T { try await body() }
 
     public func currentAttachedFolderHint() async -> String? { nil }
-
     public func isUserActivelyUsingGeminiForeground() async -> Bool { false }
-
-    public func isGeminiWindowFrontmost() async -> Bool {
-        await isUserActivelyUsingGeminiForeground()
-    }
-
+    public func isGeminiWindowFrontmost() async -> Bool { await isUserActivelyUsingGeminiForeground() }
     public func hasRecallHold() async -> Bool { false }
-
     public func hasOpenBlockingWindowModal() async -> Bool { false }
 
     public func hasBlockingWindowModalOrRecallHold() async -> Bool {
@@ -579,78 +544,45 @@ extension GeminiDriving {
     }
 
     public func isGeminiParkedOnVirtualStage() async -> Bool { false }
-
     public func isWindowUnparkedOnMainWithStageEnabled() async -> Bool { false }
-
     public func recallWindowToMainDisplay(reason: String) async {}
-
     public func releaseRecallHold(reason: String?) async {}
-
     public func parkWindowOnStageIfEnabled() async {}
-
     public func rescueWindowIfOffscreen() async {}
 
     public func sweepManagedConversationsInSidebar(
-        targetIds: [String],
-        allowScroll: Bool,
-        maxDeletes: Int?,
-        canDelete: (@Sendable (String) async -> Bool)?,
-        shouldAbort: (@Sendable () async -> Bool)?
-    ) async -> SidebarSweepOutcome {
-        SidebarSweepOutcome(failedOrYieldedIds: targetIds)
-    }
+        targetIds: [String], allowScroll: Bool, maxDeletes: Int?,
+        canDelete: (@Sendable (String) async -> Bool)?, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarSweepOutcome { SidebarSweepOutcome(failedOrYieldedIds: targetIds) }
 
     public func extractLatestImage(
-        _ conv: ConversationRef,
-        beforeCardCount: Int,
-        outputPath: String,
-        minShortEdge: Int
+        _ conv: ConversationRef, beforeCardCount: Int, outputPath: String, minShortEdge: Int
     ) async throws -> ExtractedImageResult {
         throw DriverError.notImplemented("Image extraction is not supported by this driver.")
     }
 
-    public func listReadySidebarConversationIds() async throws -> Set<String> {
-        []
-    }
+    public func listReadySidebarConversationIds() async throws -> Set<String> { [] }
 
     public func readSidebarReadySnapshot() async -> SidebarReadySnapshot {
-        let ready = (try? await listReadySidebarConversationIds()) ?? []
-        return SidebarReadySnapshot(readyIds: ready, selectedId: nil)
+        SidebarReadySnapshot(readyIds: (try? await listReadySidebarConversationIds()) ?? [], selectedId: nil)
     }
 
     public func prepareForClipboardOperation() async throws {}
-
     public func stopTurn(_ conversationId: String) async -> Bool { true }
-
     public func stopTurn(_ conversationId: String, allowUnminimize: Bool) async -> Bool {
         await stopTurn(conversationId)
     }
-
     public func isConversationGenerating(_ conversationId: String) async -> Bool { false }
-
-    public func probeConversationGeneration(_ conversationId: String) async
-        -> ConversationGenerationProbe
-    {
+    public func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe {
         await isConversationGenerating(conversationId) ? .generating : .notGenerating
     }
-
     public func dismissOrphanSidebarDeleteModals() async -> Int { 0 }
-
     public func sessionInteractiveState() async -> SessionInteractiveState { .active }
-
     public func sessionExecutionCapability() async -> SessionExecutionCapability {
-        let state = await sessionInteractiveState()
-        return SessionExecutionCapability(
-            interactiveState: state,
-            isSystemSleepingOrDarkWake: false,
-            isStageParkedForHeadlessOrAsleepUI: false
-        )
+        SessionExecutionCapability(interactiveState: await sessionInteractiveState())
     }
-
     public func runLiveSmoke() async -> LiveSmokeReport {
-        LiveSmokeReport(
-            ok: false, exitCode: 1,
-            notes: ["Live smoke is not implemented by this driver."])
+        LiveSmokeReport(ok: false, exitCode: 1, notes: ["Live smoke is not implemented by this driver."])
     }
 }
 
@@ -692,9 +624,7 @@ public enum FailureReasonSanitizer {
         _ raw: String?, stage: String = "turn", runId: String? = nil, slotId: String? = nil,
         conversationId: String? = nil, extraContext: String? = nil
     ) -> String {
-        let cleaned =
-            raw?.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(
-                in: .whitespacesAndNewlines) ?? ""
+        let cleaned = raw?.replacingOccurrences(of: "\u{FFFC}", with: "").trimmed ?? ""
         if !cleaned.isEmpty && !isVagueOrIconOnly(cleaned) { return cleaned }
         let st = stage.trimmed
         let ex = extraContext?.trimmed ?? ""

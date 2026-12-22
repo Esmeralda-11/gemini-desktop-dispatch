@@ -74,6 +74,23 @@ extension GeminiDriver {
         findFirst(in: window, maxDepth: 6, rows: rowLimit, matching: { $0.role == kAXOutlineRole })
     }
 
+    private static func normalizedLabel(_ node: AXNode) -> String {
+        GeminiSelectors.cleanLowerLabel(node.primaryLabel ?? "")
+    }
+
+    private func scanFallbackConversationButtons(
+        in outline: AXUIElement, rowLimit: Int, seen: inout Set<String>
+    ) -> [(id: String, element: AXUIElement, shallow: AXNode)] {
+        findAll(in: outline, maxDepth: 5, rows: rowLimit, matching: Self.isSidebarConversationButtonNode)
+            .compactMap { btnEl in
+                let shallow = ax.readShallowNode(btnEl)
+                guard let cid = Self.extractSidebarConversationId(from: shallow.identifier),
+                    seen.insert(cid).inserted
+                else { return nil }
+                return (cid, btnEl, shallow)
+            }
+    }
+
     internal func visibleSidebarConversationButtonsWithMode(
         in outline: AXUIElement
     ) -> (buttons: [(id: String, button: AXUIElement)], usedNativeVisibleRows: Bool, visibleRowCount: Int) {
@@ -81,14 +98,9 @@ extension GeminiDriver {
         var seen: Set<String> = []
         let buttons: [(id: String, button: AXUIElement)]
         if rowSnap.rows.isEmpty {
-            buttons = findAll(in: outline, maxDepth: 5, rows: Self.sidebarOutlineRowLimit,
-                matching: Self.isSidebarConversationButtonNode
-            ).compactMap { btnEl in
-                guard let cid = Self.extractSidebarConversationId(from: ax.readShallowNode(btnEl).identifier),
-                    seen.insert(cid).inserted
-                else { return nil }
-                return (cid, btnEl)
-            }
+            buttons = scanFallbackConversationButtons(
+                in: outline, rowLimit: Self.sidebarOutlineRowLimit, seen: &seen
+            ).map { ($0.id, $0.element) }
         } else {
             buttons = rowSnap.rows.compactMap { rowEl in
                 guard let matched = extractSidebarRowConversationButton(rowEl),
@@ -100,9 +112,9 @@ extension GeminiDriver {
         return (buttons, rowSnap.isNativeVisible, max(buttons.count, rowSnap.rows.count))
     }
 
-    internal func visibleSidebarConversationButtons(in outline: AXUIElement) -> [(
-        id: String, button: AXUIElement
-    )] {
+    internal func visibleSidebarConversationButtons(
+        in outline: AXUIElement
+    ) -> [(id: String, button: AXUIElement)] {
         visibleSidebarConversationButtonsWithMode(in: outline).buttons
     }
 
@@ -178,32 +190,33 @@ extension GeminiDriver {
     ]
     internal static let deleteCancelButtonLabels: Set<String> = ["cancel", "取消"]
 
+    private func dismissSidebarMenu(
+        forbidEscape: Bool, appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement, pid: pid_t
+    ) async {
+        await ax.dismissMenuSafelyAsync(
+            appEl: appEl, window: window, anchor: anchor, pid: pid,
+            allowEscapeFallback: !forbidEscape && !windowPositioner.isGeminiFrontmost())
+    }
+
     private func pressSidebarContextMenuItem(
         on btn: AXUIElement, menuTitles: Set<String>, forbidEscape: Bool, appEl: AXUIElement,
         window: AXUIElement, pid: pid_t, shouldAbort: (@Sendable () async -> Bool)?
     ) async -> Bool {
         let menuToken = ax.showMenuAsync(btn, timeout: 1.0)
         func dismissMenu() async {
-            let allowEsc = !forbidEscape && !windowPositioner.isGeminiFrontmost()
-            await ax.dismissMenuSafelyAsync(
-                appEl: appEl, window: window, anchor: btn, pid: pid, allowEscapeFallback: allowEsc)
+            await dismissSidebarMenu(forbidEscape: forbidEscape, appEl: appEl, window: window, anchor: btn, pid: pid)
         }
         let menuItem = try? await Self.awaitCondition(
             timeout: 0.85, pollNanoseconds: 35_000_000, evaluateFirst: false
         ) { () -> AXUIElement? in
-            if await shouldAbortSidebarCleanup(shouldAbort) { throw CancellationError() }
-            if menuToken.didOverflow { throw CancellationError() }
+            if await shouldAbortSidebarCleanup(shouldAbort) || menuToken.didOverflow { throw CancellationError() }
             if let err = menuToken.resultError, !AXClient.isActionPotentiallyDelivered(err) {
                 throw CancellationError()
             }
             return ax.findPopupMenuItems(
                 in: ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn),
                 requirePathValue: false
-            ).first {
-                menuTitles.contains(
-                    GeminiSelectors.stripShortcutSuffix($0.node.primaryLabel ?? "")
-                        .trimmedLower)
-            }?.element
+            ).first { menuTitles.contains(Self.normalizedLabel($0.node)) }?.element
         }
         if await shouldAbortSidebarCleanup(shouldAbort) {
             await dismissMenu()
@@ -281,16 +294,12 @@ extension GeminiDriver {
 
     private func findModalButton(_ labels: Set<String>, in modal: AXUIElement) -> AXUIElement? {
         findFirst(in: modal, maxDepth: 6) {
-            $0.role == "AXButton" && $0.enabled != false
-                && labels.contains(
-                    GeminiSelectors.stripShortcutSuffix($0.primaryLabel ?? "")
-                        .trimmedLower)
+            $0.role == "AXButton" && $0.enabled != false && labels.contains(Self.normalizedLabel($0))
         }
     }
 
     internal func isLiveSidebarDeleteModal(_ modal: AXUIElement) async -> Bool {
-        if let snap = try? await snap(modal, maxDepth: 8)
-        {
+        if let snap = try? await snap(modal, maxDepth: 8) {
             return GeminiSelectors.isSidebarDeleteConfirmationModal(snap)
         }
         return findModalButton(Self.deleteConfirmButtonLabels, in: modal) != nil
@@ -374,18 +383,23 @@ extension GeminiDriver {
                 appEl: appEl, window: window, pid: pid, shouldAbort: shouldAbort)
         else { return false }
 
-        func inspectModalAndRow() -> (
-            outlineFound: Bool, modals: [AXUIElement], confirmBtn: AXUIElement?, rowVisible: Bool
-        ) {
+        struct ModalRowSnapshot {
+            let outlineFound: Bool
+            let modals: [AXUIElement]
+            let confirmBtn: AXUIElement?
+            let rowVisible: Bool
+            var isGone: Bool { outlineFound && modals.isEmpty && !rowVisible }
+        }
+        func inspectModalAndRow() -> ModalRowSnapshot {
             let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
             let confirm = Self.firstResolvedCandidate(in: modals) { modal in
                 findModalButton(Self.deleteConfirmButtonLabels, in: modal)
             }
             guard let outline = findSidebarOutlineElement(in: window) else {
-                return (false, modals, confirm, true)
+                return ModalRowSnapshot(outlineFound: false, modals: modals, confirmBtn: confirm, rowVisible: true)
             }
             let rowVis = visibleSidebarConversationButtons(in: outline).contains { $0.id == convId }
-            return (true, modals, confirm, rowVis)
+            return ModalRowSnapshot(outlineFound: true, modals: modals, confirmBtn: confirm, rowVisible: rowVis)
         }
 
         func settleConfirmedDelete() async -> Bool {
@@ -402,7 +416,7 @@ extension GeminiDriver {
                 if isHardAbort() { throw CancellationError() }
                 let st = inspectModalAndRow()
                 if st.confirmBtn != nil { return true }
-                return (st.outlineFound && st.modals.isEmpty && !st.rowVisible) ? false : nil
+                return st.isGone ? false : nil
             }
             if ready == false { return await settleConfirmedDelete() }
             guard ready == true, !isHardAbort(), let confirmBtn = inspectModalAndRow().confirmBtn else { break }
@@ -414,14 +428,12 @@ extension GeminiDriver {
                 timeout: waitTimeout, pollNanoseconds: 60_000_000, evaluateFirst: false
             ) { () -> Bool? in
                 if Task.isCancelled { throw CancellationError() }
-                let st = inspectModalAndRow()
-                return (st.outlineFound && st.modals.isEmpty && !st.rowVisible) ? true : nil
+                return inspectModalAndRow().isGone ? true : nil
             }
             if gone == true { return await settleConfirmedDelete() }
             if inspectModalAndRow().modals.isEmpty { break }
         }
-        let end = inspectModalAndRow()
-        if end.outlineFound && end.modals.isEmpty && !end.rowVisible { return await settleConfirmedDelete() }
+        if inspectModalAndRow().isGone { return await settleConfirmedDelete() }
         // Catch both already-mounted AND late-sliding (`80-250ms` AXSheet animation) delete confirmation
         // modals on abort/timeout/foreground switch and click "取消 / Cancel" cleanly.
         _ = await Self.sweepLateOrphanDeleteConfirmationModals(
@@ -432,9 +444,7 @@ extension GeminiDriver {
                 where await self.isLiveSidebarDeleteModal(m) { return true }
                 return false
             })
-        let allowEsc = !forbidEscape && !windowPositioner.isGeminiFrontmost()
-        await ax.dismissMenuSafelyAsync(
-            appEl: appEl, window: window, anchor: btn, pid: pid, allowEscapeFallback: allowEsc)
+        await dismissSidebarMenu(forbidEscape: forbidEscape, appEl: appEl, window: window, anchor: btn, pid: pid)
         return false
     }
 
@@ -467,7 +477,7 @@ extension GeminiDriver {
         var alreadyMissing: [String] = []
         var notVisible: [String] = []
         var yielded = invalidIds
-        var settled = Set<String>(invalidIds)
+        var settled = Set(invalidIds)
         var aborted = false
         var hitDeleteLimit = false
         var startedAtTop = true
@@ -477,10 +487,15 @@ extension GeminiDriver {
         var scrollPages = 0
         var cachedPage: SidebarPageSnapshot?
         func abortIfNeeded() async -> Bool {
-            guard Task.isCancelled ? true : ((await shouldAbort?()) == true) else { return false }
-            aborted = true
-            return true
+            var shouldStop = Task.isCancelled
+            if !shouldStop, let check = shouldAbort { shouldStop = await check() }
+            if shouldStop { aborted = true }
+            return shouldStop
         }
+        func waitScrollSettle() async {
+            if scrollSettleNanoseconds > 0 { try? await Task.sleep(nanoseconds: scrollSettleNanoseconds) }
+        }
+        func hasUnsettled() -> Bool { orderedTargets.contains { !settled.contains($0) } }
         func isUnresolved(_ cid: String) -> Bool { orderedTargets.contains(cid) && !settled.contains(cid) }
         func yield(_ cid: String) {
             settled.insert(cid)
@@ -491,6 +506,18 @@ extension GeminiDriver {
             let visRows = max(snap.visibleIds.count, snap.visibleRowCount)
             return snap.totalRowCount > 0 && visRows >= snap.totalRowCount && (snap.scrollValue ?? 0) <= 0.01
         }
+        func hitLimit() -> Bool {
+            guard let limit = deleteLimit, deleted.count >= limit else { return false }
+            hitDeleteLimit = true
+            return true
+        }
+        func nextPage() async -> SidebarPageSnapshot {
+            if let reused = cachedPage {
+                cachedPage = nil
+                return reused
+            }
+            return await inspectPage()
+        }
 
         if allowScroll {
             if await abortIfNeeded() { return SidebarSweepOutcome(failedOrYieldedIds: invalidIds + orderedTargets) }
@@ -498,31 +525,21 @@ extension GeminiDriver {
             if initial.draftDisposition == .yieldAllWithoutEscape {
                 return SidebarSweepOutcome(failedOrYieldedIds: invalidIds + orderedTargets)
             }
-            if initial.hasVerticalScrollBar, (initial.scrollValue ?? 0) > 0.01 {
-                if scrollTo(0.0) {
-                    didScroll = true
-                    if scrollSettleNanoseconds > 0 { try? await Task.sleep(nanoseconds: scrollSettleNanoseconds) }
-                    let topCheck = await inspectPage()
-                    startedAtTop = !topCheck.hasVerticalScrollBar || (topCheck.scrollValue ?? 1.0) <= 0.02
-                    cachedPage = topCheck
-                } else {
-                    startedAtTop = false
-                    cachedPage = initial
-                }
+            if initial.hasVerticalScrollBar, (initial.scrollValue ?? 0) > 0.01, scrollTo(0.0) {
+                didScroll = true
+                await waitScrollSettle()
+                let topCheck = await inspectPage()
+                startedAtTop = !topCheck.hasVerticalScrollBar || (topCheck.scrollValue ?? 1.0) <= 0.02
+                cachedPage = topCheck
             } else {
+                startedAtTop = !initial.hasVerticalScrollBar || (initial.scrollValue ?? 0) <= 0.01
                 cachedPage = initial
             }
         }
 
-        sweepLoop: while orderedTargets.contains(where: { !settled.contains($0) }) {
+        sweepLoop: while hasUnsettled() {
             if await abortIfNeeded() { break }
-            let page: SidebarPageSnapshot
-            if let reused = cachedPage {
-                page = reused
-                cachedPage = nil
-            } else {
-                page = await inspectPage()
-            }
+            let page = await nextPage()
             if page.draftDisposition == .yieldAllWithoutEscape {
                 aborted = true
                 break
@@ -531,10 +548,7 @@ extension GeminiDriver {
             if !visibleHits.isEmpty {
                 var deletedAny = false
                 for cid in visibleHits {
-                    if let limit = deleteLimit, deleted.count >= limit {
-                        hitDeleteLimit = true
-                        break sweepLoop
-                    }
+                    if hitLimit() { break sweepLoop }
                     if await abortIfNeeded() { break sweepLoop }
                     let liveDraft = checkLiveDraft?() ?? page.draftDisposition
                     if liveDraft == .yieldAllWithoutEscape {
@@ -553,10 +567,7 @@ extension GeminiDriver {
                         settled.insert(cid)
                         deleted.append(cid)
                         deletedAny = true
-                        if let limit = deleteLimit, deleted.count >= limit {
-                            hitDeleteLimit = true
-                            break sweepLoop
-                        }
+                        if hitLimit() { break sweepLoop }
                     } else {
                         yield(cid)
                         if await abortIfNeeded() { break sweepLoop }
@@ -564,7 +575,7 @@ extension GeminiDriver {
                 }
                 if deletedAny { continue sweepLoop }
             }
-            if !orderedTargets.contains(where: { !settled.contains($0) }) || !allowScroll { break }
+            if !hasUnsettled() || !allowScroll { break }
             if isAtBottomOrSingleScreen(page) {
                 if bottomConfirmDelayNanoseconds > 0 {
                     try? await Task.sleep(nanoseconds: bottomConfirmDelayNanoseconds)
@@ -588,14 +599,14 @@ extension GeminiDriver {
             guard scrollTo(targetVal) else { break }
             didScroll = true
             scrollPages += 1
-            if scrollSettleNanoseconds > 0 { try? await Task.sleep(nanoseconds: scrollSettleNanoseconds) }
+            await waitScrollSettle()
             var after = await inspectPage()
             if !page.visibleIds.isEmpty && !after.visibleIds.isEmpty
                 && Set(page.visibleIds).isDisjoint(with: Set(after.visibleIds))
             {
                 let halfVal = curVal + (targetVal - curVal) * 0.5
                 if halfVal > curVal + 0.002, scrollTo(halfVal) {
-                    if scrollSettleNanoseconds > 0 { try? await Task.sleep(nanoseconds: scrollSettleNanoseconds) }
+                    await waitScrollSettle()
                     after = await inspectPage()
                 }
                 if !after.visibleIds.isEmpty && Set(page.visibleIds).isDisjoint(with: Set(after.visibleIds)) {
@@ -659,58 +670,52 @@ extension GeminiDriver {
         canDelete: (@Sendable (String) async -> Bool)?, shouldAbort: (@Sendable () async -> Bool)?
     ) async -> SidebarSweepOutcome {
         guard !targetIds.isEmpty else { return SidebarSweepOutcome() }
-        if await shouldAbortSidebarCleanup(shouldAbort) {
-            return SidebarSweepOutcome(failedOrYieldedIds: targetIds)
-        }
+        let yieldedAll = SidebarSweepOutcome(failedOrYieldedIds: targetIds)
+        if await shouldAbortSidebarCleanup(shouldAbort) { return yieldedAll }
         return await withBackgroundSidebarWindow { window, pid -> SidebarSweepOutcome? in
-            if await shouldAbortSidebarCleanup(shouldAbort) {
-                return SidebarSweepOutcome(failedOrYieldedIds: targetIds)
-            }
+            guard !(await shouldAbortSidebarCleanup(shouldAbort)) else { return yieldedAll }
             _ = await clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
-            guard let initialOutline = findSidebarOutlineElement(in: window) else {
-                return SidebarSweepOutcome(failedOrYieldedIds: targetIds)
-            }
+            guard let initialOutline = findSidebarOutlineElement(in: window) else { return yieldedAll }
             var cachedOutline: AXUIElement? = initialOutline
             var cachedBar: AXUIElement? = ax.findVerticalScrollBar(for: initialOutline)
             var knownSelectedId = readSelectedSidebarConversationId(in: window)
             var probedTopSelection = (cachedBar.flatMap { ax.readScrollBarValue($0) } ?? 0) <= 0.02
             let appEl = ax.appElement(for: pid)
+            func refreshOutlineAndBar() {
+                cachedOutline = self.findSidebarOutlineElement(in: window)
+                cachedBar = cachedOutline.flatMap { self.ax.findVerticalScrollBar(for: $0) }
+            }
             return await Self.executeSidebarSweep(
                 targetIds: targetIds, allowScroll: allowScroll, maxDeletes: maxDeletes,
                 inspectPage: {
                     var snap = self.snapshotSidebarPage(
                         in: window, outline: cachedOutline, scrollBar: cachedBar, checkDraft: false)
                     if snap.totalRowCount == 0 || (snap.hasVerticalScrollBar && snap.scrollValue == nil) {
-                        cachedOutline = self.findSidebarOutlineElement(in: window)
-                        cachedBar = cachedOutline.flatMap { self.ax.findVerticalScrollBar(for: $0) }
+                        refreshOutlineAndBar()
                         snap = self.snapshotSidebarPage(
                             in: window, outline: cachedOutline, scrollBar: cachedBar, checkDraft: false)
                     }
                     if !probedTopSelection, (snap.scrollValue ?? 1.0) <= 0.02 {
                         probedTopSelection = true
-                        if knownSelectedId == nil {
-                            knownSelectedId = self.readSelectedSidebarConversationId(in: window, visibleOnly: true)
-                        }
+                        knownSelectedId =
+                            knownSelectedId ?? self.readSelectedSidebarConversationId(in: window, visibleOnly: true)
                     }
                     return snap
                 },
                 scrollTo: { nextValue in
                     if let bar = cachedBar, self.ax.setScrollBarValue(nextValue, on: bar) { return true }
-                    cachedOutline = self.findSidebarOutlineElement(in: window)
-                    cachedBar = cachedOutline.flatMap { self.ax.findVerticalScrollBar(for: $0) }
+                    refreshOutlineAndBar()
                     return cachedBar.map { self.ax.setScrollBarValue(nextValue, on: $0) } ?? false
                 },
                 resetScrollToTop: { _ = self.resetSidebarScrollIfDisplaced(in: window, threshold: 0.0) },
                 checkLiveDraft: {
                     guard self.hasUnsentUserComposerDraft(in: window) else { return .clear }
-                    if let liveSel = self.readSelectedSidebarConversationId(in: window, visibleOnly: true) {
-                        knownSelectedId = liveSel
+                    if let sel = self.readSelectedSidebarConversationId(in: window, visibleOnly: true)
+                        ?? knownSelectedId
+                    {
+                        knownSelectedId = sel
                         return Self.evaluateSidebarDraftDisposition(
-                            hasUnsentDraft: true, selectedConversationId: liveSel)
-                    }
-                    if let known = knownSelectedId {
-                        return Self.evaluateSidebarDraftDisposition(
-                            hasUnsentDraft: true, selectedConversationId: known)
+                            hasUnsentDraft: true, selectedConversationId: sel)
                     }
                     return self.currentSidebarDraftDisposition(in: window)
                 },
@@ -722,7 +727,7 @@ extension GeminiDriver {
                             shouldAbort: shouldAbort)
                     }
                 })
-        } ?? SidebarSweepOutcome(failedOrYieldedIds: targetIds)
+        } ?? yieldedAll
     }
 
     // MARK: - Sidebar Selection & Live Element Finders
@@ -738,7 +743,7 @@ extension GeminiDriver {
                 $0.role == "AXButton"
                     && ($0.identifier == "sidebar_toggle"
                         || ["toggle sidebar", "open/close sidebar", "打开/关闭边栏"].contains(
-                            GeminiSelectors.stripShortcutSuffix($0.primaryLabel ?? "").lowercased()))
+                            Self.normalizedLabel($0)))
             })
         else { return false }
         _ = ax.press(toggle)
@@ -765,49 +770,40 @@ extension GeminiDriver {
     }
 
     internal func buildSyncOutlineSnapshot(_ outline: AXUIElement, rowLimit: Int) -> AXNode? {
+        func makeRow(_ shallow: AXNode, selected: Bool) -> AXNode {
+            var btn = shallow
+            if selected && btn.selected != true { btn.selected = true }
+            return AXNode(role: "AXRow", selected: selected, children: [btn])
+        }
         var selectedIds: Set<String> = []
-        var selectedFallbackNodes: [String: AXNode] = [:]
+        var selectedFallbacks: [String: AXNode] = [:]
         for selRow in ax.copyElementArrayAttribute(outline, attribute: kAXSelectedRowsAttribute) {
             guard let matched = extractSidebarRowConversationButton(selRow) else { continue }
-            var shallow = matched.shallow
             selectedIds.insert(matched.id)
-            if shallow.selected != true { shallow.selected = true }
-            selectedFallbackNodes[matched.id] = AXNode(role: "AXRow", selected: true, children: [shallow])
+            selectedFallbacks[matched.id] = makeRow(matched.shallow, selected: true)
         }
-        func appendSelectedFallbacks(into nodes: inout [AXNode], seen: inout Set<String>) {
-            for selId in selectedIds where seen.insert(selId).inserted {
-                if let extra = selectedFallbackNodes[selId] { nodes.append(extra) }
-            }
-        }
-        let effectiveLimit = max(1, rowLimit)
+        let limit = max(1, rowLimit)
         let rawRows = ax.copyElementArrayAttribute(outline, attribute: kAXRowsAttribute)
-        let rows = !rawRows.isEmpty ? Array(rawRows.prefix(effectiveLimit)) : ax.findAllElements(
-            in: outline, maxDepth: 2, outlineRowLimit: effectiveLimit, skipMessageListRows: false
+        let rows = !rawRows.isEmpty ? Array(rawRows.prefix(limit)) : ax.findAllElements(
+            in: outline, maxDepth: 2, outlineRowLimit: limit, skipMessageListRows: false
         ) { $0.role == "AXRow" }
         var seenIds: Set<String> = []
-        var builtRows: [AXNode] = rows.prefix(effectiveLimit).compactMap { rowEl in
-            guard let matched = extractSidebarRowConversationButton(rowEl),
-                seenIds.insert(matched.id).inserted
+        var builtRows: [AXNode] = rows.prefix(limit).compactMap { rowEl in
+            guard let matched = extractSidebarRowConversationButton(rowEl), seenIds.insert(matched.id).inserted
             else { return nil }
-            var shallow = matched.shallow
             let selected = isSidebarRowSelected(
-                rowEl, inOutlineSelectedRows: selectedIds.contains(matched.id), buttonSelected: shallow.selected)
-            if selected && shallow.selected != true { shallow.selected = true }
-            return AXNode(role: "AXRow", selected: selected, children: [shallow])
+                rowEl, inOutlineSelectedRows: selectedIds.contains(matched.id),
+                buttonSelected: matched.shallow.selected)
+            return makeRow(matched.shallow, selected: selected)
         }
         if builtRows.isEmpty {
-            let buttons = findAll(in: outline, maxDepth: 5, rows: effectiveLimit,
-                matching: Self.isSidebarConversationButtonNode)
-            builtRows = buttons.compactMap { btnEl in
-                var s = ax.readShallowNode(btnEl)
-                guard let cid = Self.extractSidebarConversationId(from: s.identifier),
-                    seenIds.insert(cid).inserted
-                else { return nil }
-                if selectedIds.contains(cid) && s.selected != true { s.selected = true }
-                return AXNode(role: "AXRow", selected: s.selected, children: [s])
+            builtRows = scanFallbackConversationButtons(in: outline, rowLimit: limit, seen: &seenIds).map {
+                makeRow($0.shallow, selected: selectedIds.contains($0.id) || ($0.shallow.selected == true))
             }
         }
-        appendSelectedFallbacks(into: &builtRows, seen: &seenIds)
+        for selId in selectedIds where seenIds.insert(selId).inserted {
+            if let extra = selectedFallbacks[selId] { builtRows.append(extra) }
+        }
         return builtRows.isEmpty ? nil : AXNode(role: kAXOutlineRole, children: builtRows)
     }
 
@@ -868,16 +864,18 @@ extension GeminiDriver {
         if findActiveExitTempChatButton(in: window) != nil { return true }
         let selectedId = selectedSidebarConversationId
             ?? readSelectedSidebarConversationId(in: window, visibleOnly: true)
-        if let sel = selectedId?.trimmed, sel.hasPrefix("c_") {
-            return false
-        }
+        if let sel = selectedId?.trimmed, sel.hasPrefix("c_") { return false }
         let rightPane = rightPane(in: window)
         let skipMsgRoles = Self.nonControlRoles.union(["AXRow", "AXTable"])
-        if findFirst(in: rightPane, maxDepth: 10, skipRoles: skipMsgRoles,
+        if findFirst(
+            in: rightPane, maxDepth: 10, skipRoles: skipMsgRoles,
             matching: GeminiSelectors.isTemporaryChatComposerNode) != nil
-        { return true }
+        {
+            return true
+        }
         guard !hasActiveMessageRows(in: rightPane, window: window) else { return false }
-        return findFirst(in: rightPane, maxDepth: 10, skipRoles: skipMsgRoles,
+        return findFirst(
+            in: rightPane, maxDepth: 10, skipRoles: skipMsgRoles,
             matching: GeminiSelectors.isTemporaryChatBannerNode) != nil
     }
 

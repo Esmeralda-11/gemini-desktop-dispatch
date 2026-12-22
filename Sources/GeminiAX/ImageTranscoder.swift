@@ -39,12 +39,8 @@ public struct PreparedReferenceImage: Sendable, Equatable {
     public let data: Data
     public let utType: UTType
     public let fileExtension: String
-    public let width, height: Int
-
-    public init(data: Data, utType: UTType, fileExtension: String, width: Int, height: Int) {
-        (self.data, self.utType, self.fileExtension, self.width, self.height) =
-            (data, utType, fileExtension, width, height)
-    }
+    public let width: Int
+    public let height: Int
 }
 
 /// Stateless reference-image downscaler, 1-byte/pixel `.alphaOnly` transparency scanner,
@@ -96,7 +92,7 @@ public enum ImageTranscoder {
         jpegQuality: Double = defaultReferenceJPEGQuality
     ) throws -> PreparedReferenceImage {
         try autoreleasepool {
-            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: imagePath) as CFURL, nil) else {
+            guard let source = CGImageSourceCreateWithURL(imagePath.fileURL as CFURL, nil) else {
                 throw ClipboardGuardError.unreadableSourceImage(imagePath)
             }
             let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
@@ -165,7 +161,7 @@ public enum ImageTranscoder {
     ) throws -> URL {
         pruneStagedReferenceFiles(in: directory, olderThan: ttlSeconds, now: now)
         let stagedURL = directory.appendingPathComponent(
-            "gdd-ref-\(UUID().uuidString.lowercased()).\(prepared.fileExtension)")
+            "gdd-ref-\(String.lowerUUID()).\(prepared.fileExtension)")
         do {
             try GDDPaths.atomicWritePrivate(prepared.data, to: stagedURL, preserveExistingParentPermissions: false)
         } catch let secErr as SecurityError {
@@ -204,7 +200,7 @@ public enum ImageTranscoder {
         rawData: Data, outputPath: String, minShortEdge: Int = 1024
     ) throws -> ExtractedImageResult {
         try autoreleasepool {
-            let targetURL = URL(fileURLWithPath: try Security.validateOutputPath(outputPath)).standardizedFileURL
+            let targetURL = try Security.validateOutputPath(outputPath).fileURL.standardizedFileURL
             if Security.isSymlink(targetURL.path) { throw SecurityError.symlinkRejected(targetURL.path) }
             let parentURL = targetURL.deletingLastPathComponent()
             if Security.isSymlink(parentURL.path) { throw SecurityError.symlinkRejected(parentURL.path) }

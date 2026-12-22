@@ -127,8 +127,6 @@ public struct DaemonCLIOptions: Sendable, Equatable {
     public var noBackgroundKeeper = false
     public var autoEnsure = false
 
-    public init() {}
-
     public var resolvedStateDirURL: URL? {
         GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath, lockPath: lockPath)
     }
@@ -231,7 +229,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
     }
 
     public init(
-        requestId: String = "rpc-\(UUID().uuidString.prefix(12).lowercased())", method: DaemonRPCMethod,
+        requestId: String = "rpc-\(String.lowerUUID(prefix: 12))", method: DaemonRPCMethod,
         identity: DaemonClientIdentity, toolName: String? = nil, arguments: JSONValue? = nil,
         stageDirective: StageDirective? = nil
     ) {
@@ -317,21 +315,15 @@ public struct DaemonRPCResponse: Codable, Sendable, Equatable {
 }
 
 public struct BinaryFingerprint: Sendable, Equatable {
-    public var dev: dev_t
+    public var dev: dev_t = 0
     public var ino: UInt64
     public var size: Int64
     public var mtimeSec: Int
-    public var mtimeNsec: Int
+    public var mtimeNsec: Int = 0
     public var mtimeEpochNs: Int64 { Int64(mtimeSec) * 1_000_000_000 + Int64(mtimeNsec) }
+}
 
-    public init(dev: dev_t = 0, ino: UInt64, size: Int64, mtimeSec: Int, mtimeNsec: Int = 0) {
-        self.dev = dev
-        self.ino = ino
-        self.size = size
-        self.mtimeSec = mtimeSec
-        self.mtimeNsec = mtimeNsec
-    }
-
+extension BinaryFingerprint {
     public init(stat st: Darwin.stat) {
         self.init(
             dev: st.st_dev, ino: st.st_ino, size: st.st_size, mtimeSec: st.st_mtimespec.tv_sec,
@@ -369,7 +361,7 @@ public final class DaemonUpgradeWatcher: Sendable {
 
     public static func resolveCanonicalExecutablePath(_ path: String) -> String {
         var st = Darwin.stat()
-        let url = URL(fileURLWithPath: path)
+        let url = path.fileURL
         return
             ((Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK)
             || FileManager.default.fileExists(atPath: path))
@@ -388,7 +380,7 @@ public final class DaemonUpgradeWatcher: Sendable {
         nowEpochNs: @escaping @Sendable () -> Int64 = { Int64(Date.nowUnix * 1_000_000_000) },
         statProvider: @escaping StatProvider = DaemonUpgradeWatcher.liveStat
     ) {
-        self.rawExecPath = URL(fileURLWithPath: execPath).standardizedFileURL.path
+        self.rawExecPath = execPath.fileURL.standardizedFileURL.path
         self.execPath = Self.resolveCanonicalExecutablePath(execPath)
         self.bootFingerprint = bootFingerprint
         self.expectedUID = expectedUID

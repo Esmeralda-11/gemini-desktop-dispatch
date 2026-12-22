@@ -4,16 +4,9 @@ import os
 
 public struct ContextFileSpec: Codable, Sendable, Equatable {
     public var path: String
-    public var startLine: Int?
-    public var endLine: Int?
-    public var asName: String?
-
-    public init(path: String, startLine: Int? = nil, endLine: Int? = nil, asName: String? = nil) {
-        self.path = path
-        self.startLine = startLine
-        self.endLine = endLine
-        self.asName = asName
-    }
+    public var startLine: Int? = nil
+    public var endLine: Int? = nil
+    public var asName: String? = nil
 }
 
 public struct PackedContext: Sendable, Equatable {
@@ -26,41 +19,17 @@ public struct PackedContext: Sendable, Equatable {
 }
 
 public struct StatusBeacon: Codable, Sendable, Equatable {
-    public var schema: String?
-    public var runNonce: String?
-    public var status: String?
-    public var summary: String?
-    public var outputs: [String]?
-    public var blockingIssues: [String]?
+    public var schema: String? = nil
+    public var runNonce: String? = nil
+    public var status: String? = nil
+    public var summary: String? = nil
+    public var outputs: [String]? = nil
+    public var blockingIssues: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case schema, status, summary, outputs
         case runNonce = "run_nonce"
         case blockingIssues = "blocking_issues"
-    }
-
-    public init(
-        schema: String? = nil, runNonce: String? = nil, status: String? = nil, summary: String? = nil,
-        outputs: [String]? = nil, blockingIssues: [String]? = nil
-    ) {
-        self.schema = schema
-        self.runNonce = runNonce
-        self.status = status
-        self.summary = summary
-        self.outputs = outputs
-        self.blockingIssues = blockingIssues
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        schema = try c.decodeIfPresent(String.self, forKey: .schema)
-        runNonce = try c.decodeIfPresent(String.self, forKey: .runNonce)
-        summary = try c.decodeIfPresent(String.self, forKey: .summary)
-        let rawStatus = (try c.decodeIfPresent(String.self, forKey: .status))?
-            .lowerTrimmed
-        status = (rawStatus == "completed") ? "done" : rawStatus
-        outputs = try c.decodeIfPresent([String].self, forKey: .outputs)
-        blockingIssues = try c.decodeIfPresent([String].self, forKey: .blockingIssues)
     }
 
     public static func normalizeNonce(_ raw: String?) -> String {
@@ -71,6 +40,20 @@ public struct StatusBeacon: Codable, Sendable, Equatable {
         let lhs = normalizeNonce(expected)
         let rhs = normalizeNonce(candidate)
         return !lhs.isEmpty && !rhs.isEmpty && lhs == rhs
+    }
+}
+
+extension StatusBeacon {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try c.decodeIfPresent(String.self, forKey: .schema)
+        runNonce = try c.decodeIfPresent(String.self, forKey: .runNonce)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        let rawStatus = (try c.decodeIfPresent(String.self, forKey: .status))?
+            .lowerTrimmed
+        status = (rawStatus == "completed") ? "done" : rawStatus
+        outputs = try c.decodeIfPresent([String].self, forKey: .outputs)
+        blockingIssues = try c.decodeIfPresent([String].self, forKey: .blockingIssues)
     }
 }
 
@@ -96,9 +79,9 @@ public struct HarvestReport: Codable, Sendable, Equatable {
         return .object(
             [
                 "slot_id": .string(slotId), "mode": .string(mode), "ahead_commits": .int(aheadCommits),
-                "changed_files": .array(changedFiles.map(JSONValue.string)),
-                "output_files": .array(outputFiles.map(JSONValue.string)),
-                "warnings": .array(warnings.map(JSONValue.string)),
+                "changed_files": .strings(changedFiles),
+                "output_files": .strings(outputFiles),
+                "warnings": .strings(warnings),
             ].merging(opt.compactMapValues { $0 }) { _, new in new })
     }
 }
@@ -131,7 +114,7 @@ internal final class WatchSettleBox: Sendable {
 
 extension WorkspaceEngine {
     public func readValidBeacon(slotPath: String, expectedNonce: String) -> StatusBeacon? {
-        let url = URL(fileURLWithPath: slotPath).appendingPathComponent("STATUS.json")
+        let url = slotPath.fileURL.appendingPathComponent("STATUS.json")
         guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
             let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data),
             StatusBeacon.matchesNormalizedNonce(expectedNonce, candidate: beacon.runNonce)
@@ -240,7 +223,7 @@ extension WorkspaceEngine {
         var cleanMergeable: Bool?
         var primaryMarkdown: String?
         let beacon = readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce)
-        let outDir = URL(fileURLWithPath: slotPath).appendingPathComponent("outputs", isDirectory: true)
+        let outDir = slotPath.dirURL.appendingPathComponent("outputs", isDirectory: true)
         let runArtifactDir = runsRoot.appendingPathComponent(runId, isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(runArtifactDir)
         if FileManager.default.fileExists(atPath: outDir.path), !Security.isSymlink(outDir.path) {
@@ -252,14 +235,16 @@ extension WorkspaceEngine {
                 primaryMarkdown: &primaryMarkdown, warnings: &warnings)
         }
         if mode == "git", let srcRepo = sourceRepo, let base = baseCommit, let br = branch {
-            let slotURL = URL(fileURLWithPath: slotPath, isDirectory: true)
+            let slotURL = slotPath.dirURL
             let ws = slotURL.appendingPathComponent("workspace", isDirectory: true)
             guard Self.isValidIsolatedGitWorktreeRoot(ws, expectedParent: slotURL) else {
                 throw SecurityError.symlinkRejected(
                     "Slot git workspace '\(ws.path)' failed isolated real-directory integrity check.")
             }
-            let st = try await Self.runGitAsync(
-                cwd: ws, args: ["status", "--porcelain=v1", "-z", "-uall"])
+            func gitWS(_ args: [String]) async throws -> SubprocessResult {
+                try await Self.runGitAsync(cwd: ws, args: args)
+            }
+            let st = try await gitWS(["status", "--porcelain=v1", "-z", "-uall"])
             if st.exitCode == 0 {
                 var safePaths: [String] = []
                 var blockedStagingPaths: [String] = []
@@ -277,49 +262,33 @@ extension WorkspaceEngine {
                     }
                 }
                 if !blockedStagingPaths.isEmpty {
-                    _ = try await Self.runGitAsync(
-                        cwd: ws, args: ["reset", "-q", "HEAD", "--"] + blockedStagingPaths)
+                    _ = try await gitWS(["reset", "-q", "HEAD", "--"] + blockedStagingPaths)
                 }
                 if !safePaths.isEmpty {
-                    _ = try await Self.runGitAsync(cwd: ws, args: ["add", "-A", "--"] + safePaths)
+                    _ = try await gitWS(["add", "-A", "--"] + safePaths)
                 }
-                if (try await Self.runGitAsync(cwd: ws, args: ["diff", "--cached", "--quiet"])).exitCode
-                    == 1
-                {
+                if (try await gitWS(["diff", "--cached", "--quiet"])).exitCode == 1 {
                     let preStagedBlocked = Self.parseNulPaths(
-                        (try await Self.runGitAsync(cwd: ws, args: ["diff", "--cached", "--name-only", "-z"]))
-                            .stdout
+                        (try await gitWS(["diff", "--cached", "--name-only", "-z"])).stdout
                     ).filter {
-                        Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind
-                            != .ok
+                        Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind != .ok
                     }
                     if !preStagedBlocked.isEmpty {
-                        _ = try await Self.runGitAsync(
-                            cwd: ws, args: ["reset", "-q", "HEAD", "--"] + preStagedBlocked)
+                        _ = try await gitWS(["reset", "-q", "HEAD", "--"] + preStagedBlocked)
                     }
-                    if (try await Self.runGitAsync(cwd: ws, args: ["diff", "--cached", "--quiet"])).exitCode
-                        == 1
-                    {
-                        _ = try await Self.runGitAsync(
-                            cwd: ws,
-                            args: [
-                                "-c", "user.name=gdd", "-c", "user.email=gdd@local", "commit", "-m",
-                                "gdd(\(slotId)): \(runId)",
-                            ])
+                    if (try await gitWS(["diff", "--cached", "--quiet"])).exitCode == 1 {
+                        _ = try await gitWS([
+                            "-c", "user.name=gdd", "-c", "user.email=gdd@local", "commit", "-m",
+                            "gdd(\(slotId)): \(runId)",
+                        ])
                     }
                 }
             }
-            let head = (try await Self.runGitAsync(cwd: ws, args: ["rev-parse", "HEAD"])).stdoutString
-                .trimmed
-            aheadCommits =
-                Int(
-                    (try await Self.runGitAsync(cwd: ws, args: ["rev-list", "--count", "\(base)..\(head)"]))
-                        .stdoutString.trimmed) ?? 0
+            let head = (try await gitWS(["rev-parse", "HEAD"])).stdoutString.trimmed
+            aheadCommits = Int((try await gitWS(["rev-list", "--count", "\(base)..\(head)"])).stdoutString.trimmed) ?? 0
             if aheadCommits > 0 {
-                changedFiles = Self.parseNulPaths(
-                    (try await Self.runGitAsync(
-                        cwd: ws, args: ["diff", "--name-only", "-z", "\(base)..\(head)"]))
-                        .stdout)
+                let diffOut = (try await gitWS(["diff", "--name-only", "-z", "\(base)..\(head)"])).stdout
+                changedFiles = Self.parseNulPaths(diffOut)
                 let blocked = changedFiles.filter {
                     Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind != .ok
                 }
@@ -327,34 +296,29 @@ extension WorkspaceEngine {
                     throw SecurityError.sensitivePathBlocked(
                         "Refusing to fetch branch with sensitive files: \(blocked.joined(separator: ", "))")
                 }
-                let patchRes = try await Self.runGitAsync(
-                    cwd: ws, args: ["diff", "--binary", "\(base)..\(head)"])
+                let patchRes = try await gitWS(["diff", "--binary", "\(base)..\(head)"])
                 let patchText = String(decoding: patchRes.stdout, as: UTF8.self)
                 let scrubbedPatchText = Security.scrubSecrets(patchText)
-                let patchHasSecrets = (scrubbedPatchText != patchText)
                 let pURL = runArtifactDir.appendingPathComponent("changes.patch")
-                if patchHasSecrets {
+                patchPath = pURL.path
+                if scrubbedPatchText != patchText {
                     warnings.append(
                         "Outbound patch 'changes.patch' contained secret/credential material; "
-                            + "redacted patch saved and git fetch into source repo blocked for manual review."
-                    )
+                            + "redacted patch saved and git fetch into source repo blocked for manual review.")
                     try GDDPaths.atomicWritePrivate(Data(scrubbedPatchText.utf8), to: pURL)
-                    patchPath = pURL.path
                     cleanMergeable = false
                 } else {
                     try GDDPaths.atomicWritePrivate(patchRes.stdout, to: pURL)
-                    patchPath = pURL.path
                     let refSpec =
                         br.hasPrefix("gemini/slot-")
                         ? "+refs/heads/\(br):refs/heads/\(br)" : "refs/heads/\(br):refs/heads/\(br)"
-                    let fetch = try await Self.runGitAsync(
-                        cwd: URL(fileURLWithPath: srcRepo), args: ["fetch", ws.path, refSpec])
+                    let srcURL = srcRepo.fileURL
+                    let fetch = try await Self.runGitAsync(cwd: srcURL, args: ["fetch", ws.path, refSpec])
                     if fetch.exitCode != 0 {
                         warnings.append("git fetch branch warning: \(fetch.stderrString.prefix(160))")
                     }
                     cleanMergeable =
-                        (try await Self.runGitAsync(
-                            cwd: URL(fileURLWithPath: srcRepo), args: ["apply", "--3way", "--check", pURL.path]))
+                        (try await Self.runGitAsync(cwd: srcURL, args: ["apply", "--3way", "--check", pURL.path]))
                         .exitCode == 0
                 }
             }
@@ -425,7 +389,7 @@ extension WorkspaceEngine {
         for item in files {
             let valid = try Security.validateInputFile(item.path)
             let name = try Self.resolveInputFileName(item, validatedPath: valid)
-            let data = try Data(contentsOf: URL(fileURLWithPath: valid))
+            let data = try Data(contentsOf: valid.fileURL)
             if data.prefix(4096).contains(0) { throw SecurityError.binaryFileRejected(name) }
             let text = Security.scrubSecrets(
                 Self.sliceLines(
@@ -480,7 +444,7 @@ extension WorkspaceEngine {
         else { return nil }
         let safeSpec = try Security.validateDiffSpec(trimmed)
         let res = try await runGitAsync(
-            cwd: URL(fileURLWithPath: repoPath), args: gitDiffArguments(for: safeSpec), timeout: 20,
+            cwd: repoPath.fileURL, args: gitDiffArguments(for: safeSpec), timeout: 20,
             maxStdoutBytes: 512 * 1024)
         return res.stdoutString.isEmpty ? nil : (safeSpec, Security.scrubSecrets(res.stdoutString))
     }

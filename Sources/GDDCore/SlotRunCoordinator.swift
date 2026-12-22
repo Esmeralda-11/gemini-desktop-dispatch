@@ -93,8 +93,7 @@ extension ExecutionPipeline {
             rec.errorReason = safeReason
             rec.elapsedSeconds = wallElapsed
             rec.partialSnapshotPath = snap ?? rec.partialSnapshotPath
-            rec.approvalPrompt = nil
-            rec.approvalButtons = []
+            rec.clearApproval()
             if let note { rec.note = note }
             extraMutation?(&rec)
         }
@@ -160,7 +159,7 @@ extension ExecutionPipeline {
             workspace.renewSlotLease(
                 slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId,
                 now: nowProvider())
-            let newNonce = UUID().uuidString.lowercased()
+            let newNonce = String.lowerUUID()
             let cleanReason = Security.scrubSecrets(normReason)
             let backup = rotateSlotBeacon(
                 slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
@@ -199,24 +198,19 @@ extension ExecutionPipeline {
                     prompt: relayPrompt, mode: .task, model: current.model, level: nil,
                     folder: slotPath, conversation: nil)
                 var lastRelayErr: Error?
-                do {
-                    resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    lastRelayErr = error
-                    if Self.isRetryableRelaySubmitError(error) {
+                for retryIdx in 0..<2 {
+                    do {
+                        resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
+                        lastRelayErr = nil
+                        break
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        lastRelayErr = error
+                        guard retryIdx == 0, Self.isRetryableRelaySubmitError(error) else { break }
                         await sleepNs(relayRetryDelayNanoseconds)
                         try Task.checkCancellation()
                         didRetryRelay = true
-                        do {
-                            resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
-                            lastRelayErr = nil
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            lastRelayErr = error
-                        }
                     }
                 }
                 if resumedSub == nil, let relayErr = lastRelayErr {
@@ -291,14 +285,13 @@ extension ExecutionPipeline {
     }
 
     internal static func slotOutputsContainAnyFile(slotPath: String) -> Bool {
-        let outPath = URL(fileURLWithPath: slotPath, isDirectory: true)
-            .appendingPathComponent("outputs", isDirectory: true).path
+        let outPath = slotPath.dirURL.appendingPathComponent("outputs", isDirectory: true).path
         return ((try? FileManager.default.contentsOfDirectory(atPath: outPath)) ?? [])
             .contains { !$0.hasPrefix(".") }
     }
 
     internal static func slotGitHasAnyChanges(slotPath: String, baseCommit: String?) async -> Bool {
-        let slotURL = URL(fileURLWithPath: slotPath, isDirectory: true)
+        let slotURL = slotPath.dirURL
         let ws = slotURL.appendingPathComponent("workspace", isDirectory: true)
         guard WorkspaceEngine.isValidIsolatedGitWorktreeRoot(ws, expectedParent: slotURL) else {
             return false
@@ -452,9 +445,8 @@ extension ExecutionPipeline {
                         summary:
                             "Security redline: failed to snapshot or sanitize "
                             + "isolated git worktree before host verification.",
-                        command: nil, exitCode: nil, outputTail: nil,
                         issues: ["Failed to snapshot or sanitize isolated git worktree."],
-                        nonReworkable: true, durationSec: 0)
+                        nonReworkable: true)
             } else {
                 verifyOut = await VerifyGate.run(
                     profile: effVerify, workDir: verifyDir, outputFile: current.outputFile,
@@ -481,7 +473,7 @@ extension ExecutionPipeline {
                 }
             }
             let nextRound = current.reworkCount + 1
-            let newNonce = UUID().uuidString.lowercased()
+            let newNonce = String.lowerUUID()
             let backup = rotateSlotBeacon(
                 slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
             let reworkMsg =
@@ -550,8 +542,7 @@ extension ExecutionPipeline {
                 $0.markdown = primaryMd
                 $0.harvestJSON = harvestStr
                 $0.verifyJSON = verifyStr
-                $0.approvalPrompt = nil
-                $0.approvalButtons = []
+                $0.clearApproval()
             }
         }
         let binSrc = current.outputFile.flatMap { outPath -> String? in
@@ -560,12 +551,12 @@ extension ExecutionPipeline {
             else { return nil }
             return matched
         }
-        let (savedTo, writeErr): (String?, String?)
+        let outResult: (savedTo: String?, error: String?)
         if let outPath = current.outputFile, let binSrc {
-            (savedTo, writeErr) = Self.copyExplicitBinaryOutputSafely(
+            outResult = Self.copyExplicitBinaryOutputSafely(
                 from: binSrc, to: outPath, existingSavedTo: current.savedTo)
         } else if let outPath = current.outputFile, WorkspaceEngine.isKnownBinaryExtension(outPath) {
-            (savedTo, writeErr) = (
+            outResult = (
                 current.savedTo,
                 "output_file_binary_missing: expected binary artifact for '\(outPath)' "
                     + "was not produced in slot outputs."
@@ -576,7 +567,7 @@ extension ExecutionPipeline {
                     Self.resolveExplicitSlotOutputContent(
                         targetPath: $0, harvest: harvest, fallbackMarkdown: primaryMd)
                 } ?? primaryMd
-            (savedTo, writeErr) = Self.writeExplicitOutputSafely(
+            outResult = Self.writeExplicitOutputSafely(
                 to: current.outputFile, existingSavedTo: current.savedTo, content: body)
         }
 
@@ -587,15 +578,14 @@ extension ExecutionPipeline {
             $0.status = .done
             $0.deliveryState = .pendingDelivery
             $0.markdown = primaryMd
-            $0.savedTo = savedTo
+            $0.savedTo = outResult.savedTo
             $0.harvestJSON = harvestStr
             $0.verifyJSON = verifyStr
             $0.elapsedSeconds = wallElapsed
             $0.consecutiveTransientCount = 0
             $0.lastProgressAt = Date.nowUnix
-            $0.approvalPrompt = nil
-            $0.approvalButtons = []
-            if let writeErr {
+            $0.clearApproval()
+            if let writeErr = outResult.error {
                 $0.errorReason = writeErr
                 $0.note = Self.joinNotes($0.note, writeErr)
             }
@@ -608,7 +598,7 @@ extension ExecutionPipeline {
         if current.reviewGate && previousStage == "build" && verifyOut.passed {
             let reviewModel = ledger.isTierCoolingDown("neon") ? "carbon" : "neon"
             let patchText =
-                harvest.patchPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map {
+                harvest.patchPath.flatMap { try? Data(contentsOf: $0.fileURL) }.map {
                     Self.formatUTF8SafeReviewPatch(
                         $0, changedFiles: harvest.changedFiles, maxBytes: 40_000)
                 } ?? ""
@@ -663,7 +653,7 @@ extension ExecutionPipeline {
                 ]).prettyPrintedJSONString()
             } catch {
                 reviewSummaryJSON = JSONValue.object([
-                    "review_model": .string(reviewModel), "status": .string("dispatch_failed"),
+                    "review_model": .string(reviewModel), "status": "dispatch_failed",
                     "error": .string(Security.scrubSecrets(error.localizedDescription)),
                 ]).prettyPrintedJSONString()
             }
@@ -713,7 +703,7 @@ extension ExecutionPipeline {
             let canAutomateUI = (await driver.sessionExecutionCapability()).allowsUIAutomation
             let authFolders = canAutomateUI ? await currentAuthorizedFolders() : []
             refreshGraceProtectedLeases(now: nowProvider())
-            let newNonce = UUID().uuidString.lowercased()
+            let newNonce = String.lowerUUID()
             let acquired: AcquiredWorkspace? =
                 canAutomateUI
                 ? try await tryAcquireIfIdle(
@@ -750,27 +740,21 @@ extension ExecutionPipeline {
             } else {
                 let specJSON = try Self.encodeSpec(
                     QueuedTaskSpec(
-                        prompt: extra ?? "", files: [], repoDir: existing.sourceRepo,
-                        sourceRepo: existing.sourceRepo, diff: nil, slotMode: slotMode,
-                        verifyProfile: existing.requestedVerifyProfile ?? "none",
+                        prompt: extra ?? "", repoDir: existing.sourceRepo, sourceRepo: existing.sourceRepo,
+                        slotMode: slotMode, verifyProfile: existing.requestedVerifyProfile ?? "none",
                         reviewGate: existing.reviewGate, roleLabel: existing.roleLabel,
-                        attachDiff: false, model: existing.model, mode: .task,
-                        strategy: existing.strategy, outputFile: validatedOut ?? existing.outputFile,
+                        model: existing.model, strategy: existing.strategy,
+                        outputFile: validatedOut ?? existing.outputFile,
                         note: "manual_resume_from_snapshot", restoreSnapshotPath: snapPath))
                 let now = Date.nowUnix
                 targetRun =
                     try ledger.mutateRun(existing.runId) { rec in
                         rec.status = .queued
                         rec.deliveryState = .running
-                        rec.slotId = nil
-                        rec.leaseId = nil
-                        rec.folder = nil
-                        rec.workDir = nil
+                        Self.clearSlotBindingFields(&rec)
                         rec.autoResumeCount = 0
                         rec.reworkCount = 0
-                        rec.ignoredDomDoneCount = 0
-                        rec.consecutiveTransientCount = 0
-                        rec.errorReason = nil
+                        rec.clearTransientAndApproval(clearError: true)
                         rec.queuedSpecJSON = specJSON
                         rec.createdAt = now
                         rec.lastProgressAt = now
@@ -816,8 +800,7 @@ extension ExecutionPipeline {
             where slot.status != "idle" && Self.slotOwnsRun(slot, existing) {
                 if existing.slotId != "claiming" {
                     let slotPath = existing.folder ?? slot.path
-                    let wsPath = URL(fileURLWithPath: slotPath, isDirectory: true)
-                        .appendingPathComponent("workspace", isDirectory: true).path
+                    let wsPath = slotPath.dirURL.appendingPathComponent("workspace", isDirectory: true).path
                     if FileManager.default.fileExists(atPath: wsPath)
                         || Self.slotOutputsContainAnyFile(slotPath: slotPath)
                     {
@@ -852,8 +835,7 @@ extension ExecutionPipeline {
                 $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
                 $0.errorReason = "Cancelled by user."
                 $0.queuedSpecJSON = nil
-                $0.approvalPrompt = nil
-                $0.approvalButtons = []
+                $0.clearApproval()
             } ?? existing
         if cancelled.status == .cancelled {
             if shouldQuarantine && !quarantineTargets.isEmpty {

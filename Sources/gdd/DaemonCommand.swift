@@ -34,9 +34,7 @@ enum DaemonCommand {
         guard let opts = parsed.opts else { return parsed.code }
         let action = (opts.subcommand ?? "serve").lowercased()
         let stateDir = opts.resolvedStateDirURL
-        let socketPath =
-            opts.socketPath.map { NSString(string: $0).expandingTildeInPath }
-            ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
+        let socketPath = opts.socketPath?.expandedTildePath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         switch action {
         case "serve":
             return emitError(
@@ -47,12 +45,15 @@ enum DaemonCommand {
                     stateDir: stateDir, socketPath: socketPath, timeoutMilliseconds: 2_000, enableAutoBootstrap: false
                 ).ping()
                 if opts.outputJSON, var obj = (try? JSONValue.fromEncodable(h))?.objectValue {
-                    obj["daemon_running"] = .bool(true)
+                    obj["daemon_running"] = true
                     obj["socket_path"] = .string(socketPath)
                     print(JSONValue.object(obj).prettyPrintedJSONString())
                 } else {
                     print(
-                        "GDD Resident Daemon (v\(h.version), pid=\(h.pid), state=\(h.lifecycleState.rawValue), socket=\(socketPath))\n  in_flight=\(h.inFlightOperations), sessions=\(h.activeSessionCount), queued=\(h.queuedRuns), running=\(h.runningRuns), approval=\(h.needsApprovalRuns)"
+                        "GDD Resident Daemon (v\(h.version), pid=\(h.pid), state=\(h.lifecycleState.rawValue), "
+                            + "socket=\(socketPath))\n  in_flight=\(h.inFlightOperations), "
+                            + "sessions=\(h.activeSessionCount), queued=\(h.queuedRuns), "
+                            + "running=\(h.runningRuns), approval=\(h.needsApprovalRuns)"
                     )
                 }
                 return h.ok ? 0 : 1
@@ -60,7 +61,7 @@ enum DaemonCommand {
                 print(
                     opts.outputJSON
                         ? JSONValue.object([
-                            "ok": .bool(false), "daemon_running": .bool(false), "socket_path": .string(socketPath),
+                            "ok": false, "daemon_running": false, "socket_path": .string(socketPath),
                             "error": .string(error.localizedDescription),
                         ]).prettyPrintedJSONString() : "GDD Resident Daemon: offline (socket=\(socketPath))")
                 return 1
@@ -87,8 +88,8 @@ enum DaemonCommand {
 
     private static func makeDaemon(_ opts: DaemonCLIOptions) throws -> GDDDaemon {
         let stateDir = opts.resolvedStateDirURL
-        let sock = opts.socketPath.map { NSString(string: $0).expandingTildeInPath }
-        let lock = opts.lockPath.map { NSString(string: $0).expandingTildeInPath }
+        let sock = opts.socketPath?.expandedTildePath
+        let lock = opts.lockPath?.expandedTildePath
         let standardInstance =
             (sock == nil || sock == GDDPaths.daemonSocketPath(stateDir: stateDir))
             && (lock == nil || lock == GDDPaths.daemonLockPath(stateDir: stateDir))
@@ -101,7 +102,7 @@ enum DaemonCommand {
         if outputJSON {
             print(
                 JSONValue.object([
-                    "ok": .bool(false), "error_code": .string(code), "error": .string(message),
+                    "ok": false, "error_code": .string(code), "error": .string(message),
                 ]).prettyPrintedJSONString())
         } else {
             StderrLog.write(message)
@@ -124,9 +125,7 @@ enum StageCommand {
         }
 
         let stateDir = opts.resolvedStateDirURL
-        let socketPath =
-            opts.socketPath.map { NSString(string: $0).expandingTildeInPath }
-            ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
+        let socketPath = opts.socketPath?.expandedTildePath ?? GDDPaths.daemonSocketPath(stateDir: stateDir)
         let prefsStore = StageUserPrefsStore(stateDir: stateDir)
 
         do {

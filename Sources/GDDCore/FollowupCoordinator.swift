@@ -142,7 +142,7 @@ extension ExecutionPipeline {
 
         let rotatedNonce: String? =
             (existing?.strategy.usesSlot == true && (cleanApproveBtn == nil || isFileBusApproval))
-            ? UUID().uuidString.lowercased() : nil
+            ? String.lowerUUID() : nil
         let (slotTextFiles, binaryNames) = try stageFollowupSlotFiles(
             existing: existing, files: files)
 
@@ -170,8 +170,7 @@ extension ExecutionPipeline {
         var backedUpBeacon: (url: URL, data: Data)?
         if let ex = existing, ex.strategy.usesSlot, let slotPath = ex.folder {
             if let newNonce = rotatedNonce {
-                let bURL = URL(fileURLWithPath: slotPath, isDirectory: true)
-                    .appendingPathComponent("STATUS.json")
+                let bURL = slotPath.dirURL.appendingPathComponent("STATUS.json")
                 if !Security.isSymlink(bURL.path), let data = try? Data(contentsOf: bURL) {
                     backedUpBeacon = (bURL, data)
                 }
@@ -190,7 +189,7 @@ extension ExecutionPipeline {
         let isStrictImgOut = validOut.map(Security.isSupportedDesktopImageOutputExtension) ?? false
         let isExplicitImgOut =
             validOut.map {
-                URL(fileURLWithPath: $0).pathExtension.isEmpty
+                $0.fileURL.pathExtension.isEmpty
                     || Security.isSupportedDesktopImageOutputExtension($0)
             } ?? false
         let hasExplicitNonImgOut = validOut != nil && !isExplicitImgOut
@@ -278,11 +277,7 @@ extension ExecutionPipeline {
                     {
                         rec.status = .done
                         rec.deliveryState = .pendingDelivery
-                        rec.approvalPrompt = nil
-                        rec.approvalButtons = []
-                        rec.errorReason = nil
-                        rec.ignoredDomDoneCount = 0
-                        rec.consecutiveTransientCount = 0
+                        rec.clearTransientAndApproval(clearError: true)
                         rec.lastProgressAt = now
                         rec.note = Self.joinNotes(rec.note, "handed_off_to_browser: \(btn)")
                         return
@@ -291,11 +286,7 @@ extension ExecutionPipeline {
                     rec.deliveryState = .running
                     rec.model = sub.appliedModel
                     rec.level = mode == .task ? nil : sub.appliedLevel
-                    rec.approvalPrompt = nil
-                    rec.approvalButtons = []
-                    rec.errorReason = nil
-                    rec.ignoredDomDoneCount = 0
-                    rec.consecutiveTransientCount = 0
+                    rec.clearTransientAndApproval(clearError: true)
                     rec.sidebarCleanedAt = nil
                     rec.sidebarCleanupState = nil
                     rec.lastProgressAt = now
@@ -313,7 +304,7 @@ extension ExecutionPipeline {
                     if let newNonce = rotatedNonce {
                         rec.runNonce = newNonce
                     } else if cleanApproveBtn != nil && !ex.strategy.usesSlot {
-                        rec.runNonce = UUID().uuidString.lowercased()
+                        rec.runNonce = String.lowerUUID()
                     }
                     if cleanApproveBtn != nil {
                         self.uiActor.recordUIApprovalSync(runId: ex.runId, at: now)
@@ -354,8 +345,7 @@ extension ExecutionPipeline {
             return (files, [])
         }
         if Security.isSymlink(slotPath) { throw SecurityError.symlinkRejected(slotPath) }
-        let inputsDir = URL(fileURLWithPath: slotPath, isDirectory: true)
-            .appendingPathComponent("inputs")
+        let inputsDir = slotPath.dirURL.appendingPathComponent("inputs")
         if Security.isSymlink(inputsDir.path) { throw SecurityError.symlinkRejected(inputsDir.path) }
         try GDDPaths.ensurePrivateDirectory(inputsDir)
         let canonInputsDir = Security.canonicalizePath(inputsDir.path)
@@ -374,7 +364,7 @@ extension ExecutionPipeline {
             var targetName = safeName
             var suffix = 2
             while usedNames.contains(targetName) {
-                let url = URL(fileURLWithPath: safeName)
+                let url = safeName.fileURL
                 let stem = url.deletingPathExtension().lastPathComponent
                 let ext = url.pathExtension
                 targetName = ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)"

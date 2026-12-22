@@ -31,10 +31,8 @@ public enum HookEngine {
         case "codex-prompt", "codex_prompt", "userpromptsubmit", "user_prompt_submit":
             return handleCodexPrompt(inputObj, stateDir: stateDir)
         case "preinvocation", "pre_invocation":
-            let (invNum, userInput) = (
-                inputObj["invocationNum"]?.intValue ?? 0,
-                (inputObj["lastUserInput"]?.stringValue ?? "").trimmed
-            )
+            let invNum = inputObj["invocationNum"]?.intValue ?? 0
+            let userInput = (inputObj["lastUserInput"]?.stringValue ?? "").trimmed
             guard invNum == 0 || invNum == 4, !userInput.isEmpty else { return emptyJSON }
             let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
             return (invNum == 4 && ro == nil)
@@ -59,13 +57,10 @@ public enum HookEngine {
         let trimmed = userInput.trimmed
         let lower = trimmed.lowercased()
         let hasAtG = RouteCompiler.containsStandaloneAtG(trimmed)
-        let (directHit, compositeHit) = (
-            RouteCompiler.directHeavyCues.contains { lower.contains($0) }, RouteCompiler.hasCompositeHeavyMatch(trimmed)
-        )
-        let (actionHit, delivHit) = (
-            RouteCompiler.compositeActionCues.contains { lower.contains($0) },
-            RouteCompiler.compositeDeliverableCues.contains { lower.contains($0) }
-        )
+        let directHit = RouteCompiler.directHeavyCues.contains { lower.contains($0) }
+        let compositeHit = RouteCompiler.hasCompositeHeavyMatch(trimmed)
+        let actionHit = RouteCompiler.compositeActionCues.contains { lower.contains($0) }
+        let delivHit = RouteCompiler.compositeDeliverableCues.contains { lower.contains($0) }
         let stripped = lower.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let isShortConfirm =
             trimmed.count <= 28
@@ -131,9 +126,9 @@ public enum HookEngine {
         let config = GDDConfigStore.load(stateDir: stateDir)
         let profile = config.profile
         let proactive = config.effectiveProactiveHook
-        let (cls, slots, queuedCount) = (
-            classifyUserPrompt(userInput), ledger?.loadAllSlots() ?? [], ledger?.queuedRunCount() ?? 0
-        )
+        let cls = classifyUserPrompt(userInput)
+        let slots = ledger?.loadAllSlots() ?? []
+        let queuedCount = ledger?.queuedRunCount() ?? 0
         let totalSlots = slots.isEmpty ? WorkspaceEngine.defaultSlotCount : max(1, slots.count)
         let idleSlots =
             slots.isEmpty ? WorkspaceEngine.defaultSlotCount : slots.filter { $0.isClaimable(at: now) }.count
@@ -144,7 +139,7 @@ public enum HookEngine {
             sticky.phase = "explore"
         }
         if invNum == 4 {
-            let turnKey = "mid:\(fnv1a64Hex(userInput))"
+            let turnKey = "mid:\(userInput.fnv1a64Hex)"
             guard let ro = ledger, proactive, !cls.isFinalize, !cls.isQuickExempt, idleSlots > 0,
                 !ro.hasRecentRun(sessionId: convId, sinceEpoch: now - 600), sticky.midTurnKey != turnKey
             else { return emptyJSON }
@@ -202,7 +197,7 @@ public enum HookEngine {
             globalDigest = dParts.joined(separator: "+")
             globalHint = gParts.joined(separator: " ")
         }
-        let slotTag = "\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
+        let slotTag = "\(userInput.fnv1a64Hex):\(idleSlots):\(totalSlots):\(queuedCount)"
         if cls.hasAtG {
             sticky.stickyActive = true
             sticky.phase = cls.hasGrillMe ? "explore" : "build"
@@ -344,16 +339,15 @@ public enum HookEngine {
         let isActive: (RunRecord) -> Bool = {
             ($0.status == .running || $0.status == .queued) && !virtualDone.contains($0.runId)
         }
-        var (pendingIds, completedCount) = ([String](), 0)
+        var pendingIds: [String] = []
+        var completedCount = 0
         let batchedRecent: [(String, RunRecord)] = recent.compactMap { run in
             run.batchId.map { ($0, run) }
         }
         for (_, groupPairs) in Dictionary(grouping: batchedRecent, by: \.0) {
             let group = groupPairs.map(\.1)
-            let (active, finished) = (
-                group.filter(isActive),
-                group.filter { $0.status == .done || $0.status == .failed || virtualDone.contains($0.runId) }
-            )
+            let active = group.filter(isActive)
+            let finished = group.filter { $0.status == .done || $0.status == .failed || virtualDone.contains($0.runId) }
             if !active.isEmpty && !finished.isEmpty {
                 completedCount += finished.count
                 for a in active where !pendingIds.contains(a.runId) { pendingIds.append(a.runId) }
@@ -439,12 +433,6 @@ public enum HookEngine {
     private static func injectSystemMessage(_ text: String) -> Data {
         encodeJSON(
             .object(["injectSteps": .array([.object(["systemMessage": .object(["systemMessage": .string(text)])])])]))
-    }
-
-    private static func fnv1a64Hex(_ text: String) -> String {
-        String(
-            format: "%016llx",
-            text.utf8.reduce(14_695_981_039_346_656_037 as UInt64) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 })
     }
 
     private static func encodeJSON(_ value: JSONValue) -> Data {

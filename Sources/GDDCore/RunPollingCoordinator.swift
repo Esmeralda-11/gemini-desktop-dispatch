@@ -333,8 +333,7 @@ extension ExecutionPipeline {
     /// and cross-conversation `hasMismatchedNonce` without redundant disk reads.
     private func probeSlotBeacon(for run: RunRecord) -> SlotBeaconProbe {
         guard run.strategy.usesSlot, let slotPath = run.folder else { return .empty }
-        let url = URL(fileURLWithPath: slotPath, isDirectory: true)
-            .appendingPathComponent("STATUS.json")
+        let url = slotPath.dirURL.appendingPathComponent("STATUS.json")
         guard !Security.isSymlink(url.path), let data = try? Data(contentsOf: url), !data.isEmpty,
             let beacon = try? JSONDecoder().decode(StatusBeacon.self, from: data)
         else { return .empty }
@@ -348,19 +347,32 @@ extension ExecutionPipeline {
                 && diskNonce != StatusBeacon.normalizeNonce(run.runNonce))
     }
 
+    private func probeSlotBeaconIfAllowed(for run: RunRecord) async -> SlotBeaconProbe {
+        guard run.strategy.usesSlot, (await driver.sessionExecutionCapability()).allowsFileBusHarvest else {
+            return .empty
+        }
+        return probeSlotBeacon(for: run)
+    }
+
+    private func deferVerifyReworkIfUIUnavailable(_ run: RunRecord, ctx: RunPollContext) async -> RunRecord? {
+        guard Self.isDeferredVerifyReworkPending(run),
+            !(await driver.sessionExecutionCapability()).allowsUIAutomation
+        else { return nil }
+        if let sid = run.slotId {
+            renewInactiveSlotLease(
+                slotId: sid, expectedLeaseId: run.leaseId, restoreLeased: true, now: ctx.now)
+        }
+        return Self.withElapsed(run, ctx.wallElapsed)
+    }
+
     private func settleSlotRunFromBeacon(
         _ current: RunRecord, beacon: StatusBeacon?, ctx: RunPollContext
     ) async throws -> RunRecord? {
         guard let beacon, WorkspaceEngine.isTerminalOrAttentionBeacon(beacon) else { return nil }
-        if beacon.status?.lowercased() == "done", Self.isDeferredVerifyReworkPending(current),
-            !(await driver.sessionExecutionCapability()).allowsUIAutomation
+        if beacon.status?.lowercased() == "done",
+            let deferred = await deferVerifyReworkIfUIUnavailable(current, ctx: ctx)
         {
-            if let sid = current.slotId {
-                renewInactiveSlotLease(
-                    slotId: sid, expectedLeaseId: current.leaseId, restoreLeased: true,
-                    now: ctx.now)
-            }
-            return Self.withElapsed(current, ctx.wallElapsed)
+            return deferred
         }
         return try await withClaimedHarvest(current) {
             if let stale = staleOrSupersededRun(for: current) { return stale }
@@ -370,15 +382,8 @@ extension ExecutionPipeline {
                 let st = fresh.status?.lowercased()
             else { return active }
             if st == "done" {
-                if Self.isDeferredVerifyReworkPending(active),
-                    !(await driver.sessionExecutionCapability()).allowsUIAutomation
-                {
-                    if let sid = active.slotId {
-                        renewInactiveSlotLease(
-                            slotId: sid, expectedLeaseId: active.leaseId, restoreLeased: true,
-                            now: ctx.now)
-                    }
-                    return Self.withElapsed(active, ctx.wallElapsed)
+                if let deferred = await deferVerifyReworkIfUIUnavailable(active, ctx: ctx) {
+                    return deferred
                 }
                 return try await uiActor.runNonCancellableAtomicWrite {
                     try await finalizeSlotRunClaimed(
@@ -581,10 +586,7 @@ extension ExecutionPipeline {
             $0.steps = steps
             $0.elapsedSeconds = ctx.wallElapsed
             $0.lastProgressAt = ctx.now
-            $0.ignoredDomDoneCount = 0
-            $0.consecutiveTransientCount = 0
-            $0.approvalPrompt = nil
-            $0.approvalButtons = []
+            $0.clearTransientAndApproval()
             applySpecific(&$0)
         }
         if done.status == .done && done.createdAt == active.createdAt {
@@ -609,7 +611,7 @@ extension ExecutionPipeline {
 
     private func classifyNonSlotOutputs(for active: RunRecord) -> (imageOut: String?, textOut: String?) {
         guard let explicitOut = active.outputFile else { return (nil, nil) }
-        let ext = URL(fileURLWithPath: explicitOut).pathExtension.lowercased()
+        let ext = explicitOut.fileURL.pathExtension.lowercased()
         let isImg =
             Security.isSupportedDesktopImageOutputExtension(explicitOut)
             || (active.strategy == .askImage && ext.isEmpty)
@@ -711,7 +713,7 @@ extension ExecutionPipeline {
                         wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
                 }
                 let textOut = classifyNonSlotOutputs(for: active).textOut.flatMap {
-                    URL(fileURLWithPath: $0).pathExtension.isEmpty ? nil : $0
+                    $0.fileURL.pathExtension.isEmpty ? nil : $0
                 }
                 return try await completeTextFallbackWithoutImage(
                     active, textOutputPath: textOut, reasonNote: "text_only_no_image_card",
@@ -780,14 +782,7 @@ extension ExecutionPipeline {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            let refreshed: SlotBeaconProbe
-            if active.strategy.usesSlot,
-                (await driver.sessionExecutionCapability()).allowsFileBusHarvest
-            {
-                refreshed = probeSlotBeacon(for: active)
-            } else {
-                refreshed = .empty
-            }
+            let refreshed = await probeSlotBeaconIfAllowed(for: active)
             return try await handleDriverReadFailure(
                 error, active: active, refreshedProbe: refreshed, ctx: ctx)
         }
@@ -809,10 +804,7 @@ extension ExecutionPipeline {
                 $0.status = .running
                 $0.elapsedSeconds = effElapsed
                 $0.lastProgressAt = now
-                $0.ignoredDomDoneCount = 0
-                $0.consecutiveTransientCount = 0
-                $0.approvalPrompt = nil
-                $0.approvalButtons = []
+                $0.clearTransientAndApproval()
                 if $0.note?.hasPrefix("transient_retry") == true { $0.note = nil }
             }
         case .needsApproval(let prompt, let buttons):
@@ -829,9 +821,7 @@ extension ExecutionPipeline {
         case .done(let markdown, let steps, let imageCardCount):
             let cleaned = markdown.trimmed
             if active.strategy.usesSlot {
-                let refreshed =
-                    (await driver.sessionExecutionCapability()).allowsFileBusHarvest
-                    ? probeSlotBeacon(for: active) : .empty
+                let refreshed = await probeSlotBeaconIfAllowed(for: active)
                 return try await handleSlotTurnDone(
                     active, probe: refreshed, markdown: markdown, cleaned: cleaned, steps: steps,
                     ctx: ctx)

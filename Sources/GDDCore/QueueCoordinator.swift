@@ -42,7 +42,7 @@ extension ExecutionPipeline {
         clearIdleSlotConvIfNeeded(slotId: acq.slotId)
     }
 
-    private static func clearSlotBindingFields(_ rec: inout RunRecord, clearSpec: Bool = false) {
+    internal static func clearSlotBindingFields(_ rec: inout RunRecord, clearSpec: Bool = false) {
         rec.slotId = nil
         rec.leaseId = nil
         rec.folder = nil
@@ -331,7 +331,7 @@ extension ExecutionPipeline {
         }
         let reqVerifyRaw = verifyProfile != .none ? verifyProfile.rawValue : nil
         let verifyReqJSON = reqVerifyRaw.map { JSONValue.object(["requested": .string($0)]).prettyPrintedJSONString() }
-        let batchId = tracks.count > 1 ? "batch-\(UUID().uuidString.prefix(10).lowercased())" : nil
+        let batchId = tracks.count > 1 ? "batch-\(String.lowerUUID(prefix: 10))" : nil
         let batchOut = tracks.count > 1 ? validatedOut : nil
         let baseNow = Date.nowUnix
 
@@ -361,8 +361,8 @@ extension ExecutionPipeline {
                 let resolvedRepo = track.sourceRepo ?? repoDir
                 let effDiff = diff ?? (track.attachDiff && resolvedRepo != nil ? "working" : nil)
                 let orderedAt = baseNow + Double(idx) * 0.0001
-                let runId = "job-\(UUID().uuidString.prefix(12).lowercased())"
-                let nonce = UUID().uuidString.lowercased()
+                let runId = "job-\(String.lowerUUID(prefix: 12))"
+                let nonce = String.lowerUUID()
                 var rec: RunRecord?
                 var didQueue = false
 
@@ -381,38 +381,29 @@ extension ExecutionPipeline {
                         $0.strategy.usesSlot && $0.slotId == nil
                     }
                     let uiBlockTag = await checkUIQueueBlockTag()
+                    func makeSlotSeed(slotId: String? = nil, tag: String) -> RunRecord {
+                        makeSeed(
+                            runId: runId, nonce: nonce, orderedAt: orderedAt, track: track, singleOut: singleOut,
+                            title: queuedTitle, mode: .task, level: nil, status: .queued, verifyReq: true
+                        ) {
+                            $0.stage = slotStage
+                            $0.reviewGate = reviewGate
+                            $0.slotId = slotId
+                            $0.sourceRepo = resolvedRepo
+                            $0.queuedSpecJSON = specJSON
+                            $0.note = Self.joinNotes(track.note, tag)
+                        }
+                    }
                     if uiBlockTag != nil || hasPriorQueued
                         || workspace.idleSlotCount(authorizedFolders: authFolders) == 0
                     {
-                        let tag = uiBlockTag ?? "queued_waiting_for_slot"
-                        rec = try upsertAndReturn(
-                            makeSeed(
-                                runId: runId, nonce: nonce, orderedAt: orderedAt, track: track, singleOut: singleOut,
-                                title: queuedTitle, mode: .task, level: nil, status: .queued, verifyReq: true
-                            ) {
-                                $0.stage = slotStage
-                                $0.reviewGate = reviewGate
-                                $0.sourceRepo = resolvedRepo
-                                $0.note = Self.joinNotes(track.note, tag)
-                                $0.queuedSpecJSON = specJSON
-                            })
+                        rec = try upsertAndReturn(makeSlotSeed(tag: uiBlockTag ?? "queued_waiting_for_slot"))
                         didQueue = true
                     } else {
                         markClaimingInFlight(runId)
                         defer { unmarkClaimingInFlight(runId) }
                         var acquiredLeaseId: String?
-                        _ = try upsertAndReturn(
-                            makeSeed(
-                                runId: runId, nonce: nonce, orderedAt: orderedAt, track: track, singleOut: singleOut,
-                                title: queuedTitle, mode: .task, level: nil, status: .queued, verifyReq: true
-                            ) {
-                                $0.stage = slotStage
-                                $0.reviewGate = reviewGate
-                                $0.slotId = "claiming"
-                                $0.sourceRepo = resolvedRepo
-                                $0.queuedSpecJSON = specJSON
-                                $0.note = Self.joinNotes(track.note, "claiming_slot")
-                            })
+                        _ = try upsertAndReturn(makeSlotSeed(slotId: "claiming", tag: "claiming_slot"))
                         do {
                             if let acq = try await tryAcquireIfIdle(
                                 sessionId: sessionId, authorizedFolders: authFolders,
@@ -729,7 +720,7 @@ extension ExecutionPipeline {
         candidate: RunRecord, spec: QueuedTaskSpec, preferredSlot: String?, authorizedFolders: [AuthorizedFolderEntry]
     ) async -> QueueDrainOutcome {
         if spec.strategy.usesSlot {
-            let nonce = UUID().uuidString.lowercased()
+            let nonce = String.lowerUUID()
             var acquiredSlot: AcquiredWorkspace?
             do {
                 let acq: AcquiredWorkspace

@@ -43,37 +43,16 @@ public struct VirtualDisplaySpec: Sendable, Equatable {
     public var name: String
     public var width: Int
     public var height: Int
-    public var refreshRate: Double
-    public var hiDPI: Bool
-    public var productID: UInt32
-    public var vendorID: UInt32
-    public var serialNumber: UInt32
-
-    public init(
-        name: String, width: Int, height: Int, refreshRate: Double = 60.0, hiDPI: Bool = false,
-        productID: UInt32 = StageDisplayConstants.gddStageProductID,
-        vendorID: UInt32 = StageDisplayConstants.gddVendorID,
-        serialNumber: UInt32 = StageDisplayConstants.gddStageSerialNumber
-    ) {
-        self.name = name
-        self.width = width
-        self.height = height
-        self.refreshRate = refreshRate
-        self.hiDPI = hiDPI
-        self.productID = productID
-        self.vendorID = vendorID
-        self.serialNumber = serialNumber
-    }
+    public var refreshRate: Double = 60.0
+    public var hiDPI: Bool = false
+    public var productID: UInt32 = StageDisplayConstants.gddStageProductID
+    public var vendorID: UInt32 = StageDisplayConstants.gddVendorID
+    public var serialNumber: UInt32 = StageDisplayConstants.gddStageSerialNumber
 }
 
 public struct VirtualDisplayAllocation: Sendable, Equatable {
-    public let token: UUID
-    public let displayID: UInt32
-
-    public init(token: UUID = UUID(), displayID: UInt32) {
-        self.token = token
-        self.displayID = displayID
-    }
+    public var token: UUID = UUID()
+    public var displayID: UInt32
 }
 
 public enum VirtualStageError: Error, LocalizedError, Sendable, Equatable {
@@ -95,24 +74,12 @@ public enum VirtualStageError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public struct CursorFenceGeometry: Sendable, Equatable {
-    public let stageFrame: StageRect
-    public let mainFrame: StageRect
-    public let otherPhysicalFrames: [StageRect]
-    public let attachedEdge: StageAttachedEdge?
-    public let hostFrame: StageRect?
-    public let allowHardwareWarp: Bool
-
-    public init(
-        stageFrame: StageRect, mainFrame: StageRect, otherPhysicalFrames: [StageRect] = [],
-        attachedEdge: StageAttachedEdge? = nil, hostFrame: StageRect? = nil, allowHardwareWarp: Bool = true
-    ) {
-        self.stageFrame = stageFrame
-        self.mainFrame = mainFrame
-        self.otherPhysicalFrames = otherPhysicalFrames
-        self.attachedEdge = attachedEdge
-        self.hostFrame = hostFrame
-        self.allowHardwareWarp = allowHardwareWarp
-    }
+    public var stageFrame: StageRect
+    public var mainFrame: StageRect
+    public var otherPhysicalFrames: [StageRect] = []
+    public var attachedEdge: StageAttachedEdge? = nil
+    public var hostFrame: StageRect? = nil
+    public var allowHardwareWarp: Bool = true
 }
 
 public typealias StageSystemEnvironmentReader =
@@ -317,27 +284,12 @@ public struct KernelPhysicalFramebufferTruth: Sendable, Equatable {
     public struct VendorProductKey: Hashable, Sendable {
         public let vendor: UInt32
         public let product: UInt32
-
-        public init(vendor: UInt32, product: UInt32) {
-            self.vendor = vendor
-            self.product = product
-        }
     }
 
-    public var isClamshellClosed: Bool
-    public var physicalVendorProducts: Set<VendorProductKey>
-    public var physicalVendors: Set<UInt32>
-    public var productNamesByKey: [VendorProductKey: String]
-
-    public init(
-        isClamshellClosed: Bool = false, physicalVendorProducts: Set<VendorProductKey> = [],
-        physicalVendors: Set<UInt32> = [], productNamesByKey: [VendorProductKey: String] = [:]
-    ) {
-        self.isClamshellClosed = isClamshellClosed
-        self.physicalVendorProducts = physicalVendorProducts
-        self.physicalVendors = physicalVendors
-        self.productNamesByKey = productNamesByKey
-    }
+    public var isClamshellClosed: Bool = false
+    public var physicalVendorProducts: Set<VendorProductKey> = []
+    public var physicalVendors: Set<UInt32> = []
+    public var productNamesByKey: [VendorProductKey: String] = [:]
 
     public mutating func recordPhysicalFramebuffer(
         vendor: UInt32, product: UInt32, isBuiltInPanel: Bool = false, productName: String? = nil

@@ -74,6 +74,20 @@ public enum JSONValue: Codable, Sendable, Equatable {
         enc.dateEncodingStrategy = .iso8601
         return try JSONDecoder().decode(JSONValue.self, from: try enc.encode(value))
     }
+
+    public static func strings(_ values: [String]) -> JSONValue {
+        .array(values.map(JSONValue.string))
+    }
+}
+
+extension JSONValue: ExpressibleByNilLiteral, ExpressibleByBooleanLiteral, ExpressibleByIntegerLiteral,
+    ExpressibleByFloatLiteral, ExpressibleByStringLiteral
+{
+    public init(nilLiteral: ()) { self = .null }
+    public init(booleanLiteral value: Bool) { self = .bool(value) }
+    public init(integerLiteral value: Int) { self = .int(value) }
+    public init(floatLiteral value: Double) { self = .double(value) }
+    public init(stringLiteral value: String) { self = .string(value) }
 }
 
 public enum RPCId: Codable, Sendable, Equatable {
@@ -100,34 +114,43 @@ public enum RPCId: Codable, Sendable, Equatable {
 }
 
 public struct RPCRequest: Codable, Sendable {
-    public var jsonrpc: String?, id: RPCId?, method: String, params: JSONValue?
-    public init(jsonrpc: String? = "2.0", id: RPCId? = nil, method: String, params: JSONValue? = nil) {
-        self.jsonrpc = jsonrpc
-        self.id = id
-        self.method = method
-        self.params = params
-    }
+    public var jsonrpc: String? = "2.0"
+    public var id: RPCId? = nil
+    public var method: String
+    public var params: JSONValue? = nil
 }
 
 public struct RPCErrorPayload: Codable, Sendable, Equatable {
-    public var code: Int, message: String, data: JSONValue?
-    public init(code: Int, message: String, data: JSONValue? = nil) {
-        self.code = code
-        self.message = message
-        self.data = data
-    }
+    public var code: Int
+    public var message: String
+    public var data: JSONValue? = nil
 }
 
 public struct RPCResponse: Codable, Sendable, Equatable {
-    public var jsonrpc: String = "2.0", id: RPCId?, result: JSONValue?, error: RPCErrorPayload?
-    public init(id: RPCId?, result: JSONValue) { (self.id, self.result, self.error) = (id, result, nil) }
+    public var jsonrpc: String = "2.0"
+    public var id: RPCId?
+    public var result: JSONValue?
+    public var error: RPCErrorPayload?
 
-    public init(id: RPCId?, error: RPCErrorPayload) { (self.id, self.result, self.error) = (id, nil, error) }
+    public init(id: RPCId?, result: JSONValue) {
+        self.id = id
+        self.result = result
+        self.error = nil
+    }
+
+    public init(id: RPCId?, error: RPCErrorPayload) {
+        self.id = id
+        self.result = nil
+        self.error = error
+    }
 }
 
 public enum RPCCode {
-    public static let parseError = -32700, invalidRequest = -32600, methodNotFound = -32601, invalidParams = -32602,
-        internalError = -32603
+    public static let parseError = -32700
+    public static let invalidRequest = -32600
+    public static let methodNotFound = -32601
+    public static let invalidParams = -32602
+    public static let internalError = -32603
 }
 
 public enum StderrLog {
@@ -139,7 +162,8 @@ public enum StderrLog {
 }
 
 public final class MCPServer: @unchecked Sendable {
-    public static let serverName = "gemini-desktop-dispatch", serverVersion = Tools.version
+    public static let serverName = "gemini-desktop-dispatch"
+    public static let serverVersion = Tools.version
 
     internal enum StdinReadEvent: Sendable {
         case chunk(Data)
@@ -164,7 +188,7 @@ public final class MCPServer: @unchecked Sendable {
         self.client = client
         self.environmentProvider = environmentProvider
         self.pollTimeoutMs = max(10, pollTimeoutMs)
-        self.connectionFallbackSessionId = "mcp-\(Darwin.getpid())-\(UUID().uuidString.prefix(8).lowercased())"
+        self.connectionFallbackSessionId = "mcp-\(Darwin.getpid())-\(String.lowerUUID(prefix: 8))"
         self.negotiatedClientIdentity = OSAllocatedUnfairLock(initialState: sessionIdentity)
     }
     public convenience init(
@@ -361,7 +385,7 @@ public final class MCPServer: @unchecked Sendable {
             id,
             .object([
                 "content": .array([
-                    .object(["type": .string("text"), "text": .string(out.payload.prettyPrintedJSONString())])
+                    .object(["type": "text", "text": .string(out.payload.prettyPrintedJSONString())])
                 ]), "isError": .bool(out.isError),
             ]))
     }

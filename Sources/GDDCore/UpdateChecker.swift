@@ -2,26 +2,11 @@ import Darwin
 import Foundation
 import os
 
-@_silgen_name("flock")
-private func updateStatePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 public struct UpdateCheckState: Codable, Sendable, Equatable {
-    public var latestVersion: String?
-    public var notifiedVersion: String?
-    public var sourceRepoPath: String?
-    public var checkedAt: Double?
-
-    public init(
-        latestVersion: String? = nil,
-        checkedAt: Double? = nil,
-        notifiedVersion: String? = nil,
-        sourceRepoPath: String? = nil
-    ) {
-        self.latestVersion = latestVersion
-        self.checkedAt = checkedAt
-        self.notifiedVersion = notifiedVersion
-        self.sourceRepoPath = sourceRepoPath
-    }
+    public var latestVersion: String? = nil
+    public var checkedAt: Double? = nil
+    public var notifiedVersion: String? = nil
+    public var sourceRepoPath: String? = nil
 }
 
 public struct UpdateStatusSnapshot: Sendable, Equatable {
@@ -39,21 +24,15 @@ public struct UpdateStatusSnapshot: Sendable, Equatable {
             "latest_version": latestVersion.map(JSONValue.string) ?? .null,
             "update_available": .bool(enabled && updateAvailable),
             "checked_at": iso.map(JSONValue.string) ?? .null,
-            "update_command": .string("gdd update"),
+            "update_command": "gdd update",
         ])
     }
 }
 
 public struct UpdateCLIResult: Sendable, Equatable {
     public var exitCode: Int32
-    public var stdout: String
-    public var stderr: String
-
-    public init(exitCode: Int32, stdout: String = "", stderr: String = "") {
-        self.exitCode = exitCode
-        self.stdout = stdout
-        self.stderr = stderr
-    }
+    public var stdout: String = ""
+    public var stderr: String = ""
 }
 
 public typealias UpdateSubprocessRunner =
@@ -81,11 +60,11 @@ public enum UpdateChecker {
         OSAllocatedUnfairLock<[String: @Sendable (URL) async throws -> Data]>(initialState: [:])
 
     public static func stateFileURL(stateDir: URL? = nil) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL.appendingPathComponent("update_state.json")
+        GDDPaths.itemURL("update_state.json", stateDir)
     }
 
     internal static func stateLockFileURL(stateDir: URL? = nil) -> URL {
-        (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL.appendingPathComponent(".update_state.lock")
+        GDDPaths.itemURL(".update_state.lock", stateDir)
     }
 
     public static func parseVersion(_ raw: String) -> (Int, Int, Int)? {
@@ -140,31 +119,12 @@ public enum UpdateChecker {
     }
 
     private static func withStateWriteLock<T>(stateDir: URL?, _ body: () throws -> T) throws -> T {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        let dir = (stateDir ?? GDDPaths.stateDirectoryURL).standardizedFileURL
-        try GDDPaths.ensurePrivateDirectory(dir)
-        let lockURL = stateLockFileURL(stateDir: stateDir)
-        if Security.isSymlink(lockURL.path) { throw SecurityError.symlinkRejected(lockURL.path) }
-        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            let code = errno != 0 ? errno : EIO
-            if code == ELOOP { throw SecurityError.symlinkRejected(lockURL.path) }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
-        }
-        defer { _ = Darwin.close(fd) }
-        var st = Darwin.stat()
-        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            throw SecurityError.invalidPath("Lock path is not a regular file: \(lockURL.path)")
-        }
-        _ = Darwin.fchmod(fd, 0o600)
-        while updateStatePosixFlock(fd, LOCK_EX) != 0 {
-            if errno != EINTR {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno != 0 ? errno : EIO))
-            }
-        }
-        defer { _ = updateStatePosixFlock(fd, LOCK_UN) }
-        return try body()
+        try GDDPaths.withExclusiveFileLock(
+            at: stateLockFileURL(stateDir: stateDir),
+            processLock: stateLock,
+            strictOpen: true,
+            body
+        )
     }
 
     @discardableResult
@@ -193,10 +153,10 @@ public enum UpdateChecker {
         return Darwin.lstat(path, &st) == 0 ? (st.st_mode & S_IFMT) : nil
     }
 
-    private static func normalizePathParts(_ rawPath: String) -> [String]? {
-        guard !rawPath.contains("\0"), !rawPath.contains("\n"), !rawPath.contains("\r") else { return nil }
-        let trimmed = rawPath.trimmed
-        guard !trimmed.isEmpty else { return nil }
+    private static func splitAbsoluteComponents(_ rawPath: String) -> [String]? {
+        guard !rawPath.contains("\0"), !rawPath.contains("\n"), !rawPath.contains("\r"),
+            let trimmed = rawPath.nonEmptyTrimmed
+        else { return nil }
         let expanded = trimmed.expandedTildePath
         let absPath =
             expanded.hasPrefix("/")
@@ -206,7 +166,7 @@ public enum UpdateChecker {
     }
 
     private static func resolveNonSymlinkDirectoryPath(_ rawPath: String) -> String? {
-        guard let parts = normalizePathParts(rawPath) else { return nil }
+        guard let parts = splitAbsoluteComponents(rawPath), !parts.isEmpty else { return nil }
         var stack: [String] = []
         for part in parts {
             if part == "." { continue }
@@ -230,12 +190,12 @@ public enum UpdateChecker {
 
     private static func hasExistingCheckoutOrTamperedPath(_ rawPath: String) -> Bool {
         if rawPath.contains("\0") || rawPath.contains("\n") || rawPath.contains("\r") { return true }
-        guard let parts = normalizePathParts(rawPath) else { return false }
+        guard let parts = splitAbsoluteComponents(rawPath) else { return false }
         var stack: [String] = []
         for (idx, part) in parts.enumerated() {
             if part == "." { continue }
             if part == ".." {
-                if stack.isEmpty { return true }
+                guard !stack.isEmpty else { return true }
                 stack.removeLast()
                 continue
             }
@@ -353,10 +313,6 @@ public enum UpdateChecker {
             guard http.statusCode == 200 else {
                 throw CommandParseError.invalidInput("检查更新失败：远端返回 HTTP \(http.statusCode)。")
             }
-            guard data.count <= maxManifestBytes else {
-                throw CommandParseError.invalidInput(
-                    "检查更新失败：远端清单载荷超限（\(data.count) 字节 > \(maxManifestBytes) 字节）。")
-            }
             return data
         }
         let data: Data
@@ -467,7 +423,7 @@ public enum UpdateChecker {
             guard let cleanSrc = resolveNonSymlinkDirectoryPath(src), isValidCheckout(cleanSrc) else {
                 throw CommandParseError.invalidInput("源码目录未通过安全校验（软链、权限或清单不合法）。")
             }
-            let cwd = URL(fileURLWithPath: cleanSrc, isDirectory: true)
+            let cwd = cleanSrc.dirURL
             let origin = try await step("/usr/bin/git", ["config", "--get", "remote.origin.url"], cwd)
             guard isOfficialRemoteOriginURL(origin) else {
                 throw CommandParseError.invalidInput(
@@ -547,10 +503,8 @@ public enum UpdateChecker {
             let stDir = GDDPaths.resolveStateDirURL(stateDirPath: p.expandedPath("--state-dir"))
             if let src = p.expandedPath("--set-source") {
                 try recordSourceRepoPath(src, stateDir: stDir, ifUnset: p.has("--if-unset"))
-                let saved =
-                    resolveEffectiveSourceRepoPath(stateDir: stDir)
-                    ?? URL(fileURLWithPath: src).standardizedFileURL.path
-                let obj = JSONValue.object(["ok": .bool(true), "source_repo_path": .string(saved)])
+                let saved = resolveEffectiveSourceRepoPath(stateDir: stDir) ?? src.fileURL.standardizedFileURL.path
+                let obj = JSONValue.object(["ok": true, "source_repo_path": .string(saved)])
                 return UpdateCLIResult(
                     exitCode: 0,
                     stdout: p.has("--json")
@@ -565,7 +519,7 @@ public enum UpdateChecker {
                     .map { "[gdd] 检测到新版本 v\($0)（当前 v\(snap.currentVersion)），运行 `gdd update` 即可自动升级。" }
                     ?? "[gdd] 当前已是最新版本（v\(snap.currentVersion)）。"
                 var dict = snap.toInspectJSON().objectValue ?? [:]
-                dict["ok"] = .bool(true)
+                dict["ok"] = true
                 dict["update_available"] = .bool(snap.updateAvailable)
                 return UpdateCLIResult(
                     exitCode: 0,
@@ -573,7 +527,7 @@ public enum UpdateChecker {
                 )
             }
             let msg = try await applyUpdate(stateDir: stDir, runner: runner)
-            let out = JSONValue.object(["ok": .bool(true), "applied": .bool(true), "message": .string(msg)])
+            let out = JSONValue.object(["ok": true, "applied": true, "message": .string(msg)])
             return UpdateCLIResult(
                 exitCode: 0, stdout: p.has("--json") ? out.prettyPrintedJSONString() : msg)
         } catch {

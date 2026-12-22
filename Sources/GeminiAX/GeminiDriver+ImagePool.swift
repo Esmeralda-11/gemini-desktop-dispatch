@@ -223,53 +223,53 @@ extension GeminiDriver {
         fastVerifyEffect: (() async -> Bool)? = nil, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
     ) async throws {
         var activeBtn = initialButton
-        let menuFocusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
         var activeToken: AXAsyncPressToken?
         var menuClosedCleanly = false
-        defer {
-            if activeToken != nil && !menuClosedCleanly {
-                ax.dismissMenuSafely(appEl: appEl, window: window, anchor: activeBtn, pid: pid)
+        try await withCapturedFocus(geminiApp: ax.runningApp()) {
+            defer {
+                if activeToken != nil && !menuClosedCleanly {
+                    ax.dismissMenuSafely(appEl: appEl, window: window, anchor: activeBtn, pid: pid)
+                }
             }
-            FocusGuard.restoreIfStolen(menuFocusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false)
+            let outcome = try await Self.driveVerifiedPopupMenuSelection(
+                initialButton: activeBtn, maxAttempts: 3, settleNanoseconds: settleNanoseconds,
+                verifyTimeoutSeconds: verifyTimeoutSeconds, finalVerifyTimeoutSeconds: finalVerifyTimeoutSeconds,
+                verifySinglePass: verifySinglePass,
+                clampBeforeAttempt: { force in
+                    await self.clampWindowForPopupMenuIfNeeded(
+                        force: force, settleNanoseconds: force ? 60_000_000 : 40_000_000)
+                },
+                refreshButton: refreshButton,
+                openMenu: { btn in
+                    activeBtn = btn
+                    let tok = self.ax.pressAsync(btn, timeout: 2.0)
+                    activeToken = tok
+                    return tok
+                },
+                pollMenu: { btn in
+                    let menus = self.ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn)
+                    let item = self.ax.findPopupMenuItems(in: menus, requirePathValue: requirePathValue)
+                        .first { itemMatches($0.node) }?.element
+                    return (menus.count, item)
+                },
+                pressItem: {
+                    self.ax.setMessagingTimeout($0, seconds: 1.0)
+                    return self.ax.press($0)
+                },
+                verifyEffect: verifyEffect, fastVerifyEffect: fastVerifyEffect,
+                isMenuStillOpen: { !self.ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: $0).isEmpty },
+                cleanupAttempt: { btn, _ in
+                    self.ax.dismissMenuSafely(appEl: appEl, window: window, anchor: btn, pid: pid)
+                    activeToken = nil
+                },
+                notFoundError: { notFoundError() }, pressFailedMessage: pressFailedMessage)
+            activeBtn = outcome.finalButton
+            activeToken = outcome.finalToken
+            if !ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn).isEmpty {
+                await ax.dismissMenuSafelyAsync(appEl: appEl, window: window, anchor: activeBtn, pid: pid)
+            }
+            menuClosedCleanly = true
         }
-        let outcome = try await Self.driveVerifiedPopupMenuSelection(
-            initialButton: activeBtn, maxAttempts: 3, settleNanoseconds: settleNanoseconds,
-            verifyTimeoutSeconds: verifyTimeoutSeconds, finalVerifyTimeoutSeconds: finalVerifyTimeoutSeconds,
-            verifySinglePass: verifySinglePass,
-            clampBeforeAttempt: { force in
-                await self.clampWindowForPopupMenuIfNeeded(
-                    force: force, settleNanoseconds: force ? 60_000_000 : 40_000_000)
-            },
-            refreshButton: refreshButton,
-            openMenu: { btn in
-                activeBtn = btn
-                let tok = self.ax.pressAsync(btn, timeout: 2.0)
-                activeToken = tok
-                return tok
-            },
-            pollMenu: { btn in
-                let menus = self.ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: btn)
-                let item = self.ax.findPopupMenuItems(in: menus, requirePathValue: requirePathValue)
-                    .first { itemMatches($0.node) }?.element
-                return (menus.count, item)
-            },
-            pressItem: {
-                self.ax.setMessagingTimeout($0, seconds: 1.0)
-                return self.ax.press($0)
-            },
-            verifyEffect: verifyEffect, fastVerifyEffect: fastVerifyEffect,
-            isMenuStillOpen: { !self.ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: $0).isEmpty },
-            cleanupAttempt: { btn, _ in
-                self.ax.dismissMenuSafely(appEl: appEl, window: window, anchor: btn, pid: pid)
-                activeToken = nil
-            },
-            notFoundError: { notFoundError() }, pressFailedMessage: pressFailedMessage)
-        activeBtn = outcome.finalButton
-        activeToken = outcome.finalToken
-        if !ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: activeBtn).isEmpty {
-            await ax.dismissMenuSafelyAsync(appEl: appEl, window: window, anchor: activeBtn, pid: pid)
-        }
-        menuClosedCleanly = true
     }
 
     internal func clearActiveImageGenToolIfPresent(in window: AXUIElement) async {
@@ -603,6 +603,17 @@ extension GeminiDriver {
         return result ?? .aborted
     }
 
+    private static func probeDeliveredAfterNonSuccessPress(
+        stepNanoseconds: UInt64, rounds: Int, isConfirmed: () -> Bool
+    ) async -> Bool {
+        if isConfirmed() { return true }
+        for _ in 0..<max(1, rounds) {
+            if stepNanoseconds > 0 { try? await Task.sleep(nanoseconds: stepNanoseconds) }
+            if isConfirmed() { return true }
+        }
+        return false
+    }
+
     /// Evaluates a context-menu Paste press with `<= 80ms` (`2 × 35ms`) fast menu-close probing
     /// when `pressErr != .success` is potentially delivered (`-25200` / `.cannotComplete` / etc.).
     internal static func evaluateContextMenuPastePress(
@@ -611,12 +622,9 @@ extension GeminiDriver {
     ) async -> ContextMenuPastePressDecision {
         if pressErr == .success { return .accepted }
         guard AXClient.isActionPotentiallyDelivered(pressErr) else { return .failed }
-        if !isMenuStillOpen() { return .acceptedSlowFallback }
-        for _ in 0..<max(1, probeRounds) {
-            if probeStepNanoseconds > 0 { try? await Task.sleep(nanoseconds: probeStepNanoseconds) }
-            if !isMenuStillOpen() { return .acceptedSlowFallback }
-        }
-        return .failed
+        let closed = await probeDeliveredAfterNonSuccessPress(
+            stepNanoseconds: probeStepNanoseconds, rounds: probeRounds, isConfirmed: { !isMenuStillOpen() })
+        return closed ? .acceptedSlowFallback : .failed
     }
 
     /// Seals double-paste after attachment mount: exact `beforeCount + 1` succeeds;
@@ -783,21 +791,16 @@ extension GeminiDriver {
     ) async -> Bool {
         if pressErr == .success { return true }
         guard AXClient.isActionPotentiallyDelivered(pressErr) else { return false }
-        if !isMenuStillOpen() || currentChangeCount() != prePressChangeCount { return true }
-        for _ in 0..<max(1, probeRounds) {
-            if probeStepNanoseconds > 0 { try? await Task.sleep(nanoseconds: probeStepNanoseconds) }
-            if !isMenuStillOpen() || currentChangeCount() != prePressChangeCount { return true }
+        return await probeDeliveredAfterNonSuccessPress(stepNanoseconds: probeStepNanoseconds, rounds: probeRounds) {
+            !isMenuStillOpen() || currentChangeCount() != prePressChangeCount
         }
-        return false
     }
 
     public func extractLatestImage(
         _ conv: ConversationRef, beforeCardCount: Int, outputPath: String, minShortEdge: Int
     ) async throws -> ExtractedImageResult {
         guard ax.isAXTrusted() else { throw DriverError.unavailable("Accessibility trust is missing.") }
-        return try await withAutomationCriticalSection {
-            let focusSnap = FocusGuard.capture(geminiApp: ax.runningApp())
-            defer { FocusGuard.restoreIfStolen(focusSnap, geminiApp: ax.runningApp(), rehideIfWasHidden: false) }
+        return try await withFocusedCriticalSection {
             guard let running = ax.runningApp() else { throw DriverError.unavailable("Gemini.app is not running.") }
             let pid = running.processIdentifier
             let appEl = ax.appElement(for: pid)

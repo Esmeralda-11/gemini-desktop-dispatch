@@ -14,11 +14,11 @@ public struct ToolCallOutcome: Sendable, Equatable {
         _ message: String, errorCode: String? = nil, recoverable: Bool = false
     ) -> ToolCallOutcome {
         var obj: [String: JSONValue] = [
-            "ok": .bool(false), "version": .string(Tools.version),
+            "ok": false, "version": .string(Tools.version),
             "error": .string(Security.scrubSecrets(message)),
         ]
         if let errorCode, !errorCode.isEmpty { obj["error_code"] = .string(errorCode) }
-        if recoverable { obj["recoverable"] = .bool(true) }
+        if recoverable { obj["recoverable"] = true }
         return ToolCallOutcome(payload: .object(obj), isError: true)
     }
 
@@ -320,7 +320,7 @@ public struct ToolExecutor: Sendable {
                 if parsed.isStatusCommand {
                     return await handleInspect(
                         args: [
-                            "scope": .string("doctor"),
+                            "scope": "doctor",
                             "include_models": .bool(parsed.includeModels),
                         ],
                         boundIdentity: boundIdentity)
@@ -533,8 +533,8 @@ public struct ToolExecutor: Sendable {
                 guard !ids.isEmpty else {
                     return ToolCallOutcome(
                         payload: .object([
-                            "ok": .bool(true), "version": .string(Tools.version),
-                            "action": .string(action), "active_count": .int(0), "runs": .array([]),
+                            "ok": true, "version": .string(Tools.version),
+                            "action": .string(action), "active_count": 0, "runs": .array([]),
                         ]))
                 }
                 return consumeDeliveredRuns(
@@ -558,7 +558,7 @@ public struct ToolExecutor: Sendable {
                 try RouteCompiler.validateConnectedAppCompatibility(
                     hasConnectedApp: replyApp != nil, hasAspectRatio: replyRatio != nil)
                 if let out = outputFile {
-                    let ext = URL(fileURLWithPath: out).pathExtension.lowercased()
+                    let ext = out.fileURL.pathExtension.lowercased()
                     let existingRun =
                         singleId.flatMap(pipeline.ledger.getRun)
                         ?? convId.flatMap(pipeline.ledger.findRun(byConversationId:))
@@ -620,10 +620,7 @@ public struct ToolExecutor: Sendable {
     }
 
     private static func defaultBatchImageOutputPath(outputDir: String?, ordinal: Int) -> String? {
-        outputDir.map {
-            URL(fileURLWithPath: $0, isDirectory: true)
-                .appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
-        }
+        outputDir?.dirURL.appendingPathComponent(String(format: "cand-%02d.png", ordinal)).path
     }
 
     internal func trim(_ val: JSONValue?) -> String? { val?.stringValue?.nonEmptyTrimmed }
@@ -641,7 +638,7 @@ public struct ToolExecutor: Sendable {
     ) throws -> String? {
         if isImageCommand || (hasConnectedApp && raw.map(WorkspaceEngine.isKnownBinaryExtension) == true) {
             guard let valid = try raw.map(Security.validateOutputPath) else { return fallback }
-            let ext = URL(fileURLWithPath: valid).pathExtension.lowercased()
+            let ext = valid.fileURL.pathExtension.lowercased()
             if !ext.isEmpty && !Security.isSupportedDesktopImageOutputExtension(valid) {
                 throw CommandParseError.invalidInput(
                     "Unsupported image output format '.\(ext)'; use '.png', '.jpg', '.jpeg', or '.tiff'.")

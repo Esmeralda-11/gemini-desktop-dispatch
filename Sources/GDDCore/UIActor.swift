@@ -7,44 +7,17 @@ public struct BatchWaitResult: Sendable, Equatable {
     public var completedIds: [String]
     public var stillRunningIds: [String]
     public var approvalRuns: [RunRecord]
-
-    public init(runs: [RunRecord], completedIds: [String], stillRunningIds: [String], approvalRuns: [RunRecord]) {
-        self.runs = runs
-        self.completedIds = completedIds
-        self.stillRunningIds = stillRunningIds
-        self.approvalRuns = approvalRuns
-    }
 }
 
 public struct BackgroundKeeperTickReport: Sendable, Equatable {
-    public var shortCircuited: Bool
-    public var harvestedIds: [String]
-    public var approvalIds: [String]
-    public var failedIds: [String]
-    public var reapedOrphanIds: [String]
-    public var dequeuedIds: [String]
-    public var diskSnapshotDeletedCount: Int
-    public var diskSnapshotReclaimedBytes: UInt64
-
-    public init(
-        shortCircuited: Bool = false,
-        harvestedIds: [String] = [],
-        approvalIds: [String] = [],
-        failedIds: [String] = [],
-        reapedOrphanIds: [String] = [],
-        dequeuedIds: [String] = [],
-        diskSnapshotDeletedCount: Int = 0,
-        diskSnapshotReclaimedBytes: UInt64 = 0
-    ) {
-        self.shortCircuited = shortCircuited
-        self.harvestedIds = harvestedIds
-        self.approvalIds = approvalIds
-        self.failedIds = failedIds
-        self.reapedOrphanIds = reapedOrphanIds
-        self.dequeuedIds = dequeuedIds
-        self.diskSnapshotDeletedCount = diskSnapshotDeletedCount
-        self.diskSnapshotReclaimedBytes = diskSnapshotReclaimedBytes
-    }
+    public var shortCircuited: Bool = false
+    public var harvestedIds: [String] = []
+    public var approvalIds: [String] = []
+    public var failedIds: [String] = []
+    public var reapedOrphanIds: [String] = []
+    public var dequeuedIds: [String] = []
+    public var diskSnapshotDeletedCount: Int = 0
+    public var diskSnapshotReclaimedBytes: UInt64 = 0
 }
 
 public actor UIActor {
