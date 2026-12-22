@@ -10,6 +10,7 @@ import os
 
 @testable import GeminiAX
 
+
 private final class Batch2MockPasteboard: PasteboardAccessing, @unchecked Sendable {
     struct State {
         var count: Int = 50

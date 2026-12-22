@@ -217,7 +217,7 @@ public actor VirtualStageManager: StageControlling {
         sessionInteractiveState(for: displayController.onlineDisplays())
     }
 
-    public func sessionReadiness() -> StageSessionReadiness {
+    public func sessionReadiness() async -> StageSessionReadiness {
         let displays = displayController.onlineDisplays()
         let state = sessionInteractiveState(for: displays)
         let isSysSleep = syncBridge.withLock { $0.sessionLatches.contains(.systemSleep) }
