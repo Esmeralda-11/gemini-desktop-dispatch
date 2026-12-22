@@ -625,6 +625,13 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(GeminiDriver.isPressAccepted(.success) == true)
         #expect(GeminiDriver.isPressAccepted(.cannotComplete) == true)
         #expect(GeminiDriver.isPressAccepted(.invalidUIElement) == false)
+        #expect(AXClient.isActionPotentiallyDelivered(.success) == true)
+        #expect(AXClient.isActionPotentiallyDelivered(.cannotComplete) == true)
+        #expect(AXClient.isActionPotentiallyDelivered(.failure) == true)
+        #expect(AXClient.isActionPotentiallyDelivered(.attributeUnsupported) == true)
+        #expect(AXClient.isActionPotentiallyDelivered(.invalidUIElement) == false)
+        #expect(AXClient.isActionPotentiallyDelivered(.notImplemented) == false)
+        #expect(AXClient.isActionPotentiallyDelivered(.actionUnsupported) == false)
 
         // 4. [Pack3 P2] BookmarkReader.validateAuthorizedFolder redacts private non-slot parent paths while showing concrete isolated slot parent paths:
         let authFolders = [

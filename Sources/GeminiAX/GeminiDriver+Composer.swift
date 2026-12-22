@@ -170,6 +170,7 @@ extension GeminiDriver {
         var dismissPopover: (Popover?) async -> Void
         var findMatchingOptionButton: (Popover, MentionPopoverOption) -> Button?
         var pressOptionButton: (Button) -> AXError
+        var readComposerValue: (() -> String)? = nil
         var dismissUnexpectedModalsIfPresent: () async -> Bool
         var appendPromptBodyAtCaret: (String) async throws -> Void
     }
@@ -306,7 +307,7 @@ extension GeminiDriver {
                     "Connected App option '\(matched.name)' disappeared from Gemini.app mention popover."))
         }
         let pressErr = ops.pressOptionButton(optionButton)
-        guard isPressAccepted(pressErr) else {
+        guard AXClient.isActionPotentiallyDelivered(pressErr) else {
             throw await abortWithCleanComposer(
                 popover: activePopover,
                 error: .submissionFailed(
@@ -326,6 +327,16 @@ extension GeminiDriver {
                 popover: ops.findOpenPopover() ?? activePopover,
                 error: .submissionFailed(
                     "Gemini.app '@' mention popover did not close after selecting Connected App '\(matched.name)'."))
+        }
+        if let readValue = ops.readComposerValue {
+            let postText = readValue().trimmingCharacters(in: .whitespacesAndNewlines)
+            if postText.isEmpty || postText == "@" {
+                throw await abortWithCleanComposer(
+                    popover: ops.findOpenPopover(),
+                    error: .submissionFailed(
+                        "Connected App '\(matched.name)' mention left composer empty or bare '@' "
+                            + "after popover closed."))
+            }
         }
         let remainingBody = GeminiSelectors.stripLeadingConnectedAppMention(
             from: prompt, requestedApp: cleanApp, matchedDisplayName: matched.name
@@ -417,6 +428,7 @@ extension GeminiDriver {
                     self.ax.setMessagingTimeout(btn, seconds: 1.0)
                     return self.ax.press(btn)
                 },
+                readComposerValue: { self.ax.readShallowNode(resolveLiveComposer()).value ?? "" },
                 dismissUnexpectedModalsIfPresent: {
                     let modals = self.ax.findOpenModalContainers(appEl: appEl, window: window).filter {
                         candidate in

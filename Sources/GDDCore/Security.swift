@@ -270,14 +270,11 @@ public enum Security {
     ]
 
     public static func validateReferenceImageFiles(
-        _ paths: [String],
-        maxCount: Int = 6,
-        maxBytes: Int = 20 * 1024 * 1024
+        _ paths: [String], maxCount: Int = 6, maxBytes: Int = 20 * 1024 * 1024
     ) throws -> [String] {
         if paths.count > maxCount {
             throw SecurityError.invalidPath(
-                "At most \(maxCount) reference image files are supported (got \(paths.count))."
-            )
+                "At most \(maxCount) reference image files are supported (got \(paths.count)).")
         }
         var validated: [String] = []
         validated.reserveCapacity(paths.count)
@@ -287,23 +284,19 @@ public enum Security {
             let ext = url.pathExtension.lowercased()
             guard allowedReferenceImageExtensions.contains(ext) else {
                 throw SecurityError.invalidPath(
-                    "Unsupported reference image format '.\(ext)' for \(url.lastPathComponent)."
-                )
+                    "Unsupported reference image format '.\(ext)' for \(url.lastPathComponent).")
             }
             let attrs = try FileManager.default.attributesOfItem(atPath: resolved)
             let byteCount = (attrs[.size] as? NSNumber)?.intValue ?? 0
             guard byteCount > 0, byteCount <= maxBytes else {
                 throw SecurityError.invalidPath(
-                    "Reference image \(url.lastPathComponent) size (\(byteCount) bytes) must be 1B..\(maxBytes)B."
-                )
+                    "Reference image \(url.lastPathComponent) size (\(byteCount) bytes) must be 1B..\(maxBytes)B.")
             }
             guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                CGImageSourceGetType(src) != nil,
-                CGImageSourceGetCount(src) > 0
+                CGImageSourceGetType(src) != nil, CGImageSourceGetCount(src) > 0
             else {
                 throw SecurityError.invalidPath(
-                    "Reference image \(url.lastPathComponent) is corrupted or not a readable image."
-                )
+                    "Reference image \(url.lastPathComponent) is corrupted or not a readable image.")
             }
             validated.append(resolved)
         }
@@ -413,34 +406,23 @@ public enum Security {
 
     public static func scrubSecrets(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        let s1 =
-            pemPrivateKeyRegex?.stringByReplacingMatches(
-                in: text,
-                range: NSRange(text.startIndex..<text.endIndex, in: text),
-                withTemplate: "[REDACTED]"
-            ) ?? text
+        let s1 = pemPrivateKeyRegex?.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "[REDACTED]") ?? text
         return tokenSecretRegex?.stringByReplacingMatches(
-            in: s1,
-            range: NSRange(s1.startIndex..<s1.endIndex, in: s1),
-            withTemplate: "[REDACTED]"
-        ) ?? s1
+            in: s1, range: NSRange(s1.startIndex..<s1.endIndex, in: s1), withTemplate: "[REDACTED]") ?? s1
     }
 }
 
 public enum GDDPaths {
     private static func envDir(_ keys: [String], fallback: String) -> URL {
         for key in keys {
-            if let raw = ProcessInfo.processInfo.environment[key]?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
+            if let raw = ProcessInfo.processInfo.environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
                 !raw.isEmpty
             {
-                return URL(
-                    fileURLWithPath: NSString(string: raw).expandingTildeInPath,
-                    isDirectory: true)
+                return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
             }
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-            fallback, isDirectory: true)
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(fallback, isDirectory: true)
     }
 
     internal static func itemURL(_ name: String, _ stateDir: URL? = nil) -> URL {
@@ -674,14 +656,43 @@ public enum SubprocessRunner {
     private static let ioQueue = DispatchQueue(label: "com.gdd.subprocess.io", qos: .userInitiated)
     private static let ignoreSIGPIPEOnce: Void = { _ = Darwin.signal(SIGPIPE, SIG_IGN) }()
 
+    private struct PipeTriple {
+        let out: (readFD: Int32, writeFD: Int32)
+        let err: (readFD: Int32, writeFD: Int32)
+        let input: (readFD: Int32, writeFD: Int32)?
+
+        func closeAll() {
+            SubprocessRunner.closePair(out)
+            SubprocessRunner.closePair(err)
+            if let input { SubprocessRunner.closePair(input) }
+        }
+        func closeChildSides() {
+            _ = Darwin.close(out.writeFD)
+            _ = Darwin.close(err.writeFD)
+            if let input { _ = Darwin.close(input.readFD) }
+        }
+    }
+
     private final class State: @unchecked Sendable {
         let lock = NSLock()
-        var stdout = Data(), stderr = Data(), timedOut = false, cancelled = false, settled = false, reaped = false,
-            ioFinished = false, exitCode: Int32 = -1, childPid: pid_t = 0, childPgid: pid_t = 0, stdinOffset = 0
-        var timer: DispatchSourceTimer?, reapRetryTimer: DispatchSourceTimer?,
-            outSource: (any DispatchSourceRead)?, errSource: (any DispatchSourceRead)?,
-            stdinSource: (any DispatchSourceWrite)?, procSource: (any DispatchSourceProcess)?,
-            onCancelSettle: (@Sendable () -> Void)?
+        var stdout = Data()
+        var stderr = Data()
+        var timedOut = false
+        var cancelled = false
+        var settled = false
+        var reaped = false
+        var ioFinished = false
+        var exitCode: Int32 = -1
+        var childPid: pid_t = 0
+        var childPgid: pid_t = 0
+        var stdinOffset = 0
+        var timer: DispatchSourceTimer?
+        var reapRetryTimer: DispatchSourceTimer?
+        var outSource: (any DispatchSourceRead)?
+        var errSource: (any DispatchSourceRead)?
+        var stdinSource: (any DispatchSourceWrite)?
+        var procSource: (any DispatchSourceProcess)?
+        var onCancelSettle: (@Sendable () -> Void)?
 
         func claimSettle() -> (
             timer: DispatchSourceTimer?, reapRetry: DispatchSourceTimer?,
@@ -690,52 +701,257 @@ public enum SubprocessRunner {
             lock.withLock {
                 guard !settled else { return nil }
                 settled = true
-                let t = timer
-                let rr = reapRetryTimer
-                let st = stdinSource
-                let readers: [any DispatchSourceProtocol] = [outSource, errSource].compactMap { $0 }
-                (timer, reapRetryTimer, stdinSource, outSource, errSource, onCancelSettle) = (
-                    nil, nil, nil, nil, nil, nil
-                )
-                return (t, rr, st, readers)
+                let claimed = (timer, reapRetryTimer, stdinSource, [outSource, errSource].compactMap { $0 })
+                timer = nil
+                reapRetryTimer = nil
+                stdinSource = nil
+                outSource = nil
+                errSource = nil
+                onCancelSettle = nil
+                return claimed
             }
         }
 
         func append(_ slice: ArraySlice<UInt8>, isOut: Bool, limit: Int) {
             lock.withLock {
                 let rem = limit - (isOut ? stdout.count : stderr.count)
-                if rem > 0 {
-                    if isOut {
-                        stdout.append(contentsOf: slice.prefix(rem))
-                    } else {
-                        stderr.append(contentsOf: slice.prefix(rem))
-                    }
-                }
+                guard rem > 0 else { return }
+                if isOut { stdout.append(contentsOf: slice.prefix(rem)) }
+                else { stderr.append(contentsOf: slice.prefix(rem)) }
             }
         }
     }
 
     private static func makePipePair() throws -> (readFD: Int32, writeFD: Int32) {
         var fds: [Int32] = [-1, -1]
-        guard Darwin.pipe(&fds) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        guard Darwin.pipe(&fds) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         _ = Darwin.fcntl(fds[0], F_SETFD, FD_CLOEXEC)
         _ = Darwin.fcntl(fds[1], F_SETFD, FD_CLOEXEC)
         return (fds[0], fds[1])
     }
 
+    private static func openPipeTriple(needsStdin: Bool) throws -> PipeTriple {
+        let outPair = try makePipePair()
+        let errPair: (readFD: Int32, writeFD: Int32)
+        do { errPair = try makePipePair() } catch {
+            closePair(outPair)
+            throw error
+        }
+        guard needsStdin else { return PipeTriple(out: outPair, err: errPair, input: nil) }
+        do { return PipeTriple(out: outPair, err: errPair, input: try makePipePair()) } catch {
+            closePair(outPair)
+            closePair(errPair)
+            throw error
+        }
+    }
+
     private static func decodeWaitStatus(_ status: Int32) -> Int32 {
         let termSig = status & 0x7f
-        if termSig == 0 {
-            return (status >> 8) & 0xff
-        }
-        return 128 + termSig
+        return termSig == 0 ? ((status >> 8) & 0xff) : (128 + termSig)
     }
 
     private static func closePair(_ pair: (readFD: Int32, writeFD: Int32)) {
         _ = Darwin.close(pair.readFD)
         _ = Darwin.close(pair.writeFD)
+    }
+
+    private static func isProcessGroupAlive(_ pgid: pid_t) -> Bool {
+        Darwin.kill(-pgid, 0) == 0 || errno == EPERM
+    }
+
+    private static func terminateChildGroup(_ state: State) {
+        let pgid = state.lock.withLock { state.childPgid }
+        guard pgid > 0, pgid != Darwin.getpgrp() else { return }
+        _ = Darwin.kill(-pgid, SIGTERM)
+        if !isProcessGroupAlive(pgid) {
+            state.lock.withLock { if state.childPgid == pgid { state.childPgid = 0 } }
+            return
+        }
+        ioQueue.asyncAfter(deadline: .now() + 1.5) {
+            guard state.lock.withLock({ state.childPgid == pgid }) else { return }
+            if isProcessGroupAlive(pgid) { _ = Darwin.kill(-pgid, SIGKILL) }
+            state.lock.withLock { if state.childPgid == pgid { state.childPgid = 0 } }
+        }
+    }
+
+    private static func spawnProcess(
+        executable: String, arguments: [String], currentDirectory: URL?,
+        environment: [String: String]?, pipes: PipeTriple
+    ) throws -> pid_t {
+        var fileActions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        _ = posix_spawn_file_actions_adddup2(&fileActions, pipes.out.writeFD, STDOUT_FILENO)
+        _ = posix_spawn_file_actions_adddup2(&fileActions, pipes.err.writeFD, STDERR_FILENO)
+        if let inPair = pipes.input {
+            _ = posix_spawn_file_actions_adddup2(&fileActions, inPair.readFD, STDIN_FILENO)
+        } else {
+            _ = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
+        if let dir = currentDirectory?.path, !dir.isEmpty {
+            if #available(macOS 26.0, *) { _ = posix_spawn_file_actions_addchdir(&fileActions, dir) }
+            else { _ = posix_spawn_file_actions_addchdir_np(&fileActions, dir) }
+        }
+        var spawnAttr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        _ = posix_spawnattr_setflags(&spawnAttr, flags)
+        _ = posix_spawnattr_setpgroup(&spawnAttr, 0)
+        var sigDef = sigset_t()
+        sigemptyset(&sigDef)
+        sigaddset(&sigDef, SIGPIPE)
+        _ = posix_spawnattr_setsigdefault(&spawnAttr, &sigDef)
+
+        var cArgv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
+        defer { cArgv.forEach { if let p = $0 { free(p) } } }
+        let envDict = environment ?? ProcessInfo.processInfo.environment
+        var cEnvp: [UnsafeMutablePointer<CChar>?] = envDict.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { cEnvp.forEach { if let p = $0 { free(p) } } }
+
+        var spawnedPid: pid_t = 0
+        let spawnErr = executable.withCString { execCStr in
+            cArgv.withUnsafeMutableBufferPointer { argvBuf in
+                cEnvp.withUnsafeMutableBufferPointer { envBuf in
+                    posix_spawn(
+                        &spawnedPid, execCStr, &fileActions, &spawnAttr,
+                        argvBuf.baseAddress, envBuf.baseAddress)
+                }
+            }
+        }
+        guard spawnErr == 0, spawnedPid > 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: spawnErr != 0 ? Int(spawnErr) : Int(EIO))
+        }
+        return spawnedPid
+    }
+
+    private static func makeStdinSource(
+        data: Data?, inPair: (readFD: Int32, writeFD: Int32)?, state: State
+    ) -> (any DispatchSourceWrite)? {
+        guard let data, let inPair else { return nil }
+        if data.isEmpty {
+            _ = Darwin.close(inPair.writeFD)
+            return nil
+        }
+        let writeFD = inPair.writeFD
+        UnixSocketIO.setNonBlocking(writeFD, isSocket: false)
+        let src = DispatchSource.makeWriteSource(fileDescriptor: writeFD, queue: ioQueue)
+        src.setEventHandler {
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else {
+                    src.cancel()
+                    return
+                }
+                while true {
+                    let offset = state.lock.withLock { state.stdinOffset }
+                    guard offset < data.count else { break }
+                    let n = Darwin.write(writeFD, base.advanced(by: offset), data.count - offset)
+                    if n > 0 {
+                        let next = offset + n
+                        state.lock.withLock { state.stdinOffset = next }
+                        if next >= data.count { break }
+                    } else if n == -1 && errno == EINTR {
+                        continue
+                    } else if n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        return
+                    } else { break }
+                }
+                src.cancel()
+            }
+        }
+        src.setCancelHandler { _ = Darwin.close(writeFD) }
+        return src
+    }
+
+    private static func makePipeReader(
+        fd: Int32, isOut: Bool, limit: Int, state: State, ioGroup: DispatchGroup
+    ) -> any DispatchSourceRead {
+        UnixSocketIO.setNonBlocking(fd, isSocket: false)
+        ioGroup.enter()
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+        src.setEventHandler {
+            var buf = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 { state.append(buf[0..<n], isOut: isOut, limit: limit) }
+                else if n == -1 && errno == EINTR { continue }
+                else if n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) { return }
+                else { break }
+            }
+            src.cancel()
+        }
+        src.setCancelHandler {
+            _ = Darwin.close(fd)
+            ioGroup.leave()
+        }
+        return src
+    }
+
+    private static func finishIfReady(
+        state: State, settle: @Sendable (Result<SubprocessResult, Error>, Bool) -> Void
+    ) {
+        let ready = state.lock.withLock {
+            () -> (timedOut: Bool, cancelled: Bool, out: Data, err: Data, code: Int32, pgid: pid_t)? in
+            guard state.reaped && state.ioFinished else { return nil }
+            return (state.timedOut, state.cancelled, state.stdout, state.stderr, state.exitCode, state.childPgid)
+        }
+        guard let r = ready else { return }
+        if !r.timedOut && !r.cancelled && r.pgid > 0 && !isProcessGroupAlive(r.pgid) {
+            state.lock.withLock { if state.childPgid == r.pgid { state.childPgid = 0 } }
+        }
+        if r.cancelled { settle(.failure(CancellationError()), false) }
+        else if !r.timedOut {
+            settle(.success(SubprocessResult(exitCode: r.code, stdout: r.out, stderr: r.err)), false)
+        }
+    }
+
+    private static func tryReapChild(
+        childPid: pid_t, state: State, settle: @Sendable (Result<SubprocessResult, Error>, Bool) -> Void
+    ) {
+        var status: Int32 = 0
+        while true {
+            let w = Darwin.waitpid(childPid, &status, WNOHANG)
+            if w == -1 && errno == EINTR { continue }
+            guard w == childPid || (w == -1 && errno == ECHILD) else { return }
+            let exitCode = (w == childPid) ? decodeWaitStatus(status) : -1
+            let toCancel = state.lock.withLock {
+                () -> (proc: (any DispatchSourceProcess)?, retry: DispatchSourceTimer?)? in
+                guard !state.reaped else { return nil }
+                state.reaped = true
+                state.exitCode = exitCode
+                let pair = (state.procSource, state.reapRetryTimer)
+                state.procSource = nil
+                state.reapRetryTimer = nil
+                return pair
+            }
+            guard let toCancel else { return }
+            toCancel.proc?.cancel()
+            toCancel.retry?.cancel()
+            finishIfReady(state: state, settle: settle)
+            return
+        }
+    }
+
+    /// Covers the Darwin `exit1()` race where `EVFILT_PROC` attaches after `NOTE_EXIT` fired
+    /// but microseconds before the kernel marks the exiting process `SZOMB` for `waitpid`.
+    private static func scheduleReapFallbackIfStillUnreaped(
+        childPid: pid_t, state: State, settle: @escaping @Sendable (Result<SubprocessResult, Error>, Bool) -> Void
+    ) {
+        let retryTimer = DispatchSource.makeTimerSource(queue: ioQueue)
+        let installed = state.lock.withLock { () -> Bool in
+            guard !state.reaped, !state.settled, state.reapRetryTimer == nil else { return false }
+            state.reapRetryTimer = retryTimer
+            return true
+        }
+        guard installed else {
+            retryTimer.cancel()
+            retryTimer.resume()
+            return
+        }
+        retryTimer.schedule(
+            deadline: .now() + .milliseconds(2), repeating: .milliseconds(50), leeway: .milliseconds(5))
+        retryTimer.setEventHandler { tryReapChild(childPid: childPid, state: state, settle: settle) }
+        retryTimer.resume()
     }
 
     public static func run(
@@ -745,222 +961,45 @@ public enum SubprocessRunner {
     ) async throws -> SubprocessResult {
         _ = ignoreSIGPIPEOnce
         if Task.isCancelled { throw CancellationError() }
-        let outPair = try makePipePair()
-        let errPair: (readFD: Int32, writeFD: Int32)
-        do {
-            errPair = try makePipePair()
-        } catch {
-            closePair(outPair)
-            throw error
-        }
-        let inPair: (readFD: Int32, writeFD: Int32)?
-        if stdinData != nil {
-            do {
-                inPair = try makePipePair()
-            } catch {
-                closePair(outPair)
-                closePair(errPair)
-                throw error
-            }
-        } else {
-            inPair = nil
-        }
-
+        let pipes = try openPipeTriple(needsStdin: stdinData != nil)
         let state = State()
-        let closeAllPipes: @Sendable () -> Void = {
-            closePair(outPair)
-            closePair(errPair)
-            if let inPair { closePair(inPair) }
-        }
-
-        @Sendable func isProcessGroupAlive(_ pgid: pid_t) -> Bool {
-            Darwin.kill(-pgid, 0) == 0 || errno == EPERM
-        }
-
-        @Sendable func terminateChildGroup() {
-            let pgid = state.lock.withLock { state.childPgid }
-            guard pgid > 0, pgid != Darwin.getpgrp() else { return }
-            _ = Darwin.kill(-pgid, SIGTERM)
-            if !isProcessGroupAlive(pgid) {
-                state.lock.withLock { if state.childPgid == pgid { state.childPgid = 0 } }
-                return
-            }
-            ioQueue.asyncAfter(deadline: .now() + 1.5) {
-                let stillTracked = state.lock.withLock { state.childPgid == pgid }
-                guard stillTracked else { return }
-                if isProcessGroupAlive(pgid) {
-                    _ = Darwin.kill(-pgid, SIGKILL)
-                }
-                state.lock.withLock { if state.childPgid == pgid { state.childPgid = 0 } }
-            }
-        }
-
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let ioGroup = DispatchGroup()
-                @Sendable func settle(_ res: Result<SubprocessResult, Error>, cancelReaders: Bool = false) {
+                @Sendable func settle(_ res: Result<SubprocessResult, Error>, _ cancelReaders: Bool = false) {
                     guard let claimed = state.claimSettle() else { return }
                     claimed.timer?.cancel()
                     claimed.reapRetry?.cancel()
                     claimed.stdin?.cancel()
-                    if cancelReaders {
-                        for src in claimed.readers { src.cancel() }
-                    }
+                    if cancelReaders { claimed.readers.forEach { $0.cancel() } }
                     continuation.resume(with: res)
                 }
                 if state.lock.withLock({
-                    state.onCancelSettle = { settle(.failure(CancellationError()), cancelReaders: true) }
+                    state.onCancelSettle = { settle(.failure(CancellationError()), true) }
                     return state.cancelled
                 }) || Task.isCancelled {
-                    closeAllPipes()
+                    pipes.closeAll()
                     return settle(.failure(CancellationError()))
                 }
-
-                var fileActions: posix_spawn_file_actions_t? = nil
-                posix_spawn_file_actions_init(&fileActions)
-                defer { posix_spawn_file_actions_destroy(&fileActions) }
-                _ = posix_spawn_file_actions_adddup2(&fileActions, outPair.writeFD, STDOUT_FILENO)
-                _ = posix_spawn_file_actions_adddup2(&fileActions, errPair.writeFD, STDERR_FILENO)
-                if let inPair {
-                    _ = posix_spawn_file_actions_adddup2(&fileActions, inPair.readFD, STDIN_FILENO)
-                } else {
-                    _ = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+                let childPid: pid_t
+                do {
+                    childPid = try spawnProcess(
+                        executable: executable, arguments: arguments, currentDirectory: currentDirectory,
+                        environment: environment, pipes: pipes)
+                } catch {
+                    pipes.closeAll()
+                    return settle(.failure(error))
                 }
-                if let dir = currentDirectory?.path, !dir.isEmpty {
-                    if #available(macOS 26.0, *) {
-                        _ = posix_spawn_file_actions_addchdir(&fileActions, dir)
-                    } else {
-                        _ = posix_spawn_file_actions_addchdir_np(&fileActions, dir)
-                    }
-                }
-
-                var spawnAttr: posix_spawnattr_t? = nil
-                posix_spawnattr_init(&spawnAttr)
-                defer { posix_spawnattr_destroy(&spawnAttr) }
-                let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)
-                _ = posix_spawnattr_setflags(&spawnAttr, flags)
-                _ = posix_spawnattr_setpgroup(&spawnAttr, 0)
-                var sigDef = sigset_t()
-                sigemptyset(&sigDef)
-                sigaddset(&sigDef, SIGPIPE)
-                _ = posix_spawnattr_setsigdefault(&spawnAttr, &sigDef)
-
-                let argvStrings = [executable] + arguments
-                var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
-                defer { cArgv.forEach { if let p = $0 { free(p) } } }
-
-                let envDict = environment ?? ProcessInfo.processInfo.environment
-                let envStrings = envDict.map { "\($0.key)=\($0.value)" }
-                var cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
-                defer { cEnvp.forEach { if let p = $0 { free(p) } } }
-
-                var spawnedPid: pid_t = 0
-                let spawnErr = executable.withCString { execCStr in
-                    cArgv.withUnsafeMutableBufferPointer { argvBuf in
-                        cEnvp.withUnsafeMutableBufferPointer { envBuf in
-                            posix_spawn(
-                                &spawnedPid, execCStr, &fileActions, &spawnAttr,
-                                argvBuf.baseAddress, envBuf.baseAddress)
-                        }
-                    }
-                }
-                guard spawnErr == 0, spawnedPid > 0 else {
-                    closeAllPipes()
-                    let code = spawnErr != 0 ? Int(spawnErr) : Int(EIO)
-                    return settle(.failure(NSError(domain: NSPOSIXErrorDomain, code: code)))
-                }
-                let childPid = spawnedPid
-
                 state.lock.withLock {
                     state.childPid = childPid
                     state.childPgid = childPid
                 }
-                _ = Darwin.close(outPair.writeFD)
-                _ = Darwin.close(errPair.writeFD)
-                if let inPair { _ = Darwin.close(inPair.readFD) }
-
-                UnixSocketIO.setNonBlocking(outPair.readFD, isSocket: false)
-                UnixSocketIO.setNonBlocking(errPair.readFD, isSocket: false)
-
-                let inSrc: (any DispatchSourceWrite)?
-                if let data = stdinData, let inPair {
-                    if data.isEmpty {
-                        _ = Darwin.close(inPair.writeFD)
-                        inSrc = nil
-                    } else {
-                        let writeFD = inPair.writeFD
-                        UnixSocketIO.setNonBlocking(writeFD, isSocket: false)
-                        let src = DispatchSource.makeWriteSource(fileDescriptor: writeFD, queue: ioQueue)
-                        src.setEventHandler {
-                            data.withUnsafeBytes { rawBuf in
-                                guard let base = rawBuf.baseAddress else {
-                                    src.cancel()
-                                    return
-                                }
-                                while true {
-                                    let offset = state.lock.withLock { state.stdinOffset }
-                                    if offset >= data.count {
-                                        src.cancel()
-                                        return
-                                    }
-                                    let n = Darwin.write(
-                                        writeFD, base.advanced(by: offset), data.count - offset)
-                                    if n > 0 {
-                                        let next = offset + n
-                                        state.lock.withLock { state.stdinOffset = next }
-                                        if next >= data.count {
-                                            src.cancel()
-                                            return
-                                        }
-                                    } else if n == -1 && errno == EINTR {
-                                        continue
-                                    } else if n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                                        return
-                                    } else {
-                                        src.cancel()
-                                        return
-                                    }
-                                }
-                            }
-                        }
-                        src.setCancelHandler { _ = Darwin.close(writeFD) }
-                        inSrc = src
-                    }
-                } else {
-                    inSrc = nil
-                }
-
-                func attachReader(fd: Int32, isOut: Bool, limit: Int) -> any DispatchSourceRead {
-                    ioGroup.enter()
-                    let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
-                    src.setEventHandler {
-                        var buf = [UInt8](repeating: 0, count: 16_384)
-                        while true {
-                            let n = Darwin.read(fd, &buf, buf.count)
-                            if n > 0 {
-                                state.append(buf[0..<n], isOut: isOut, limit: limit)
-                            } else if n == 0 {
-                                src.cancel()
-                                return
-                            } else if errno == EINTR {
-                                continue
-                            } else if errno == EAGAIN || errno == EWOULDBLOCK {
-                                return
-                            } else {
-                                src.cancel()
-                                return
-                            }
-                        }
-                    }
-                    src.setCancelHandler {
-                        _ = Darwin.close(fd)
-                        ioGroup.leave()
-                    }
-                    return src
-                }
-
-                let outSrc = attachReader(fd: outPair.readFD, isOut: true, limit: maxStdoutBytes)
-                let errSrc = attachReader(fd: errPair.readFD, isOut: false, limit: maxStderrBytes)
+                pipes.closeChildSides()
+                let inSrc = makeStdinSource(data: stdinData, inPair: pipes.input, state: state)
+                let outSrc = makePipeReader(
+                    fd: pipes.out.readFD, isOut: true, limit: maxStdoutBytes, state: state, ioGroup: ioGroup)
+                let errSrc = makePipeReader(
+                    fd: pipes.err.readFD, isOut: false, limit: maxStderrBytes, state: state, ioGroup: ioGroup)
                 let procSrc = DispatchSource.makeProcessSource(
                     identifier: childPid, eventMask: .exit, queue: ioQueue)
                 let timer = DispatchSource.makeTimerSource(queue: ioQueue)
@@ -970,82 +1009,13 @@ public enum SubprocessRunner {
                         state.timedOut = true
                         return (state.stdout, state.stderr)
                     }
-                    terminateChildGroup()
-                    settle(
-                        .success(SubprocessResult(exitCode: -1, stdout: outSnap, stderr: errSnap, timedOut: true)),
-                        cancelReaders: true)
+                    terminateChildGroup(state)
+                    let res = SubprocessResult(exitCode: -1, stdout: outSnap, stderr: errSnap, timedOut: true)
+                    settle(.success(res), true)
                 }
-
-                @Sendable func finishIfReady() {
-                    let ready = state.lock.withLock {
-                        () -> (timedOut: Bool, cancelled: Bool, out: Data, err: Data, code: Int32, pgid: pid_t)? in
-                        guard state.reaped && state.ioFinished else { return nil }
-                        return (
-                            state.timedOut, state.cancelled, state.stdout, state.stderr,
-                            state.exitCode, state.childPgid
-                        )
-                    }
-                    guard let r = ready else { return }
-                    if !r.timedOut && !r.cancelled && r.pgid > 0 && !isProcessGroupAlive(r.pgid) {
-                        state.lock.withLock { if state.childPgid == r.pgid { state.childPgid = 0 } }
-                    }
-                    if r.cancelled {
-                        settle(.failure(CancellationError()))
-                    } else if !r.timedOut {
-                        settle(
-                            .success(SubprocessResult(exitCode: r.code, stdout: r.out, stderr: r.err, timedOut: false))
-                        )
-                    }
-                }
-
-                @Sendable func tryReapChild() {
-                    var status: Int32 = 0
-                    while true {
-                        let w = Darwin.waitpid(childPid, &status, WNOHANG)
-                        if w == -1 && errno == EINTR { continue }
-                        guard w == childPid || (w == -1 && errno == ECHILD) else { return }
-                        let exitCode = (w == childPid) ? decodeWaitStatus(status) : -1
-                        let toCancel = state.lock.withLock {
-                            () -> (proc: (any DispatchSourceProcess)?, retry: DispatchSourceTimer?)? in
-                            guard !state.reaped else { return nil }
-                            state.reaped = true
-                            state.exitCode = exitCode
-                            let existingProc = state.procSource
-                            let existingRetry = state.reapRetryTimer
-                            state.procSource = nil
-                            state.reapRetryTimer = nil
-                            return (existingProc, existingRetry)
-                        }
-                        guard let toCancel else { return }
-                        toCancel.proc?.cancel()
-                        toCancel.retry?.cancel()
-                        finishIfReady()
-                        return
-                    }
-                }
-
-                /// Covers the Darwin `exit1()` race where `EVFILT_PROC` attaches after `NOTE_EXIT` fired
-                /// but microseconds before the kernel marks the exiting process `SZOMB` for `waitpid`.
-                @Sendable func scheduleReapFallbackIfStillUnreaped() {
-                    let retryTimer = DispatchSource.makeTimerSource(queue: ioQueue)
-                    let installed = state.lock.withLock { () -> Bool in
-                        guard !state.reaped, !state.settled, state.reapRetryTimer == nil else { return false }
-                        state.reapRetryTimer = retryTimer
-                        return true
-                    }
-                    guard installed else {
-                        retryTimer.cancel()
-                        retryTimer.resume()
-                        return
-                    }
-                    retryTimer.schedule(
-                        deadline: .now() + .milliseconds(2), repeating: .milliseconds(50), leeway: .milliseconds(5))
-                    retryTimer.setEventHandler { tryReapChild() }
-                    retryTimer.resume()
-                }
-
-                procSrc.setRegistrationHandler { tryReapChild() }
-                procSrc.setEventHandler { tryReapChild() }
+                let reap: @Sendable () -> Void = { tryReapChild(childPid: childPid, state: state, settle: settle) }
+                procSrc.setRegistrationHandler(handler: reap)
+                procSrc.setEventHandler(handler: reap)
                 let abortedEarly: Bool = state.lock.withLock {
                     if state.settled || state.cancelled || Task.isCancelled {
                         state.cancelled = true
@@ -1060,18 +1030,16 @@ public enum SubprocessRunner {
                     return false
                 }
                 if abortedEarly {
-                    outSrc.cancel()
-                    errSrc.cancel()
-                    timer.cancel()
+                    for src in [outSrc as any DispatchSourceProtocol, errSrc, timer] {
+                        src.cancel()
+                        src.resume()
+                    }
                     inSrc?.cancel()
-                    outSrc.resume()
-                    errSrc.resume()
-                    timer.resume()
                     inSrc?.resume()
                     procSrc.resume()
-                    terminateChildGroup()
-                    ioQueue.async { tryReapChild() }
-                    return settle(.failure(CancellationError()), cancelReaders: true)
+                    terminateChildGroup(state)
+                    ioQueue.async(execute: reap)
+                    return settle(.failure(CancellationError()), true)
                 }
                 outSrc.resume()
                 errSrc.resume()
@@ -1084,20 +1052,20 @@ public enum SubprocessRunner {
                         return !state.reaped && !state.settled
                     }
                     if needsReap {
-                        tryReapChild()
-                        scheduleReapFallbackIfStillUnreaped()
+                        reap()
+                        scheduleReapFallbackIfStillUnreaped(childPid: childPid, state: state, settle: settle)
                     } else {
-                        finishIfReady()
+                        finishIfReady(state: state, settle: settle)
                     }
                 }
-                ioQueue.async { tryReapChild() }
+                ioQueue.async(execute: reap)
             }
         } onCancel: {
             let cancelFn = state.lock.withLock {
                 state.cancelled = true
                 return state.onCancelSettle
             }
-            terminateChildGroup()
+            terminateChildGroup(state)
             cancelFn?()
         }
     }
