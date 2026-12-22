@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import GDDCore
 
@@ -229,5 +230,60 @@ struct V590UnifiedBatch3CoreTests {
             }
             try FileManager.default.removeItem(at: metaURL)
         }
+    }
+
+    @Test("R3 P1-1: cancelled claiming run blocked inside withSerialUI skips driver.submit completely")
+    func cancelledClaimingRunSkipsDriverSubmitInsideSerialUI() async throws {
+        let root = try makeTempDir("gdd-r3-p1-presubmit")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let ledger = try LedgerStore(databaseURL: root.appendingPathComponent("gdd.sqlite3"))
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true))
+        _ = try ws.initSlots(count: 1)
+        let driver = SharedMockGeminiDriver()
+        let ui = UIActor()
+        let pipeline = ExecutionPipeline(driver: driver, uiActor: ui, ledger: ledger, workspace: ws)
+
+        let now = Date.nowUnix
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-cancel-wait", conversationId: "pending-wait", mode: .task,
+                strategy: .slotPack, model: "carbon", status: .queued, stage: "queued",
+                slotId: "claiming", createdAt: now, updatedAt: now))
+        let acq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-cancel-wait", runNonce: "nonce-r3", brief: "brief")
+
+        // Hold uiActor.withSerialUI while activateAndLaunchSlotRun queues behind it, then cancel!
+        let holdEntered = OSAllocatedUnfairLock(initialState: false)
+        let releaseHold = OSAllocatedUnfairLock(initialState: false)
+        let blocker = Task {
+            try await ui.withSerialUI {
+                holdEntered.withLock { $0 = true }
+                while !releaseHold.withLock({ $0 }) {
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+            }
+        }
+        for _ in 0..<100 where !holdEntered.withLock({ $0 }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        let launchTask = Task {
+            try await pipeline.activateAndLaunchSlotRun(
+                runId: "job-cancel-wait", acq: acq, ignitionPrompt: "hi", model: "carbon",
+                slotTitle: "Slot", nonce: "nonce-r3", baseNote: nil)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        _ = try pipeline.cancelRun("job-cancel-wait")
+        releaseHold.withLock { $0 = true }
+        try await blocker.value
+        let res = try await launchTask.value
+
+        #expect(res.activated == false)
+        #expect(await driver.submittedRequests.isEmpty)
+        #expect(ws.slotStatus().first?.status == "idle")
     }
 }

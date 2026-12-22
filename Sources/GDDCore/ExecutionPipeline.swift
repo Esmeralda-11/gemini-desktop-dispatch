@@ -370,12 +370,23 @@ public struct ExecutionPipeline: Sendable {
     internal var configStateDir: URL { ledger.databaseURL.deletingLastPathComponent() }
     internal func loadConfig() -> GDDConfig { GDDConfigStore.load(stateDir: configStateDir) }
 
+    internal enum BoundSlotSubmitAbort: Error {
+        case cancelledOrLeaseLost
+    }
+
     internal func submitBoundSlotRequest<T: Sendable>(
         _ req: SubmitRequest, workspace acq: AcquiredWorkspace,
+        preSubmitCheck: (@Sendable () -> Bool)? = nil,
         onSubmitted: @Sendable (SubmitResult) async throws -> T
     ) async throws -> T {
         do {
             return try await uiActor.withSerialUI {
+                let leaseValid = ledger.loadAllSlots().contains {
+                    $0.slotId == acq.slotId && $0.status == "leased" && $0.leaseId == acq.leaseId
+                }
+                guard leaseValid, preSubmitCheck?() ?? true else {
+                    throw BoundSlotSubmitAbort.cancelledOrLeaseLost
+                }
                 let sub = try await driver.submit(req)
                 workspace.bindConversation(
                     slotId: acq.slotId, convId: sub.conversation.id, expectedLeaseId: acq.leaseId)

@@ -193,7 +193,10 @@ extension ExecutionPipeline {
         }
         let req = SubmitRequest(prompt: ignitionPrompt, mode: .task, model: model, level: nil, folder: acq.slotPath)
         do {
-            return try await submitBoundSlotRequest(req, workspace: acq) { sub in
+            return try await submitBoundSlotRequest(
+                req, workspace: acq,
+                preSubmitCheck: { self.ledger.getRun(runId)?.status == .queued }
+            ) { sub in
                 var activated = false
                 let ts = startedAt ?? Date.nowUnix
                 let mergedNote = Self.joinNotes(baseNote, sub.note, extraNote)
@@ -220,6 +223,9 @@ extension ExecutionPipeline {
                 }
                 return (true, mutated)
             }
+        } catch BoundSlotSubmitAbort.cancelledOrLeaseLost {
+            clearIdleSlotConvIfNeeded(slotId: acq.slotId)
+            return (false, ledger.getRun(runId))
         } catch {
             clearIdleSlotConvIfNeeded(slotId: acq.slotId)
             _ = try? ledger.mutateRun(runId) { rec in

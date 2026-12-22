@@ -909,7 +909,7 @@ extension ExecutionPipeline {
                 || pre.slotId == "claiming" || pre.leaseId != nil)
         {
             stopped =
-                (await withSerialUIIfAutomationAllowed {
+                (try? await uiActor.withSerialUI {
                     guard let live = self.ledger.getRun(valid), !live.status.isTerminal,
                         live.strategy.usesSlot
                     else { return true }
@@ -919,6 +919,9 @@ extension ExecutionPipeline {
                         return true
                     }
                     guard live.status == .running || live.status == .needsApproval else { return true }
+                    guard (await self.driver.sessionExecutionCapability()).allowsUIAutomation else {
+                        return false
+                    }
                     let convId = await self.resolvePendingSlotConversationLocked(
                         live, slotId: live.slotId)
                     return await self.driver.stopTurn(convId)
