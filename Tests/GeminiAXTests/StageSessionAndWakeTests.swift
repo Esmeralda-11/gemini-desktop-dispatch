@@ -1723,5 +1723,22 @@ struct V590BatchBAXAndStageTests {
             screenLockReader: { false })
         let clamped = await driver.clampWindowForPopupMenuIfNeeded(force: true, settleNanoseconds: 0)
         #expect(clamped == false)
+
+        // Case D: If offline stage disappears and rebuild transiently fails on wake while viewer is online,
+        // `pendingApprovalRecallOnWake` is NOT silently lost and still recalls window to main display.
+        _ = await mgr.releaseRecallHold(reason: "needs_approval")
+        hasPendingApproval.withLock { $0 = true }
+        _ = await mgr.recallGeminiWindow(reason: "needs_approval")
+        harness.state.withLock { s in
+            s.displays.removeAll { $0.id != 1 }
+            s.virtualDisplayAvailable = false
+            for i in s.displays.indices where s.displays[i].id == 1 {
+                s.displays[i].isAsleep = false
+                s.displays[i].isActive = true
+            }
+        }
+        let degradedWakeRecall = await mgr.healStageAfterWakeOrUnlock(reason: "screens_wake")
+        #expect(degradedWakeRecall.ok == true)
+        #expect((await mgr.statusSnapshot(daemonRunning: true)).recallHoldReason == "needs_approval")
     }
 }

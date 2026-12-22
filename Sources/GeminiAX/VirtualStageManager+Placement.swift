@@ -251,21 +251,27 @@ extension VirtualStageManager {
             actions.append(ok ? "rescued_offscreen_window" : "offscreen_rescue_unverified")
         }
 
-        let shouldRecallDeferredApproval = resolveDeferredApprovalRecallOnActiveWake()
         if isWakeHealPass {
             if isStageAutoHealDisabled() {
                 clearPendingWakeHealWindow()
-                if shouldRecallDeferredApproval {
+                if resolveDeferredApprovalRecallOnActiveWake() {
                     return await bringWindowToMainLocked(summonSource: nil, reason: "needs_approval")
                 }
             } else {
                 if isolatedStage(in: displayController.onlineDisplays()) == nil {
                     let rebuilt = await ensureStageLocked(
                         requestedWindowSize: windowPositioner.readGeminiWindowFrame()?.size)
-                    guard rebuilt.ok else { return rebuilt }
+                    guard rebuilt.ok else {
+                        if !viewerDisplays(in: displayController.onlineDisplays()).isEmpty,
+                            resolveDeferredApprovalRecallOnActiveWake()
+                        {
+                            return await bringWindowToMainLocked(summonSource: nil, reason: "needs_approval")
+                        }
+                        return rebuilt
+                    }
                 }
                 clearPendingWakeHealWindow()
-                if shouldRecallDeferredApproval {
+                if resolveDeferredApprovalRecallOnActiveWake() {
                     return await bringWindowToMainLocked(summonSource: nil, reason: "needs_approval")
                 }
                 if let parked = await autoParkIfEligibleOnWake() { return parked }
@@ -275,7 +281,7 @@ extension VirtualStageManager {
                     return outcome("Completed wake/unlock stage self-heal (\(reason)).")
                 }
             }
-        } else if shouldRecallDeferredApproval {
+        } else if resolveDeferredApprovalRecallOnActiveWake() {
             return await bringWindowToMainLocked(summonSource: nil, reason: "needs_approval")
         }
 

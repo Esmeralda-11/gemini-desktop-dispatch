@@ -262,6 +262,8 @@ struct ConnectedAppsSelectorAndDriverTests {
         var popoversByQuery: [String: (id: String, tree: AXNode)] = [:]
         var unexpectedModalAfterPress: Bool = false
         var closePopoverOnPress: Bool = true
+        var pressResult: AXError = .success
+        var pressUpdatesDraft: Bool = true
         var appendError: Error?
         var clock: TimeInterval = 0.0
 
@@ -311,12 +313,13 @@ struct ConnectedAppsSelectorAndDriverTests {
                     },
                     pressOptionButton: { (btnLabel: String) -> AXError in
                         self.pressedButtons.append(btnLabel)
-                        self.composerDraft = "@SelectedSpan "
+                        if self.pressUpdatesDraft { self.composerDraft = "@SelectedSpan " }
                         if self.closePopoverOnPress {
                             self.openPopoverId = nil
                         }
-                        return .success
+                        return self.pressResult
                     },
+                    readComposerValue: { self.composerDraft },
                     dismissUnexpectedModalsIfPresent: {
                         self.unexpectedModalAfterPress
                     },
@@ -408,6 +411,20 @@ struct ConnectedAppsSelectorAndDriverTests {
         #expect(h3.typedQueries == ["@"])
         #expect(h3.pressedButtons.isEmpty)
         #expect(h3.appendedBodies.isEmpty)
+
+        // 4. Non-success -25200 press that closes popover while leaving bare '@' or empty draft MUST throw.
+        let hDegraded = MockMentionHarness()
+        hDegraded.popoversByQuery["@"] = ("pop-degraded", makeChineseMultiSectionPopover())
+        hDegraded.pressResult = .cannotComplete
+        hDegraded.pressUpdatesDraft = false
+        do {
+            _ = try await hDegraded.run(rawApp: "Gemini Notebook", prompt: "分析方案")
+            Issue.record("Expected DriverError.submissionFailed when mention draft stays bare '@'")
+        } catch let DriverError.submissionFailed(msg) {
+            #expect(msg.contains("Gemini Notebook"))
+        }
+        #expect(hDegraded.composerDraft.isEmpty)
+        #expect(hDegraded.appendedBodies.isEmpty)
         #expect(h3.openPopoverId == nil)
         #expect(h3.composerDraft.isEmpty)
 

@@ -501,6 +501,17 @@ has_tag = (
     ).returncode
     == 0
 )
+if not has_tag:
+    if check_slimming:
+        errors.append(
+            f"[BASELINE_TAG_MISSING] Baseline tag '{baseline_tag}' not found; "
+            "cannot skip incremental redlines in closing mode."
+        )
+    else:
+        print(
+            f"Warning: baseline tag '{baseline_tag}' not found; falling back to HEAD for diff checks.",
+            file=sys.stderr,
+        )
 diff_base = baseline_tag if has_tag else "HEAD"
 diff_proc = subprocess.run(
     ["git", "diff", "-U0", diff_base, "--", "Sources", "Tests", "scripts"],

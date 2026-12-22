@@ -679,10 +679,44 @@ struct V590BatchC1AXAndClipboardTests {
             threwDup = msg.contains("Duplicate reference image paste")
         }
         #expect(threwDup == true)
+
+        // Underflow during cleanup (e.g. accidental full wipe to 0) MUST throw instead of returning success.
+        let wipedCount = OSAllocatedUnfairLock<Int>(initialState: 3)
+        var threwUnderflow = false
+        do {
+            try await GeminiDriver.reconcilePostPasteAttachmentCount(
+                beforeCount: 1,
+                imagePath: "b.png",
+                readCount: { wipedCount.withLock { $0 } },
+                removeExtraAttachment: { wipedCount.withLock { $0 = 0 } }
+            )
+        } catch DriverError.submissionFailed(let msg) {
+            threwUnderflow = msg.contains("dropped below target")
+        }
+        #expect(threwUnderflow == true)
     }
 
-    @Test("driveComposerAttachmentRemoval bypasses non-success custom action on pass 1")
+    @Test("driveComposerAttachmentRemoval honors targetRemainingCount and bypasses non-success custom action")
     func composerAttachmentRemovalCustomActionFallback() async {
+        // 1. Target floor stops strictly at targetRemainingCount without wiping prior attachments.
+        let multiCount = OSAllocatedUnfairLock<Int>(initialState: 4)
+        let customMulti = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await GeminiDriver.driveComposerAttachmentRemoval(
+            maxPasses: 8,
+            targetRemainingCount: 2,
+            countAttachments: { multiCount.withLock { $0 } },
+            tryCustomAction: {
+                customMulti.withLock { $0 += 1 }
+                multiCount.withLock { $0 -= 1 }
+                return .success
+            },
+            tryExplicitRemoveButton: { nil },
+            awaitCountDrop: { before in multiCount.withLock { $0 < before } }
+        )
+        #expect(multiCount.withLock { $0 } == 2)
+        #expect(customMulti.withLock { $0 } == 2)
+
+        // 2. Non-success custom action falls back to explicit remove button on pass 1.
         let count = OSAllocatedUnfairLock<Int>(initialState: 1)
         let customCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
         let explicitCalls = OSAllocatedUnfairLock<Int>(initialState: 0)

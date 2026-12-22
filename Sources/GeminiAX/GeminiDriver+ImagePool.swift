@@ -25,8 +25,7 @@ extension GeminiDriver {
     ) async throws {
         try await ensureGenerateImageToolEnabled(
             expectedConversationId: expectedConversationId, in: window, appEl: appEl, pid: pid)
-        guard let rawRatio = options.aspectRatio?.trimmed, !rawRatio.isEmpty
-        else { return }
+        guard let rawRatio = options.aspectRatio?.nonEmptyTrimmed else { return }
         if !promptText.trimmed.isEmpty {
             _ = try await Self.awaitAspectRatioButtonAfterWakeup(
                 findButton: {
@@ -450,14 +449,15 @@ extension GeminiDriver {
     /// and the attachment count does not drop, subsequent passes bypass custom actions to press
     /// the explicit remove button directly.
     internal static func driveComposerAttachmentRemoval(
-        maxPasses: Int = 8, countAttachments: () async -> Int,
+        maxPasses: Int = 8, targetRemainingCount: Int = 0, countAttachments: () async -> Int,
         tryCustomAction: () async -> AXError?, tryExplicitRemoveButton: () async -> AXError?,
         awaitCountDrop: (_ beforeCount: Int) async -> Bool
     ) async {
+        let targetFloor = max(0, targetRemainingCount)
         var skipCustomAction = false
         for _ in 0..<max(1, maxPasses) {
             let beforeCount = await countAttachments()
-            guard beforeCount > 0 else { return }
+            guard beforeCount > targetFloor else { return }
             var triggered = false
             var usedNonSuccessCustom = false
             if !skipCustomAction, let err = await tryCustomAction(), AXClient.isActionPotentiallyDelivered(err) {
@@ -472,16 +472,21 @@ extension GeminiDriver {
         }
     }
 
-    internal func removeComposerAttachmentsIfPresent(in window: AXUIElement) async {
+    internal func removeComposerAttachmentsIfPresent(
+        in window: AXUIElement, maxPasses: Int = 8, targetRemainingCount: Int = 0
+    ) async {
+        let removeFromTail = targetRemainingCount > 0
         func findButtons() -> [AXUIElement] {
             ax.findAllElements(
                 in: rightPane(in: window), maxDepth: 10, outlineRowLimit: 1,
                 skipMessageListRows: true, skipRoles: Self.nonControlRoles) { $0.role == "AXButton" }
         }
         await Self.driveComposerAttachmentRemoval(
-            maxPasses: 8, countAttachments: { await self.countComposerAttachments(in: window) },
+            maxPasses: maxPasses, targetRemainingCount: targetRemainingCount,
+            countAttachments: { await self.countComposerAttachments(in: window) },
             tryCustomAction: {
-                for btn in findButtons()
+                let btns = findButtons()
+                for btn in (removeFromTail ? Array(btns.reversed()) : btns)
                 where GeminiSelectors.isPreviewAttachmentButton(self.ax.readShallowNode(btn)) {
                     guard let action = GeminiSelectors.matchingRemoveAttachmentActionName(
                         in: self.ax.copyActionNames(btn)) else { continue }
@@ -494,11 +499,12 @@ extension GeminiDriver {
                 let folderChip = (await self.snapshotComposerPane(in: window))
                     .flatMap(GeminiSelectors.detectAttachedFolderName)?.lowercased()
                 let buttons = findButtons()
-                for (idx, btn) in buttons.enumerated()
-                where GeminiSelectors.isRemoveAttachmentButton(self.ax.readShallowNode(btn)) {
+                let indices = removeFromTail ? Array(buttons.indices.reversed()) : Array(buttons.indices)
+                for idx in indices {
+                    let btn = buttons[idx]
+                    guard GeminiSelectors.isRemoveAttachmentButton(self.ax.readShallowNode(btn)) else { continue }
                     if let folderChip, idx + 1 < buttons.count {
-                        let next = (self.ax.readShallowNode(buttons[idx + 1]).primaryLabel ?? "")
-                            .trimmedLower
+                        let next = (self.ax.readShallowNode(buttons[idx + 1]).primaryLabel ?? "").trimmedLower
                         if next == folderChip { continue }
                     }
                     let err = self.ax.press(btn)
@@ -591,16 +597,14 @@ extension GeminiDriver {
         isTokenFinished: () -> Bool, inspectMenus: () -> (menuCount: Int, matchedItem: Item?)
     ) async -> ContextMenuPastePollResult<Item> {
         if isTokenOverflowed() { return .aborted }
-        let result = try? await awaitCondition(
+        return (try? await awaitCondition(
             timeout: timeout, pollNanoseconds: pollNanoseconds, evaluateFirst: false
         ) { () -> ContextMenuPastePollResult<Item>? in
             if isTokenOverflowed() { return .aborted }
             let state = inspectMenus()
             if let hit = state.matchedItem { return .matched(hit) }
-            if isTokenFinished() && state.menuCount == 0 { return .aborted }
-            return nil
-        }
-        return result ?? .aborted
+            return (isTokenFinished() && state.menuCount == 0) ? .aborted : nil
+        }) ?? .aborted
     }
 
     private static func probeDeliveredAfterNonSuccessPress(
@@ -635,16 +639,20 @@ extension GeminiDriver {
     ) async throws {
         let targetCount = beforeCount + 1
         var liveCount = await readCount()
-        guard liveCount > targetCount else { return }
-        for _ in 0..<min(4, liveCount - targetCount) {
-            await removeExtraAttachment()
-            liveCount = await readCount()
-            if liveCount <= targetCount { return }
-        }
+        if liveCount == targetCount { return }
         if liveCount > targetCount {
+            for _ in 0..<min(4, liveCount - targetCount) {
+                await removeExtraAttachment()
+                liveCount = await readCount()
+                if liveCount <= targetCount { break }
+            }
+        }
+        if liveCount != targetCount {
+            let reason = liveCount > targetCount
+                ? "Duplicate reference image paste detected"
+                : "Reference image attachment count dropped below target during cleanup"
             throw DriverError.submissionFailed(
-                "Duplicate reference image paste detected for '\(imagePath)' "
-                    + "(expected \(targetCount) attachments, found \(liveCount)).")
+                "\(reason) for '\(imagePath)' (expected \(targetCount) attachments, found \(liveCount)).")
         }
     }
 
@@ -678,12 +686,6 @@ extension GeminiDriver {
             _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: composer)
             return false
         }
-    }
-
-    internal func pasteReferenceImage(
-        atPath imagePath: String, in window: AXUIElement, appEl: AXUIElement, pid: pid_t
-    ) async throws -> [URL] {
-        try await pasteReferenceImageWithOutcome(atPath: imagePath, in: window, appEl: appEl, pid: pid).stagedURLs
     }
 
     internal func pasteReferenceImageWithOutcome(
@@ -764,7 +766,8 @@ extension GeminiDriver {
                         beforeCount: beforeCount, imagePath: imagePath,
                         readCount: { await self.countComposerAttachments(in: winHandle.element) },
                         removeExtraAttachment: {
-                            await self.removeComposerAttachmentsIfPresent(in: winHandle.element)
+                            await self.removeComposerAttachmentsIfPresent(
+                                in: winHandle.element, maxPasses: 1, targetRemainingCount: beforeCount + 1)
                         })
                 }
             } else { attached = false }
@@ -851,19 +854,16 @@ extension GeminiDriver {
                         _ = await self.clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 30_000_000)
                     }
                     axClient.setMessagingTimeout(activeCardHandle.element, seconds: 0.8)
-                    var postScrollCard = activeCardHandle
+                    var resolvedCard = activeCardHandle
                     if axClient.scrollToVisible(activeCardHandle.element) == .success {
                         try await sleepMsThrowing(25)
-                        if let refreshed = await self.findLatestImageCardElement(in: msgRootNow())
-                            .map(AXElementHandle.init) ?? refreshLatestCardHandle()
-                        {
-                            postScrollCard = refreshed
-                        }
+                        resolvedCard =
+                            await self.findLatestImageCardElement(in: msgRootNow()).map(AXElementHandle.init)
+                            ?? refreshLatestCardHandle() ?? resolvedCard
                     }
-                    let resolvedCard = postScrollCard
                     let extracted = try await self.clipboardGuard.extractImageToFile(
                         outputPath: outputPath, minShortEdge: minShortEdge, skipIdleWait: true
-                    ) {
+                    ) { [resolvedCard] in
                         let sel = try await self.driveFolderPopupSelection(
                             initialButton: resolvedCard, refreshButton: refreshLatestCardHandle,
                             openMenu: { axClient.showMenuAsync($0.element, timeout: 1.5) },

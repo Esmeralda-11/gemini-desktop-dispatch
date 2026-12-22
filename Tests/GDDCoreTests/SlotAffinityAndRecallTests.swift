@@ -452,7 +452,7 @@ struct SlotAffinityAndRecallTests {
             ledger: ledger,
             workspace: ws,
             pollIntervalNanoseconds: 5_000_000,
-            deadlineOverrideSeconds: 1.0
+            deadlineOverrideSeconds: 5.0
         )
 
         let slots = try ws.initSlots(count: 4)

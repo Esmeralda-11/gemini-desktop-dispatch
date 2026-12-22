@@ -34,7 +34,9 @@ extension GeminiDriver {
         var stagedRefURLs: [URL] = []
         defer { ImageTranscoder.cleanupStagedReferenceFiles(stagedRefURLs) }
         for imagePath in refImages {
-            let staged = try await pasteReferenceImage(atPath: imagePath, in: window, appEl: appEl, pid: pid)
+            let staged = try await pasteReferenceImageWithOutcome(
+                atPath: imagePath, in: window, appEl: appEl, pid: pid
+            ).stagedURLs
             stagedRefURLs.append(contentsOf: staged)
         }
         if let beforeSend { await beforeSend() }
