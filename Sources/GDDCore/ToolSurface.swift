@@ -43,7 +43,7 @@ public struct ToolCallOutcome: Sendable, Equatable {
 }
 
 public enum Tools {
-    public static let version = "5.8.2"
+    public static let version = "5.9.0"
 }
 
 public struct ToolExecutor: Sendable {

@@ -1,6 +1,6 @@
-# 桌面端自动派单规则（`gdd` v5.8.1）
+# 桌面端自动派单规则（`gdd` v5.9.0）
 
-在 Apple Silicon `macOS 15+` 环境启用 `gdd`（命令入口 `./bin/gdd` + 生命周期钩子 `hooks.json`）时，统一走**纯本机桌面驱动**（无云端付费 API 依赖），把耗时重活整包交给本机 `Gemini.app` 并发执行（6 个隔离槽位 `slot-1..6` + 本地 SQLite WAL 队列 `1..12` 路 FIFO 排队 + 按需单屏隐形虚拟舞台与光标空气墙防抢焦，纯无头空闲 0 屏、兼容 UU 远程等外接虚拟屏且在途自动防休眠/空闲零断言，可通过 `gdd stage [status|doctor|on|off|edge|wall|hotkey|park|recall]` 查看或调节）：
+在 Apple Silicon `macOS 15+` 环境启用 `gdd`（命令入口 `./bin/gdd` + 生命周期钩子 `hooks.json`）时，统一走**纯本机桌面驱动**（无云端付费 API 依赖），把耗时重活整包交给本机 `Gemini.app` 并发执行（6 个隔离槽位 `slot-1..6` + 本地 SQLite WAL 队列 `1..12` 路 FIFO 排队 + 按需单屏隐形虚拟舞台与光标空气墙防抢焦，纯无头空闲 0 屏、兼容 UU 远程等外接虚拟屏、未锁屏息屏且已停靠虚拟副屏可静默续跑且零亮屏脉冲、锁屏与系统休眠/DarkWake 硬冻结且空闲/休眠零断言，可通过 `gdd stage [status|doctor|on|off|edge|wall|hotkey|park|recall]` 与 `gdd doctor --live-smoke` 检查或调节）：
 
 ## 1. 直调派单、满槽排队与零令牌等待
 
@@ -34,6 +34,6 @@
 ## 4. 防降档、审批硬停、更新升级与安全红线
 
 - **严禁私自降档**：调用 `dispatch` 不得私传 `model: "hydrogen"` 或 `level: "low"`（仅用户原文写 `@g[...]` 方括号时放行）。Ask 选模型＋深度，Task 与槽位仅选模型、跳过 `level`。
-- **按槽静默挂起审批与严格硬停**：常规工具调用或文件写入确认默认在后台按槽静默挂起为 `needs_approval`（自动续租当前槽位、不把 `Gemini.app` 拽回主屏抢焦点，也不阻断其余空闲槽位继续排队执行），仅浏览器外跳或 OAuth 登录授权弹窗召回主屏；窗口存在阻塞弹窗或人工召回驻留时，后续派单平滑入队等待（`queued_waiting_for_window_unblock`），跨会话弹窗归因校验防止张冠李戴；收到 `needs_approval` 时立即停手（绝不代点确认、绝不提前释槽），将弹窗文本与按钮原样交用户拍板后再调 `continue({ action: "approve", job_id, approve_button })`。
+- **按槽静默挂起审批与严格硬停**：常规工具调用或文件写入确认默认在后台按槽静默挂起为 `needs_approval`（自动续租当前槽位、不把 `Gemini.app` 拽回主屏抢焦点，也不阻断其余空闲槽位继续排队执行），仅浏览器外跳或 OAuth 登录授权弹窗召回主屏（未锁屏息屏时延迟至亮屏且仍待审批再召回，不打断虚拟副屏续跑）；窗口存在阻塞弹窗或人工召回驻留时，后续派单平滑入队等待（`queued_waiting_for_window_unblock`），跨会话弹窗归因校验防止张冠李戴；收到 `needs_approval` 时立即停手（绝不代点确认、绝不提前释槽），将弹窗文本与按钮原样交用户拍板后再调 `continue({ action: "approve", job_id, approve_button })`。
 - **按需核查与一键升级**：后台不做 24 小时定时联网轮询，也不在 `dispatch` 注入 `update_notice`。需要检查更新时运行 `gdd update --check`（结果写入独立私有文件 `update_state.json`，供 `inspect` / `gdd doctor` / `gdd version` 只读展示）；用户要求升级或手动执行时，在空闲状态运行 `gdd update` 即可自动升级（原源码目录已删时自动浅克隆官方 `main` 完成升级）。
 - **凭据与交付核验**：严禁外发私钥、凭据与真实 `.env`，校验参数 `verify` 仅接受固定枚举（`none` | `auto` | `build` | `test` | `html_check`）；回收结果先在本地核验，交付时保留桌面端原始状态尾注。

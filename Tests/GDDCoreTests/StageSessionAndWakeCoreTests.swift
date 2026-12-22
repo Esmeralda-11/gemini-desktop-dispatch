@@ -668,11 +668,11 @@ private final class ClosureMockCoreDriver: GeminiDriving, @unchecked Sendable {
 
 @Suite("v5.8.2 Dual-Model Blind Review Closure (GDDCore: P0-3, P1-5, P1-6, P2-1..2 & Version 5.8.2)")
 struct V582BlindReviewClosureCoreTests {
-    @Test("Version Single Source of Truth: Tools.version and DoctorReport default version equal 5.8.2")
-    func versionSingleSourceOfTruthIs582() {
-        #expect(Tools.version == "5.8.2")
+    @Test("Version Single Source of Truth: Tools.version and DoctorReport default version equal 5.9.0")
+    func versionSingleSourceOfTruthIs590() {
+        #expect(Tools.version == "5.9.0")
         let doc = DoctorReport(ok: true, appInstalled: true, appRunning: true, axTrusted: true)
-        #expect(doc.version == "5.8.2")
+        #expect(doc.version == "5.9.0")
     }
 
     @Test("P0-3: Lock-screen VerifyGate rework runs harvest & VerifyGate once, keeps slot leased, dispatches on unlock")

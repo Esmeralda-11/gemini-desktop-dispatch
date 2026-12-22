@@ -1,7 +1,7 @@
 {
   "name": "gemini-desktop-dispatch",
   "displayName": "桌面 Gemini 并行派单",
-  "version": "5.8.2",
+  "version": "5.9.0",
   "description": "面向 Apple Silicon macOS 15+ 的原生桌面并发派单插件（约 7 MB，零外部依赖）。让 Antigravity、Codex 等客户端在后台直接调度本机 Gemini.app 并行执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离改代码与全仓盲审；内置按需单屏隐形虚拟舞台（纯无头空闲零占屏、适配远程桌面）、在途防休眠零空闲断言、跨休眠单调租约、满槽自动排队、断点自动续跑、按需侧边栏回收与纯磁盘快照自洁。",
   "logo": "assets/logo.svg",
   "author": {

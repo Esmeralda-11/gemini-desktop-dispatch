@@ -1,14 +1,14 @@
 ---
 name: gemini-desktop-dispatch
-description: 调度本机 Mac Gemini.app（gdd v5.8.1）并发执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离代码改写与全仓盲审。提供 dispatch、continue、inspect 三个 MCP 工具，以及 gdd wait、gdd stage、gdd gc、gdd update 命令规范。
+description: 调度本机 Mac Gemini.app（gdd v5.9.0）并发执行深度问答、@关联应用查询、6 路原生生图、6 槽隔离代码改写与全仓盲审。提供 dispatch、continue、inspect 三个 MCP 工具，以及 gdd wait、gdd stage、gdd gc、gdd update、gdd doctor --live-smoke 命令规范。
 ---
 
-# `gemini-desktop-dispatch`（`gdd` v5.8.1）调度手册
+# `gemini-desktop-dispatch`（`gdd` v5.9.0）调度手册
 
 `gdd` 是运行在 **Apple Silicon `macOS 15+`** 上的原生后台守护程序（宿主包 `~/Applications/gdd.app`，命令软链 `./bin/gdd`，监听本地套接字 `gdd.sock`，纯本机驱动、无云端付费 API 分支）：
 
 - **会话隔离与按需单屏虚拟舞台**：所有问答、关联应用与槽位任务均使用独立侧边栏会话（按唯一会话编号 `c_...` 绑定）。基于内核显示角色 `DisplayRole`（读取 IOKit 物理帧缓冲与合盖状态）统一托管单一固定身份虚拟副屏（`0x4744:0x4402`）：纯无头空闲态保持 **0 块虚拟屏**，任务活跃期间按需租用单块 `1920x1080` 无头画布并在空闲 `15s` 后自动回收；有物理屏时自动停放在避开触发角的边角并与全部在线人类显示器保持零重叠，配低延迟光标空气墙（支持 `30s` 冷却熔断自愈，每小时上限 3 次）与 `0ms` 拓扑重配冻结；检测到 UU 远程等外部虚拟观察屏时自动解镜像、默认切换右下对角停靠并启用零硬件回弹钳制与舞台内点击/滚轮拦截（只读 `nsevent_fallback` 下诚实上报 `cursorWallActive: false`）；不支持虚拟副屏时退回 `@TaskLocal` 零回拉 `keep_behind` 模式。
-- **共享队列、在途防休眠与抗休眠单调租约**：Antigravity、Codex、Claude Desktop 与 Cursor 共享同一 SQLite WAL 账本与热加载配置文件 `<stateDir>/config.json`。单批支持 `1..12` 路任务（最多 6 个隔离槽位、6 路问答/关联应用或 6 路原生生图并发，超出部分按 FIFO 自动排队补位）；有在途负载期间按引用计数持有系统防休眠/App-Nap 断言（无头或息屏自动化期间附加 `45s` 显示唤醒脉冲），空闲时归零为 `0` 断言。槽位租约严格基于单调运行时间追踪累计活跃时长（`accumulatedActiveSeconds`，硬上限 `3h`，重启接单前同步预热 `300s` 保护窗口），并配合四态生成探测（`.indeterminate` 保守续租不误杀）；槽位意外中断时通过 APFS `clonefile` 秒级保存快照并自动续跑最多 `2` 次。
+- **共享队列、未锁屏息屏续跑、DarkWake/锁屏硬冻结与抗休眠单调租约**：Antigravity、Codex、Claude Desktop 与 Cursor 共享同一 SQLite WAL 账本与热加载配置文件 `<stateDir>/config.json`。单批支持 `1..12` 路任务（最多 6 个隔离槽位、6 路问答/关联应用或 6 路原生生图并发，超出部分按 FIFO 自动排队补位）；有在途负载期间按引用计数持有系统防休眠/App-Nap 断言（零亮屏脉冲，绝不闪亮息屏显示器），空闲或系统休眠 / `DarkWake` 时立即归零为 `0` 断言。未锁屏息屏且 `Gemini.app` 停靠在活跃虚拟副屏期间继续允许 File Bus 回收、队列推进与虚拟副屏 UI 自动化（不做拓扑变更）；锁屏与系统休眠 / `DarkWake` 严格冻结自动化与回收并保活租约及 `pending-` 绑定计时。槽位租约严格基于单调运行时间追踪累计活跃时长（`accumulatedActiveSeconds`，硬上限 `3h`，重启接单前同步预热 `300s` 保护窗口），并配合四态生成探测（`.indeterminate` 保守续租不误杀）；槽位意外中断时通过 APFS `clonefile` 秒级保存快照并自动续跑最多 `2` 次。
 - **零令牌等待与零界面后台自洁**：生命周期钩子响应约 `7–14 ms`；槽位完成信号通过内核文件事件 `DispatchSource` 唤醒，等待期消耗 `0` 主控令牌。5 秒后台心跳**不做任何侧边栏菜单自动删除或右键消未读蓝点操作**，仅每 10 分钟纯磁盘清理超期重型快照、剥离超 7 天账本重字段并推进队列/恢复隔离槽位；侧边栏 `c_...` 托管会话按需通过 `gdd gc [--dry-run]` 回收（`inspect(summary)` 只读返回 `reclaimable_sidebar_chats`），绝不触碰个人聊天。
 
 ## 1. 标准工作流
@@ -54,9 +54,9 @@ description: 调度本机 Mac Gemini.app（gdd v5.8.1）并发执行深度问答
   - `files`：路径字符串数组，或 `{ path, start_line?, end_line?, as_name? }`（支持文本行号切片，以及 `slot_mode: "pack"` 下二进制图片/文档 APFS 零拷贝入槽）
   - **满槽诚实排队与多路展开规则**：附带 `repo` 或 `files` 且超 `16 KB` 的上下文会自动升级为零截断隔离槽位，即使 6 个授权槽位全忙也会诚实进入 SQLite FIFO 队列等候，绝不静默退回 `90,000` 字符截断的普通问答（全仓代码审计建议显式传 `slot_mode: "git"` + `source_repo`，多文档工作包传 `slot_mode: "pack"`）。单条提示词的 `review` / `brainstorm` 默认单路执行，仅在显式传 `parallel: true`（或 `@g compare`）时展开多视角并发；其中槽位模式下传 `parallel: true` 需至少有 `2` 个空闲已授权槽位才会自动展开双视角，否则按单路入槽。
 - **桌面原生生图池（`command: "image"`）**：
-  - 支持 `1..12` 路统一 FIFO 队列（最多 6 路同时生成，超出自动排队；空白新对话优先通过左侧静态「图片 / Images」零弹窗开启生图）。
+  - 支持 `1..12` 路统一 FIFO 队列（最多 6 路同时生成，超出自动排队；通过输入框「工具 / Tools」菜单开启生图）。
   - `aspect_ratio`：支持 10 种标准画幅（`1:1` | `16:9` | `9:16` | `21:9` | `4:3` | `3:4` | `3:2` | `2:3` | `4:5` | `5:4`）。
-  - `input_files`：最多 6 张参考图（单张 `≤20 MB`，按是否含透明像素自动压缩为 JPEG 或无损 PNG 暂存）。粘贴采用本机专属双载荷瞬态防同步写入（`prepareForNewContents(with: [.currentHostOnly])` 阻断 iCloud 通用剪贴板 + `org.nspasteboard.*` 标记 + 图片数据与 `public.file-url`）及菜单栏直接粘贴，空闲检测仅看键盘与外部剪贴板静默（忽略远程桌面鼠标微抖动），重试前单次快照并做 SHA-256 同源回声比对（确保远控回写不吞原内容、用户中途新复制不被覆写），在剪贴板锁内确认挂载后恢复原剪贴板，遇同源抢占自动退避重试最多 2 次。
+  - `input_files`：最多 6 张参考图（单张 `≤20 MB`，按是否含透明像素自动压缩为 JPEG 或无损 PNG 暂存）。粘贴采用本机专属双载荷瞬态防同步写入（`prepareForNewContents(with: [.currentHostOnly])` 阻断 iCloud 通用剪贴板 + `org.nspasteboard.*` 标记 + 图片数据与 `public.file-url`）及菜单栏直接粘贴，空闲检测仅看键盘与外部剪贴板静默（忽略远程桌面鼠标微抖动），重试前单次快照并结合 O(1) `changeCount` 与五重同源回声校验（确保远控回写不吞原内容、用户中途新复制不被覆写），在剪贴板锁内确认挂载后恢复原剪贴板，遇同源抢占自动退避重试最多 2 次。
   - `output_file`（单图，导出短边 `≥1024px` 原图：`.png` / `.tiff` 或 `0.92` 质量 `.jpg`/`.jpeg`）与 `output_dir`（**仅限 `command: "image"`**，批量输出 `cand-01.png..` 与清单文件 `manifest.json`）。
 - **关联应用（`connected_app`）与多模态 Ask**：
   - `connected_app`：支持在 `dispatch`（顶层或 `1..12` 路 `tasks`，最多 6 路并发、超出 FIFO 排队）及 `continue(action: "reply")` 中调用桌面端 `@` 弹层内的关联应用（如 `Gemini Notebook`、`Google Workspace`、`Google Pomelli`、`Verify AI`），保留原生提及结构 `ToolMentionSpan`。
@@ -123,7 +123,7 @@ description: 调度本机 Mac Gemini.app（gdd v5.8.1）并发执行深度问答
 
 - **`inspect` 参数**：`scope`（`summary` | `doctor` | `slots` | `profile`）、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6` 或 `lease_id`）。其中 `summary` 会一并输出排队计数 `counts.queued`、排队列表 `queued_tasks`、待审批列表 `needs_approval_tasks`、限流冷却 `tier_cooldowns`、只读可回收侧边栏会话数 `reclaimable_sidebar_chats`、6 槽状态与只读更新缓存快照 `update`。
 - **虚拟副屏管理 `gdd stage`**：
-  - 诊断：`gdd stage status [--json]`、`gdd stage doctor [--json]`（查看内核显示角色 `DisplayRole`、虚拟屏坐标、挂载边、四角留白、程序坞与触发角、空气墙后端 `cgeventtap` / `nsevent_fallback` / `disabled` 与熔断自愈状态）。纯无头机器空闲时保持 `0` 块虚拟屏，输出 `stage: offline | mode=keep_behind` 属正常零占用待命态（此时执行 `gdd stage recall` 会返回 `primary_display_missing`）。
+  - 诊断：`gdd stage status [--json]`、`gdd stage doctor [--json]`（查看内核显示角色 `DisplayRole`、虚拟屏坐标、挂载边、四角留白、程序坞与触发角、空气墙后端 `cgeventtap` / `nsevent_fallback` / `disabled` 与熔断自愈状态）以及 `gdd doctor --live-smoke [--json]`（无损零发送四步实机自检，忙槽/前台/非活跃会话自动安全跳过返回退出码 `2`）。纯无头机器空闲时保持 `0` 块虚拟屏，输出 `stage: offline | mode=keep_behind` 属正常零占用待命态（此时执行 `gdd stage recall` 会返回 `primary_display_missing`）。开发维护者可运行 `bash scripts/verify-redlines.sh` 校验版本锚点与架构红线。
   - 控制：`gdd stage on`（纯无头空闲时仅启用按需模式并保持 `0` 屏，有任务时自动租用 `1920x1080` 无头画布）、`gdd stage off`（持久化写入 `backend = none`，重启也不自动拉起）、`gdd stage edge <auto|right|left|top|corner>`（检测到 UU 远程等外接虚拟屏时 `auto` 默认取右下对角）、`gdd stage wall <on|off>`、`gdd stage hotkey <ctrl+opt|opt|none>`、`gdd stage park`、`gdd stage recall`。
 - **垃圾回收 `gdd gc`**：
   - 后台自动运行（零界面触碰）：磁盘快照每 10 分钟自动清理（保留 `outputs/` 与 `changes.patch`，完结副本 ≥24 小时、失败快照 ≥72 小时、总上限 4 GB），超 7 天账本重字段原地剥离；5 秒后台心跳**不执行任何侧边栏自动删除或右键消未读蓝点**。
