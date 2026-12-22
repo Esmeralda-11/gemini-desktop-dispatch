@@ -616,15 +616,12 @@ struct V5BlindReviewDaemonAndDriverTests {
         #expect(await freshDriver.evaluateBackgroundSidebarCleanupAllowed() == true)
 
         // 3. [Carbon P1-2 & Pack3 P2] Whitespace-only title falls back cleanly to trimmed description in buttonCandidateLabel & findApprovalInfo,
-        //    and isPressAccepted accepts both .success and .cannotComplete (-25204):
+        //    and AXClient.isActionPotentiallyDelivered classifies delivered vs rejected AXError codes:
         let whitespaceTitleApprovalBtn = AXNode(role: "AXButton", title: "   \n  ", description: "  Allow, keyboard shortcut ⌘↩  ", enabled: true)
         #expect(GeminiSelectors.buttonCandidateLabel(whitespaceTitleApprovalBtn) == "Allow, keyboard shortcut ⌘↩")
         #expect(GeminiSelectors.matchesExactApprovalButton(candidateLabel: GeminiSelectors.buttonCandidateLabel(whitespaceTitleApprovalBtn), requestedLabel: "Allow") == true)
         let deepRow = AXNode(role: "AXRow", children: [AXNode(role: "AXGroup", children: [whitespaceTitleApprovalBtn])])
         #expect(GeminiSelectors.findApprovalInfo(in: [deepRow])?.buttons == ["Allow"])
-        #expect(GeminiDriver.isPressAccepted(.success) == true)
-        #expect(GeminiDriver.isPressAccepted(.cannotComplete) == true)
-        #expect(GeminiDriver.isPressAccepted(.invalidUIElement) == false)
         #expect(AXClient.isActionPotentiallyDelivered(.success) == true)
         #expect(AXClient.isActionPotentiallyDelivered(.cannotComplete) == true)
         #expect(AXClient.isActionPotentiallyDelivered(.failure) == true)

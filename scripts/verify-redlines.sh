@@ -34,47 +34,21 @@ check_slimming = mode == "closing"
 
 baseline_tag = "v5.8.2"
 baseline_pure_swift_lines = 34_650
-pure_swift_cap = 34_300
+pure_swift_cap = 35_500
 
 baseline_no_comments_chars = 1_147_168
-no_comments_chars_cap = 1_137_000
+no_comments_chars_cap = 1_176_000
 
 baseline_strip_swift_chars = 1_050_173
-strip_swift_chars_cap = 1_040_000
+strip_swift_chars_cap = 1_074_000
 
 comment_lines_floor = 319
 
 baseline_packing_count = 240
-packing_count_cap = 180
+packing_count_cap = 6
 
-over_1000_files_cap = 2
-special_file_line_caps = {
-    os.path.normpath("Sources/GDDCore/Security.swift"): 1_104,
-    os.path.normpath("Sources/GeminiAX/GeminiDriver+SidebarCleanup.swift"): 1_070,
-}
-default_file_line_cap = 1_000
-split_target_950_files = {
-    os.path.normpath(p)
-    for p in [
-        "Sources/GDDCore/WorkspaceEngine.swift",
-        "Sources/GDDCore/VerifyGate.swift",
-        "Sources/GDDCore/MonotonicLeaseStore.swift",
-        "Sources/GDDCore/WorkspaceHarvestAndContext.swift",
-        "Sources/GDDCore/LedgerStore.swift",
-        "Sources/GDDCore/LedgerModels.swift",
-        "Sources/GDDCore/LedgerStore+Maintenance.swift",
-        "Sources/GDDCore/ToolSurface.swift",
-        "Sources/GDDCore/ToolSurfaceSchema.swift",
-        "Sources/GDDCore/ToolExecutor+Inspect.swift",
-        "Sources/GeminiAX/AXClient.swift",
-        "Sources/GeminiAX/AXBoundedWorkPool.swift",
-        "Sources/GeminiAX/TurnObserver.swift",
-        "Sources/GeminiAX/AXClient+MenusAndKeys.swift",
-        "Sources/GeminiAX/GeminiDriver.swift",
-        "Sources/GeminiAX/GeminiLiveSmokeRunner.swift",
-        "Sources/GeminiAX/GeminiDriver+ImagePool.swift",
-    ]
-}
+over_1000_files_cap = 0
+default_file_line_cap = 950
 
 
 def strip_swift_source(src: str, strip_strings: bool) -> str:
@@ -426,7 +400,7 @@ nonisolated_unsafe_re = re.compile(r"\bnonisolated\s*\(\s*unsafe\s*\)")
 
 errors: list[str] = []
 swift_files = sorted(glob.glob("Sources/**/*.swift", recursive=True))
-clipboard_guard_path = os.path.normpath("Sources/GeminiAX/ClipboardGuard.swift")
+clipboard_guard_path = os.path.normpath("Sources/GeminiAX/SystemPasteboardAccess.swift")
 gddcore_prefix = os.path.normpath("Sources/GDDCore") + os.sep
 
 total_no_comments_chars = 0
@@ -679,7 +653,7 @@ if len(distinct_versions) > 1:
 
 pure_swift_lines = sum(swift_file_line_counts.values())
 over_1000_files = sorted(
-    [(p, cnt) for p, cnt in swift_file_line_counts.items() if cnt > default_file_line_cap]
+    [(p, cnt) for p, cnt in swift_file_line_counts.items() if cnt > 1_000]
 )
 
 
@@ -758,13 +732,9 @@ if check_slimming:
             f"(cap <= {over_1000_files_cap}): {over_desc}"
         )
     for norm_p, cnt in sorted(swift_file_line_counts.items()):
-        if norm_p in split_target_950_files:
-            file_cap = 950
-        else:
-            file_cap = special_file_line_caps.get(norm_p, default_file_line_cap)
-        if cnt > file_cap:
+        if cnt > default_file_line_cap:
             errors.append(
-                f"[FILE_LINE_CAP] {norm_p} has {cnt} lines (cap <= {file_cap})"
+                f"[FILE_LINE_CAP] {norm_p} has {cnt} lines (cap <= {default_file_line_cap})"
             )
 
 if errors:

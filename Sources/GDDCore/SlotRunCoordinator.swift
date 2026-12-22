@@ -33,7 +33,7 @@ extension ExecutionPipeline {
             ? copy.conversationId : initialId
     }
 
-    private func releaseOwnedSlotLease(for current: RunRecord, slotId: String?) {
+    internal func releaseOwnedSlotLease(for current: RunRecord, slotId: String?) {
         if let lease = current.leaseId {
             _ = try? workspace.releaseSlot(lease, force: true)
         } else if let sid = slotId ?? current.slotId,
@@ -70,7 +70,7 @@ extension ExecutionPipeline {
 
     internal func failAndReleaseSlot(
         _ current: RunRecord, reason: String, snapshotTag: String, fallbackSnapshot: String? = nil,
-        note: String?, wallElapsed: Double, autoDrain: Bool,
+        note: String?, wallElapsed: Double, autoDrain: Bool, requiresTurnStop: Bool = true,
         extraMutation: ((inout RunRecord) -> Void)? = nil
     ) async throws -> RunRecord {
         if let stale = staleOrSupersededRun(for: current) { return stale }
@@ -98,7 +98,8 @@ extension ExecutionPipeline {
             extraMutation?(&rec)
         }
         guard didFail else { return failedRec }
-        releaseOwnedSlotLease(for: current, slotId: current.slotId)
+        await stopOrQuarantineSlotBeforeRelease(
+            for: current, slotId: current.slotId, requiresTurnStop: requiresTurnStop)
         await releaseApprovalHoldIfCleared(wasNeedsApproval: current.status == .needsApproval)
         await autoDrainIfAllowed(autoDrain)
         return failedRec
@@ -200,7 +201,8 @@ extension ExecutionPipeline {
                 var lastRelayErr: Error?
                 for retryIdx in 0..<2 {
                     do {
-                        resumedSub = try await submitBoundOrThrow(relayReq, slotId: slotId)
+                        resumedSub = try await submitBoundOrThrow(
+                            relayReq, slotId: slotId, expectedLeaseId: current.leaseId)
                         lastRelayErr = nil
                         break
                     } catch is CancellationError {
@@ -252,7 +254,8 @@ extension ExecutionPipeline {
             }
             let now = Date.nowUnix
             if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
-                workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                workspace.bindConversation(
+                    slotId: slotId, convId: sub.conversation.id, expectedLeaseId: current.leaseId)
             }
             let updated =
                 try ledger.mutateRun(current.runId) {
@@ -277,10 +280,11 @@ extension ExecutionPipeline {
     }
 
     internal func submitBoundOrThrow(
-        _ req: SubmitRequest, slotId: String
+        _ req: SubmitRequest, slotId: String, expectedLeaseId: String? = nil
     ) async throws -> SubmitResult {
         let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
-        workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+        workspace.bindConversation(
+            slotId: slotId, convId: sub.conversation.id, expectedLeaseId: expectedLeaseId)
         return sub
     }
 
@@ -298,13 +302,14 @@ extension ExecutionPipeline {
         }
         if let base = baseCommit?.nonEmptyTrimmed,
             let headRes = try? await WorkspaceEngine.runGitAsync(
-                cwd: ws, args: ["rev-parse", "HEAD"], timeout: 10),
+                cwd: ws, args: ["rev-parse", "HEAD"], timeout: 10, strictIsolatedSlot: true),
             headRes.exitCode == 0, let head = headRes.stdoutString.nonEmptyTrimmed, head != base
         {
             return true
         }
         let statusRes = try? await WorkspaceEngine.runGitAsync(
-            cwd: ws, args: ["status", "--porcelain=v1", "-unormal"], timeout: 10)
+            cwd: ws, args: ["status", "--porcelain=v1", "-unormal"], timeout: 10,
+            strictIsolatedSlot: true)
         return statusRes?.exitCode == 0 && statusRes?.stdoutString.nonEmptyTrimmed != nil
     }
 
@@ -488,7 +493,8 @@ extension ExecutionPipeline {
             do {
                 let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
                 if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
-                    workspace.bindConversation(slotId: slotId, convId: sub.conversation.id)
+                    workspace.bindConversation(
+                        slotId: slotId, convId: sub.conversation.id, expectedLeaseId: current.leaseId)
                 }
                 let reworkNow = nowProvider()
                 workspace.renewSlotLease(
@@ -537,7 +543,8 @@ extension ExecutionPipeline {
         if effVerify != .none && !verifyOut.passed {
             return try await failAndReleaseSlot(
                 current, reason: "VerifyGate (\(verifyOut.profile)) failed: \(verifyOut.summary)",
-                snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain
+                snapshotTag: "final", note: nil, wallElapsed: wallElapsed, autoDrain: autoDrain,
+                requiresTurnStop: false
             ) {
                 $0.markdown = primaryMd
                 $0.harvestJSON = harvestStr
@@ -795,9 +802,14 @@ extension ExecutionPipeline {
         var snap = existing.partialSnapshotPath
         var releaseKeys: [String] = []
         var quarantineTargets: [(slotId: String, leaseId: String?, convId: String?)] = []
+        var acquiringToFence: [(slotId: String, leaseId: String?)] = []
         if existing.strategy.usesSlot {
             for slot in ledger.loadAllSlots()
             where slot.status != "idle" && Self.slotOwnsRun(slot, existing) {
+                if slot.status == "acquiring" {
+                    acquiringToFence.append((slot.slotId, slot.leaseId))
+                    continue
+                }
                 if existing.slotId != "claiming" {
                     let slotPath = existing.folder ?? slot.path
                     let wsPath = slotPath.dirURL.appendingPathComponent("workspace", isDirectory: true).path
@@ -814,7 +826,7 @@ extension ExecutionPipeline {
                 let conv = !existing.conversationId.isEmpty ? existing.conversationId : slot.convId
                 quarantineTargets.append((slot.slotId, slot.leaseId, conv))
             }
-            if releaseKeys.isEmpty, let lid = existing.leaseId {
+            if releaseKeys.isEmpty && acquiringToFence.isEmpty, let lid = existing.leaseId {
                 releaseKeys.append(lid)
                 if let sid = existing.slotId, sid != "claiming" {
                     quarantineTargets.append(
@@ -838,6 +850,11 @@ extension ExecutionPipeline {
                 $0.clearApproval()
             } ?? existing
         if cancelled.status == .cancelled {
+            for acqSlot in acquiringToFence {
+                workspace.mutateSlot(acqSlot.slotId, expectedLeaseId: acqSlot.leaseId) { rec in
+                    if rec.status == "acquiring" { rec.status = "cancelling" }
+                }
+            }
             if shouldQuarantine && !quarantineTargets.isEmpty {
                 for target in quarantineTargets {
                     _ = workspace.quarantineSlot(
@@ -882,61 +899,5 @@ extension ExecutionPipeline {
             await autoDrainIfAllowed()
         }
         return cancelled
-    }
-
-    public static func utf8BoundarySafePrefix(of data: Data, maxBytes: Int) -> Data {
-        guard maxBytes > 0, !data.isEmpty else { return Data() }
-        guard data.count > maxBytes else { return data }
-        return data.withUnsafeBytes { rawBuf -> Data in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return Data() }
-            var cut = maxBytes
-            var probe = cut - 1
-            let floorIdx = max(0, cut - 4)
-            while probe >= floorIdx && (base[probe] & 0xC0) == 0x80 {
-                if probe == 0 { break }
-                probe -= 1
-            }
-            if (base[probe] & 0xC0) == 0x80 {
-                cut = probe
-            } else {
-                let lead = base[probe]
-                let seqLen =
-                    lead < 0x80
-                    ? 1 : ((lead & 0xE0) == 0xC0 ? 2 : ((lead & 0xF0) == 0xE0 ? 3 : ((lead & 0xF8) == 0xF0 ? 4 : 1)))
-                if probe + seqLen > cut { cut = probe }
-            }
-            return cut > 0 ? Data(bytes: base, count: cut) : Data()
-        }
-    }
-
-    public static func formatUTF8SafeReviewPatch(
-        _ patchData: Data, changedFiles: [String], maxBytes: Int = 40_000
-    ) -> String {
-        guard !patchData.isEmpty, maxBytes > 0 else { return "" }
-        guard patchData.count > maxBytes else {
-            return Security.scrubSecrets(String(decoding: patchData, as: UTF8.self))
-        }
-        let safeSlice = utf8BoundarySafePrefix(of: patchData, maxBytes: maxBytes)
-        let filesList = changedFiles.isEmpty ? "(none)" : changedFiles.joined(separator: ", ")
-        let banner =
-            "[TRUNCATED: original \(patchData.count) bytes, showing first \(safeSlice.count) UTF-8-safe bytes]\n"
-            + "Changed files (\(changedFiles.count)): \(filesList)\n"
-        return Security.scrubSecrets(banner + String(decoding: safeSlice, as: UTF8.self))
-    }
-
-    internal static func buildSlotIgnitionPrompt(nonce: String) -> String {
-        "请读取当前关联文件夹根目录的 `BRIEF.md`，严格按其中要求在隔离目录内完成任务（运行校验令牌 `run_nonce`: `\(nonce)`）。\n"
-            + "长任务请按阶段及时将已完成进展写入 `outputs/` 或 `workspace/`（20 分钟内完成阶段落盘）；所有交付产物请写入 `outputs/`"
-            + "（代码改动直接提交/写入 `workspace/`），最后一步务必原子写入包含相同 `run_nonce` 的 `STATUS.json`。"
-    }
-
-    internal static func buildPartialRestoreIgnitionPrompt(
-        nonce: String, extraPrompt: String?
-    ) -> String {
-        let extra = extraPrompt?.trimmed ?? ""
-        return "请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(nonce)`）。\n"
-            + "注意：当前槽位已从上次中断保存的半成品快照完整恢复，请先检查 `outputs/` 与 `workspace/` 中已有进度直接从断点接力完成，切勿重头重做！"
-            + (extra.isEmpty ? "" : "\n补充续跑要求：\(extra)")
-            + "\n完成后最后一步务必在槽位根目录原子写入包含最新 `run_nonce`（`\(nonce)`）的 `STATUS.json`。"
     }
 }

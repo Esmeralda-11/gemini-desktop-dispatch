@@ -390,7 +390,7 @@ struct QueueKeeperAndOrphanTests {
         #expect(ledger.getRun("job-inflight-harvest")?.status == .running)
 
         // Once the in-flight harvest claim releases (e.g. cancelled waiter), next tick harvests `job-inflight-harvest` cleanly!
-        await uiActor.releaseHarvest("job-inflight-harvest")
+        uiActor.releaseHarvestSync("job-inflight-harvest")
         let report2 = await pipeline.tickBackgroundKeeper(now: baseNow + 5)
         #expect(report2.harvestedIds == ["job-inflight-harvest"])
         #expect(ledger.getRun("job-inflight-harvest")?.status == .done)

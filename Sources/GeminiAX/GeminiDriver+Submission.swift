@@ -322,13 +322,23 @@ extension GeminiDriver {
     }
 
     internal func findApprovalButtonInOpenModals(
-        named buttonName: String, appEl: AXUIElement, window: AXUIElement
-    ) -> AXUIElement? {
-        Self.firstResolvedCandidate(in: ax.findOpenModalContainers(appEl: appEl, window: window)) { modal in
-            findFirst(in: modal, maxDepth: 8) {
+        named buttonName: String, expectedConversationId: String, appEl: AXUIElement,
+        window: AXUIElement
+    ) async -> AXUIElement? {
+        guard !isRightPaneShowingUserTemporaryChat(in: window),
+            !expectedConversationId.isEmpty,
+            !expectedConversationId.hasPrefix("pending-"),
+            readSelectedSidebarConversationId(in: window) == expectedConversationId
+        else { return nil }
+        for modal in ax.findOpenModalContainers(appEl: appEl, window: window) {
+            guard !(await isLiveSidebarDeleteModal(modal)) else { continue }
+            if let hit = findFirst(in: modal, maxDepth: 8, matching: {
                 Self.isExactApprovalControl($0, named: buttonName)
+            }) {
+                return hit
             }
         }
+        return nil
     }
 
     /// Testable approval press + post-press verification: rejects hard AX errors immediately and
@@ -361,10 +371,12 @@ extension GeminiDriver {
                 "Cannot submit approval without a persistent conversation ID "
                     + "(refusing cross-conversation blind action).")
         }
-        let resolvedConv = try await verifyAndSelectWriteTarget(targetConv, in: window, pid: pid)
         let appEl = ax.appElement(for: pid)
+        await sweepIdleSidebarDeleteModals(appEl: appEl, window: window)
+        let resolvedConv = try await verifyAndSelectWriteTarget(targetConv, in: window, pid: pid)
         let rightPane = rightPane(in: window)
-        let modalBtn = findApprovalButtonInOpenModals(named: buttonName, appEl: appEl, window: window)
+        let modalBtn = await findApprovalButtonInOpenModals(
+            named: buttonName, expectedConversationId: resolvedConv.id, appEl: appEl, window: window)
         let btnEl: AXUIElement
         let matchedInModal: Bool
         if let modalBtn {
@@ -390,7 +402,9 @@ extension GeminiDriver {
             waitForChange: { _ = await TurnObserver.waitForChange(pid: pid, element: rightPane, timeout: 0.35) },
             isApprovalDismissedOrRunning: {
                 if matchedInModal {
-                    return self.findApprovalButtonInOpenModals(named: buttonName, appEl: appEl, window: window) == nil
+                    return await self.findApprovalButtonInOpenModals(
+                        named: buttonName, expectedConversationId: resolvedConv.id, appEl: appEl,
+                        window: window) == nil
                 }
                 let currentPane = self.rightPane(in: window)
                 if self.findStopGeneratingButton(in: currentPane) != nil { return true }
@@ -493,13 +507,20 @@ extension GeminiDriver {
     public func stopTurn(_ conversationId: String, allowUnminimize: Bool) async -> Bool {
         let cleanId = conversationId.trimmed
         if cleanId.isEmpty { return true }
-        if cleanId.hasPrefix("pending-") || (!allowUnminimize && windowPositioner.isGeminiFrontmost()) {
+        if cleanId.hasPrefix("pending-") || isSessionHardFrozen
+            || (!allowUnminimize && windowPositioner.isGeminiFrontmost())
+        {
             return false
         }
         guard ax.isAXTrusted(), let running = ax.runningApp() else { return false }
         return await withFocusedCriticalSection(geminiApp: running) {
-            guard (allowUnminimize || !windowPositioner.isGeminiFrontmost()),
-                let liveRunning = ax.runningApp(),
+            guard !isSessionHardFrozen else { return false }
+            if !allowUnminimize {
+                guard !windowPositioner.isGeminiFrontmost(),
+                    (await sessionExecutionCapability()).allowsUIAutomation
+                else { return false }
+            }
+            guard let liveRunning = ax.runningApp(),
                 let window = await resolveAccessibleWindow(
                     pid: liveRunning.processIdentifier, allowUnminimize: allowUnminimize)
             else { return false }
@@ -816,14 +837,31 @@ extension GeminiDriver {
             guard let modelBtnEl = findOptionButton(in: popover, matching: targetOpt.description) else {
                 throw DriverError.unavailable("Model option button '\(targetOpt.description)' disappeared.")
             }
-            _ = ax.press(modelBtnEl)
-            _ = try await Self.awaitCondition(timeout: 2.0, pollNanoseconds: 50_000_000) { () -> Bool? in
+            let modelPressErr = ax.press(modelBtnEl)
+            guard AXClient.isActionPotentiallyDelivered(modelPressErr) else {
+                await closePopover()
+                throw DriverError.submissionFailed(
+                    "Failed to press Gemini model option '\(targetModel)' (AXError \(modelPressErr.rawValue)).")
+            }
+            let modelSwitched = (try await Self.awaitCondition(
+                timeout: 2.0, pollNanoseconds: 50_000_000
+            ) { () -> Bool? in
                 parseSelector().model == targetModel ? true : nil
+            }) == true
+            guard modelSwitched, parseSelector().model == targetModel else {
+                await closePopover()
+                throw DriverError.submissionFailed(
+                    "Model switch to '\(targetModel)' did not take effect "
+                        + "(selector remained '\(parseSelector().model ?? "unknown")').")
             }
         }
         if mode == .task {
             await closePopover()
-            return (parseSelector().model ?? targetModel, nil, levelSkipNote)
+            guard let finalModel = parseSelector().model, finalModel == targetModel else {
+                throw DriverError.submissionFailed(
+                    "Task mode model verification failed for '\(targetModel)'.")
+            }
+            return (finalModel, nil, levelSkipNote)
         }
         var appliedLevel: String?
         var note: String?
@@ -851,7 +889,12 @@ extension GeminiDriver {
                 {
                     appliedLevel = normVal
                 } else {
-                    _ = ax.press(tlBtnEl)
+                    let tlPressErr = ax.press(tlBtnEl)
+                    guard AXClient.isActionPotentiallyDelivered(tlPressErr) else {
+                        await closePopover()
+                        throw DriverError.submissionFailed(
+                            "Failed to open thinking level selector (AXError \(tlPressErr.rawValue)).")
+                    }
                     if let nestedPop = try await Self.awaitCondition(
                         timeout: 1.8, pollNanoseconds: 50_000_000,
                         { findFirst(in: tlBtnEl, maxDepth: 3, matching: { $0.role == "AXPopover" }) })
@@ -861,9 +904,23 @@ extension GeminiDriver {
                         if let match = levelOptions.first(where: { $0.canonical == targetLevel }),
                             let lvlBtnEl = findOptionButton(in: nestedPop, matching: match.description)
                         {
-                            _ = ax.press(lvlBtnEl)
-                            _ = try await Self.awaitCondition(timeout: 0.6, pollNanoseconds: 50_000_000) {
+                            let lvlPressErr = ax.press(lvlBtnEl)
+                            guard AXClient.isActionPotentiallyDelivered(lvlPressErr) else {
+                                await closePopover()
+                                throw DriverError.submissionFailed(
+                                    "Failed to press thinking level '\(targetLevel)' "
+                                        + "(AXError \(lvlPressErr.rawValue)).")
+                            }
+                            let levelSwitched = (try await Self.awaitCondition(
+                                timeout: 0.8, pollNanoseconds: 50_000_000
+                            ) {
                                 parseSelector().level == match.canonical ? true : nil
+                            }) == true
+                            guard levelSwitched else {
+                                await closePopover()
+                                throw DriverError.submissionFailed(
+                                    "Thinking level switch to '\(targetLevel)' did not take effect "
+                                        + "(selector remained '\(parseSelector().level ?? "unknown")').")
                             }
                             appliedLevel = match.canonical
                         } else {
@@ -872,15 +929,21 @@ extension GeminiDriver {
                             note = "\(targetLevel) unavailable → kept \(kept)"
                         }
                     } else {
-                        note = "Thinking level popover did not open, kept \(refreshedParsed.level ?? "default")"
+                        await closePopover()
+                        throw DriverError.submissionFailed(
+                            "Thinking level popover did not open for requested level '\(targetLevel)'.")
                     }
                 }
             }
         }
         await closePopover()
         let finalParsed = parseSelector()
+        guard finalParsed.model == targetModel else {
+            throw DriverError.submissionFailed(
+                "Final Gemini model mismatch: expected '\(targetModel)', observed '\(finalParsed.model ?? "unknown")'.")
+        }
         return (
-            finalParsed.model ?? targetModel,
+            targetModel,
             targetModel == "auto" ? nil : (finalParsed.level ?? appliedLevel), note)
     }
 }

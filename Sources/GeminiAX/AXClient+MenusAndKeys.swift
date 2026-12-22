@@ -127,23 +127,53 @@ extension AXClient {
         return exact ?? fallback
     }
 
+    private static let nonInteractiveModalLayoutRoles: Set<String> = [
+        "AXWindow", "AXDialog", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXUnknown",
+    ]
+
+    public static func isSubstantiveModalContainer(node: AXNode, isAXModal: Bool) -> Bool {
+        if node.role == "AXSheet" || isAXModal { return true }
+        return node.firstDescendant { descendant in
+            if !descendant.textCandidates.isEmpty { return true }
+            return !descendant.role.isEmpty
+                && !nonInteractiveModalLayoutRoles.contains(descendant.role)
+        } != nil
+    }
+
+    private func isSubstantiveModalElement(_ candidate: AXUIElement, shallow: AXNode) -> Bool {
+        if shallow.role == "AXSheet" { return true }
+        let modalAttr: AnyObject? = copyAttr(candidate, kAXModalAttribute)
+        if boolValue(modalAttr) == true { return true }
+        setMessagingTimeout(candidate, seconds: 0.8)
+        let snap = snapshotNodeSync(candidate, maxDepth: 6)
+        return Self.isSubstantiveModalContainer(node: snap, isAXModal: false)
+    }
+
     public func findOpenModalContainers(appEl: AXUIElement, window: AXUIElement) -> [AXUIElement] {
         var found: [AXUIElement] = []
         let isModal: (AXNode) -> Bool = {
             $0.role == "AXSheet" || $0.role == "AXDialog" || $0.subrole == "AXDialog"
                 || $0.subrole == "AXSystemDialog"
         }
-        collectUnique(copyChildren(window).filter { isModal(readShallowNode($0)) }, into: &found)
         collectUnique(
-            copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) },
-            into: &found)
+            copyChildren(window).filter {
+                let shallow = readShallowNode($0)
+                return isModal(shallow) && isSubstantiveModalElement($0, shallow: shallow)
+            }, into: &found)
+        collectUnique(
+            copyChildren(appEl).filter {
+                guard !CFEqual($0, window) else { return false }
+                let shallow = readShallowNode($0)
+                return isModal(shallow) && isSubstantiveModalElement($0, shallow: shallow)
+            }, into: &found)
         if !found.isEmpty { return found }
         let skipRoles = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar", "AXScrollArea"])
         collectUnique(
             findAllElements(
                 in: window, maxDepth: 3, outlineRowLimit: 1, skipMessageListRows: true,
                 skipRoles: skipRoles,
-                matching: isModal), into: &found)
+                matching: isModal
+            ).filter { isSubstantiveModalElement($0, shallow: readShallowNode($0)) }, into: &found)
         return found
     }
 

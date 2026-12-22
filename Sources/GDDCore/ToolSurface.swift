@@ -89,6 +89,19 @@ public struct ToolExecutor: Sendable {
         self.isProcessAlive = isProcessAlive
     }
 
+    public static func resolveEffectiveContinueAction(args: [String: JSONValue]) -> String {
+        if let explicit = args["action"]?.stringValue?.nonEmptyTrimmed?.lowercased() {
+            return explicit
+        }
+        if args["approve_button"]?.stringValue?.nonEmptyTrimmed != nil { return "approve" }
+        if args["prompt"]?.stringValue?.nonEmptyTrimmed != nil { return "reply" }
+        let hasJobId = args["job_id"]?.stringValue?.nonEmptyTrimmed != nil
+        let hasJobIds =
+            !(args["job_ids"]?.arrayValue?.compactMap { $0.stringValue?.nonEmptyTrimmed } ?? []).isEmpty
+        let hasConvId = args["conversation_id"]?.stringValue?.nonEmptyTrimmed != nil
+        return (hasJobId || hasJobIds || hasConvId) ? "wait" : "tick"
+    }
+
     public func execute(
         name: String, arguments: JSONValue, boundIdentity: DaemonClientIdentity? = nil
     ) async -> ToolCallOutcome {
@@ -475,12 +488,7 @@ public struct ToolExecutor: Sendable {
                     }
                 }
             }
-            let defaultAction =
-                approveBtn != nil
-                ? "approve"
-                : (prompt != nil
-                    ? "reply" : ((jobId == nil && jobIds.isEmpty && convId == nil) ? "tick" : "wait"))
-            let action = trim(args["action"])?.lowercased() ?? defaultAction
+            let action = Self.resolveEffectiveContinueAction(args: args)
             var singleId = jobId ?? jobIds.first
             if ["reply", "approve", "cancel"].contains(action), singleId == nil, convId == nil,
                 let scopedSid

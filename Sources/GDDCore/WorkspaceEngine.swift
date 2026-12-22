@@ -316,6 +316,10 @@ public struct WorkspaceEngine: Sendable {
             let mat = try await populate(res)
             let leasedWallExp = res.acquiredAt + ttlSec
             try ledger.withSlotTransaction { map in
+                guard map[res.slotId]?.status == "acquiring", map[res.slotId]?.leaseId == res.leaseId else {
+                    throw SecurityError.invalidPath(
+                        "Slot '\(res.slotId)' acquiring lease '\(res.leaseId)' was cancelled or reclaimed.")
+                }
                 map[res.slotId] = SlotLeaseRecord(
                     slotId: res.slotId, path: res.slotDir.path, inode: Self.inode(of: res.slotDir.path),
                     status: "leased", leaseId: res.leaseId, mode: mode, owner: "gdd-v5", runId: runId,
@@ -334,11 +338,23 @@ public struct WorkspaceEngine: Sendable {
                 runNonce: runNonce,
                 warnings: mat.warnings)
         } catch {
+            let cleanupLease = "cleanup-\(String.lowerUUID(prefix: 8))"
+            let now = wallNowProvider()
+            let claimedCleanup =
+                (try? ledger.withSlotTransaction { map -> Bool in
+                    guard map[res.slotId]?.leaseId == res.leaseId else { return false }
+                    map[res.slotId] = SlotLeaseRecord(
+                        slotId: res.slotId, path: res.slotDir.path, inode: Self.inode(of: res.slotDir.path),
+                        status: "releasing", leaseId: cleanupLease, acquiredAt: now, expiresAt: now + 120)
+                    return true
+                }) ?? false
             clearMonotonicLease(slotId: res.slotId, expectedLeaseId: res.leaseId)
-            _ = try? Self.cleanChildrenPreservingRoot(res.slotDir)
-            try? ledger.withSlotTransaction { map in
-                if map[res.slotId]?.leaseId == res.leaseId {
-                    map[res.slotId] = Self.idleSlotRecord(res.slotId, dir: res.slotDir)
+            if claimedCleanup {
+                _ = try? Self.cleanChildrenPreservingRoot(res.slotDir)
+                try? ledger.withSlotTransaction { map in
+                    if map[res.slotId]?.status == "releasing" && map[res.slotId]?.leaseId == cleanupLease {
+                        map[res.slotId] = Self.idleSlotRecord(res.slotId, dir: res.slotDir)
+                    }
                 }
             }
             throw error
@@ -395,8 +411,9 @@ public struct WorkspaceEngine: Sendable {
                     if diff == nil && modified > 0,
                         let wt =
                             (try? await Self.runGitAsync(
-                                cwd: repoURL, args: ["diff", "--no-color", "--"], timeout: 20,
-                                maxStdoutBytes: 512 * 1024))?.stdoutString, !wt.isEmpty
+                                cwd: repoURL,
+                                args: ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"],
+                                timeout: 20, maxStdoutBytes: 512 * 1024))?.stdoutString, !wt.isEmpty
                     {
                         try GDDPaths.atomicWritePrivate(
                             Data(Security.scrubSecrets(wt).utf8),
@@ -407,14 +424,18 @@ public struct WorkspaceEngine: Sendable {
                 let ws = reserved.slotDir.appendingPathComponent("workspace", isDirectory: true)
                 let br =
                     reserved.branch ?? "gemini/\(reserved.slotId)-\(String.lowerUUID(prefix: 6))"
+                let srcOverrides = try Self.inspectGitConfigSafety(
+                    repoRoot: repoURL, strictIsolatedSlot: false)
                 let cl = try await Self.runGitAsync(
                     cwd: reserved.slotDir,
-                    args: ["clone", "--local", "--no-hardlinks", "--no-checkout", repoRoot, ws.path],
-                    timeout: 120)
+                    args: srcOverrides
+                        + ["clone", "--local", "--no-hardlinks", "--no-checkout", repoRoot, ws.path],
+                    timeout: 120, allowFileProtocol: true)
                 guard cl.exitCode == 0 else {
                     throw SecurityError.invalidPath("git clone failed: \(cl.stderrString.prefix(240))")
                 }
-                let co = try await Self.runGitAsync(cwd: ws, args: ["checkout", "-b", br, commit])
+                let co = try await Self.runGitAsync(
+                    cwd: ws, args: ["checkout", "-b", br, commit], strictIsolatedSlot: true)
                 guard co.exitCode == 0 else {
                     throw SecurityError.invalidPath("git checkout failed: \(co.stderrString.prefix(240))")
                 }
@@ -523,8 +544,8 @@ public struct WorkspaceEngine: Sendable {
         }
     }
 
-    public func bindConversation(slotId: String, convId: String) {
-        mutateSlot(slotId) { $0.convId = convId }
+    public func bindConversation(slotId: String, convId: String, expectedLeaseId: String? = nil) {
+        mutateSlot(slotId, expectedLeaseId: expectedLeaseId) { $0.convId = convId }
     }
 
     public func removeStaleBeacon(slotPath: String) {
@@ -698,8 +719,10 @@ public struct WorkspaceEngine: Sendable {
         let url = dir.dirURL
         let parent = expectedParent?.dirURL ?? url.deletingLastPathComponent()
         guard Self.isValidIsolatedGitWorktreeRoot(url, expectedParent: parent) else { return false }
-        let rs = try? await Self.runGitAsync(cwd: url, args: ["reset", "--hard", "HEAD"], timeout: 30)
-        let cl = try? await Self.runGitAsync(cwd: url, args: ["clean", "-fdx"], timeout: 30)
+        let rs = try? await Self.runGitAsync(
+            cwd: url, args: ["reset", "--hard", "HEAD"], timeout: 30, strictIsolatedSlot: true)
+        let cl = try? await Self.runGitAsync(
+            cwd: url, args: ["clean", "-fdx"], timeout: 30, strictIsolatedSlot: true)
         return rs?.exitCode == 0 && cl?.exitCode == 0
     }
 

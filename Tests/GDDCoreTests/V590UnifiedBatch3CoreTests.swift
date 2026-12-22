@@ -1,0 +1,168 @@
+import Foundation
+import Testing
+
+@testable import GDDCore
+
+@Suite("v5.9.0 Unified Batch 3 Core Tests")
+struct V590UnifiedBatch3CoreTests {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test("B3.2 + S3-StartupRace: instance-scoped inFlightClaimingRunIds & single-seed startup protection")
+    func startupSeedRunsOnceAndPreservesInFlightAndAcquiringClaims() throws {
+        let root = try makeTempDir("gdd-b3-startup-race")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let ledgerA = try LedgerStore(databaseURL: root.appendingPathComponent("a.sqlite3"))
+        let ledgerB = try LedgerStore(databaseURL: root.appendingPathComponent("b.sqlite3"))
+        let wsA = WorkspaceEngine(
+            ledger: ledgerA,
+            slotsRoot: root.appendingPathComponent("slotsA", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runsA", isDirectory: true))
+        _ = try wsA.initSlots(count: 2)
+
+        let now = Date.nowUnix
+        // Seed 3 claiming queued runs:
+        // 1) job-inflight: tracked in ledgerA.inFlightClaimingRunIds
+        // 2) job-acquiring: bound to an active "acquiring" slot lease
+        // 3) job-orphan: truly orphaned claiming run -> should be reset to nil
+        for (id, offset) in [("job-inflight", 1.0), ("job-acquiring", 2.0), ("job-orphan", 3.0)] {
+            try ledgerA.upsertRun(
+                RunRecord(
+                    runId: id, conversationId: "pending-\(id)", mode: .task, strategy: .slotPack,
+                    model: "carbon", status: .queued, stage: "queued", slotId: "claiming",
+                    createdAt: now + offset, updatedAt: now + offset))
+        }
+        try ledgerA.withSlotTransaction { map in
+            if var s1 = map["slot-1"] {
+                s1.status = "acquiring"
+                s1.leaseId = "lease-acq-1"
+                s1.runId = "job-acquiring"
+                s1.expiresAt = now + 120
+                map["slot-1"] = s1
+            }
+        }
+        ledgerA.inFlightClaimingRunIds.withLock { _ = $0.insert("job-inflight") }
+        // Instance isolation: ledgerB does not observe ledgerA's in-flight set.
+        #expect(ledgerB.inFlightClaimingRunIds.withLock { $0.contains("job-inflight") } == false)
+
+        let engine = try GDDEngine(driver: SharedMockGeminiDriver(), ledger: ledgerA, workspace: wsA)
+        engine.seedInFlightStateBeforeServing(now: now)
+
+        #expect(ledgerA.getRun("job-inflight")?.slotId == "claiming")
+        #expect(ledgerA.getRun("job-acquiring")?.slotId == "claiming")
+        #expect(ledgerA.getRun("job-orphan")?.slotId == nil)
+
+        // Second call to seedInFlightStateBeforeServing must be a no-op (hasSeededStartupState == true),
+        // even after job-inflight is unmarked and another new claiming run arrives concurrently.
+        ledgerA.inFlightClaimingRunIds.withLock { _ = $0.remove("job-inflight") }
+        try ledgerA.upsertRun(
+            RunRecord(
+                runId: "job-late", conversationId: "pending-late", mode: .task, strategy: .slotPack,
+                model: "carbon", status: .queued, stage: "queued", slotId: "claiming",
+                createdAt: now + 4, updatedAt: now + 4))
+        engine.seedInFlightStateBeforeServing(now: now + 5)
+        #expect(ledgerA.getRun("job-inflight")?.slotId == "claiming")
+        #expect(ledgerA.getRun("job-late")?.slotId == "claiming")
+    }
+
+    @Test("B3.2.2: recordAsleepOrphanNotGenerating prunes >256 stale keys while keeping active slot runs")
+    func recordAsleepOrphanNotGeneratingPrunesOnlyStaleKeys() throws {
+        let root = try makeTempDir("gdd-b3-orphan-prune")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let ledger = try LedgerStore(databaseURL: root.appendingPathComponent("gdd.sqlite3"))
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true))
+        _ = try ws.initSlots(count: 1)
+
+        let now = Date.nowUnix
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-active-keep", conversationId: "c_active", mode: .task, strategy: .slotPack,
+                model: "carbon", status: .running, stage: "running", slotId: "slot-1",
+                createdAt: now, updatedAt: now))
+
+        let pipeline = ExecutionPipeline(driver: SharedMockGeminiDriver(), ledger: ledger, workspace: ws)
+        #expect(pipeline.recordAsleepOrphanNotGenerating(runId: "job-active-keep") == 1)
+        for idx in 0..<260 {
+            _ = pipeline.recordAsleepOrphanNotGenerating(runId: "job-stale-\(idx)")
+        }
+        // Active run must still retain its incremented count (1 -> 2), not reset to 1!
+        #expect(pipeline.recordAsleepOrphanNotGenerating(runId: "job-active-keep") == 2)
+    }
+
+    @Test("S3-SQLiteIdx: idempotent covering indexes keep schema v5 and statusCounts matches exact totals")
+    func sqliteCoveringIndexesAndStatusCountsAccuracy() throws {
+        let root = try makeTempDir("gdd-b3-sqlite-idx")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dbURL = root.appendingPathComponent("gdd.sqlite3")
+        let ledger = try LedgerStore(databaseURL: dbURL)
+
+        let indexes: Set<String> = try ledger.withDB { handle in
+            Set(
+                ledger.queryUnlocked(
+                    handle, "SELECT name FROM sqlite_master WHERE type = 'index'"
+                ) { $0.text(0) })
+        }
+        let userVer = try ledger.withDB { ledger.queryIntUnlocked($0, "PRAGMA user_version") }
+        #expect(userVer == 5)
+        #expect(indexes.contains("idx_runs_updated"))
+        #expect(indexes.contains("idx_runs_status_created"))
+        #expect(indexes.contains("idx_runs_status_strategy"))
+
+        // Drop the 2 new indexes on an existing v5 DB and reopen -> must recreate without bumping user_version!
+        try ledger.withDB { handle in
+            try ledger.stepDoneUnlocked(handle, "DROP INDEX idx_runs_updated")
+            try ledger.stepDoneUnlocked(handle, "DROP INDEX idx_runs_status_created")
+        }
+        let reopened = try LedgerStore(databaseURL: dbURL)
+        let recreated: Set<String> = try reopened.withDB { handle in
+            Set(
+                reopened.queryUnlocked(
+                    handle, "SELECT name FROM sqlite_master WHERE type = 'index'"
+                ) { $0.text(0) })
+        }
+        #expect(recreated.contains("idx_runs_updated"))
+        #expect(recreated.contains("idx_runs_status_created"))
+
+        let now = Date.nowUnix
+        let fixtures: [(String, String, RunStatus, DeliveryState)] = [
+            ("r-q1", "sess-a", .queued, .running),
+            ("r-r1", "sess-a", .running, .running),
+            ("r-a1", "sess-a", .needsApproval, .running),
+            ("r-d1", "sess-a", .done, .pendingDelivery),
+            ("r-d2", "sess-a", .done, .delivered),
+            ("r-q2", "sess-b", .queued, .running),
+            ("r-f1", "sess-b", .failed, .delivered),
+        ]
+        for (id, sid, st, deliv) in fixtures {
+            try reopened.upsertRun(
+                RunRecord(
+                    runId: id, conversationId: "c_\(id)", sessionId: sid, mode: .ask,
+                    strategy: .ask, model: "carbon", status: st, deliveryState: deliv,
+                    stage: st.rawValue, createdAt: now, updatedAt: now))
+        }
+
+        let global = reopened.statusCounts()
+        #expect(global.total == 7)
+        #expect(global.queued == 2)
+        #expect(global.running == 1)
+        #expect(global.needsApproval == 1)
+        #expect(global.pendingDelivery == 1)
+
+        let scopedA = reopened.statusCounts(sessionId: "sess-a")
+        #expect(scopedA.total == 5)
+        #expect(scopedA.queued == 1)
+        #expect(scopedA.running == 1)
+        #expect(scopedA.needsApproval == 1)
+        #expect(scopedA.pendingDelivery == 1)
+    }
+}

@@ -46,7 +46,7 @@ internal final class AXBoundedWorkPool: Sendable {
     internal static let defaultMaxConcurrency = 4
     internal static let defaultMaxPending = 32
 
-    private struct State: @unchecked Sendable {
+    private struct State: Sendable {
         var activeCount: Int = 0
         var pending: [@Sendable () -> Void] = []
         var headIndex: Int = 0
@@ -79,7 +79,7 @@ internal final class AXBoundedWorkPool: Sendable {
             case queued
             case rejected
         }
-        let outcome = lock.withLockUnchecked { state -> EnqueueOutcome in
+        let outcome = lock.withLock { state -> EnqueueOutcome in
             if state.activeCount < maxConcurrency {
                 state.activeCount += 1
                 return .startWorker
@@ -101,7 +101,7 @@ internal final class AXBoundedWorkPool: Sendable {
                 "[gdd][AXBoundedWorkPool] queue overflow on '\(label)' "
                 + "(maxConcurrency=\(maxConcurrency), maxPending=\(maxPending)); "
                 + "rejecting async AX action.\n"
-            FileHandle.standardError.write(Data(message.utf8))
+            try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
             onOverflow?()
             return false
         }
@@ -111,7 +111,7 @@ internal final class AXBoundedWorkPool: Sendable {
         var current: (@Sendable () -> Void)? = initial
         while let job = current {
             job()
-            current = lock.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            current = lock.withLock { state -> (@Sendable () -> Void)? in
                 guard state.headIndex < state.pending.count else {
                     state.pending.removeAll(keepingCapacity: true)
                     state.headIndex = 0

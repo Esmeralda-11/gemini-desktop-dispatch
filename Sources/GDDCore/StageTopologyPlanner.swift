@@ -63,11 +63,6 @@ public enum StageTopologyPlanner {
         !displays.contains { $0.reclassified(ownedStageIDs: ownedStageIDs).role.isHumanViewer }
     }
 
-    /// Deterministic check for inactive, sleeping, closed-clamshell, or `< 640x480` OS dummy framebuffers.
-    public static func isInactiveOrDummyDisplay(_ d: DisplayInfo, ownedStageIDs: Set<UInt32> = []) -> Bool {
-        d.reclassified(ownedStageIDs: ownedStageIDs).role == .inactiveOrDummy
-    }
-
     public static func computeStageSize(windowSize: StageSize) -> StageSize {
         StageSize(
             width: max(StageDisplayConstants.minimumStageSize.width, alignUp16(finite(windowSize.width) + 160.0)),
@@ -94,10 +89,6 @@ public enum StageTopologyPlanner {
             return computeDiagonalStageOrigin(mainFrame: fallbackMain)
         }
         return StagePoint(x: mx, y: my)
-    }
-
-    public static func computeParkWindowOrigin(stageFrame: StageRect, windowSize: StageSize) -> StagePoint {
-        clampWindowOrigin(windowSize, within: stageFrame, preferredOrigin: nil, inset: safeWindowInset)
     }
 
     public static func computeRecallWindowOrigin(mainFrame: StageRect, windowSize: StageSize) -> StagePoint {
@@ -137,13 +128,6 @@ public enum StageTopologyPlanner {
             unique.append(disp)
         }
         return unique
-    }
-
-    /// Extracts strictly hardware-backed `.physicalViewer` displays (deduplicating mirrored frames).
-    public static func extractPhysicalDisplays(
-        from displays: [DisplayInfo], excludingIDs: Set<UInt32> = []
-    ) -> [DisplayInfo] {
-        extractViewerDisplays(from: displays, excludingIDs: excludingIDs).filter { $0.role == .physicalViewer }
     }
 
     private struct EdgeCandidate {

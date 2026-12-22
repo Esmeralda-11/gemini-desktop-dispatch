@@ -59,6 +59,29 @@ extension ExecutionPipeline {
         }
     }
 
+    internal func withSerialUIIfAutomationAllowed<T: Sendable>(
+        _ op: @escaping @Sendable () async -> T
+    ) async -> T? {
+        try? await uiActor.withSerialUI {
+            guard (await self.driver.sessionExecutionCapability()).allowsUIAutomation else {
+                return nil
+            }
+            return await op()
+        }
+    }
+
+    private static func sidebarGCPauseError(
+        from cap: SessionExecutionCapability
+    ) -> SidebarGCSessionPauseError? {
+        guard let blocked = cap.uiAutomationBlockedError(
+            context: "Sidebar GC", detail: "disk snapshot GC completed.")
+        else { return nil }
+        return SidebarGCSessionPauseError(
+            errorCode: blocked.error.errorCode,
+            error: blocked.error.localizedDescription,
+            skippedReason: blocked.skippedReason)
+    }
+
     public func runSidebarGC(_ request: SidebarGCRequest, now: Double? = nil) async -> SidebarGCResult {
         let tickNow = now ?? nowProvider()
         let diskResult = await runDiskSnapshotGC(now: tickNow, dryRun: request.dryRun)
@@ -71,13 +94,24 @@ extension ExecutionPipeline {
         guard !request.dryRun, !plan.candidates.isEmpty else {
             return SidebarGCResult(dryRun: request.dryRun, plan: plan, diskSnapshots: diskResult)
         }
-        await driver.parkWindowOnStageIfEnabled()
         let allIds = plan.candidates.map(\.conversationId)
+        if let entryPause = Self.sidebarGCPauseError(from: await driver.sessionExecutionCapability()) {
+            return SidebarGCResult(
+                dryRun: false, plan: plan,
+                outcome: SidebarSweepOutcome(failedOrYieldedIds: allIds),
+                diskSnapshots: diskResult, sessionPauseError: entryPause)
+        }
+        await driver.parkWindowOnStageIfEnabled()
         let canDeleteNow: @Sendable (String) async -> Bool = { [self] cid in
             self.ledger.isManagedConversationSafeForGC(
                 cid, inFlightHarvestRunIds: self.uiActor.inFlightHarvestRunIds())
         }
+        enum SliceStep: Sendable {
+            case paused(SidebarGCSessionPauseError)
+            case swept(SidebarSweepOutcome)
+        }
         var finalOutcome = SidebarSweepOutcome()
+        var sessionPauseError: SidebarGCSessionPauseError?
         var remaining = allIds
         for _ in 0..<64
         where !remaining.isEmpty && !Task.isCancelled
@@ -87,8 +121,13 @@ extension ExecutionPipeline {
             let sliceIds = remaining
             let sliceLimit = request.limit.map { max(1, $0 - finalOutcome.deletedIds.count) }
             guard
-                let sweep = try? await uiActor.withSerialUI({
-                    await self.driver.sweepManagedConversationsInSidebar(
+                let step: SliceStep = try? await uiActor.withSerialUI({
+                    if let pause = Self.sidebarGCPauseError(
+                        from: await self.driver.sessionExecutionCapability())
+                    {
+                        return .paused(pause)
+                    }
+                    let outcome = await self.driver.sweepManagedConversationsInSidebar(
                         targetIds: sliceIds, allowScroll: true, maxDeletes: sliceLimit,
                         canDelete: canDeleteNow,
                         shouldAbort: { [self] in
@@ -97,8 +136,13 @@ extension ExecutionPipeline {
                             yielded.withLock { $0 = true }
                             return true
                         })
+                    return .swept(outcome)
                 })
             else { break }
+            guard case .swept(let sweep) = step else {
+                if case .paused(let pause) = step { sessionPauseError = pause }
+                break
+            }
             let didYield = yielded.withLock { $0 }
             let doneAt = now ?? nowProvider()
             for (ids, state) in [(sweep.deletedIds, "deleted"), (sweep.alreadyMissingIds, "missing")] {
@@ -120,8 +164,13 @@ extension ExecutionPipeline {
         for cid in allIds where !accounted.contains(cid) {
             finalOutcome.failedOrYieldedIds.append(cid)
         }
+        if sessionPauseError == nil && !finalOutcome.failedOrYieldedIds.isEmpty {
+            sessionPauseError = Self.sidebarGCPauseError(
+                from: await driver.sessionExecutionCapability())
+        }
         return SidebarGCResult(
-            dryRun: false, plan: plan, outcome: finalOutcome, diskSnapshots: diskResult)
+            dryRun: false, plan: plan, outcome: finalOutcome, diskSnapshots: diskResult,
+            sessionPauseError: sessionPauseError)
     }
 
     @discardableResult
@@ -250,8 +299,8 @@ extension ExecutionPipeline {
             let stopped =
                 frontmost
                 ? false
-                : ((try? await uiActor.withSerialUI {
-                    await driver.stopTurn(convId, allowUnminimize: false)
+                : ((await withSerialUIIfAutomationAllowed {
+                    await self.driver.stopTurn(convId, allowUnminimize: false)
                 }) ?? false)
             guard let live = ledger.loadAllSlots().first(where: { $0.slotId == qSlot.slotId }),
                 live.status == "quarantined", live.leaseId == qSlot.leaseId
@@ -497,17 +546,22 @@ extension ExecutionPipeline {
         let activeConvId = !run.conversationId.isEmpty ? run.conversationId : (slot.convId ?? "")
         if activeElapsed < 10_800, !activeConvId.isEmpty {
             if activeConvId.hasPrefix("pending-") {
-                _ = try? await uiActor.withSerialUI {
-                    await driver.dismissOrphanSidebarDeleteModals()
+                _ = await withSerialUIIfAutomationAllowed {
+                    await self.driver.dismissOrphanSidebarDeleteModals()
                 }
                 workspace.renewSlotLease(
                     slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
                 return
             }
-            let probe =
-                (try? await uiActor.withSerialUI {
-                    await driver.probeConversationGeneration(activeConvId)
-                }) ?? .indeterminate(reason: "serial_ui_interrupted")
+            guard
+                let probe = await withSerialUIIfAutomationAllowed({
+                    await self.driver.probeConversationGeneration(activeConvId)
+                })
+            else {
+                workspace.renewSlotLease(
+                    slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+                return
+            }
             switch probe {
             case .generating:
                 clearAsleepOrphanNotGenerating(runId: run.runId)
@@ -525,8 +579,8 @@ extension ExecutionPipeline {
                 return
             case .indeterminate:
                 clearAsleepOrphanNotGenerating(runId: run.runId)
-                _ = try? await uiActor.withSerialUI {
-                    await driver.dismissOrphanSidebarDeleteModals()
+                _ = await withSerialUIIfAutomationAllowed {
+                    await self.driver.dismissOrphanSidebarDeleteModals()
                 }
                 workspace.renewSlotLease(
                     slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
@@ -566,7 +620,7 @@ extension ExecutionPipeline {
         let stopOutcome: (stopped: Bool, convId: String) =
             frontmost
             ? (false, initialConv)
-            : ((try? await uiActor.withSerialUI {
+            : ((await withSerialUIIfAutomationAllowed {
                 let cid = await self.resolvePendingSlotConversationLocked(run, slotId: sid)
                 return (await self.driver.stopTurn(cid, allowUnminimize: false), cid)
             }) ?? (false, initialConv))
@@ -608,9 +662,11 @@ extension ExecutionPipeline {
             ledger.listActiveRuns(strategy: .askImage)
             + ledger.listActiveRuns(strategy: .ask).filter(\.detach)
         guard !sidebarRuns.isEmpty else { return }
-        let snap =
-            (try? await uiActor.withSerialUI { await driver.readSidebarReadySnapshot() })
-            ?? SidebarReadySnapshot()
+        guard
+            let snap = await withSerialUIIfAutomationAllowed({
+                await self.driver.readSidebarReadySnapshot()
+            })
+        else { return }
         for run in sidebarRuns where !Task.isCancelled {
             guard !(await uiActor.isHarvestInFlight(run.runId)) else { continue }
             let cid = run.conversationId

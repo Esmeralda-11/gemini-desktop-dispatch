@@ -6,7 +6,169 @@ import Foundation
 import GDDCore
 import os
 
+internal struct WakeTransitionResult: Sendable, Equatable {
+    var unfrozen: Bool
+    var shouldNotifyWakeCallback: Bool
+    var needsUnlockRetry: Bool
+}
+
+internal struct StageSessionMachine: Sendable {
+    var latches: SessionLatchMask = []
+    var sleepEpoch: UInt64 = 0
+    var hadPhysicalViewerBeforeDisplaySleep = false
+    var hadPhysicalViewerBeforeSleep = false
+    var wakeHealWindow: WakeHealWindow?
+    var notifiedWakeTier: (epoch: UInt64, tier: UInt8)?
+
+    var isPowerFrozen: Bool { !latches.isDisjoint(with: [.systemSleep, .screenLocked]) }
+    var isWallPaused: Bool { !latches.isEmpty }
+
+    mutating func activeWakeHealWindow(nowNs: UInt64) -> WakeHealWindow? {
+        guard let window = wakeHealWindow else { return nil }
+        if nowNs >= window.deadlineNs {
+            wakeHealWindow = nil
+            return nil
+        }
+        return window
+    }
+
+    mutating func armWakeHealWindow(
+        reason: String?, nowNs: UInt64, durationNs: UInt64, includeExplicitWake: Bool = true
+    ) {
+        var intents = activeWakeHealWindow(nowNs: nowNs)?.intents ?? []
+        if let reason {
+            if includeExplicitWake && VirtualStageManager.explicitWakeReasons.contains(reason) {
+                intents.insert(.explicitWake)
+            }
+            if VirtualStageManager.explicitUnlockReasons.contains(reason) {
+                intents.insert(.explicitUnlock)
+            }
+        }
+        wakeHealWindow = WakeHealWindow(deadlineNs: nowNs &+ durationNs, intents: intents)
+    }
+
+    mutating func applyLatch(
+        _ latch: SessionLatchMask, latched: Bool, hasViewers: Bool,
+        leaseMode: OwnedStageLeaseMode, expectedMainDisplayID: UInt32?
+    ) -> (powerFreezeChanged: Bool?, cancelSettle: Bool) {
+        let wasFrozen = isPowerFrozen
+        if latched {
+            if latch == .systemSleep {
+                hadPhysicalViewerBeforeSleep = hasViewers || hadPhysicalViewerBeforeDisplaySleep
+            } else if latch == .displaySleep,
+                hasViewers || leaseMode == .isolatedStage || expectedMainDisplayID != nil
+            {
+                hadPhysicalViewerBeforeDisplaySleep = true
+            }
+            latches.insert(latch)
+            sleepEpoch &+= 1
+            wakeHealWindow = nil
+            notifiedWakeTier = nil
+            let nowFrozen = isPowerFrozen
+            return (wasFrozen != nowFrozen ? nowFrozen : nil, true)
+        }
+        latches.remove(latch)
+        if latch == .systemSleep { hadPhysicalViewerBeforeSleep = false }
+        if latch == .displaySleep { hadPhysicalViewerBeforeDisplaySleep = false }
+        let nowFrozen = isPowerFrozen
+        return (wasFrozen != nowFrozen ? nowFrozen : nil, false)
+    }
+
+    mutating func clearSleepLatches(
+        includeDisplaySleep: Bool, includeScreenLock: Bool = false
+    ) -> Bool? {
+        let wasFrozen = isPowerFrozen
+        latches.remove(includeDisplaySleep ? [.systemSleep, .displaySleep] : .systemSleep)
+        if includeScreenLock { latches.remove(.screenLocked) }
+        hadPhysicalViewerBeforeSleep = false
+        if includeDisplaySleep { hadPhysicalViewerBeforeDisplaySleep = false }
+        let nowFrozen = isPowerFrozen
+        return wasFrozen != nowFrozen ? nowFrozen : nil
+    }
+
+    mutating func evaluateWakeTierNotification(
+        isActiveWakeContext: Bool, displays: [DisplayInfo], ownedIDs: Set<UInt32>, liveLocked: Bool
+    ) -> Bool {
+        guard isActiveWakeContext, !liveLocked, !latches.contains(.systemSleep),
+            !latches.contains(.screenLocked)
+        else { return false }
+        let interactive = SystemSessionProbe.resolveInteractiveState(
+            isScreenLocked: liveLocked,
+            screenLockLatched: latches.contains(.screenLocked),
+            displaySleepLatched: latches.contains(.displaySleep),
+            sleepPaused: latches.contains(.systemSleep),
+            displays: displays,
+            ownedStageIDs: ownedIDs)
+        let targetTier: UInt8
+        switch interactive {
+        case .screenLocked: return false
+        case .displayAsleepUnlocked: targetTier = 1
+        case .active: targetTier = 2
+        }
+        if let prev = notifiedWakeTier, prev.epoch == sleepEpoch, prev.tier >= targetTier {
+            return false
+        }
+        notifiedWakeTier = (epoch: sleepEpoch, tier: targetTier)
+        return true
+    }
+}
+
 extension VirtualStageManager {
+    public func sessionInteractiveState() async -> SessionInteractiveState {
+        sessionInteractiveState(for: displayController.onlineDisplays())
+    }
+
+    public func sessionReadiness() async -> StageSessionReadiness {
+        let displays = displayController.onlineDisplays()
+        let state = sessionInteractiveState(for: displays)
+        let (isSysSleep, inFlight, committed) = syncBridge.withLock {
+            ($0.session.latches.contains(.systemSleep), $0.isStageTransactionInFlight, $0.committedProjection)
+        }
+        let parked: Bool
+        if inFlight, let committed {
+            parked =
+                !isSysSleep
+                && committed.snapshot.recallHoldReason == nil
+                && committed.snapshot.stageDisplay != nil
+                && committed.snapshot.isGeminiParked
+        } else {
+            let stageDisp = effectiveStageDisplay(in: displays)
+            let winFrame = windowPositioner.readGeminiWindowFrame()
+            parked =
+                !isSysSleep
+                && recallHoldReason == nil
+                && stageDisp != nil
+                && Self.isParked(winFrame, on: stageDisp)
+        }
+        return StageSessionReadiness(
+            interactiveState: state,
+            isSystemSleepingOrDarkWake: isSysSleep,
+            isStageParkedForHeadlessOrAsleepUI: parked
+        )
+    }
+
+    internal nonisolated func resolveSessionInteractiveState(
+        displays: [DisplayInfo], ownedIDs: Set<UInt32>
+    ) -> SessionInteractiveState {
+        let latches = syncBridge.withLock { $0.session.latches }
+        return SystemSessionProbe.resolveInteractiveState(
+            isScreenLocked: screenLockReader(),
+            screenLockLatched: latches.contains(.screenLocked),
+            displaySleepLatched: latches.contains(.displaySleep),
+            sleepPaused: latches.contains(.systemSleep),
+            displays: displays,
+            ownedStageIDs: ownedIDs)
+    }
+
+    internal func sessionInteractiveState(for displays: [DisplayInfo]) -> SessionInteractiveState {
+        resolveSessionInteractiveState(displays: displays, ownedIDs: ownedDisplayIDSet())
+    }
+
+    internal func allowsDisplayTopologyMutation(for displays: [DisplayInfo]) -> Bool {
+        let isSysSleep = syncBridge.withLock { $0.session.latches.contains(.systemSleep) }
+        return !isSysSleep && sessionInteractiveState(for: displays) == .active
+    }
+
     public func parkGeminiWindow(respectRecallHold: Bool = false) async -> StageOutcome {
         await withStageTransaction { await parkGeminiWindowLocked(respectRecallHold: respectRecallHold) }
     }
@@ -30,7 +192,7 @@ extension VirtualStageManager {
                 code: respectRecallHold ? nil : "STAGE_DISABLED_BY_PREFS", state: .backgroundMain)
         }
         if respectRecallHold {
-            if degradedReason == "manual_stage_off" {
+            if degradedReason == StageFallbackReason.manualStageOff.rawValue {
                 return outcome(
                     "Skipped automatic park because virtual stage was manually stopped (stage-off).",
                     state: .backgroundMain)
@@ -133,7 +295,7 @@ extension VirtualStageManager {
         recallHoldReason = nil
         return outcome(
             "Released primary-display recall hold.",
-            state: statusSnapshot(daemonRunning: daemonPID != nil).isGeminiParked
+            state: statusSnapshotLocked(daemonRunning: daemonPID != nil).isGeminiParked
                 ? .cloakedOnStage : resolvedUnparkedState())
     }
 
@@ -152,7 +314,8 @@ extension VirtualStageManager {
     }
 
     private func isStageAutoHealDisabled() -> Bool {
-        reloadStagePrefsIfStored().backend == .none || degradedReason == "manual_stage_off"
+        reloadStagePrefsIfStored().backend == .none
+            || degradedReason == StageFallbackReason.manualStageOff.rawValue
             || !displayController.isVirtualDisplayAvailable
     }
 
@@ -233,7 +396,7 @@ extension VirtualStageManager {
                 exactSizeMatch: true, requireOnStageForRepark: false)
             if let tag = migrated.actionTag { actions.append(tag) }
             ctx = viewerContext(ownedIDsOverride: ownedDisplayIDSet())
-        } else if degradedReason != nil && degradedReason != "manual_stage_off" {
+        } else if degradedReason != nil && degradedReason != StageFallbackReason.manualStageOff.rawValue {
             degradedReason = nil
             if windowState == .degradedKeepBehind { windowState = resolvedUnparkedState() }
         }

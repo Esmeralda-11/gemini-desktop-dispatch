@@ -194,10 +194,6 @@ public struct GeminiDriver: GeminiDriving {
         liveHIDIdleSecondsOrNil() ?? Double.greatestFiniteMagnitude
     }
 
-    internal static func isPressAccepted(_ err: AXError) -> Bool {
-        err == .success || err == .cannotComplete
-    }
-
     internal static func awaitCondition<T>(
         timeout: TimeInterval, pollNanoseconds: UInt64 = 60_000_000, evaluateFirst: Bool = true,
         _ probe: () async throws -> T?
@@ -828,9 +824,21 @@ public struct GeminiDriver: GeminiDriving {
                                 + "response is empty."
                         )
                     }
-                    let liveWin = try await ax.findMainWindow(
-                        appEl: ax.appElement(for: livePID), maxAttempts: 1)
+                    let liveAppEl = ax.appElement(for: livePID)
+                    let liveWin = try await ax.findMainWindow(appEl: liveAppEl, maxAttempts: 1)
                     await state.setCachedWindow(AXElementHandle(liveWin), pid: livePID)
+                    if try await checkOpenModalAttribution(
+                        for: conv.id, appEl: liveAppEl, window: liveWin) != nil
+                    {
+                        throw DriverError.transientWindowLost(
+                            "Modal dialog appeared for '\(conv.id)' during empty-response retry.")
+                    }
+                    guard !isRightPaneShowingUserTemporaryChat(in: liveWin),
+                        readSelectedSidebarConversationId(in: liveWin) == conv.id
+                    else {
+                        throw DriverError.transientWindowLost(
+                            "Gemini.app selection drifted from '\(conv.id)' during empty-response retry.")
+                    }
                     let livePane = self.rightPane(in: liveWin)
                     return try await snapshotLatestMessageWindow(
                         in: messageRootElement(in: livePane), window: liveWin)
@@ -857,6 +865,10 @@ public struct GeminiDriver: GeminiDriving {
             let retrySnap: AXNode
             do { retrySnap = try await snapshotter() } catch is CancellationError {
                 throw CancellationError()
+            } catch let driverErr as DriverError {
+                if case .windowBlockedByModal = driverErr { throw driverErr }
+                lastSnapshotError = driverErr
+                continue
             } catch {
                 lastSnapshotError = error
                 continue

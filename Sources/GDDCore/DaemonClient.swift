@@ -475,8 +475,12 @@ public struct DaemonClient: Sendable {
         switch method {
         case .dispatch: return noWait ? Int32(max(Int(baseTimeoutMs), 130_000)) : longMs
         case .continueTool:
-            return (!noWait && obj["action"]?.stringValue?.lowercased() != "cancel")
-                ? longMs : Int32(max(Int(baseTimeoutMs), 30_000))
+            let act = ToolExecutor.resolveEffectiveContinueAction(args: obj)
+            if ["wait", "tick", "harvest"].contains(act) { return longMs }
+            if ["reply", "approve", "resume"].contains(act) {
+                return noWait ? Int32(max(Int(baseTimeoutMs), 130_000)) : longMs
+            }
+            return Int32(max(Int(baseTimeoutMs), 30_000))
         case .gc:
             if obj["dry_run"]?.boolValue == true {
                 return Int32(max(Int(baseTimeoutMs), 30_000))

@@ -339,7 +339,7 @@ extension GeminiDriver {
         }
         let snap = await stageController?.statusSnapshot(daemonRunning: true)
         if let snap {
-            if let deg = snap.degradedReason, deg != "manual_stage_off" {
+            if let deg = snap.degradedReason, deg != StageFallbackReason.manualStageOff.rawValue {
                 throw DriverError.unavailable(
                     "Virtual stage reported degradedReason='\(deg)'.")
             }

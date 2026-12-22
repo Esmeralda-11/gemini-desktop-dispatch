@@ -580,10 +580,10 @@ struct LedgerAndHookTests {
         #expect(await uiActor.tryClaimHarvest("job-h1") == true)
         #expect(await uiActor.isHarvestInFlight("job-h1") == true)
         #expect(await uiActor.tryClaimHarvest("job-h1") == false)
-        await uiActor.releaseHarvest("job-h1")
+        uiActor.releaseHarvestSync("job-h1")
         #expect(await uiActor.isHarvestInFlight("job-h1") == false)
         #expect(await uiActor.tryClaimHarvest("job-h1") == true)
-        await uiActor.releaseHarvest("job-h1")
+        uiActor.releaseHarvestSync("job-h1")
     }
 
     @Test("LedgerStore scrubs markdown/queuedSpecJSON secrets and prunes >7d orphaned runs/ artifact directories")

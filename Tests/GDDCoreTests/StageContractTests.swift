@@ -23,7 +23,6 @@ struct StageContractTests {
             name: "Display"
         )
         #expect(unknUndersizedDummy.role == .inactiveOrDummy)
-        #expect(StageTopologyPlanner.isInactiveOrDummyDisplay(unknUndersizedDummy) == true)
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [unknUndersizedDummy]) == true)
 
         let asleepPhysicalExternal = DisplayInfo(
@@ -104,7 +103,7 @@ struct StageContractTests {
         )
         #expect(uuRemoteVirtualViewer.role == .externalVirtualViewer)
         #expect(uuRemoteVirtualViewer.role.isHumanViewer == true)
-        #expect(StageTopologyPlanner.isInactiveOrDummyDisplay(uuRemoteVirtualViewer) == false)
+        #expect(uuRemoteVirtualViewer.role != .inactiveOrDummy)
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [uuRemoteVirtualViewer]) == false)
 
         // 5. MacBook open-lid built-in Retina screen -> .physicalViewer (NOT headless).
@@ -177,8 +176,8 @@ struct StageContractTests {
         // Touching strictly at vertex (1920, 1080) shares zero edge length and zero area overlap.
         #expect(mainFrame.intersects(stageFrame) == false)
 
-        let parkOrigin = StageTopologyPlanner.computeParkWindowOrigin(
-            stageFrame: stageFrame, windowSize: winSize)
+        let parkOrigin = StageTopologyPlanner.clampWindowOrigin(
+            winSize, within: stageFrame, preferredOrigin: nil, inset: StageTopologyPlanner.safeWindowInset)
         let parkedWindow = StageRect(origin: parkOrigin, size: winSize)
         #expect(stageFrame.contains(parkedWindow.center) == true)
         #expect(parkedWindow.minX >= stageFrame.minX)
@@ -662,10 +661,12 @@ struct StageContractTests {
         #expect(clampedRect.minY - stageRect.minY >= 24.0)
         #expect(stageRect.maxY - clampedRect.maxY >= 24.0)
 
-        // 4. Centered park origin (`computeParkWindowOrigin`) satisfies 24px safeWindowInset.
-        let centeredPark = StageTopologyPlanner.computeParkWindowOrigin(
-            stageFrame: stageRect,
-            windowSize: halfHanging1498.size
+        // 4. Centered park origin (`clampWindowOrigin`) satisfies 24px safeWindowInset.
+        let centeredPark = StageTopologyPlanner.clampWindowOrigin(
+            halfHanging1498.size,
+            within: stageRect,
+            preferredOrigin: nil,
+            inset: StageTopologyPlanner.safeWindowInset
         )
         #expect(centeredPark == StagePoint(x: 1997, y: 1154))
         #expect(
@@ -1008,7 +1009,8 @@ struct StageContractTests {
             displays: [host1080, mirroredProjector], windowSize: winSize, virtualDisplayAvailable: true
         )
         #expect(
-            StageTopologyPlanner.extractPhysicalDisplays(from: [host1080, mirroredProjector]).count == 1)
+            StageTopologyPlanner.extractViewerDisplays(from: [host1080, mirroredProjector])
+                .filter { $0.role == .physicalViewer }.count == 1)
         #expect(mirrorResolved.attachedEdge == .right)
         #expect(mirrorResolved.stageFrame == StageRect(x: 1920, y: 108, width: 1360, height: 864))
     }

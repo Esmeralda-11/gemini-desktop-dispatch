@@ -854,7 +854,7 @@ public struct AXClient: Sendable {
         (raw as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private func boolValue(_ raw: AnyObject?) -> Bool? {
+    internal func boolValue(_ raw: AnyObject?) -> Bool? {
         (raw as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
     }
 

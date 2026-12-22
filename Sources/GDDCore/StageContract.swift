@@ -404,6 +404,7 @@ public enum StageMode: String, Codable, Sendable, Equatable, CaseIterable {
 public enum StageDisplayConstants {
     public static let gddVendorID: UInt32 = 0x4744
     public static let unknownEDIDVendorID: UInt32 = 0x756E_6B6E
+    public static let legacyPrimaryProductID: UInt32 = 0x4401
     public static let gddStageProductID: UInt32 = 0x4402
     public static let gddStageSerialNumber: UInt32 = 0x4744_0002
     public static let gddAutomationEventMagic: Int64 = 0x4744_445F_4155_544F
@@ -437,7 +438,9 @@ public enum DisplayRole: String, Codable, Sendable, Equatable, CaseIterable {
         _ = isMain
         if ownedStageIDs.contains(id)
             || (vendorNumber == StageDisplayConstants.gddVendorID
-                && (modelNumber == StageDisplayConstants.gddStageProductID || modelNumber == 0))
+                && (modelNumber == StageDisplayConstants.gddStageProductID
+                    || modelNumber == StageDisplayConstants.legacyPrimaryProductID
+                    || modelNumber == 0))
         {
             return .gddOwnedStage
         }
@@ -552,6 +555,7 @@ public enum StageFallbackReason: String, Codable, Sendable, Equatable {
     case displayConfigurationFailed = "display_configuration_failed"
     case windowParkVerificationFailed = "window_park_verification_failed"
     case stageBecameMainDisplay = "stage_became_main_display"
+    case manualStageOff = "manual_stage_off"
 }
 
 public enum StageTopologyAction: Codable, Sendable, Equatable {
@@ -759,6 +763,7 @@ public struct StageSessionReadiness: Codable, Sendable, Equatable {
 }
 
 public protocol StageControlling: Sendable {
+    nonisolated var isFrozenBySystemSleepOrScreenLock: Bool { get }
     func handle(_ directive: StageDirective) async -> StageOutcome
     func statusSnapshot(daemonRunning: Bool) async -> StageStatusSnapshot
     func sessionInteractiveState() async -> SessionInteractiveState
@@ -766,6 +771,7 @@ public protocol StageControlling: Sendable {
 }
 
 extension StageControlling {
+    public nonisolated var isFrozenBySystemSleepOrScreenLock: Bool { false }
     public func sessionInteractiveState() async -> SessionInteractiveState { .active }
 
     public func sessionReadiness() async -> StageSessionReadiness {

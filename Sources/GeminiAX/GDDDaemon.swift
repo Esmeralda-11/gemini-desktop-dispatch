@@ -49,6 +49,10 @@ public final class GDDDaemon: Sendable {
     private struct RuntimeState {
         var lockFD: Int32 = -1
         var listenFD: Int32 = -1
+        var listenSource: (any DispatchSourceRead)?
+        var listenSourceSuspended = true
+        var listenWaiter: CheckedContinuation<Void, Never>?
+        var listenReady = false
         var disconnectKq: Int32 = -1
         var nextDisconnectGen: UInt64 = 1
         var disconnectSource: (any DispatchSourceRead)?
@@ -150,14 +154,22 @@ public final class GDDDaemon: Sendable {
             case .ping, .health, .stage, .inspect, .shutdown: false
             }
         let obj = req.arguments?.objectValue ?? [:]
+        let detach = (obj["detach"]?.boolValue == true)
         let isLongWait: Bool
-        if obj["detach"]?.boolValue == true {
+        switch req.method {
+        case .dispatch:
+            isLongWait = !detach
+        case .continueTool:
+            let act = ToolExecutor.resolveEffectiveContinueAction(args: obj)
+            if ["wait", "tick", "harvest"].contains(act) {
+                isLongWait = true
+            } else if ["reply", "approve", "resume"].contains(act) {
+                isLongWait = !detach
+            } else {
+                isLongWait = false
+            }
+        default:
             isLongWait = false
-        } else {
-            let actionRaw = (obj["action"]?.stringValue ?? "wait").lowerTrimmed
-            isLongWait =
-                req.method == .dispatch
-                || (req.method == .continueTool && ["wait", "reply", "approve", "resume"].contains(actionRaw))
         }
         return (isLongWait, isWorkload)
     }
@@ -168,20 +180,25 @@ public final class GDDDaemon: Sendable {
     }
 
     internal func syncPowerAndWorkloadAssertions() {
+        powerController.setSystemSleepFrozen(manager.isFrozenBySystemSleepOrScreenLock)
         let count = currentInFlightWorkloadCount()
         manager.setObservedWorkloadCount(count)
         powerController.syncInFlightWorkloadCount(count)
     }
 
     public func requestStop() {
-        let (wake, tasks) = state.withLock { s -> (Bool, [Task<Void, Never>]) in
+        let (wake, tasks, waiter) = state.withLock {
+            s -> (Bool, [Task<Void, Never>], CheckedContinuation<Void, Never>?) in
             s.stopRequested = true
             let list = [s.upgradeWatchTask, s.keeperSleepTask, s.keeperTask, s.serveTask].compactMap { $0 }
             s.upgradeWatchTask = nil
             s.keeperTask = nil
             s.keeperSleepTask = nil
-            return (s.appKitRunLoopActive, list)
+            let cont = s.listenWaiter
+            s.listenWaiter = nil
+            return (s.appKitRunLoopActive, list, cont)
         }
+        waiter?.resume()
         tasks.forEach { $0.cancel() }
         guard wake else { return }
         DispatchQueue.main.async {
@@ -562,7 +579,79 @@ public final class GDDDaemon: Sendable {
         }
     }
 
+    private func signalListenWaiter() {
+        let waiter = state.withLock { s -> CheckedContinuation<Void, Never>? in
+            if let cont = s.listenWaiter {
+                s.listenWaiter = nil
+                return cont
+            }
+            s.listenReady = true
+            return nil
+        }
+        waiter?.resume()
+    }
+
+    private func ensureListenSource(listenFD: Int32) {
+        let needsCreate = state.withLock {
+            $0.listenSource == nil && !$0.stopRequested && $0.listenFD == listenFD && listenFD >= 0
+        }
+        guard needsCreate else { return }
+        let src = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: eventQueue)
+        src.setEventHandler { [weak self] in
+            let waiter = self?.state.withLock { s -> CheckedContinuation<Void, Never>? in
+                if let active = s.listenSource, !s.listenSourceSuspended {
+                    s.listenSourceSuspended = true
+                    active.suspend()
+                }
+                if let cont = s.listenWaiter {
+                    s.listenWaiter = nil
+                    return cont
+                }
+                s.listenReady = true
+                return nil
+            }
+            waiter?.resume()
+        }
+        src.setCancelHandler { _ = Darwin.close(listenFD) }
+        let installed = state.withLock { s -> Bool in
+            guard s.listenSource == nil, !s.stopRequested, s.listenFD == listenFD else { return false }
+            s.listenSource = src
+            s.listenSourceSuspended = true
+            return true
+        }
+        if !installed {
+            src.resume()
+            src.cancel()
+        }
+    }
+
+    private func waitForListenWake(listenFD: Int32) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let shouldResume = state.withLock { s -> Bool in
+                    if s.stopRequested || s.listenFD != listenFD || s.listenFD < 0
+                        || s.unreapedServeTasks > s.activeClientConnections || s.listenReady
+                        || Task.isCancelled
+                    {
+                        s.listenReady = false
+                        return true
+                    }
+                    s.listenWaiter = cont
+                    if let src = s.listenSource, s.listenSourceSuspended {
+                        s.listenSourceSuspended = false
+                        src.resume()
+                    }
+                    return false
+                }
+                if shouldResume { cont.resume() }
+            }
+        } onCancel: {
+            self.signalListenWaiter()
+        }
+    }
+
     private func acceptNextClient(listenFD: Int32) async -> Int32 {
+        ensureListenSource(listenFD: listenFD)
         while !Task.isCancelled
             && !state.withLock({
                 $0.stopRequested || $0.listenFD < 0 || $0.unreapedServeTasks > $0.activeClientConnections
@@ -579,9 +668,7 @@ public final class GDDDaemon: Sendable {
             }
             if errno == EINTR { continue }
             guard errno == EAGAIN || errno == EWOULDBLOCK else { return -1 }
-            let waited = await UnixSocketIO.waitForReadableAsync(
-                fd: listenFD, deadlineNs: DispatchTime.nowNs + 50_000_000, queue: eventQueue)
-            if waited.cancelled { return -1 }
+            await waitForListenWake(listenFD: listenFD)
         }
         return -1
     }
@@ -614,9 +701,15 @@ public final class GDDDaemon: Sendable {
                     }
                     group.addTask { [self] in
                         defer {
-                            self.state.withLock {
-                                $0.activeClientConnections = max(0, $0.activeClientConnections - 1)
+                            let waiter = self.state.withLock { s -> CheckedContinuation<Void, Never>? in
+                                s.activeClientConnections = max(0, s.activeClientConnections - 1)
+                                if let cont = s.listenWaiter {
+                                    s.listenWaiter = nil
+                                    return cont
+                                }
+                                return nil
                             }
+                            waiter?.resume()
                         }
                         await self.handleClientConnection(clientFD: clientFD)
                     }
@@ -725,18 +818,34 @@ public final class GDDDaemon: Sendable {
     }
 
     internal func cleanupDescriptors() {
-        let (lfd, kfd, dsrc) = state.withLock { s -> (Int32, Int32, (any DispatchSourceRead)?) in
+        let (lfd, kfd, dsrc, lsrc, lsrcSuspended, waiter) = state.withLock {
+            s -> (
+                Int32, Int32, (any DispatchSourceRead)?, (any DispatchSourceRead)?, Bool,
+                CheckedContinuation<Void, Never>?
+            ) in
             defer {
                 s.listenFD = -1
+                s.listenSource = nil
+                s.listenSourceSuspended = true
+                s.listenWaiter = nil
+                s.listenReady = false
                 s.lockFD = -1
                 s.disconnectKq = -1
                 s.disconnectSource = nil
                 s.disconnectTasks.removeAll()
             }
-            return (s.listenFD, s.lockFD, s.disconnectSource)
+            return (
+                s.listenFD, s.lockFD, s.disconnectSource, s.listenSource, s.listenSourceSuspended,
+                s.listenWaiter
+            )
         }
+        waiter?.resume()
         dsrc?.cancel()
-        if lfd >= 0 {
+        if let lsrc {
+            if lsrcSuspended { lsrc.resume() }
+            lsrc.cancel()
+            if lfd >= 0 { _ = Darwin.unlink(socketPath) }
+        } else if lfd >= 0 {
             _ = Darwin.close(lfd)
             _ = Darwin.unlink(socketPath)
         }

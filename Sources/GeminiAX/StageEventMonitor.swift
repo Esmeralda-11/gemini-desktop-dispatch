@@ -64,14 +64,20 @@ public final class StageEventMonitor {
         _ = CGAssociateMouseAndMouseCursorPosition(1)
     }
 
+    public nonisolated static let defaultUnlockRetryScheduleMilliseconds: [Int] = [80, 160, 320, 640, 1280]
+
     private enum TaskKey: Sendable, CaseIterable {
-        case recheck, frame, topology, dockReclick, idleFallback
+        case recheck, frame, topology, dockReclick, idleFallback, unlockRetry
     }
 
     private nonisolated static let callbackRegistry = CallbackTokenRegistry<StageEventMonitor>()
+    private nonisolated static let wallUpgradeQueue = DispatchQueue(
+        label: "com.gdd.cursor-wall-upgrade", qos: .utility)
 
     private struct CleanupState: @unchecked Sendable {
         var isStarted = false
+        var generation: UInt64 = 0
+        var upgradeInFlight = false
         var workspaceTokens: [NSObjectProtocol] = []
         var appCenterTokens: [NSObjectProtocol] = []
         var distributedTokens: [NSObjectProtocol] = []
@@ -101,6 +107,7 @@ public final class StageEventMonitor {
     private nonisolated let displayController: any SystemDisplayControlling
     private nonisolated let windowPositioner: any GeminiWindowPositioning
     private nonisolated let deferredRecheckScheduleMilliseconds: [Int]
+    private nonisolated let unlockRetryScheduleMilliseconds: [Int]
     private nonisolated let cursorFenceEnabled: Bool
     private nonisolated let cursorLocationProvider: @Sendable () -> StagePoint?
     private nonisolated let cursorWarpHandler: @Sendable (StagePoint) -> Void
@@ -122,6 +129,7 @@ public final class StageEventMonitor {
         axClient: AXClient = AXClient(),
         deferredRecheckScheduleMilliseconds: [Int] =
             StageActivationClassifier.defaultDeferredRecheckScheduleMilliseconds,
+        unlockRetryScheduleMilliseconds: [Int] = StageEventMonitor.defaultUnlockRetryScheduleMilliseconds,
         cursorFenceEnabled: Bool = true,
         cursorLocationProvider: @escaping @Sendable () -> StagePoint? = {
             CGEvent(source: nil).map { StagePoint($0.location) }
@@ -140,6 +148,7 @@ public final class StageEventMonitor {
         self.manager = manager
         self.automationState = automationState
         self.deferredRecheckScheduleMilliseconds = deferredRecheckScheduleMilliseconds
+        self.unlockRetryScheduleMilliseconds = unlockRetryScheduleMilliseconds
         self.displayController = displayController
         self.windowPositioner = windowPositioner
         self.axClient = axClient
@@ -229,7 +238,9 @@ public final class StageEventMonitor {
         cleanupState.withLockUnchecked { s in
             if !requireStarted || s.isStarted {
                 ex = s
+                let nextGen = s.generation &+ 1
                 s = CleanupState()
+                s.generation = nextGen
             }
         }
         guard let ex else { return }
@@ -271,8 +282,12 @@ public final class StageEventMonitor {
 
     internal func handleSessionWakeOrUnlockEvent(reason: String) {
         refreshMainThreadScreenCaches()
-        let unfrozen = manager.recordWakeOrUnlockEvent(reason: reason)
-        guard unfrozen else { return }
+        let transition = manager.evaluateSessionWakeEvent(reason: reason)
+        guard transition.unfrozen else {
+            if transition.needsUnlockRetry { scheduleUnlockRetry(reason: reason) }
+            return
+        }
+        setTask(.unlockRetry)
         cleanupState.withLockUnchecked { s in
             if let cur = s.pendingExplicitTopologyReason,
                 VirtualStageManager.explicitUnlockReasons.contains(cur),
@@ -282,8 +297,32 @@ public final class StageEventMonitor {
             }
             s.pendingExplicitTopologyReason = reason
         }
-        onSessionWakeOrUnlock?(reason)
+        if transition.shouldNotifyWakeCallback { onSessionWakeOrUnlock?(reason) }
         scheduleTopologyConvergence(reason: reason)
+    }
+
+    private func scheduleUnlockRetry(reason: String) {
+        let ladder = unlockRetryScheduleMilliseconds
+        guard !ladder.isEmpty else { return }
+        setTask(
+            .unlockRetry,
+            Task.detached(priority: .utility) { [weak self] in
+                for stepMs in ladder {
+                    try? await Task.sleep(nanoseconds: UInt64(max(1, stepMs)) * 1_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    let resolved = await MainActor.run { [weak self] () -> Bool in
+                        guard let self else { return true }
+                        self.refreshMainThreadScreenCaches()
+                        let tr = self.manager.evaluateSessionWakeEvent(reason: reason)
+                        guard tr.unfrozen else { return !tr.needsUnlockRetry }
+                        self.cleanupState.withLockUnchecked { $0.pendingExplicitTopologyReason = reason }
+                        if tr.shouldNotifyWakeCallback { self.onSessionWakeOrUnlock?(reason) }
+                        self.scheduleTopologyConvergence(reason: reason)
+                        return true
+                    }
+                    if resolved { return }
+                }
+            })
     }
 
     fileprivate func syncCachesAndFence(adding fenceID: UUID? = nil, reconcileReason: String? = nil) {
@@ -292,7 +331,10 @@ public final class StageEventMonitor {
         if let reconcileReason {
             let pendingExplicit = cleanupState.withLockUnchecked { $0.pendingExplicitTopologyReason }
             let effectiveReason = pendingExplicit ?? reconcileReason
-            if pendingExplicit != nil || manager.hasPendingWakeHealWindow {
+            let transition = manager.evaluateSessionWakeEvent(
+                reason: reconcileReason, hasPendingExplicitReason: pendingExplicit != nil,
+                armWindowIfExplicit: false)
+            if transition.shouldNotifyWakeCallback {
                 onSessionWakeOrUnlock?(effectiveReason)
             }
             scheduleTopologyConvergence(reason: effectiveReason)
@@ -300,10 +342,12 @@ public final class StageEventMonitor {
     }
 
     public func start() {
-        guard !cleanupState.withLockUnchecked({ s -> Bool in
-            let prev = s.isStarted
+        guard let startGen = cleanupState.withLockUnchecked({ s -> UInt64? in
+            guard !s.isStarted else { return nil }
             s.isStarted = true
-            return prev
+            s.generation &+= 1
+            s.upgradeInFlight = false
+            return s.generation
         }) else { return }
         let fenceID: UUID? = cursorFenceEnabled ? UUID() : nil
         refreshMainThreadScreenCaches()
@@ -311,15 +355,43 @@ public final class StageEventMonitor {
         var wallCtrl: CursorWallController?
         if let fenceID {
             let mgr = manager
+            let cleanupLock = cleanupState
             let ctrl = CursorWallController(
                 allowSessionEventTap: allowLiveSessionEventTap, cursorLocationProvider: cursorLocationProvider,
                 warpHandler: cursorWarpHandler, uptimeNanosecondsProvider: uptimeNanosecondsProvider,
                 fallbackDebounceNanoseconds: cursorFenceDebounceNanoseconds,
-                diagnosticsSink: { mgr.updateWallDiagnostics($0) })
+                diagnosticsSink: { diag in
+                    let active = cleanupLock.withLockUnchecked {
+                        $0.isStarted && $0.generation == startGen
+                    }
+                    guard active else { return }
+                    mgr.updateWallDiagnostics(diag, subscriberID: fenceID)
+                })
             mgr.registerWallBindings(
                 subscriberID: fenceID,
                 sink: { ctrl.updateSnapshot($0, resetCircuitBreaker: $1) },
-                upgradeIfNeeded: { _ = ctrl.tryUpgradeToEventTapIfNeeded() })
+                upgradeIfNeeded: {
+                    let shouldStart = cleanupLock.withLockUnchecked { s -> Bool in
+                        guard s.isStarted, s.generation == startGen, !s.upgradeInFlight else {
+                            return false
+                        }
+                        s.upgradeInFlight = true
+                        return true
+                    }
+                    guard shouldStart else { return }
+                    Self.wallUpgradeQueue.async {
+                        defer {
+                            cleanupLock.withLockUnchecked { s in
+                                if s.generation == startGen { s.upgradeInFlight = false }
+                            }
+                        }
+                        let stillValid = cleanupLock.withLockUnchecked {
+                            $0.isStarted && $0.generation == startGen
+                        }
+                        guard stillValid else { return }
+                        _ = ctrl.tryUpgradeToEventTapIfNeeded()
+                    }
+                })
             ctrl.start(installFallbackMonitorOnMainThread: allowLiveSessionEventTap)
             wallCtrl = ctrl
         } else {

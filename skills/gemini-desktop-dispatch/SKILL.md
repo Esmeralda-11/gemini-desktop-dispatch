@@ -56,7 +56,7 @@ description: 调度本机 Mac Gemini.app（gdd v5.9.0）并发执行深度问答
 - **桌面原生生图池（`command: "image"`）**：
   - 支持 `1..12` 路统一 FIFO 队列（最多 6 路同时生成，超出自动排队；通过输入框「工具 / Tools」菜单开启生图）。
   - `aspect_ratio`：支持 10 种标准画幅（`1:1` | `16:9` | `9:16` | `21:9` | `4:3` | `3:4` | `3:2` | `2:3` | `4:5` | `5:4`）。
-  - `input_files`：最多 6 张参考图（单张 `≤20 MB`，按是否含透明像素自动压缩为 JPEG 或无损 PNG 暂存）。粘贴采用本机专属双载荷瞬态防同步写入（`prepareForNewContents(with: [.currentHostOnly])` 阻断 iCloud 通用剪贴板 + `org.nspasteboard.*` 标记 + 图片数据与 `public.file-url`）及菜单栏直接粘贴，空闲检测仅看键盘与外部剪贴板静默（忽略远程桌面鼠标微抖动），重试前单次快照并结合 O(1) `changeCount` 与五重同源回声校验（确保远控回写不吞原内容、用户中途新复制不被覆写），在剪贴板锁内确认挂载后恢复原剪贴板，遇同源抢占自动退避重试最多 2 次。
+  - `input_files`：最多 6 张参考图（单张 `≤20 MB`，按是否含透明像素自动压缩为 JPEG 或无损 PNG 暂存）。粘贴采用本机专属双载荷瞬态防同步写入（`prepareForNewContents(with: [.currentHostOnly])` 阻断 iCloud 通用剪贴板 + `org.nspasteboard.*` 标记 + 图片数据与 `public.file-url`）及菜单栏直接粘贴，空闲检测仅看键盘与外部剪贴板静默（忽略远程桌面鼠标微抖动），重试前单次快照并结合 O(1) `changeCount` 与五重同源回声校验（确保远控回写不吞原内容、用户中途新复制不被覆写），在剪贴板锁内确认挂载后恢复原剪贴板，遇同源抢占自动退避重试最多 1 次（共尝试 2 次）。
   - `output_file`（单图，导出短边 `≥1024px` 原图：`.png` / `.tiff` 或 `0.92` 质量 `.jpg`/`.jpeg`）与 `output_dir`（**仅限 `command: "image"`**，批量输出 `cand-01.png..` 与清单文件 `manifest.json`）。
 - **关联应用（`connected_app`）与多模态 Ask**：
   - `connected_app`：支持在 `dispatch`（顶层或 `1..12` 路 `tasks`，最多 6 路并发、超出 FIFO 排队）及 `continue(action: "reply")` 中调用桌面端 `@` 弹层内的关联应用（如 `Gemini Notebook`、`Google Workspace`、`Google Pomelli`、`Verify AI`），保留原生提及结构 `ToolMentionSpan`。
@@ -121,7 +121,7 @@ description: 调度本机 Mac Gemini.app（gdd v5.9.0）并发执行深度问答
 
 ### 2.3 检查工具 `inspect` 与运维子命令（`stage` / `gc` / `update`）
 
-- **`inspect` 参数**：`scope`（`summary` | `doctor` | `slots` | `profile`）、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6` 或 `lease_id`）。其中 `summary` 会一并输出排队计数 `counts.queued`、排队列表 `queued_tasks`、待审批列表 `needs_approval_tasks`、限流冷却 `tier_cooldowns`、只读可回收侧边栏会话数 `reclaimable_sidebar_chats`、6 槽状态与只读更新缓存快照 `update`。
+- **`inspect` 参数**：`scope`（`summary` | `doctor` | `slots` | `profile`，省略时按其余参数自动推导）、`live_smoke`、`include_models`、`list_folders`、`set_profile`（`balanced` | `power` | `fast`）、`slot_action`（`init` | `status` | `release`）、`slot`（`slot-1..slot-6` 或 `lease_id`）。其中 `summary` 会一并输出排队计数 `counts.queued`、排队列表 `queued_tasks`、待审批列表 `needs_approval_tasks`、限流冷却 `tier_cooldowns`、只读可回收侧边栏会话数 `reclaimable_sidebar_chats`、6 槽状态与只读更新缓存快照 `update`。
 - **虚拟副屏管理 `gdd stage`**：
   - 诊断：`gdd stage status [--json]`、`gdd stage doctor [--json]`（查看内核显示角色 `DisplayRole`、虚拟屏坐标、挂载边、四角留白、程序坞与触发角、空气墙后端 `cgeventtap` / `nsevent_fallback` / `disabled` 与熔断自愈状态）以及 `gdd doctor --live-smoke [--json]`（无损零发送四步实机自检，忙槽/前台/非活跃会话自动安全跳过返回退出码 `2`）。纯无头机器空闲时保持 `0` 块虚拟屏，输出 `stage: offline | mode=keep_behind` 属正常零占用待命态（此时执行 `gdd stage recall` 会返回 `primary_display_missing`）。开发维护者可运行 `bash scripts/verify-redlines.sh` 校验版本锚点与架构红线。
   - 控制：`gdd stage on`（纯无头空闲时仅启用按需模式并保持 `0` 屏，有任务时自动租用 `1920x1080` 无头画布）、`gdd stage off`（持久化写入 `backend = none`，重启也不自动拉起）、`gdd stage edge <auto|right|left|top|corner>`（检测到 UU 远程等外接虚拟屏时 `auto` 默认取右下对角）、`gdd stage wall <on|off>`、`gdd stage hotkey <ctrl+opt|opt|none>`、`gdd stage park`、`gdd stage recall`。

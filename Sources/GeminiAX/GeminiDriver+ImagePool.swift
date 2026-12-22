@@ -657,9 +657,8 @@ extension GeminiDriver {
     }
 
     private func tryComposerContextMenuPaste(
-        on composer: AXUIElement, appEl: AXUIElement, window: AXUIElement,
-        onSlowFallbackDelay: @Sendable (TimeInterval) -> Void
-    ) async -> Bool {
+        on composer: AXUIElement, appEl: AXUIElement, window: AXUIElement
+    ) async -> ContextMenuPastePressDecision {
         let token = ax.showMenuAsync(composer, timeout: 0.45)
         let polled = await Self.pollContextMenuPasteOutcome(
             isTokenOverflowed: { token.didOverflow }, isTokenFinished: { token.isFinished },
@@ -671,21 +670,16 @@ extension GeminiDriver {
             })
         guard case .matched(let pasteHandle) = polled else {
             _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: composer)
-            return false
+            return .failed
         }
         ax.setMessagingTimeout(pasteHandle.element, seconds: 0.5)
         let decision = await Self.evaluateContextMenuPastePress(ax.press(pasteHandle.element)) {
             !self.ax.findOpenPopupMenus(appEl: appEl, window: window, anchor: composer).isEmpty
         }
-        switch decision {
-        case .accepted: return true
-        case .acceptedSlowFallback:
-            onSlowFallbackDelay(1.2)
-            return true
-        case .failed:
+        if decision == .failed {
             _ = ax.cancelOpenMenus(appEl: appEl, window: window, anchor: composer)
-            return false
         }
+        return decision
     }
 
     internal func pasteReferenceImageWithOutcome(
@@ -706,7 +700,6 @@ extension GeminiDriver {
         let axClient = self.ax
         let appHandle = AXElementHandle(appEl)
         let initialCompHandle = AXElementHandle(initialComposer)
-        let fallbackDelayLock = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.36)
         let resolveActiveComposer: @Sendable (Int) -> AXElementHandle = {
             $0 == 0 ? initialCompHandle : AXElementHandle(findComposerNow() ?? initialCompHandle.element)
         }
@@ -718,27 +711,29 @@ extension GeminiDriver {
         do {
             let outcome = try await clipboardGuard.executeReferenceImagePasteTransaction(
                 imagePath: imagePath, skipIdleWait: false,
-                fallbackTriggerDelayProvider: { fallbackDelayLock.withLock { $0 } },
-                triggerPaste: { attempt in
-                    fallbackDelayLock.withLock { $0 = 0.36 }
+                triggerPasteDisposition: { attempt in
                     let comp = resolveActiveComposer(attempt)
                     let parkedOnStage = await self.isGeminiParkedOnVirtualStage()
-                    return await Self.executeStageGatedPrimaryPaste(
+                    var slowSettle = false
+                    let triggered = await Self.executeStageGatedPrimaryPaste(
                         isParkedOnVirtualStage: parkedOnStage,
                         focusAndCollapse: {
                             _ = axClient.setFocused(comp.element)
                             _ = axClient.collapseSelectionToEnd(on: comp.element)
                         },
                         tryContextMenuPasteWithin350ms: {
-                            await self.tryComposerContextMenuPaste(
-                                on: comp.element, appEl: appHandle.element, window: winHandle.element,
-                                onSlowFallbackDelay: { delay in fallbackDelayLock.withLock { $0 = delay } })
+                            let decision = await self.tryComposerContextMenuPaste(
+                                on: comp.element, appEl: appHandle.element, window: winHandle.element)
+                            if decision == .acceptedSlowFallback { slowSettle = true }
+                            return decision != .failed
                         },
                         cancelOpenContextMenu: {
                             _ = axClient.cancelOpenMenus(
                                 appEl: appHandle.element, window: winHandle.element, anchor: comp.element)
                         },
                         postPasteShortcut: { await axClient.postPasteShortcutToPidAsync(pid) })
+                    guard triggered else { return .notDelivered }
+                    return slowSettle ? .deliveredSlowSettle() : .delivered
                 },
                 fallbackPaste: { attempt in
                     let comp = resolveActiveComposer(attempt)

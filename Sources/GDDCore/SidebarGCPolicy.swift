@@ -127,6 +127,18 @@ public struct SidebarGCPlan: Sendable, Equatable {
     public var protectedCounts: SidebarGCProtectedCounts = SidebarGCProtectedCounts()
 }
 
+public struct SidebarGCSessionPauseError: Codable, Sendable, Equatable {
+    public var errorCode: String
+    public var error: String
+    public var skippedReason: String
+
+    public init(errorCode: String, error: String, skippedReason: String) {
+        self.errorCode = errorCode
+        self.error = error
+        self.skippedReason = skippedReason
+    }
+}
+
 public struct SidebarGCResult: Codable, Sendable, Equatable {
     public var dryRun: Bool
     public var candidates: [SidebarGCCandidate]
@@ -138,13 +150,15 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
     public var protectedCounts: SidebarGCProtectedCounts
     public var personalChatsUntouched: Bool
     public var diskSnapshots: RunSnapshotGCResult?
+    public var sessionPauseError: SidebarGCSessionPauseError?
 
     internal init(
         dryRun: Bool,
         plan: SidebarGCPlan = SidebarGCPlan(),
         outcome: SidebarSweepOutcome = SidebarSweepOutcome(),
         personalChatsUntouched: Bool = true,
-        diskSnapshots: RunSnapshotGCResult? = nil
+        diskSnapshots: RunSnapshotGCResult? = nil,
+        sessionPauseError: SidebarGCSessionPauseError? = nil
     ) {
         self.dryRun = dryRun
         self.candidates = plan.candidates
@@ -156,16 +170,24 @@ public struct SidebarGCResult: Codable, Sendable, Equatable {
         self.protectedCounts = plan.protectedCounts
         self.personalChatsUntouched = personalChatsUntouched
         self.diskSnapshots = diskSnapshots
+        self.sessionPauseError = sessionPauseError
     }
 
     public func toJSON() -> JSONValue {
+        let isPausedError = (sessionPauseError != nil && !candidates.isEmpty)
         var obj: [String: JSONValue] = [
-            "ok": true, "version": .string(Tools.version), "dry_run": .bool(dryRun),
+            "ok": .bool(!isPausedError), "version": .string(Tools.version), "dry_run": .bool(dryRun),
             "candidate_count": .int(candidates.count), "total_eligible": .int(totalEligibleBeforeLimit),
             "candidates": .array(candidates.map { $0.toJSON() }),
             "skipped_protected": protectedCounts.toJSON(),
             "personal_chats_untouched": .bool(personalChatsUntouched),
         ]
+        if let pause = sessionPauseError, !candidates.isEmpty {
+            obj["error_code"] = .string(pause.errorCode)
+            obj["error"] = .string(Security.scrubSecrets(pause.error))
+            obj["recoverable"] = true
+            obj["skipped_reason"] = .string(pause.skippedReason)
+        }
         for (key, ids) in [
             ("deleted", deletedIds), ("already_missing", alreadyMissingIds),
             ("not_visible_in_sidebar", notVisibleInSidebarIds), ("failed_or_yielded", failedOrYieldedIds),

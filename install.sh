@@ -423,7 +423,7 @@ else
       AX_TIP_C="若曾用临时签名升级重编，请先移除再重加或关开一次开关刷新 TCC）；"
       echo "          ${AX_TIP_A} ${AX_TIP_B}${AX_TIP_C}"
       IM_TIP_A="③ macOS 26 / 27 下若虚拟舞台光标空气墙降级为 nsevent_fallback，"
-      IM_TIP_B="请同步在『隐私与安全性 → 输入监控』中勾选 ~/Applications/gdd.app。"
+      IM_TIP_B="请同步在『隐私与安全性 → 输入监控』（macOS 27 中文为『设备控制和数据访问』）中勾选 ~/Applications/gdd.app。"
       echo "          ${IM_TIP_A}${IM_TIP_B}"
       echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
       exit 1

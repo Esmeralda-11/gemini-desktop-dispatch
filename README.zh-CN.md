@@ -163,7 +163,7 @@ tool_timeout_sec = 1800
 |---|---|---|
 | **`dispatch`** | `prompt` \| `tasks` (`1..12`), `intent`, `parallel`, `mode`, `model`, `level`, `slot_mode`, `source_repo`, `repo`, `files`, `diff`, `folder`（日常留空）, `command` (`image`), `connected_app`, `aspect_ratio`, `input_files`, `output_file`, `output_dir`（仅批量生图）, `verify`, `review_gate`, `detach`, `session_id`, `wait_seconds` | 派发桌面问答、`@` 关联应用查询、原生批量生图（10 种画幅 + 最多 6 张参考图）或 6 槽隔离 `git`/`pack` 任务；自带满槽排队、分级默认等待（`100s` / `600s` / `1800s`）、最多 2 次自动续跑、构建测试校验与可选独立盲审 |
 | **`continue`** | `action` (`wait`\|`reply`\|`approve`\|`tick`\|`harvest`\|`cancel`\|`resume`), `job_id`, `job_ids`, `wait_mode` (`all`\|`any`), `conversation_id`, `prompt`, `approve_button`, `files`, `input_files`, `connected_app`, `aspect_ratio`, `repo`, `diff`, `output_file`, `detach`, `wait_seconds` | 单路或批量等待（自动推进队列）、原对话追问（可补代码切片、贴参考图、调 `@` 关联应用或生图改画幅）、人工审批精确点击、断点快照恢复 `resume`、手动回收或取消 |
-| **`inspect`** | `scope` (`summary`\|`doctor`\|`slots`\|`profile`), `include_models`, `list_folders`, `set_profile`, `slot_action` (`init`\|`status`\|`release`), `slot` (`slot-1..slot-6` 或 `lease_id`) | 查看账本、排队与只读可回收侧边栏会话数 `reclaimable_sidebar_chats`（自动清理超 1 小时失联问答单）、无界面读取授权目录、管理槽位租约或切换路由档位 |
+| **`inspect`** | `scope`（`summary`\|`doctor`\|`slots`\|`profile`，省略时按其余参数自动推导）, `live_smoke`, `include_models`, `list_folders`, `set_profile`, `slot_action` (`init`\|`status`\|`release`), `slot` (`slot-1..slot-6` 或 `lease_id`) | 查看账本、排队与只读可回收侧边栏会话数 `reclaimable_sidebar_chats`（自动清理超 1 小时失联问答单）、无界面读取授权目录或执行无损 `live_smoke` 实机自检、管理槽位租约或切换路由档位 |
 
 **三条高频实用经验**：
 - **日常留空目录参数 `folder`**：处理本地代码或文档时传槽位模式 `slot_mode: "git" | "pack"` 搭配 `source_repo` / `repo` / `files`，直接复用预授权的 6 个常驻槽位，不必为每个项目单独点选授权。

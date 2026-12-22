@@ -198,8 +198,12 @@ extension GeminiDriver {
             || currentSidebarDraftDisposition(in: window) == .yieldAllWithoutEscape
     }
 
+    internal var isSessionHardFrozen: Bool {
+        screenLockReader() || (stageController?.isFrozenBySystemSleepOrScreenLock == true)
+    }
+
     internal func shouldAbortSidebarCleanup(_ shouldAbort: (@Sendable () async -> Bool)?) async -> Bool {
-        if Task.isCancelled || windowPositioner.isGeminiFrontmost() { return true }
+        if Task.isCancelled || windowPositioner.isGeminiFrontmost() || isSessionHardFrozen { return true }
         return (await shouldAbort?()) == true
     }
 
@@ -224,7 +228,9 @@ extension GeminiDriver {
     internal func evaluateBackgroundSidebarCleanupAllowed(
         isUserTempChatOrDraft: () async -> Bool = { false }
     ) async -> Bool {
-        guard !windowPositioner.isGeminiFrontmost() else { return false }
+        guard !windowPositioner.isGeminiFrontmost(),
+            (await sessionExecutionCapability()).allowsUIAutomation
+        else { return false }
         guard (await stageController?.handle(.status))?.status?.recallHoldReason == nil else {
             return false
         }
@@ -276,7 +282,8 @@ extension GeminiDriver {
         else { return }
         let stageEligible =
             (snap.activeMode == .virtualStage)
-            || (snap.virtualDisplayAvailable && snap.degradedReason != "manual_stage_off")
+            || (snap.virtualDisplayAvailable
+                && snap.degradedReason != StageFallbackReason.manualStageOff.rawValue)
         if stageEligible { _ = await stageController?.handle(.park(respectRecallHold: true)) }
     }
 

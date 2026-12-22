@@ -57,6 +57,7 @@ public final class LedgerStore: @unchecked Sendable {
     private static let currentSchemaVersion: Int32 = 5
     public let databaseURL: URL
     public let isReadOnly: Bool
+    internal let inFlightClaimingRunIds = OSAllocatedUnfairLock<Set<String>>(initialState: [])
     private let lock = NSLock()
     private var db: OpaquePointer?
     internal var siblingStateDir: URL { databaseURL.deletingLastPathComponent() }
@@ -280,15 +281,29 @@ public final class LedgerStore: @unchecked Sendable {
             try execUnlocked(handle, "PRAGMA journal_mode=WAL")
         }
         if Int32(queryIntUnlocked(handle, "PRAGMA user_version")) >= Self.currentSchemaVersion {
-            let hasIdx = queryIntUnlocked(
-                handle,
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_status_strategy' LIMIT 1"
-            ) > 0
-            if !hasIdx {
-                try? execUnlocked(
+            let existing = Set(
+                queryUnlocked(
                     handle,
+                    "SELECT name FROM sqlite_master WHERE type = 'index' "
+                        + "AND name IN ('idx_runs_status_strategy','idx_runs_updated','idx_runs_status_created')"
+                ) { $0.text(0) })
+            let requiredIndexes: [(String, String)] = [
+                (
+                    "idx_runs_status_strategy",
                     "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy "
-                        + "ON runs(status, strategy, updated_at DESC)")
+                        + "ON runs(status, strategy, updated_at DESC)"
+                ),
+                (
+                    "idx_runs_updated",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_updated ON runs(updated_at DESC)"
+                ),
+                (
+                    "idx_runs_status_created",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at)"
+                ),
+            ]
+            for (name, ddl) in requiredIndexes where !existing.contains(name) {
+                try? execUnlocked(handle, ddl)
             }
             return
         }
@@ -313,6 +328,8 @@ public final class LedgerStore: @unchecked Sendable {
                     "CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch_id, updated_at DESC)",
                     "CREATE INDEX IF NOT EXISTS idx_runs_delivery ON runs(delivery_state, status, updated_at DESC)",
                     "CREATE INDEX IF NOT EXISTS idx_runs_status_strategy ON runs(status, strategy, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_updated ON runs(updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at)",
                     "CREATE TABLE IF NOT EXISTS slot_leases ("
                         + "slot_id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_id TEXT, run_id TEXT, "
                         + "updated_at REAL NOT NULL, payload_json TEXT NOT NULL)",
@@ -623,6 +640,39 @@ public final class LedgerStore: @unchecked Sendable {
             "SELECT payload_json FROM runs WHERE session_id = ? AND (updated_at >= ? OR created_at >= ?) "
                 + "ORDER BY updated_at DESC LIMIT ?",
             [sessionId, sinceEpoch, sinceEpoch, max(1, limit)])
+    }
+
+    public struct RunStatusCounts: Sendable, Equatable {
+        public var total: Int = 0
+        public var queued: Int = 0
+        public var running: Int = 0
+        public var needsApproval: Int = 0
+        public var pendingDelivery: Int = 0
+    }
+
+    public func statusCounts(sessionId: String? = nil) -> RunStatusCounts {
+        let effSid = sessionId?.nonEmptyTrimmed
+        let whereScope = effSid != nil ? " WHERE session_id = ?" : ""
+        let params: [any SQLBindable] = effSid.map { [$0 as any SQLBindable] } ?? []
+        let sql =
+            "SELECT status, delivery_state, COUNT(*) FROM runs\(whereScope) GROUP BY status, delivery_state"
+        return (try? withDB { handle in
+            var out = RunStatusCounts()
+            let rows = queryUnlocked(handle, sql, params) {
+                ($0.text(0) ?? "", $0.text(1) ?? "", $0.int(2))
+            }
+            for (st, deliv, cnt) in rows {
+                out.total += cnt
+                switch st {
+                case "queued": out.queued += cnt
+                case "running": out.running += cnt
+                case "needs_approval": out.needsApproval += cnt
+                case "done": if deliv == "pending_delivery" { out.pendingDelivery += cnt }
+                default: break
+                }
+            }
+            return out
+        }) ?? RunStatusCounts()
     }
 
     public func activeRunningAndQueuedCounts() -> (running: Int, queued: Int) {

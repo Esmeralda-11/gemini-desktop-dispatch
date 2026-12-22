@@ -213,6 +213,34 @@ public struct SessionExecutionCapability: Codable, Sendable, Equatable {
     public var allowsDisplayTopologyMutation: Bool { isInteractiveActive }
     public var allowsStaleReap: Bool { isInteractiveActive }
     public var allowsLiveSmoke: Bool { isInteractiveActive }
+
+    public func uiAutomationBlockedError(
+        context: String, detail: String? = nil
+    ) -> (error: DriverError, skippedReason: String)? {
+        let suffix = detail.map { "; \($0)" } ?? "."
+        if readiness.interactiveState == .screenLocked {
+            return (
+                .sessionScreenLocked("\(context) paused while macOS session is locked\(suffix)"),
+                "session_screen_locked"
+            )
+        }
+        if readiness.isSystemSleepingOrDarkWake {
+            return (
+                .sessionSystemSleep(
+                    "\(context) paused while macOS is in system sleep or DarkWake\(suffix)"),
+                "session_system_sleep"
+            )
+        }
+        if !allowsUIAutomation {
+            return (
+                .sessionDisplayAsleepUnparked(
+                    "\(context) paused while displays are asleep without an online virtual stage\(suffix)"
+                ),
+                "session_display_asleep_unparked"
+            )
+        }
+        return nil
+    }
 }
 
 public enum LiveSmokeSkipReason: String, Codable, Sendable, Equatable {
@@ -382,6 +410,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
     case emptyResponse(String)
     case connectedAppUnavailable(String)
     case sessionScreenLocked(String)
+    case sessionSystemSleep(String)
     case sessionDisplayAsleepUnparked(String)
 
     public var isRecoverableTransient: Bool {
@@ -393,7 +422,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
 
     public var isRecoverableSessionPause: Bool {
         switch self {
-        case .sessionScreenLocked, .sessionDisplayAsleepUnparked: true
+        case .sessionScreenLocked, .sessionSystemSleep, .sessionDisplayAsleepUnparked: true
         default: false
         }
     }
@@ -418,6 +447,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
         case .emptyResponse: "EMPTY_RESPONSE"
         case .connectedAppUnavailable: "CONNECTED_APP_UNAVAILABLE"
         case .sessionScreenLocked: "SESSION_SCREEN_LOCKED"
+        case .sessionSystemSleep: "SESSION_SYSTEM_SLEEP"
         case .sessionDisplayAsleepUnparked: "SESSION_DISPLAY_ASLEEP_UNPARKED"
         }
     }
@@ -428,7 +458,7 @@ public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Send
             .transientWindowLost(let m), .windowBlockedByModal(let m),
             .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m),
             .connectedAppUnavailable(let m), .sessionScreenLocked(let m),
-            .sessionDisplayAsleepUnparked(let m):
+            .sessionSystemSleep(let m), .sessionDisplayAsleepUnparked(let m):
             m
         }
     }

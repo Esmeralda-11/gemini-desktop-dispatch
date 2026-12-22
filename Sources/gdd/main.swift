@@ -7,7 +7,8 @@ let cliArgs = Array(CommandLine.arguments.dropFirst())
 if cliArgs.first == "hook" {
     try? FileHandle.standardOutput.write(
         contentsOf: HookEngine.handleEvent(
-            eventName: cliArgs.dropFirst().first ?? "", stdinData: FileHandle.standardInput.readDataToEndOfFile()))
+            eventName: cliArgs.dropFirst().first ?? "",
+            stdinData: (try? FileHandle.standardInput.readToEnd()) ?? Data()))
     exit(0)
 }
 if cliArgs.first == "daemon", DaemonCommand.isForegroundServeInvocation(args: Array(cliArgs.dropFirst())) {
@@ -34,7 +35,7 @@ func printUsage() {
 }
 
 func readStdinJSONObject() throws -> [String: JSONValue] {
-    let data = FileHandle.standardInput.readDataToEndOfFile()
+    let data = (try? FileHandle.standardInput.readToEnd()) ?? Data()
     guard !data.isEmpty, case .object(let dict) = try JSONDecoder().decode(JSONValue.self, from: data) else {
         throw CommandParseError.invalidInput("Expected a non-empty JSON object on stdin.")
     }
@@ -164,11 +165,27 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
             copyValuedFlags(["--set-profile", "--slot-action", "--slot"], from: p, into: &payload)
             if let scope = p.positional.first, !scope.isEmpty {
                 payload["scope"] = .string(scope.lowercased())
-            } else if payload["set_profile"] == nil && payload["slot_action"] == nil {
-                payload["scope"] = "summary"
             }
         }
-        return emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(payload)))
+        let rpcOutcome = await client.executeTool(name: "inspect", arguments: .object(payload))
+        if payload["live_smoke"]?.boolValue == true {
+            let errCode = rpcOutcome.payload["error_code"]?.stringValue ?? ""
+            if rpcOutcome.isError, !errCode.isEmpty,
+                errCode != "daemon_unavailable", errCode != "daemon_timeout"
+            {
+                return emitToolOutcome(rpcOutcome)
+            }
+            let resolved = await GeminiDriver.resolveCLILiveSmokePayload(
+                rpcOutcome: rpcOutcome, customStateDir: nil)
+            let skipped = resolved["skipped"]?.boolValue ?? false
+            let ok = resolved["ok"]?.boolValue ?? false
+            let exitCode = Int32(
+                resolved["exit_code"]?.intValue
+                    ?? (skipped ? Int(LiveSmokeReport.skippedExitCode) : (ok ? 0 : 1)))
+            print(resolved.prettyPrintedJSONString())
+            return exitCode
+        }
+        return emitToolOutcome(rpcOutcome)
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
@@ -534,10 +551,24 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
             (parsed.stateDirPath != nil || parsed.socketPath != nil)
             ? DaemonClient(stateDir: parsed.resolvedStateDirURL, socketPath: parsed.socketPath) : client
         let out = await gcClient.gc(parsed.request)
+        func printDiskSnapshotSummary(_ p: JSONValue, dry: Bool) {
+            guard let disk = p["disk_snapshots"]?.objectValue else { return }
+            let dCand = disk["candidate_count"]?.intValue ?? 0
+            let dRec = UInt64(max(0, disk["reclaimed_bytes"]?.intValue ?? 0))
+            let dRem = UInt64(max(0, disk["remaining_bytes"]?.intValue ?? 0))
+            let dDel = disk["deleted_count"]?.intValue ?? 0
+            print(
+                "GDD Disk Snapshot GC: \(dry ? "candidates=\(dCand)" : "deleted=\(dDel)/\(dCand)"), "
+                    + "\(dry ? "reclaimable" : "reclaimed")=\(RunSnapshotGC.formatByteCount(dRec)), "
+                    + "remaining=\(RunSnapshotGC.formatByteCount(dRem)), "
+                    + "active_protected=\(disk["protected_active_count"]?.intValue ?? 0) "
+                    + "| outputs_and_patches_preserved=true")
+        }
         if parsed.json {
             print(out.payload.prettyPrintedJSONString())
         } else if out.isError {
             StderrLog.write(out.payload["error"]?.stringValue ?? "Sidebar GC failed.")
+            printDiskSnapshotSummary(out.payload, dry: parsed.request.dryRun)
         } else {
             let p = out.payload
             let dry = p["dry_run"]?.boolValue ?? parsed.request.dryRun
@@ -572,18 +603,7 @@ func runGC(args: [String], client: DaemonClient) async -> Int32 {
                         + "| candidates=\(candCount)/\(totalElig) | protected(images=\(pImg), active=\(pAct)) "
                         + "| personal_chats_untouched=true")
             }
-            if let disk = p["disk_snapshots"]?.objectValue {
-                let dCand = disk["candidate_count"]?.intValue ?? 0
-                let dRec = UInt64(max(0, disk["reclaimed_bytes"]?.intValue ?? 0))
-                let dRem = UInt64(max(0, disk["remaining_bytes"]?.intValue ?? 0))
-                let dDel = disk["deleted_count"]?.intValue ?? 0
-                print(
-                    "GDD Disk Snapshot GC: \(dry ? "candidates=\(dCand)" : "deleted=\(dDel)/\(dCand)"), "
-                        + "\(dry ? "reclaimable" : "reclaimed")=\(RunSnapshotGC.formatByteCount(dRec)), "
-                        + "remaining=\(RunSnapshotGC.formatByteCount(dRem)), "
-                        + "active_protected=\(disk["protected_active_count"]?.intValue ?? 0) "
-                        + "| outputs_and_patches_preserved=true")
-            }
+            printDiskSnapshotSummary(p, dry: dry)
         }
         return out.isError ? 1 : 0
     } catch { return emitCLIError(error.localizedDescription, json: wantJSON) }

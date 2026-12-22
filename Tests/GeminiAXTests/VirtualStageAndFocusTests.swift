@@ -1568,7 +1568,7 @@ struct VirtualStageAndFocusTests {
             name: bgNames[777]
         )
         #expect(vendorZeroNamed.role == .externalVirtualViewer)
-        #expect(StageTopologyPlanner.isInactiveOrDummyDisplay(vendorZeroNamed) == false)
+        #expect(vendorZeroNamed.role != .inactiveOrDummy)
         #expect(StageTopologyPlanner.isHeadlessEnvironment(displays: [vendorZeroNamed]) == false)
 
         // 2. [P0] `ensureStage` reconfigure failure & `reconcileTopologyAfterSystemEvent` relocation failure rescue BEFORE `destroyVirtualDisplay`!

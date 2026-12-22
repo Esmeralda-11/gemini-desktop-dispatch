@@ -125,19 +125,14 @@ extension ExecutionPipeline {
 
         // Verify UI capability AFTER validation and BEFORE mutating slot files, BRIEF.md, or STATUS.json.
         let cap = await driver.sessionExecutionCapability()
-        if !cap.allowsUIAutomation {
+        if let blocked = cap.uiAutomationBlockedError(
+            context: "UI follow-up", detail: "slot lease renewed safely.")
+        {
             if let ex = existing, ex.strategy.usesSlot, let sid = ex.slotId {
                 workspace.renewSlotLease(
                     slotId: sid, expectedLeaseId: ex.leaseId, now: nowProvider())
             }
-            if cap.readiness.isSystemSleepingOrDarkWake || cap.interactiveState == .screenLocked {
-                throw DriverError.sessionScreenLocked(
-                    "UI follow-up paused while macOS session is locked or in system sleep/DarkWake; "
-                        + "slot lease renewed safely.")
-            }
-            throw DriverError.sessionDisplayAsleepUnparked(
-                "UI follow-up paused while displays are asleep without an online virtual stage; "
-                    + "slot lease renewed safely.")
+            throw blocked.error
         }
 
         let rotatedNonce: String? =
@@ -257,7 +252,8 @@ extension ExecutionPipeline {
                 let resolvedConv = !sub.conversation.id.isEmpty ? sub.conversation.id : ex.conversationId
                 if ex.strategy.usesSlot, let sid = ex.slotId {
                     if !resolvedConv.isEmpty && resolvedConv != ex.conversationId {
-                        self.workspace.bindConversation(slotId: sid, convId: resolvedConv)
+                        self.workspace.bindConversation(
+                            slotId: sid, convId: resolvedConv, expectedLeaseId: ex.leaseId)
                     }
                     self.workspace.renewSlotLease(
                         slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId, now: now)

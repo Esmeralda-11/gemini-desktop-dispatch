@@ -161,7 +161,7 @@ public enum StderrLog {
     }
 }
 
-public final class MCPServer: @unchecked Sendable {
+public final class MCPServer: Sendable {
     public static let serverName = "gemini-desktop-dispatch"
     public static let serverVersion = Tools.version
 

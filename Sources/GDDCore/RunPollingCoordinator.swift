@@ -404,7 +404,8 @@ extension ExecutionPipeline {
                     conversationId: active.conversationId)
                 return try await failAndReleaseSlot(
                     active, reason: err, snapshotTag: "final", note: nil,
-                    wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain)
+                    wallElapsed: ctx.wallElapsed, autoDrain: ctx.autoDrain,
+                    requiresTurnStop: false)
             }
             if st == "needs_approval" || st == "blocked" {
                 return try await transitionToNeedsApproval(

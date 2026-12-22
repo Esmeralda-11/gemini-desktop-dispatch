@@ -119,7 +119,10 @@ extension Tools {
             "Fast SQLite WAL summary, Gemini.app doctor diagnostics, 6-slot pool actions, "
                 + "and routing profile configuration (balanced | power | fast).",
             [
-                "scope": p("string", "Inspection scope.", values: ["summary", "doctor", "slots", "profile"]),
+                "scope": p(
+                    "string",
+                    "Inspection scope (auto-inferred from flags if omitted).",
+                    values: ["summary", "doctor", "slots", "profile"]),
                 "include_models": p("boolean", "Include discovered models/levels."),
                 "list_folders": p("boolean", "Read authorized folders zero-UI."),
                 "live_smoke": p(

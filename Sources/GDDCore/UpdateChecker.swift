@@ -401,9 +401,28 @@ public enum UpdateChecker {
         }
         let cleanEnv = sanitizedUpgradeEnvironment()
         let exec: UpdateSubprocessRunner = runner ?? { bin, args, cwd in
-            try await SubprocessRunner.run(
+            let finalArgs: [String]
+            if bin == "/usr/bin/git" {
+                let dyn = try WorkspaceEngine.inspectGitConfigSafety(
+                    repoRoot: cwd, strictIsolatedSlot: false)
+                let prefix = [
+                    "--no-pager", "--no-optional-locks",
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false",
+                    "-c", "core.pager=/bin/cat",
+                    "-c", "commit.gpgsign=false",
+                    "-c", "tag.gpgSign=false",
+                    "-c", "gpg.program=/usr/bin/false",
+                    "-c", "diff.external=",
+                    "-c", "protocol.file.allow=never",
+                ]
+                finalArgs = prefix + dyn + args
+            } else {
+                finalArgs = args
+            }
+            return try await SubprocessRunner.run(
                 executable: bin,
-                arguments: args,
+                arguments: finalArgs,
                 currentDirectory: cwd,
                 environment: cleanEnv,
                 timeoutSeconds: 600

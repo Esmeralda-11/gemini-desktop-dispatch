@@ -253,12 +253,8 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
             return (obj["set_profile"] == nil || obj["set_profile"] == .null)
                 && !["init", "release"].contains(obj["slot_action"]?.stringValue?.lowercased() ?? "")
         case .continueTool:
-            guard
-                (obj["approve_button"] == nil || obj["approve_button"] == .null)
-                    && (obj["prompt"] == nil || obj["prompt"] == .null)
-            else { return false }
-            let act = obj["action"]?.stringValue?.lowerTrimmed
-            return act == nil || ["wait", "tick", "harvest"].contains(act)
+            let act = ToolExecutor.resolveEffectiveContinueAction(args: obj)
+            return ["wait", "tick", "harvest"].contains(act)
         case .gc: return obj["dry_run"]?.boolValue == true
         case .dispatch, .shutdown: return false
         }
@@ -267,10 +263,8 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
     public var isBlockingReadOnlyWait: Bool {
         guard method == .continueTool, isIdempotent else { return false }
         if (toolName ?? "continue").lowercased() == "wait" { return true }
-        let obj = arguments?.objectValue ?? [:]
-        let act = obj["action"]?.stringValue?.lowerTrimmed
-        return act == "wait"
-            || (act == nil && ["job_id", "job_ids", "conversation_id"].contains(where: { obj[$0] != nil }))
+        let act = ToolExecutor.resolveEffectiveContinueAction(args: arguments?.objectValue ?? [:])
+        return act == "wait" || act == "harvest"
     }
 }
 
@@ -431,6 +425,7 @@ public final class GDDEngine: Sendable {
 
     private struct EngineState {
         var lifecycle: DaemonEngineLifecycleState = .running
+        var hasSeededStartupState = false
         var atomicWriteInFlight = 0
         var recoveredInFlightCount = 0
         var detectedUpgradeFingerprint: BinaryFingerprint?
@@ -487,18 +482,27 @@ public final class GDDEngine: Sendable {
     }
 
     public func seedInFlightStateBeforeServing(now: Double? = nil) {
+        let shouldSeed = state.withLock { s -> Bool in
+            guard !s.hasSeededStartupState else { return false }
+            s.hasSeededStartupState = true
+            return true
+        }
+        guard shouldSeed else { return }
         let ledger = executor.pipeline.ledger
         let workspace = executor.pipeline.workspace
         let refNow = now ?? workspace.wallNowProvider()
         _ = workspace.seedStartupLeaseProtection(now: refNow)
+        let inFlightClaiming = ledger.inFlightClaimingRunIds.withLock { $0 }
         let liveIds = Set(
-            workspace.slotStatus().compactMap { s in
-                (s.status != "idle" && !workspace.isSlotClaimable(s, at: refNow)
-                    && s.runId.flatMap {
-                        let st = ledger.getRun($0)?.status
-                        return st == .running || st == .needsApproval
-                    } == true) ? s.runId : nil
-            })
+            workspace.slotStatus().compactMap { s -> String? in
+                guard s.status != "idle", !workspace.isSlotClaimable(s, at: refNow), let rid = s.runId else {
+                    return nil
+                }
+                if s.status == "acquiring" { return rid }
+                let st = ledger.getRun(rid)?.status
+                return (st == .running || st == .needsApproval) ? rid : nil
+            }
+        ).union(inFlightClaiming)
         for q in ledger.listQueuedRuns(limit: 64) where q.slotId == "claiming" && !liveIds.contains(q.runId) {
             _ = try? ledger.mutateRun(q.runId) {
                 if $0.status == .queued && $0.slotId == "claiming" { $0.slotId = nil }
@@ -566,11 +570,11 @@ public final class GDDEngine: Sendable {
         let snap = state.withLock {
             ($0.lifecycle, $0.atomicWriteInFlight, $0.sessions.count, $0.recoveredInFlightCount)
         }
-        let sum = executor.pipeline.ledger.summary(limit: 1)
+        let counts = executor.pipeline.ledger.statusCounts()
         return DaemonHealthSnapshot(
             ok: snap.0 != .stopped, version: Tools.version, pid: daemonPID, lifecycleState: snap.0,
-            inFlightOperations: snap.1, activeSessionCount: snap.2, queuedRuns: sum.queuedRuns,
-            runningRuns: sum.runningRuns, needsApprovalRuns: sum.needsApprovalRuns, recoveredInFlightCount: snap.3,
+            inFlightOperations: snap.1, activeSessionCount: snap.2, queuedRuns: counts.queued,
+            runningRuns: counts.running, needsApprovalRuns: counts.needsApproval, recoveredInFlightCount: snap.3,
             bootInode: upgradeWatcher?.bootFingerprint.ino,
             stageStatus: await stageController?.statusSnapshot(daemonRunning: snap.0 != .stopped))
     }
@@ -640,7 +644,9 @@ public final class GDDEngine: Sendable {
             guard beginOperation(allowDuringDrain: false) else { return drainingRejectionResponse(for: request) }
             defer { adjustInFlight(-1) }
             let res = await executor.pipeline.runSidebarGC(gcReq)
-            return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
+            let isPausedErr = (res.sessionPauseError != nil && !res.candidates.isEmpty)
+            return makeToolResponse(
+                request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: isPausedErr))
         case .dispatch, .continueTool, .inspect:
             if request.method == .continueTool && request.isBlockingReadOnlyWait {
                 return await executeCancellableWaitRPC(request)

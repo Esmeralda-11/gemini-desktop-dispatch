@@ -1,14 +1,69 @@
 import Foundation
 
 extension ToolExecutor {
+    internal static func resolveInspectScope(args: [String: JSONValue]) throws -> String {
+        func boolFlag(_ key: String) throws -> Bool {
+            guard let val = args[key], val != .null else { return false }
+            guard case .bool(let flag) = val else {
+                throw CommandParseError.invalidInput("Parameter '\(key)' must be a boolean.")
+            }
+            return flag
+        }
+        let hasDoctor =
+            try boolFlag("live_smoke") || boolFlag("include_models") || boolFlag("list_folders")
+        let hasProfile = args["set_profile"]?.stringValue?.nonEmptyTrimmed != nil
+        let slotAction = args["slot_action"]?.stringValue?.nonEmptyTrimmed?.lowercased()
+        let hasSlot = args["slot"]?.stringValue?.nonEmptyTrimmed != nil
+        let hasCount = args["count"] != nil && args["count"] != .null
+        let hasForceTrue = try boolFlag("force")
+        let hasSlots = slotAction != nil || hasSlot || hasCount || hasForceTrue
+
+        if hasSlot && slotAction != "release" {
+            throw CommandParseError.invalidInput(
+                "Parameter 'slot' requires slot_action='release'.")
+        }
+
+        if let explicit = args["scope"]?.stringValue?.nonEmptyTrimmed?.lowercased() {
+            guard ["summary", "doctor", "slots", "profile"].contains(explicit) else {
+                throw CommandParseError.invalidInput("Unsupported inspect scope '\(explicit)'.")
+            }
+            if explicit != "doctor" && hasDoctor {
+                throw CommandParseError.invalidInput(
+                    "Doctor-only flags ('live_smoke'/'include_models'/'list_folders') "
+                        + "conflict with scope='\(explicit)'.")
+            }
+            if explicit != "profile" && hasProfile {
+                throw CommandParseError.invalidInput(
+                    "Parameter 'set_profile' conflicts with scope='\(explicit)'.")
+            }
+            if explicit != "slots" && hasSlots {
+                throw CommandParseError.invalidInput(
+                    "Slot parameters ('slot_action'/'slot'/'count'/'force') "
+                        + "conflict with scope='\(explicit)'.")
+            }
+            return explicit
+        }
+
+        let matchedGroups = [hasDoctor, hasProfile, hasSlots].filter { $0 }.count
+        if matchedGroups > 1 {
+            throw CommandParseError.invalidInput(
+                "Conflicting inspect parameters across multiple scopes; specify a single scope.")
+        }
+        if hasDoctor { return "doctor" }
+        if hasProfile { return "profile" }
+        if hasSlots { return "slots" }
+        return "summary"
+    }
+
     internal func handleInspect(
         args: [String: JSONValue], boundIdentity: DaemonClientIdentity?
     ) async -> ToolCallOutcome {
-        let inferredScope =
-            (args["set_profile"] != nil && args["set_profile"] != .null)
-            ? "profile"
-            : ((args["slot_action"] != nil && args["slot_action"] != .null) ? "slots" : "summary")
-        let scope = trim(args["scope"])?.lowercased() ?? inferredScope
+        let scope: String
+        do {
+            scope = try Self.resolveInspectScope(args: args)
+        } catch {
+            return .fromError(error)
+        }
         let scopedSid = resolveScopedSessionId(for: boundIdentity)
         let stateDir = profileStateDir ?? pipeline.configStateDir
 
@@ -81,7 +136,7 @@ extension ToolExecutor {
                 doc = await pipeline.driver.doctor(includeModels: false, includeFolders: listF)
             }
             let slotFolders = doc.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
-            let sum = pipeline.ledger.summary(limit: 10, sessionId: scopedSid)
+            let counts = pipeline.ledger.statusCounts(sessionId: scopedSid)
             let cfgSnap = GDDConfigStore.loadSnapshot(stateDir: profileStateDir)
             let updateSnap = UpdateChecker.cachedSnapshot(
                 stateDir: stateDir, currentVersion: Tools.version)
@@ -104,9 +159,9 @@ extension ToolExecutor {
                     "other_authorized_folder_count": .int(
                         doc.authorizedFolders.count - slotFolders.count),
                     "notes": .strings(doc.notes.map(Security.scrubSecrets)),
-                    "queued_runs": .int(sum.queuedRuns), "running_runs": .int(sum.runningRuns),
-                    "needs_approval_runs": .int(sum.needsApprovalRuns),
-                    "pending_delivery_runs": .int(sum.pendingDeliveryRuns),
+                    "queued_runs": .int(counts.queued), "running_runs": .int(counts.running),
+                    "needs_approval_runs": .int(counts.needsApproval),
+                    "pending_delivery_runs": .int(counts.pendingDelivery),
                 ]), isError: !doc.ok)
         case "slots":
             let act = (trim(args["slot_action"]) ?? "status").lowercased()

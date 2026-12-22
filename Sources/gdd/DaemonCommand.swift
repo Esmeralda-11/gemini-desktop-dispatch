@@ -173,7 +173,8 @@ enum StageCommand {
             daemonRunning: false, virtualDisplayAvailable: displayCtrl.isVirtualDisplayAvailable,
             activeMode: .keepBehind, isHeadless: StageTopologyPlanner.isHeadlessEnvironment(displays: displays),
             mainDisplay: mainDisp, geminiWindowFrame: winPos.readGeminiWindowFrame(),
-            degradedReason: prefs.backend == .none ? "manual_stage_off" : nil, onlineDisplayCount: displays.count,
+            degradedReason: prefs.backend == .none ? StageFallbackReason.manualStageOff.rawValue : nil,
+            onlineDisplayCount: displays.count,
             windowState: .backgroundMain, lastMainScreenFrame: StageWindowPrefsStore(stateDir: stateDir).loadLastMainScreenFrame(),
             cursorWallBackend: .disabled, cursorWallActive: false, cursorWallTripped: false,
             dockOrientation: env.dockOrientation, hotCorners: env.hotCorners, stagePrefs: prefs, axTrusted: env.axTrusted)

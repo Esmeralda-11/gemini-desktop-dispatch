@@ -242,7 +242,7 @@ extension WorkspaceEngine {
                     "Slot git workspace '\(ws.path)' failed isolated real-directory integrity check.")
             }
             func gitWS(_ args: [String]) async throws -> SubprocessResult {
-                try await Self.runGitAsync(cwd: ws, args: args)
+                try await Self.runGitAsync(cwd: ws, args: args, strictIsolatedSlot: true)
             }
             let st = try await gitWS(["status", "--porcelain=v1", "-z", "-uall"])
             if st.exitCode == 0 {
@@ -267,18 +267,22 @@ extension WorkspaceEngine {
                 if !safePaths.isEmpty {
                     _ = try await gitWS(["add", "-A", "--"] + safePaths)
                 }
-                if (try await gitWS(["diff", "--cached", "--quiet"])).exitCode == 1 {
+                if (try await gitWS(["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"])).exitCode == 1 {
                     let preStagedBlocked = Self.parseNulPaths(
-                        (try await gitWS(["diff", "--cached", "--name-only", "-z"])).stdout
+                        (try await gitWS([
+                            "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                        ])).stdout
                     ).filter {
                         Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind != .ok
                     }
                     if !preStagedBlocked.isEmpty {
                         _ = try await gitWS(["reset", "-q", "HEAD", "--"] + preStagedBlocked)
                     }
-                    if (try await gitWS(["diff", "--cached", "--quiet"])).exitCode == 1 {
+                    if (try await gitWS(["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"])).exitCode
+                        == 1
+                    {
                         _ = try await gitWS([
-                            "-c", "user.name=gdd", "-c", "user.email=gdd@local", "commit", "-m",
+                            "-c", "user.name=gdd", "-c", "user.email=gdd@local", "commit", "--no-gpg-sign", "-m",
                             "gdd(\(slotId)): \(runId)",
                         ])
                     }
@@ -287,7 +291,9 @@ extension WorkspaceEngine {
             let head = (try await gitWS(["rev-parse", "HEAD"])).stdoutString.trimmed
             aheadCommits = Int((try await gitWS(["rev-list", "--count", "\(base)..\(head)"])).stdoutString.trimmed) ?? 0
             if aheadCommits > 0 {
-                let diffOut = (try await gitWS(["diff", "--name-only", "-z", "\(base)..\(head)"])).stdout
+                let diffOut = (try await gitWS([
+                    "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "\(base)..\(head)",
+                ])).stdout
                 changedFiles = Self.parseNulPaths(diffOut)
                 let blocked = changedFiles.filter {
                     Security.classifyRepoRelativePath(repoRootResolved: ws.path, rawRelative: $0).kind != .ok
@@ -296,7 +302,9 @@ extension WorkspaceEngine {
                     throw SecurityError.sensitivePathBlocked(
                         "Refusing to fetch branch with sensitive files: \(blocked.joined(separator: ", "))")
                 }
-                let patchRes = try await gitWS(["diff", "--binary", "\(base)..\(head)"])
+                let patchRes = try await gitWS([
+                    "diff", "--binary", "--no-ext-diff", "--no-textconv", "\(base)..\(head)",
+                ])
                 let patchText = String(decoding: patchRes.stdout, as: UTF8.self)
                 let scrubbedPatchText = Security.scrubSecrets(patchText)
                 let pURL = runArtifactDir.appendingPathComponent("changes.patch")
@@ -313,7 +321,8 @@ extension WorkspaceEngine {
                         br.hasPrefix("gemini/slot-")
                         ? "+refs/heads/\(br):refs/heads/\(br)" : "refs/heads/\(br):refs/heads/\(br)"
                     let srcURL = srcRepo.fileURL
-                    let fetch = try await Self.runGitAsync(cwd: srcURL, args: ["fetch", ws.path, refSpec])
+                    let fetch = try await Self.runGitAsync(
+                        cwd: srcURL, args: ["fetch", ws.path, refSpec], allowFileProtocol: true)
                     if fetch.exitCode != 0 {
                         warnings.append("git fetch branch warning: \(fetch.stderrString.prefix(160))")
                     }
@@ -460,9 +469,10 @@ extension WorkspaceEngine {
 
     internal static func gitDiffArguments(for validatedSpec: String) -> [String] {
         ["staged", "cached"].contains(validatedSpec)
-            ? ["diff", "--cached", "--no-color", "--"]
+            ? ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--"]
             : (["working", "true"].contains(validatedSpec)
-                ? ["diff", "--no-color", "--"] : ["diff", "--no-color", validatedSpec, "--"])
+                ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"]
+                : ["diff", "--no-color", "--no-ext-diff", "--no-textconv", validatedSpec, "--"])
     }
 
     internal static func harvestDirectorySafely(
@@ -567,15 +577,168 @@ extension WorkspaceEngine {
         return lines.joined(separator: "\n")
     }
 
+    private static let safeIsolatedGitConfigKeysBySection: [String: Set<String>] = [
+        "core": [
+            "repositoryformatversion", "filemode", "bare", "logallrefupdates",
+            "ignorecase", "precomposeunicode", "symlinks", "autocrlf", "eol",
+            "safecrlf", "quotepath",
+        ],
+        "remote": ["url", "fetch", "tagopt"],
+        "branch": ["remote", "merge", "vscode-merge-base"],
+        "user": ["name", "email"],
+    ]
+
+    internal static func readRegularFileNoFollow(_ path: String, maxBytes: Int = 512 * 1024) throws -> Data? {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            if errno == ELOOP { throw SecurityError.symlinkRejected(path) }
+            throw SecurityError.invalidPath("Cannot safely open '\(path)' (errno=\(errno)).")
+        }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw SecurityError.invalidPath("Git config path is not a regular file: \(path)")
+        }
+        guard st.st_size <= Int64(maxBytes) else {
+            throw SecurityError.invalidPath("Git config exceeds safety size cap: \(path)")
+        }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while out.count <= maxBytes {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                out.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw SecurityError.invalidPath("Failed reading '\(path)' (errno=\(errno)).")
+            }
+        }
+        return out
+    }
+
+    internal static func inspectGitConfigSafety(
+        repoRoot: URL, strictIsolatedSlot: Bool
+    ) throws -> [String] {
+        let dotGit = repoRoot.appendingPathComponent(".git")
+        var gitSt = Darwin.stat()
+        guard Darwin.lstat(dotGit.path, &gitSt) == 0 else { return [] }
+        let gitMode = gitSt.st_mode & S_IFMT
+        if gitMode == S_IFLNK { throw SecurityError.symlinkRejected(dotGit.path) }
+        let configPath: String
+        if gitMode == S_IFDIR {
+            configPath = dotGit.appendingPathComponent("config").path
+        } else if gitMode == S_IFREG && !strictIsolatedSlot {
+            guard let ptrData = try readRegularFileNoFollow(dotGit.path, maxBytes: 4096),
+                let ptrLine = String(data: ptrData, encoding: .utf8)?.trimmed,
+                ptrLine.lowercased().hasPrefix("gitdir:")
+            else { return [] }
+            let rawTarget = String(ptrLine.dropFirst("gitdir:".count)).trimmed
+            let gitDirURL =
+                rawTarget.hasPrefix("/")
+                ? rawTarget.dirURL : repoRoot.appendingPathComponent(rawTarget, isDirectory: true)
+            configPath = gitDirURL.appendingPathComponent("config").path
+        } else if strictIsolatedSlot {
+            throw SecurityError.symlinkRejected("Isolated slot .git is not a real directory.")
+        } else {
+            return []
+        }
+        guard let data = try readRegularFileNoFollow(configPath) else { return [] }
+        guard let content = String(data: data, encoding: .utf8) else {
+            if strictIsolatedSlot {
+                throw SecurityError.invalidPath("Isolated slot .git/config is not valid UTF-8.")
+            }
+            return []
+        }
+        var currentSection = ""
+        var currentSubsection: String?
+        var neutralizedFilters: Set<String> = []
+        var neutralizedDiffs: Set<String> = []
+        var neutralizedMerges: Set<String> = []
+        var dynamicOverrides: [String] = []
+        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmed
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
+            if line.hasPrefix("["), let closeIdx = line.firstIndex(of: "]") {
+                let header = String(line[line.index(after: line.startIndex)..<closeIdx]).trimmed
+                if let qStart = header.firstIndex(of: "\""), let qEnd = header.lastIndex(of: "\""),
+                    qEnd > qStart
+                {
+                    currentSection = String(header[..<qStart]).lowerTrimmed
+                    currentSubsection = String(header[header.index(after: qStart)..<qEnd])
+                } else {
+                    let parts = header.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                    currentSection = parts.first.map { String($0).lowercased() } ?? ""
+                    currentSubsection = parts.count > 1 ? String(parts[1]).trimmed : nil
+                }
+                if strictIsolatedSlot {
+                    guard Self.safeIsolatedGitConfigKeysBySection[currentSection] != nil else {
+                        throw SecurityError.invalidPath(
+                            "Unsafe git config section '[\(currentSection)]' rejected in isolated slot.")
+                    }
+                } else if let sub = currentSubsection, !sub.isEmpty, !sub.contains("\0") {
+                    if currentSection == "filter", neutralizedFilters.insert(sub).inserted {
+                        dynamicOverrides += [
+                            "-c", "filter.\(sub).clean=", "-c", "filter.\(sub).smudge=",
+                            "-c", "filter.\(sub).process=",
+                        ]
+                    } else if currentSection == "diff", neutralizedDiffs.insert(sub).inserted {
+                        dynamicOverrides += [
+                            "-c", "diff.\(sub).textconv=", "-c", "diff.\(sub).command=",
+                        ]
+                    } else if currentSection == "merge", neutralizedMerges.insert(sub).inserted {
+                        dynamicOverrides += ["-c", "merge.\(sub).driver="]
+                    }
+                }
+                continue
+            }
+            if strictIsolatedSlot {
+                let key =
+                    (line.firstIndex(of: "=").map { String(line[..<$0]) } ?? line).lowerTrimmed
+                guard let allowedKeys = Self.safeIsolatedGitConfigKeysBySection[currentSection],
+                    allowedKeys.contains(key)
+                else {
+                    throw SecurityError.invalidPath(
+                        "Unsafe git config entry '\(currentSection).\(key)' rejected in isolated slot.")
+                }
+            }
+        }
+        return dynamicOverrides
+    }
+
+    internal static func hardenedGitBaseArguments(allowFileProtocol: Bool) -> [String] {
+        [
+            "--no-pager", "--no-optional-locks",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.quotepath=false",
+            "-c", "core.pager=/bin/cat",
+            "-c", "core.sshCommand=/usr/bin/false",
+            "-c", "commit.gpgsign=false",
+            "-c", "tag.gpgSign=false",
+            "-c", "gpg.program=/usr/bin/false",
+            "-c", "gpg.ssh.program=/usr/bin/false",
+            "-c", "gpg.x509.program=/usr/bin/false",
+            "-c", "diff.external=",
+            "-c", "credential.helper=",
+            "-c", "protocol.file.allow=\(allowFileProtocol ? "always" : "never")",
+        ]
+    }
+
     internal static func runGitAsync(
-        cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024
+        cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024,
+        allowFileProtocol: Bool = false, strictIsolatedSlot: Bool = false
     ) async throws -> SubprocessResult {
-        try await SubprocessRunner.run(
+        let dynamicOverrides = try inspectGitConfigSafety(
+            repoRoot: cwd, strictIsolatedSlot: strictIsolatedSlot)
+        return try await SubprocessRunner.run(
             executable: "/usr/bin/git",
-            arguments: [
-                "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c",
-                "protocol.file.allow=always", "-c", "core.quotepath=false",
-            ] + args, currentDirectory: cwd,
+            arguments: hardenedGitBaseArguments(allowFileProtocol: allowFileProtocol)
+                + dynamicOverrides + args,
+            currentDirectory: cwd,
             environment: [
                 "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0",
                 "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",

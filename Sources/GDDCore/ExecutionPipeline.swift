@@ -89,11 +89,20 @@ public struct ExecutionPipeline: Sendable {
     }
 
     internal func recordAsleepOrphanNotGenerating(runId: String) -> Int {
-        autoDrainGate.withLock { state in
-            if state.asleepOrphanNotGeneratingCounts.count > 256,
-                state.asleepOrphanNotGeneratingCounts[runId] == nil
-            {
-                state.asleepOrphanNotGeneratingCounts.removeAll()
+        let needsPrune = autoDrainGate.withLock { state in
+            state.asleepOrphanNotGeneratingCounts.count > 256
+                && state.asleepOrphanNotGeneratingCounts[runId] == nil
+        }
+        let activeRunIds: Set<String>? =
+            needsPrune
+            ? Set(ledger.listActiveSlotRuns(limit: 256).map(\.runId))
+                .union(ledger.loadAllSlots().compactMap(\.runId))
+            : nil
+        return autoDrainGate.withLock { state in
+            if let activeRunIds, state.asleepOrphanNotGeneratingCounts.count > 256 {
+                state.asleepOrphanNotGeneratingCounts = state.asleepOrphanNotGeneratingCounts.filter {
+                    activeRunIds.contains($0.key)
+                }
             }
             let next = (state.asleepOrphanNotGeneratingCounts[runId] ?? 0) + 1
             state.asleepOrphanNotGeneratingCounts[runId] = next
@@ -213,7 +222,7 @@ public struct ExecutionPipeline: Sendable {
             return false
         }
         if let sid = slotId ?? rec.slotId {
-            workspace.bindConversation(slotId: sid, convId: resolved.id)
+            workspace.bindConversation(slotId: sid, convId: resolved.id, expectedLeaseId: rec.leaseId)
         }
         if let updated = try? ledger.mutateRun(rec.runId, {
             $0.conversationId = resolved.id
@@ -316,7 +325,7 @@ public struct ExecutionPipeline: Sendable {
 
     private func evaluateLiveSmokeGateNow() async -> LiveSmokeReport? {
         let now = nowProvider()
-        let sum = ledger.summary(limit: 10, sessionId: nil)
+        let counts = ledger.statusCounts(sessionId: nil)
         let leasedBusy = workspace.slotStatus().filter { !workspace.isSlotClaimable($0, at: now) }.count
         let busySlots = leasedBusy + uiActor.inFlightHarvestRunIds().count
         let cap = await driver.sessionExecutionCapability()
@@ -324,8 +333,8 @@ public struct ExecutionPipeline: Sendable {
             (await driver.isGeminiWindowFrontmost())
             ? true : await driver.isUserActivelyUsingGeminiForeground()
         return LiveSmokeReport.evaluatePreflightGate(
-            runningRuns: sum.runningRuns, queuedRuns: sum.queuedRuns,
-            needsApprovalRuns: sum.needsApprovalRuns, busySlots: busySlots,
+            runningRuns: counts.running, queuedRuns: counts.queued,
+            needsApprovalRuns: counts.needsApproval, busySlots: busySlots,
             isGeminiFrontmost: isFront, sessionState: cap.interactiveState,
             allowsLiveSmoke: cap.allowsLiveSmoke)
     }
@@ -368,7 +377,8 @@ public struct ExecutionPipeline: Sendable {
         do {
             return try await uiActor.withSerialUI {
                 let sub = try await driver.submit(req)
-                workspace.bindConversation(slotId: acq.slotId, convId: sub.conversation.id)
+                workspace.bindConversation(
+                    slotId: acq.slotId, convId: sub.conversation.id, expectedLeaseId: acq.leaseId)
                 return try onSubmitted(sub)
             }
         } catch {
@@ -568,5 +578,95 @@ public struct ExecutionPipeline: Sendable {
             try? await Task.sleep(nanoseconds: tickNs)
         }
         return rec
+    }
+
+    internal func stopOrQuarantineSlotBeforeRelease(
+        for current: RunRecord, slotId: String?, requiresTurnStop: Bool
+    ) async {
+        guard requiresTurnStop, let sid = slotId ?? current.slotId, sid != "claiming" else {
+            releaseOwnedSlotLease(for: current, slotId: slotId)
+            return
+        }
+        guard
+            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            slot.status != "idle", Self.slotOwnsRun(slot, current)
+        else { return }
+        let initialConv = !current.conversationId.isEmpty ? current.conversationId : (slot.convId ?? "")
+        let stopOutcome: (stopped: Bool, convId: String)
+        if !initialConv.isEmpty, (await driver.sessionExecutionCapability()).allowsUIAutomation {
+            stopOutcome =
+                (await withSerialUIIfAutomationAllowed {
+                    let cid = await self.resolvePendingSlotConversationLocked(current, slotId: sid)
+                    return (await self.driver.stopTurn(cid, allowUnminimize: false), cid)
+                }) ?? (false, initialConv)
+        } else {
+            stopOutcome = (initialConv.isEmpty, initialConv)
+        }
+        if stopOutcome.stopped {
+            releaseOwnedSlotLease(for: current, slotId: sid)
+        } else {
+            _ = workspace.quarantineSlot(
+                sid, expectedLeaseId: slot.leaseId ?? current.leaseId, runId: current.runId,
+                convId: stopOutcome.convId, now: nowProvider(),
+                ttlSec: WorkspaceEngine.quarantineRetrySeconds)
+        }
+    }
+
+    public static func utf8BoundarySafePrefix(of data: Data, maxBytes: Int) -> Data {
+        guard maxBytes > 0, !data.isEmpty else { return Data() }
+        guard data.count > maxBytes else { return data }
+        return data.withUnsafeBytes { rawBuf -> Data in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return Data() }
+            var cut = maxBytes
+            var probe = cut - 1
+            let floorIdx = max(0, cut - 4)
+            while probe >= floorIdx && (base[probe] & 0xC0) == 0x80 {
+                if probe == 0 { break }
+                probe -= 1
+            }
+            if (base[probe] & 0xC0) == 0x80 {
+                cut = probe
+            } else {
+                let lead = base[probe]
+                let seqLen =
+                    lead < 0x80
+                    ? 1
+                    : ((lead & 0xE0) == 0xC0
+                        ? 2 : ((lead & 0xF0) == 0xE0 ? 3 : ((lead & 0xF8) == 0xF0 ? 4 : 1)))
+                if probe + seqLen > cut { cut = probe }
+            }
+            return cut > 0 ? Data(bytes: base, count: cut) : Data()
+        }
+    }
+
+    public static func formatUTF8SafeReviewPatch(
+        _ patchData: Data, changedFiles: [String], maxBytes: Int = 40_000
+    ) -> String {
+        guard !patchData.isEmpty, maxBytes > 0 else { return "" }
+        guard patchData.count > maxBytes else {
+            return Security.scrubSecrets(String(decoding: patchData, as: UTF8.self))
+        }
+        let safeSlice = utf8BoundarySafePrefix(of: patchData, maxBytes: maxBytes)
+        let filesList = changedFiles.isEmpty ? "(none)" : changedFiles.joined(separator: ", ")
+        let banner =
+            "[TRUNCATED: original \(patchData.count) bytes, showing first \(safeSlice.count) UTF-8-safe bytes]\n"
+            + "Changed files (\(changedFiles.count)): \(filesList)\n"
+        return Security.scrubSecrets(banner + String(decoding: safeSlice, as: UTF8.self))
+    }
+
+    internal static func buildSlotIgnitionPrompt(nonce: String) -> String {
+        "请读取当前关联文件夹根目录的 `BRIEF.md`，严格按其中要求在隔离目录内完成任务（运行校验令牌 `run_nonce`: `\(nonce)`）。\n"
+            + "长任务请按阶段及时将已完成进展写入 `outputs/` 或 `workspace/`（20 分钟内完成阶段落盘）；所有交付产物请写入 `outputs/`"
+            + "（代码改动直接提交/写入 `workspace/`），最后一步务必原子写入包含相同 `run_nonce` 的 `STATUS.json`。"
+    }
+
+    internal static func buildPartialRestoreIgnitionPrompt(
+        nonce: String, extraPrompt: String?
+    ) -> String {
+        let extra = extraPrompt?.trimmed ?? ""
+        return "请读取当前关联文件夹根目录的 `BRIEF.md`（最新运行校验令牌 `run_nonce`: `\(nonce)`）。\n"
+            + "注意：当前槽位已从上次中断保存的半成品快照完整恢复，请先检查 `outputs/` 与 `workspace/` 中已有进度直接从断点接力完成，切勿重头重做！"
+            + (extra.isEmpty ? "" : "\n补充续跑要求：\(extra)")
+            + "\n完成后最后一步务必在槽位根目录原子写入包含最新 `run_nonce`（`\(nonce)`）的 `STATUS.json`。"
     }
 }

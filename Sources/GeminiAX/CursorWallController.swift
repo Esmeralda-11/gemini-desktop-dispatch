@@ -31,15 +31,18 @@ public struct CursorWallFastSnapshot: Sendable, Equatable {
     public var otherPhysicalCount: Int = 0
     public var passthroughHotkey: StagePassthroughHotkey = .ctrlOpt
     public var automationMagic: Int64 = StageDisplayConstants.gddAutomationEventMagic
+    public var snapshotSequence: UInt64 = 0
 
     public init() {}
 
     public init(
         geometry: CursorFenceGeometry?, cursorWallEnabled: Bool, passthroughHotkey: StagePassthroughHotkey,
-        automationMagic: Int64 = StageDisplayConstants.gddAutomationEventMagic
+        automationMagic: Int64 = StageDisplayConstants.gddAutomationEventMagic,
+        snapshotSequence: UInt64 = 0
     ) {
         self.passthroughHotkey = passthroughHotkey
         self.automationMagic = automationMagic
+        self.snapshotSequence = snapshotSequence
         guard cursorWallEnabled, let g = geometry, g.stageFrame.isValidPositive, g.mainFrame.isValidPositive else {
             self.isEnabled = false
             self.allowHardwareWarp = false
@@ -233,7 +236,6 @@ public final class CursorWallController: Sendable {
         var tapCallbackTokenPtr: UnsafeMutableRawPointer?
         var globalMouseMonitorToken: Any?
         var lastFallbackWarpNs: UInt64 = 0
-        var latestRequestedSnapshot = CursorWallFastSnapshot()
     }
 
     private struct TapWarpThrottleState: Sendable {
@@ -242,13 +244,19 @@ public final class CursorWallController: Sendable {
         var lastY: Double = .nan
     }
 
+    private struct CursorWallHotState: Sendable {
+        var fastSnapshot = CursorWallFastSnapshot()
+        var latestRequestedSnapshot = CursorWallFastSnapshot()
+        var lastAppliedSequence: UInt64 = 0
+        var timeoutRing = TimeoutRing()
+        var tapWarpThrottle = TapWarpThrottleState()
+        var swallowedStageDownMask: UInt8 = 0
+    }
+
     private struct MonitorTokenBox: @unchecked Sendable { let token: Any }
 
-    private let fastSnapshotLock = OSAllocatedUnfairLock<CursorWallFastSnapshot>(initialState: CursorWallFastSnapshot())
-    private let timeoutRingLock = OSAllocatedUnfairLock<TimeoutRing>(initialState: TimeoutRing())
+    private let hotStateLock = OSAllocatedUnfairLock<CursorWallHotState>(initialState: CursorWallHotState())
     private let runtimeLock = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
-    private let tapWarpThrottleLock = OSAllocatedUnfairLock<TapWarpThrottleState>(initialState: TapWarpThrottleState())
-    private let swallowedStageDownMaskLock = OSAllocatedUnfairLock<UInt8>(initialState: 0)
 
     private let allowSessionEventTap: Bool
     private let tapCreator: TapCreator
@@ -305,20 +313,20 @@ public final class CursorWallController: Sendable {
     deinit { stop() }
 
     public var diagnosticState: CursorWallDiagnosticState {
-        if timeoutRingLock.withLock({ $0.tripped }) {
+        let hot = hotStateLock.withLock { ($0.timeoutRing.tripped, $0.fastSnapshot) }
+        if hot.0 {
             return CursorWallDiagnosticState(backend: .disabled, isActive: false, isTripped: true)
         }
-        let snap = fastSnapshotLock.withLock { $0 }
         let backend = runtimeLock.withLock { $0.backend }
-        let canEnforce = (backend == .cgeventtap) || (backend == .nseventFallback && snap.allowHardwareWarp)
-        return CursorWallDiagnosticState(backend: backend, isActive: snap.isEnabled && canEnforce, isTripped: false)
+        let canEnforce = (backend == .cgeventtap) || (backend == .nseventFallback && hot.1.allowHardwareWarp)
+        return CursorWallDiagnosticState(backend: backend, isActive: hot.1.isEnabled && canEnforce, isTripped: false)
     }
 
-    private func restoreBackendAfterUnTrip() -> (port: CFMachPort?, requestedSnap: CursorWallFastSnapshot) {
-        runtimeLock.withLock { s in
+    private func restoreBackendPortAfterUnTrip() -> CFMachPort? {
+        runtimeLock.withLockUnchecked { s in
             if s.tapPort != nil { s.backend = .cgeventtap }
             else if s.globalMouseMonitorToken != nil { s.backend = .nseventFallback }
-            return (s.tapPort, s.latestRequestedSnapshot)
+            return s.tapPort
         }
     }
 
@@ -331,32 +339,49 @@ public final class CursorWallController: Sendable {
     @discardableResult
     public func attemptCooldownSelfHealIfEligible() -> Bool {
         let nowNs = uptimeNanosecondsProvider()
-        guard timeoutRingLock.withLock({ $0.tryAutoHeal(nowNs: nowNs, cooldownNs: circuitCooldownNs) }) else {
-            return false
+        let healed = hotStateLock.withLock { hot -> Bool in
+            guard hot.timeoutRing.tryAutoHeal(nowNs: nowNs, cooldownNs: circuitCooldownNs) else {
+                return false
+            }
+            hot.tapWarpThrottle = TapWarpThrottleState()
+            hot.fastSnapshot = hot.latestRequestedSnapshot
+            if !hot.fastSnapshot.isEnabled { hot.swallowedStageDownMask = 0 }
+            return true
         }
-        tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
-        let (port, requestedSnap) = restoreBackendAfterUnTrip()
-        if let port { tapEnabler(port, true) }
-        fastSnapshotLock.withLock { $0 = requestedSnap }
+        guard healed else { return false }
+        if let port = restoreBackendPortAfterUnTrip() { tapEnabler(port, true) }
         publishDiagnostics()
         return true
     }
 
     public func updateSnapshot(_ snapshot: CursorWallFastSnapshot, resetCircuitBreaker: Bool = false) {
-        runtimeLock.withLock { $0.latestRequestedSnapshot = snapshot }
-        if resetCircuitBreaker {
-            tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
-            if timeoutRingLock.withLock({ $0.resetExplicitly() }), let port = restoreBackendAfterUnTrip().port {
-                tapEnabler(port, true)
+        let nowNs = uptimeNanosecondsProvider()
+        let result = hotStateLock.withLock { hot -> (applied: Bool, didUnTrip: Bool) in
+            if snapshot.snapshotSequence != 0 && snapshot.snapshotSequence < hot.lastAppliedSequence {
+                return (false, false)
             }
-        } else {
-            _ = attemptCooldownSelfHealIfEligible()
+            if snapshot.snapshotSequence > hot.lastAppliedSequence {
+                hot.lastAppliedSequence = snapshot.snapshotSequence
+            }
+            hot.latestRequestedSnapshot = snapshot
+            var didUnTrip = false
+            if resetCircuitBreaker {
+                hot.tapWarpThrottle = TapWarpThrottleState()
+                didUnTrip = hot.timeoutRing.resetExplicitly()
+            } else if hot.timeoutRing.tryAutoHeal(nowNs: nowNs, cooldownNs: circuitCooldownNs) {
+                hot.tapWarpThrottle = TapWarpThrottleState()
+                didUnTrip = true
+            }
+            var effective = snapshot
+            if hot.timeoutRing.tripped { effective.isEnabled = false }
+            hot.fastSnapshot = effective
+            if !effective.isEnabled { hot.swallowedStageDownMask = 0 }
+            return (true, didUnTrip)
         }
-        var effective = snapshot
-        if timeoutRingLock.withLock({ $0.tripped }) { effective.isEnabled = false }
-        let resolved = effective
-        fastSnapshotLock.withLock { $0 = resolved }
-        if !resolved.isEnabled { swallowedStageDownMaskLock.withLock { $0 = 0 } }
+        guard result.applied else { return }
+        if result.didUnTrip, let port = restoreBackendPortAfterUnTrip() {
+            tapEnabler(port, true)
+        }
         publishDiagnostics()
     }
 
@@ -466,7 +491,7 @@ public final class CursorWallController: Sendable {
     @discardableResult
     public func tryUpgradeToEventTapIfNeeded() -> Bool {
         _ = attemptCooldownSelfHealIfEligible()
-        guard allowSessionEventTap, !timeoutRingLock.withLock({ $0.tripped }) else { return false }
+        guard allowSessionEventTap, !hotStateLock.withLock({ $0.timeoutRing.tripped }) else { return false }
         guard let gen = runtimeLock.withLock({ s -> UInt64? in
             guard s.started, !s.stopRequested, !s.upgradingToTap, s.backend == .nseventFallback, s.tapPort == nil
             else { return nil }
@@ -483,7 +508,7 @@ public final class CursorWallController: Sendable {
         }
         guard upgraded else { return false }
         if let oldMonitorToken { Self.removeMonitorOnMainThread(oldMonitorToken) }
-        tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
+        hotStateLock.withLock { $0.tapWarpThrottle = TapWarpThrottleState() }
         publishDiagnostics()
         return true
     }
@@ -501,8 +526,10 @@ public final class CursorWallController: Sendable {
             s.stopRequested = true
         }
         guard hadStarted else { return }
-        tapWarpThrottleLock.withLock { $0 = TapWarpThrottleState() }
-        swallowedStageDownMaskLock.withLock { $0 = 0 }
+        hotStateLock.withLock {
+            $0.tapWarpThrottle = TapWarpThrottleState()
+            $0.swallowedStageDownMask = 0
+        }
         Self.tapCallbackRegistry.unregister(old.tapCallbackTokenPtr)
         if let port = old.tapPort {
             tapEnabler(port, false)
@@ -557,84 +584,102 @@ public final class CursorWallController: Sendable {
             let port = runtimeLock.withLockUnchecked { $0.tapPort }
             if type == .tapDisabledByTimeout {
                 let nowNs = uptimeNanosecondsProvider()
-                if timeoutRingLock.withLock({ $0.recordAndCheckTrip(nowNs: nowNs) }) {
-                    fastSnapshotLock.withLock { $0.isEnabled = false }
-                    swallowedStageDownMaskLock.withLock { $0 = 0 }
+                let tripped = hotStateLock.withLock { hot -> Bool in
+                    guard hot.timeoutRing.recordAndCheckTrip(nowNs: nowNs) else { return false }
+                    hot.fastSnapshot.isEnabled = false
+                    hot.swallowedStageDownMask = 0
+                    return true
+                }
+                if tripped {
                     runtimeLock.withLockUnchecked { $0.backend = .disabled }
                     tapEnabler(port, false)
                     publishDiagnosticsAsync()
                     return .passthrough
                 }
-            } else if timeoutRingLock.withLock({ $0.tripped }) {
+            } else if hotStateLock.withLock({ $0.timeoutRing.tripped }) {
                 return .passthrough
             }
             tapEnabler(port, true)
             return .passthrough
         }
-        let snap = fastSnapshotLock.withLock { $0 }
-        guard snap.isEnabled else { return .passthrough }
         let loc = event.location
-        let clampedPoint = snap.evaluatePoint(
-            x: Double(loc.x), y: Double(loc.y), flagsRaw: event.flags.rawValue,
-            userData: event.getIntegerValueField(.eventSourceUserData))
-        if type == .scrollWheel { return (!snap.allowHardwareWarp && clampedPoint != nil) ? .swallow : .passthrough }
-        if Self.isMouseDown(type) {
-            let bit = Self.buttonBit(for: type)
-            if !snap.allowHardwareWarp && clampedPoint != nil {
-                swallowedStageDownMaskLock.withLock { $0 |= bit }
-                return .swallow
-            }
-            swallowedStageDownMaskLock.withLock { $0 &= ~bit }
-            return .passthrough
-        }
-        if Self.isMouseUp(type) {
-            let bit = Self.buttonBit(for: type)
-            let wasSwallowed = swallowedStageDownMaskLock.withLock { mask -> Bool in
-                let hit = (mask & bit) != 0
-                mask &= ~bit
-                return hit
-            }
-            if wasSwallowed { return .swallow }
-            guard !snap.allowHardwareWarp, let clamped = clampedPoint else { return .passthrough }
-            event.location = clamped.cgPoint
-            return .clampedMove(clamped)
-        }
-        if Self.isMouseDragged(type) && !snap.allowHardwareWarp
-            && (swallowedStageDownMaskLock.withLock { $0 } & Self.buttonBit(for: type)) != 0
-        { return .swallow }
-        guard let clamped = clampedPoint else { return .passthrough }
-        event.location = clamped.cgPoint
-        if snap.allowHardwareWarp && shouldPerformTapWarp(to: clamped) { warpHandler(clamped) }
-        return .clampedMove(clamped)
-    }
-
-    @inline(__always)
-    private func shouldPerformTapWarp(to clamped: StagePoint) -> Bool {
+        let flagsRaw = event.flags.rawValue
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+        let nowNs = uptimeNanosecondsProvider()
         let minInterval = tapWarpMinIntervalNs
         let minDistSq = tapWarpMinDistancePts * tapWarpMinDistancePts
-        if minInterval == 0 && minDistSq <= 0 { return true }
-        let nowNs = uptimeNanosecondsProvider()
-        return tapWarpThrottleLock.withLock { st -> Bool in
-            let hasPrev = st.lastWarpNs != 0 && !st.lastX.isNaN && !st.lastY.isNaN
-            if hasPrev {
-                let elapsed = nowNs >= st.lastWarpNs ? (nowNs &- st.lastWarpNs) : minInterval
-                if minInterval > 0 && elapsed < minInterval { return false }
-                if minDistSq > 0 {
+        let outcome: (disposition: TapEventDisposition, warpTarget: StagePoint?) = hotStateLock.withLock { hot in
+            let snap = hot.fastSnapshot
+            guard snap.isEnabled else { return (.passthrough, nil) }
+            let clampedPoint = snap.evaluatePoint(
+                x: Double(loc.x), y: Double(loc.y), flagsRaw: flagsRaw, userData: userData)
+            if type == .scrollWheel {
+                return ((!snap.allowHardwareWarp && clampedPoint != nil) ? .swallow : .passthrough, nil)
+            }
+            if Self.isMouseDown(type) {
+                let bit = Self.buttonBit(for: type)
+                if !snap.allowHardwareWarp && clampedPoint != nil {
+                    hot.swallowedStageDownMask |= bit
+                    return (.swallow, nil)
+                }
+                hot.swallowedStageDownMask &= ~bit
+                return (.passthrough, nil)
+            }
+            if Self.isMouseUp(type) {
+                let bit = Self.buttonBit(for: type)
+                let wasSwallowed = (hot.swallowedStageDownMask & bit) != 0
+                hot.swallowedStageDownMask &= ~bit
+                if wasSwallowed { return (.swallow, nil) }
+                guard !snap.allowHardwareWarp, let clamped = clampedPoint else { return (.passthrough, nil) }
+                return (.clampedMove(clamped), nil)
+            }
+            if Self.isMouseDragged(type) && !snap.allowHardwareWarp
+                && (hot.swallowedStageDownMask & Self.buttonBit(for: type)) != 0
+            {
+                return (.swallow, nil)
+            }
+            guard let clamped = clampedPoint else { return (.passthrough, nil) }
+            var warpPt: StagePoint?
+            if snap.allowHardwareWarp {
+                let shouldWarp: Bool
+                if minInterval == 0 && minDistSq <= 0 {
+                    shouldWarp = true
+                } else {
+                    let st = hot.tapWarpThrottle
+                    let hasPrev = st.lastWarpNs != 0 && !st.lastX.isNaN && !st.lastY.isNaN
+                    let elapsed =
+                        hasPrev
+                        ? (nowNs >= st.lastWarpNs ? (nowNs &- st.lastWarpNs) : minInterval)
+                        : minInterval
                     let dx = clamped.x - st.lastX
                     let dy = clamped.y - st.lastY
-                    if dx * dx + dy * dy < minDistSq && elapsed < Self.tapWarpForceResyncNanoseconds { return false }
+                    let distSq = hasPrev ? (dx * dx + dy * dy) : minDistSq
+                    let tooSoon = minInterval > 0 && elapsed < minInterval
+                    let tooClose =
+                        minDistSq > 0 && distSq < minDistSq
+                        && elapsed < Self.tapWarpForceResyncNanoseconds
+                    if hasPrev && (tooSoon || tooClose) {
+                        shouldWarp = false
+                    } else {
+                        hot.tapWarpThrottle = TapWarpThrottleState(
+                            lastWarpNs: nowNs, lastX: clamped.x, lastY: clamped.y)
+                        shouldWarp = true
+                    }
                 }
+                if shouldWarp { warpPt = clamped }
             }
-            st.lastWarpNs = nowNs
-            st.lastX = clamped.x
-            st.lastY = clamped.y
-            return true
+            return (.clampedMove(clamped), warpPt)
         }
+        if case .clampedMove(let clamped) = outcome.disposition {
+            event.location = clamped.cgPoint
+            if let warpPt = outcome.warpTarget { warpHandler(warpPt) }
+        }
+        return outcome.disposition
     }
 
     @discardableResult
     internal func evaluateFallbackMonitorTick(flagsRaw: UInt64? = nil) -> StagePoint? {
-        let snap = fastSnapshotLock.withLock { $0 }
+        let snap = hotStateLock.withLock { $0.fastSnapshot }
         guard snap.isEnabled, snap.allowHardwareWarp, let cursor = cursorLocationProvider() else { return nil }
         let nowNs = uptimeNanosecondsProvider()
         let allowed = runtimeLock.withLockUnchecked { s -> Bool in

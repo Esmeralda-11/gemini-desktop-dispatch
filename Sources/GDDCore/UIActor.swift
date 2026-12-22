@@ -69,10 +69,6 @@ public actor UIActor {
         harvestLock.withLock { $0.insert(runId).inserted }
     }
 
-    public func releaseHarvest(_ runId: String) {
-        _ = harvestLock.withLock { $0.remove(runId) }
-    }
-
     public nonisolated func releaseHarvestSync(_ runId: String) {
         _ = harvestLock.withLock { $0.remove(runId) }
     }

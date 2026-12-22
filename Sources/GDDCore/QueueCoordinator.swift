@@ -8,24 +8,16 @@ private enum QueueDrainOutcome: Sendable {
 }
 
 extension ExecutionPipeline {
-    private static let inFlightClaimingByLedger =
-        OSAllocatedUnfairLock<[ObjectIdentifier: Set<String>]>(initialState: [:])
-
     internal func markClaimingInFlight(_ runId: String) {
-        let key = ObjectIdentifier(ledger)
-        Self.inFlightClaimingByLedger.withLock { _ = $0[key, default: []].insert(runId) }
+        ledger.inFlightClaimingRunIds.withLock { _ = $0.insert(runId) }
     }
 
     internal func unmarkClaimingInFlight(_ runId: String) {
-        let key = ObjectIdentifier(ledger)
-        Self.inFlightClaimingByLedger.withLock { map in
-            map[key]?.remove(runId)
-            if map[key]?.isEmpty == true { map.removeValue(forKey: key) }
-        }
+        ledger.inFlightClaimingRunIds.withLock { _ = $0.remove(runId) }
     }
 
     internal func isClaimingInFlight(_ runId: String) -> Bool {
-        Self.inFlightClaimingByLedger.withLock { $0[ObjectIdentifier(ledger)]?.contains(runId) == true }
+        ledger.inFlightClaimingRunIds.withLock { $0.contains(runId) }
     }
 
     internal func clearIdleSlotConvIfNeeded(slotId: String) {

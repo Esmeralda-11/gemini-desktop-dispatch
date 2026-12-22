@@ -76,7 +76,7 @@ public struct LivePowerAssertionDriver: PowerAssertionDriving, Sendable {
 public final class PowerAssertionController: Sendable {
     public static let systemSleepReason = "gdd.active-in-flight-workload"
 
-    private struct State: @unchecked Sendable {
+    private struct State: Sendable {
         var executionLeases: Set<UUID> = []
         var observedWorkloadCount: Int = 0
         var systemAssertionID: UInt32?
@@ -89,7 +89,7 @@ public final class PowerAssertionController: Sendable {
         }
     }
 
-    private struct ReleasedHandles: @unchecked Sendable {
+    private struct ReleasedHandles: Sendable {
         let systemID: UInt32?
         let activityToken: (any Sendable)?
     }
@@ -106,15 +106,15 @@ public final class PowerAssertionController: Sendable {
     }
 
     public var isShutdown: Bool {
-        state.withLockUnchecked { $0.isShutdown }
+        state.withLock { $0.isShutdown }
     }
 
     public var isSystemSleepFrozen: Bool {
-        state.withLockUnchecked { $0.isSystemSleepFrozen }
+        state.withLock { $0.isSystemSleepFrozen }
     }
 
     public var snapshot: PowerAssertionSnapshot {
-        state.withLockUnchecked { s in
+        state.withLock { s in
             PowerAssertionSnapshot(
                 activeExecutionLeaseCount: s.executionLeases.count,
                 observedWorkloadCount: s.observedWorkloadCount,
@@ -127,7 +127,7 @@ public final class PowerAssertionController: Sendable {
     }
 
     public func setSystemSleepFrozen(_ frozen: Bool) {
-        let changed = state.withLockUnchecked { s -> Bool in
+        let changed = state.withLock { s -> Bool in
             guard !s.isShutdown, s.isSystemSleepFrozen != frozen else { return false }
             s.isSystemSleepFrozen = frozen
             return true
@@ -138,14 +138,14 @@ public final class PowerAssertionController: Sendable {
     }
 
     public func shutdown() {
-        state.withLockUnchecked { $0.isShutdown = true }
+        state.withLock { $0.isShutdown = true }
         releaseAll()
     }
 
     @discardableResult
     public func acquireExecutionLease() -> UUID {
         let id = UUID()
-        let accepted = state.withLockUnchecked { s -> Bool in
+        let accepted = state.withLock { s -> Bool in
             guard !s.isShutdown else { return false }
             s.executionLeases.insert(id)
             return true
@@ -157,13 +157,13 @@ public final class PowerAssertionController: Sendable {
     }
 
     public func releaseExecutionLease(_ id: UUID) {
-        state.withLockUnchecked { _ = $0.executionLeases.remove(id) }
+        state.withLock { _ = $0.executionLeases.remove(id) }
         reconcileSystemSleepAssertion()
     }
 
     public func syncInFlightWorkloadCount(_ count: Int) {
         let normalized = max(0, count)
-        state.withLockUnchecked { s in
+        state.withLock { s in
             guard !s.isShutdown else { return }
             s.observedWorkloadCount = normalized
         }
@@ -171,7 +171,7 @@ public final class PowerAssertionController: Sendable {
     }
 
     public func releaseAll() {
-        let released = state.withLockUnchecked { s -> ReleasedHandles in
+        let released = state.withLock { s -> ReleasedHandles in
             s.executionLeases.removeAll()
             s.observedWorkloadCount = 0
             let out = ReleasedHandles(systemID: s.systemAssertionID, activityToken: s.processActivityToken)
@@ -192,7 +192,7 @@ public final class PowerAssertionController: Sendable {
     }
 
     private func reconcileSystemSleepAssertion() {
-        let demand = state.withLockUnchecked { s -> (hold: Bool, needSys: Bool, needAct: Bool) in
+        let demand = state.withLock { s -> (hold: Bool, needSys: Bool, needAct: Bool) in
             guard s.shouldHoldAssertions else { return (false, false, false) }
             return (true, s.systemAssertionID == nil, s.processActivityToken == nil)
         }
@@ -204,7 +204,7 @@ public final class PowerAssertionController: Sendable {
                 : nil
             let createdAct =
                 demand.needAct ? driver.beginProcessActivity(reason: Self.systemSleepReason) : nil
-            let redundant = state.withLockUnchecked { s -> ReleasedHandles in
+            let redundant = state.withLock { s -> ReleasedHandles in
                 guard s.shouldHoldAssertions else {
                     return ReleasedHandles(systemID: createdSys, activityToken: createdAct)
                 }
@@ -230,7 +230,7 @@ public final class PowerAssertionController: Sendable {
             return
         }
 
-        let released = state.withLockUnchecked { s -> ReleasedHandles in
+        let released = state.withLock { s -> ReleasedHandles in
             guard !s.shouldHoldAssertions else {
                 return ReleasedHandles(systemID: nil, activityToken: nil)
             }
