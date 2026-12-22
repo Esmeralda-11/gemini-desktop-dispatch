@@ -767,7 +767,7 @@ extension GeminiDriver {
                         readCount: { await self.countComposerAttachments(in: winHandle.element) },
                         removeExtraAttachment: {
                             await self.removeComposerAttachmentsIfPresent(
-                                in: winHandle.element, maxPasses: 1, targetRemainingCount: beforeCount + 1)
+                                in: winHandle.element, maxPasses: 2, targetRemainingCount: beforeCount + 1)
                         })
                 }
             } else { attached = false }

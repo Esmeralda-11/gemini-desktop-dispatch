@@ -124,6 +124,7 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
     }
 
     func recallWindowToMainDisplay(reason: String) async { _ = try? await client.stage(.recall(reason: reason)) }
+    func releaseRecallHold(reason: String?) async { _ = try? await client.stage(.releaseHold(reason: reason)) }
 }
 
 func runStdinTool(_ toolName: String, subcommand: String, args: [String], client: DaemonClient) async -> Int32 {
