@@ -264,7 +264,8 @@ extension ExecutionPipeline {
     }
 
     internal func refreshGraceProtectedLeases(now: Double = Date.nowUnix) {
-        for rawSlot in ledger.loadAllSlots() where rawSlot.status == "leased" {
+        for rawSlot in ledger.loadAllSlots()
+        where rawSlot.status == "leased" || rawSlot.status == "harvested" {
             let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
             guard let rid = slot.runId, let exp = slot.expiresAt, exp <= now,
                 let run = ledger.getRun(rid),
@@ -482,13 +483,14 @@ extension ExecutionPipeline {
     }
 
     private func cancelOrphanedSlotRun(
-        _ run: RunRecord, sid: String, reason: String, partialSnapshot: String? = nil,
+        _ run: RunRecord, sid: String, now: Double, reason: String, partialSnapshot: String? = nil,
         report: inout BackgroundKeeperTickReport
     ) -> Bool {
         guard
             let cancelled = try? ledger.mutateRun(run.runId, {
                 if $0.status == .running && $0.slotId == sid && $0.leaseId == run.leaseId {
                     $0.status = .cancelled
+                    $0.elapsedSeconds = max($0.elapsedSeconds, max(0, now - $0.createdAt))
                     if let partialSnapshot { $0.partialSnapshotPath = partialSnapshot }
                     $0.errorReason = reason
                 }
@@ -500,22 +502,61 @@ extension ExecutionPipeline {
     }
 
     private func verifySlotOwnedOrCancelOrphan(
-        _ candidate: SlotLeaseRecord?, run: RunRecord, sid: String,
+        _ candidate: SlotLeaseRecord?, run: RunRecord, sid: String, now: Double,
         report: inout BackgroundKeeperTickReport
     ) -> Bool {
         if let candidate, Self.slotOwnsRun(candidate, run) { return true }
+        let reassigned =
+            candidate.map {
+                $0.status != "idle" && $0.status != "releasing" && $0.runId != nil
+                    && $0.runId != run.runId
+            } ?? false
+        let detail = reassigned ? "slot reassigned" : "slot released or idle"
         _ = cancelOrphanedSlotRun(
-            run, sid: sid, reason: "Reaped orphaned slot run (slot reassigned).", report: &report)
+            run, sid: sid, now: now, reason: "Reaped orphaned slot run (\(detail)).",
+            report: &report)
         return false
+    }
+
+    private func reconcileDetachedSlotBeforeOrphanReap(
+        _ run: RunRecord, now: Double, report: inout BackgroundKeeperTickReport
+    ) async -> Bool {
+        guard
+            let reconciled = try? await pollSingleRunOnce(
+                run, verifyProfile: .none, checkAXNow: true, autoDrain: false)
+        else { return false }
+        if reconciled.status != .running {
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            Self.recordKeeperPollOutcome(reconciled, into: &report)
+            return true
+        }
+        if reconciled.autoResumeCount > run.autoResumeCount
+            || !StatusBeacon.matchesNormalizedNonce(run.runNonce, candidate: reconciled.runNonce)
+        {
+            clearAsleepOrphanNotGenerating(runId: run.runId)
+            return true
+        }
+        guard reconciled.ignoredDomDoneCount > run.ignoredDomDoneCount,
+            reconciled.autoResumeCount < max(0, reconciled.maxAutoResume),
+            let resumed = try? await handleSlotInterruptionFailure(
+                reconciled, reason: "orphan_stopped_without_status_beacon",
+                forceNewConversation: false, wallElapsed: max(0, now - reconciled.createdAt),
+                autoDrain: false),
+            resumed.status != .running || resumed.autoResumeCount > reconciled.autoResumeCount
+        else { return false }
+        clearAsleepOrphanNotGenerating(runId: run.runId)
+        Self.recordKeeperPollOutcome(resumed, into: &report)
+        return true
     }
 
     private func inspectExpiredSlotOrphanIfDue(
         run: RunRecord, sid: String, rawSlot: SlotLeaseRecord, now: Double,
         report: inout BackgroundKeeperTickReport
     ) async {
-        guard verifySlotOwnedOrCancelOrphan(rawSlot, run: run, sid: sid, report: &report) else {
-            return
-        }
+        guard
+            verifySlotOwnedOrCancelOrphan(
+                rawSlot, run: run, sid: sid, now: now, report: &report)
+        else { return }
         let slot = workspace.healWallClockLeaseIfNeeded(for: rawSlot, wallNow: now)
         guard let expiresAt = slot.expiresAt else { return }
         if workspace.isMonotonicLeaseActive(for: slot, at: now) {
@@ -577,8 +618,13 @@ extension ExecutionPipeline {
                 workspace.renewSlotLease(
                     slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
                 return
-            case .indeterminate:
+            case .indeterminate(let reason):
                 clearAsleepOrphanNotGenerating(runId: run.runId)
+                if reason == "inline_approval_pending", !(await driver.isGeminiWindowFrontmost()),
+                    await reconcileDetachedSlotBeforeOrphanReap(run, now: now, report: &report)
+                {
+                    return
+                }
                 _ = await withSerialUIIfAutomationAllowed {
                     await self.driver.dismissOrphanSidebarDeleteModals()
                 }
@@ -586,25 +632,30 @@ extension ExecutionPipeline {
                     slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
                 return
             case .notGenerating:
-                if liveCap.interactiveState == .displayAsleepUnlocked {
-                    if recordAsleepOrphanNotGenerating(runId: run.runId) < 2 {
-                        workspace.renewSlotLease(
-                            slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
-                        return
-                    }
-                } else {
-                    clearAsleepOrphanNotGenerating(runId: run.runId)
+                if recordAsleepOrphanNotGenerating(runId: run.runId) < 2 {
+                    workspace.renewSlotLease(
+                        slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+                    return
                 }
             }
         }
         let frontmost = await driver.isGeminiWindowFrontmost()
-        if frontmost && activeElapsed < 10_800 { return }
+        if frontmost && activeElapsed < 10_800 {
+            workspace.renewSlotLease(
+                slotId: sid, expectedLeaseId: slot.leaseId, ttlSec: 300, now: now)
+            return
+        }
+        if !frontmost && activeElapsed < 10_800 && activeConvId.hasPrefix("c_"),
+            await reconcileDetachedSlotBeforeOrphanReap(run, now: now, report: &report)
+        {
+            return
+        }
 
         guard await uiActor.tryClaimHarvest(run.runId) else { return }
         defer { uiActor.releaseHarvestSync(run.runId) }
         guard
             verifySlotOwnedOrCancelOrphan(
-                ledger.loadAllSlots().first { $0.slotId == sid }, run: run, sid: sid,
+                ledger.loadAllSlots().first { $0.slotId == sid }, run: run, sid: sid, now: now,
                 report: &report)
         else { return }
         if let lateSt = workspace.readValidBeacon(
@@ -635,7 +686,7 @@ extension ExecutionPipeline {
             : run.partialSnapshotPath
         guard
             cancelOrphanedSlotRun(
-                run, sid: sid, reason: "Reaped orphaned slot run (lease expired & inactive).",
+                run, sid: sid, now: now, reason: "Reaped orphaned slot run (lease expired & inactive).",
                 partialSnapshot: snap, report: &report),
             let rechecked = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
             Self.slotOwnsRun(rechecked, run)

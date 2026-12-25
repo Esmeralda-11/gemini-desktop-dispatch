@@ -988,4 +988,89 @@ struct V590BatchC1AXAndClipboardTests {
         )
         #expect(timeoutRes.timedOut == true)
     }
+
+    @Test("P0-3.4.6: generation probe detects compact inline approval card without relaxing exact button match")
+    func p0GenerationProbeDetectsCompactInlineApprovalCard() {
+        let cnInlineApprovalRow = AXNode(
+            role: "AXRow",
+            children: [
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "允许 Gemini 在此文件夹中运行本地命令？"),
+                        AXNode(role: "AXButton", title: "允许一次", enabled: true),
+                        AXNode(role: "AXButton", title: "拒绝", enabled: true),
+                    ]
+                )
+            ]
+        )
+        let enInlineApprovalRow = AXNode(
+            role: "AXRow",
+            children: [
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "Allow Gemini to run this command?"),
+                        AXNode(role: "AXButton", title: "Allow once", enabled: true),
+                        AXNode(role: "AXButton", title: "Deny", enabled: true),
+                    ]
+                )
+            ]
+        )
+        let plainFinishedRow = AXNode(
+            role: "AXRow",
+            children: [
+                AXNode(
+                    role: "AXGroup",
+                    children: [
+                        AXNode(role: "AXStaticText", value: "已完成代码检查，无新增错误。"),
+                        AXNode(role: "AXButton", identifier: "copy_button", title: "复制", enabled: true),
+                    ]
+                )
+            ]
+        )
+
+        // 1. Post-selection hydrated pane with no stop button + compact inline approval -> indeterminate!
+        #expect(
+            GeminiDriver.classifyHydratedPaneProbe(
+                paneHydrated: { true }, hasStopButton: { false }, trailingRows: { [cnInlineApprovalRow] }
+            ) == .indeterminate(reason: "inline_approval_pending")
+        )
+        #expect(
+            GeminiDriver.classifyHydratedPaneProbe(
+                paneHydrated: { true }, hasStopButton: { false }, trailingRows: { [enInlineApprovalRow] }
+            ) == .indeterminate(reason: "inline_approval_pending")
+        )
+
+        // 2. Pre-selection already-selected main pane also detects inline approval card!
+        let selectedCtx = GeminiDriver.GenerationProbeContext(
+            conversationId: "c_inline_appr_p0", axTrusted: true, appRunning: true,
+            windowAccessible: true, hasBlockingModal: false, windowHydrated: true,
+            alreadySelectedInMainPane: true, deferredForegroundOrDraft: true
+        )
+        #expect(
+            GeminiDriver.evaluatePreSelectionGenerationProbe(
+                selectedCtx, paneHydrated: { true }, hasStopButton: { false },
+                trailingRows: { [cnInlineApprovalRow] }
+            ) == .indeterminate(reason: "inline_approval_pending")
+        )
+
+        // 3. Normal finished turn returns .notGenerating, stop button returns .generating,
+        //    and matchesExactApprovalButton remains strict (no fuzzy substring matching).
+        #expect(
+            GeminiDriver.classifyHydratedPaneProbe(
+                paneHydrated: { true }, hasStopButton: { false }, trailingRows: { [plainFinishedRow] }
+            ) == .notGenerating
+        )
+        #expect(
+            GeminiDriver.classifyHydratedPaneProbe(
+                paneHydrated: { true }, hasStopButton: { true }, trailingRows: { [cnInlineApprovalRow] }
+            ) == .generating
+        )
+        #expect(
+            GeminiSelectors.matchesExactApprovalButton(
+                candidateLabel: "允许一次并查看详情文档", requestedLabel: "允许一次"
+            ) == false
+        )
+    }
 }

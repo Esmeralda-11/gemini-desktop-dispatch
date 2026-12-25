@@ -11,16 +11,22 @@ private actor KeeperMockDriver: GeminiDriving {
     var submitted: [SubmitRequest] = []
     var recallReasons: [String] = []
     var foregroundActive = false
+    var frontmost = false
     var authorizedFolders: [AuthorizedFolderEntry] = []
     var probeByConv: [String: ConversationGenerationProbe] = [:]
+    var turnStatesByConv: [String: TurnState] = [:]
     var orphanModalDismissCalls = 0
     var parkCalls = 0
     private var seq = 0
 
     func setForegroundActive(_ active: Bool) { foregroundActive = active }
+    func setFrontmost(_ value: Bool) { frontmost = value }
     func setAuthorized(_ folders: [AuthorizedFolderEntry]) { authorizedFolders = folders }
     func setProbe(_ probe: ConversationGenerationProbe?, for convId: String) {
         probeByConv[convId] = probe
+    }
+    func setTurnState(_ state: TurnState?, for convId: String) {
+        turnStatesByConv[convId] = state
     }
     func counts() -> (doctor: Int, read: Int, submit: Int, recalls: [String]) {
         (doctorCalls, readCalls, submitted.count, recallReasons)
@@ -40,8 +46,9 @@ private actor KeeperMockDriver: GeminiDriving {
     func submit(_ req: SubmitRequest) async throws -> SubmitResult {
         submitted.append(req)
         seq += 1
+        let convId = req.conversation?.id ?? "c_keeper_\(seq)"
         return SubmitResult(
-            conversation: ConversationRef(id: "conv-keeper-\(seq)"),
+            conversation: ConversationRef(id: convId),
             appliedModel: req.model,
             appliedLevel: nil,
             appliedMode: req.mode,
@@ -51,7 +58,7 @@ private actor KeeperMockDriver: GeminiDriving {
 
     func read(_ conv: ConversationRef) async throws -> TurnState {
         readCalls += 1
-        return .running(elapsed: 1)
+        return turnStatesByConv[conv.id] ?? .running(elapsed: 1)
     }
 
     func probeConversationGeneration(_ conversationId: String) async -> ConversationGenerationProbe {
@@ -67,6 +74,7 @@ private actor KeeperMockDriver: GeminiDriving {
         parkCalls += 1
     }
 
+    func isGeminiWindowFrontmost() async -> Bool { frontmost }
     func isUserActivelyUsingGeminiForeground() async -> Bool { foregroundActive }
     func recallWindowToMainDisplay(reason: String) async { recallReasons.append(reason) }
 }
@@ -845,5 +853,187 @@ struct QueueKeeperAndOrphanTests {
             exec.pipeline.ledger.loadAllSlots().first { $0.slotId == "slot-1" })
         #expect(slot1Lease.runId == job1 && slot1Lease.status == "leased")
         #expect(await driver.extraCounts().parks == parksBeforeDequeue)
+    }
+
+    @Test("P0-3.4.1: frontmost window yield past 2400s renews +300s lease and keeps isSlotClaimable false")
+    func p0FrontmostYieldRenewsLeaseAndKeepsSlotUnclaimable() async throws {
+        let root = try makeTempRoot("gdd-p0-frontmost-renew")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let wallClock = OSAllocatedUnfairLock<Double>(initialState: 1_798_126_557.0)
+        let monoClock = OSAllocatedUnfairLock<Double>(initialState: 10_000.0)
+
+        let driver = KeeperMockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(
+            ledger: ledger, slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { wallClock.withLock { $0 } },
+            uptimeProvider: { monoClock.withLock { $0 } },
+            monotonicLeaseStore: MonotonicLeaseStore()
+        )
+        let slots = try ws.initSlots(count: 1)
+        await driver.setAuthorized(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+        let pipeline = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws,
+            nowProvider: { wallClock.withLock { $0 } }
+        )
+
+        let t0 = wallClock.withLock { $0 }
+        let nonce = String.lowerUUID()
+        let acq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-frontmost-p0", runNonce: nonce,
+            brief: "Frontmost yield protection", preferredSlot: "slot-1", ttlSec: 1800
+        )
+        ws.bindConversation(slotId: "slot-1", convId: "c_frontmost_p0", expectedLeaseId: acq.leaseId)
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-frontmost-p0", conversationId: "c_frontmost_p0", mode: .task,
+                strategy: .slotPack, status: .running, detach: true, slotId: "slot-1",
+                leaseId: acq.leaseId, folder: acq.slotPath, workDir: acq.workDir, runNonce: nonce,
+                createdAt: t0, updatedAt: t0, lastProgressAt: t0
+            )
+        )
+        let oldDate = Date(timeIntervalSince1970: t0)
+        for sub in ["BRIEF.md", "inputs", "outputs"] {
+            let p = URL(fileURLWithPath: acq.slotPath).appendingPathComponent(sub).path
+            try? FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: p)
+        }
+
+        // Advance past 2400s (1800s TTL + 600s grace) with Gemini.app frontmost & probe .notGenerating.
+        await driver.setFrontmost(true)
+        await driver.setProbe(.notGenerating, for: "c_frontmost_p0")
+        let t1 = t0 + 2_410.0
+        wallClock.withLock { $0 = t1 }
+        monoClock.withLock { $0 = 12_410.0 }
+        let rep1 = await pipeline.tickBackgroundKeeper(now: t1)
+        #expect(rep1.reapedOrphanIds.isEmpty)
+        let slotAfter1 = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(slotAfter1.expiresAt == t1 + 300.0)
+        #expect(ws.isMonotonicLeaseActive(for: slotAfter1, at: t1) == true)
+        #expect(ws.isSlotClaimable(slotAfter1, at: t1) == false)
+
+        // Even on the 2nd consecutive .notGenerating probe past +300s/+600s while frontmost, renews +300s!
+        let t2 = t1 + 910.0
+        wallClock.withLock { $0 = t2 }
+        monoClock.withLock { $0 = 13_320.0 }
+        let rep2 = await pipeline.tickBackgroundKeeper(now: t2)
+        #expect(rep2.reapedOrphanIds.isEmpty)
+        #expect(ledger.getRun("job-frontmost-p0")?.status == .running)
+        let slotAfter2 = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(slotAfter2.expiresAt == t2 + 300.0)
+        #expect(ws.isMonotonicLeaseActive(for: slotAfter2, at: t2) == true)
+        #expect(ws.isSlotClaimable(slotAfter2, at: t2) == false)
+    }
+
+    @Test("P0-3.4.2: detached no-beacon 2-tick debounce, inline approval, auto_resume, elapsed & idle reason")
+    func p0DetachedNoBeaconDebounceInlineApprovalAutoResumeAndElapsedRefresh() async throws {
+        let root = try makeTempRoot("gdd-p0-fp78e931f4")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let wallClock = OSAllocatedUnfairLock<Double>(initialState: 1_798_087_446.0)
+        let monoClock = OSAllocatedUnfairLock<Double>(initialState: 20_000.0)
+
+        let driver = KeeperMockDriver()
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(
+            ledger: ledger, slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { wallClock.withLock { $0 } },
+            uptimeProvider: { monoClock.withLock { $0 } },
+            monotonicLeaseStore: MonotonicLeaseStore()
+        )
+        let slots = try ws.initSlots(count: 4)
+        await driver.setAuthorized(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+        let pipeline = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws, maxIgnoredDomDoneChecks: 1,
+            nowProvider: { wallClock.withLock { $0 } }
+        )
+
+        let t0 = wallClock.withLock { $0 }
+        func seedSlotRun(slotId: String, runId: String, convId: String) async throws -> AcquiredWorkspace {
+            let nonce = String.lowerUUID()
+            let acq = try await ws.acquireSlot(
+                mode: "pack", runId: runId, runNonce: nonce, brief: "Detached P0",
+                preferredSlot: slotId, ttlSec: 1800
+            )
+            ws.bindConversation(slotId: slotId, convId: convId, expectedLeaseId: acq.leaseId)
+            try ledger.upsertRun(
+                RunRecord(
+                    runId: runId, conversationId: convId, mode: .task, strategy: .slotPack,
+                    status: .running, detach: true, slotId: slotId, leaseId: acq.leaseId,
+                    folder: acq.slotPath, workDir: acq.workDir, runNonce: nonce,
+                    createdAt: t0, updatedAt: t0 + 446.7, elapsedSeconds: 446.7,
+                    maxAutoResume: 2, lastProgressAt: t0 + 2249.1
+                )
+            )
+            let oldDate = Date(timeIntervalSince1970: t0)
+            for sub in ["BRIEF.md", "inputs", "outputs"] {
+                let p = URL(fileURLWithPath: acq.slotPath).appendingPathComponent(sub).path
+                try? FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: p)
+            }
+            return acq
+        }
+
+        let acqAppr = try await seedSlotRun(slotId: "slot-1", runId: "job-inline-appr", convId: "c_appr_1")
+        let acqResume = try await seedSlotRun(slotId: "slot-2", runId: "job-mid-stop", convId: "c_stop_2")
+        _ = try await seedSlotRun(slotId: "slot-3", runId: "job-true-stuck", convId: "c_stuck_3")
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-idle-slot-orphan", conversationId: "c_idle_4", mode: .task,
+                strategy: .slotPack, status: .running, slotId: "slot-4",
+                leaseId: "lease-already-released", createdAt: t0, updatedAt: t0,
+                elapsedSeconds: 12.0
+            )
+        )
+
+        await driver.setProbe(.indeterminate(reason: "inline_approval_pending"), for: "c_appr_1")
+        await driver.setTurnState(
+            .needsApproval(prompt: "允许运行本地测试命令？", buttons: ["允许一次", "拒绝"]), for: "c_appr_1"
+        )
+        await driver.setProbe(.notGenerating, for: "c_stop_2")
+        await driver.setTurnState(.done(markdown: "中途停转未写信标", steps: []), for: "c_stop_2")
+        await driver.setProbe(.notGenerating, for: "c_stuck_3")
+        await driver.setTurnState(.running(elapsed: 1.0), for: "c_stuck_3")
+
+        // Tick 1 at +2403.14s: single .notGenerating does NOT reap c_stop_2 / c_stuck_3;
+        // inline_approval_pending transitions c_appr_1 to .needsApproval preserving slot-1;
+        // idle slot-4 orphan records "slot released or idle" (not "slot reassigned")!
+        let t2403 = t0 + 2_403.14
+        wallClock.withLock { $0 = t2403 }
+        monoClock.withLock { $0 = 22_403.14 }
+        let rep1 = await pipeline.tickBackgroundKeeper(now: t2403)
+        #expect(rep1.approvalIds.contains("job-inline-appr"))
+        #expect(ledger.getRun("job-inline-appr")?.status == .needsApproval)
+        let apprSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(apprSlot.status == "leased" && apprSlot.leaseId == acqAppr.leaseId)
+        #expect(!rep1.reapedOrphanIds.contains("job-mid-stop"))
+        #expect(!rep1.reapedOrphanIds.contains("job-true-stuck"))
+        #expect(ledger.getRun("job-mid-stop")?.status == .running)
+        #expect(ledger.getRun("job-true-stuck")?.status == .running)
+        let idleOrphan = try #require(ledger.getRun("job-idle-slot-orphan"))
+        #expect(idleOrphan.status == .cancelled)
+        #expect(idleOrphan.errorReason == "Reaped orphaned slot run (slot released or idle).")
+        #expect(idleOrphan.elapsedSeconds >= 2_403.0)
+
+        // Tick 2 at +4652.2s (past +300s renewal + 600s grace):
+        // - c_stop_2 triggers auto_resume (rotates runNonce, stays .running, keeps slot-2)!
+        // - c_stuck_3 is genuinely stuck -> reaped as orphan with elapsedSeconds refreshed to ~4652.2s!
+        let t4652 = t0 + 4_652.2
+        wallClock.withLock { $0 = t4652 }
+        monoClock.withLock { $0 = 24_652.2 }
+        let rep2 = await pipeline.tickBackgroundKeeper(now: t4652)
+        #expect(!rep2.reapedOrphanIds.contains("job-mid-stop"))
+        let rescued = try #require(ledger.getRun("job-mid-stop"))
+        #expect(rescued.status == .running)
+        #expect(rescued.autoResumeCount == 1)
+        #expect(rescued.runNonce != acqResume.runNonce)
+        #expect(rep2.reapedOrphanIds.contains("job-true-stuck"))
+        let reapedStuck = try #require(ledger.getRun("job-true-stuck"))
+        #expect(reapedStuck.status == .cancelled)
+        #expect(reapedStuck.errorReason == "Reaped orphaned slot run (lease expired & inactive).")
+        #expect(abs(reapedStuck.elapsedSeconds - 4_652.2) < 0.05)
     }
 }

@@ -1328,6 +1328,7 @@ struct V590BatchBCoreCapabilityTests {
             $0.capability = SessionExecutionCapability(
                 interactiveState: .displayAsleepUnlocked, isStageParkedForHeadlessOrAsleepUI: true)
             $0.probeResult = .notGenerating
+            $0.readResult = .running(elapsed: 1.0)
         }
         let now = 8_000_000.0
         let pipe = ExecutionPipeline(

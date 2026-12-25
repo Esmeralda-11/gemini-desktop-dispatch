@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import GDDCore
 
@@ -445,5 +446,293 @@ struct V582Batch2CoreTests {
         #expect(slotRun.status == RunStatus.failed)
         #expect(slotRun.lastProgressAt == slotAnchor)
         #expect(slotRun.errorReason?.contains("transient_recovery_exhausted") == true)
+    }
+
+    @Test("P0-3.4.3: reserveEligibleSlot never sweeps <10800s active running slots & atomically cancels >=10800s")
+    func p0ReserveEligibleSlotProtectsActiveRunningAndAtomicallyCancelsExpired() async throws {
+        let root = try makeTempDir("gdd-p0-reserve-atomic")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let wallClock = OSAllocatedUnfairLock<Double>(initialState: 1_800_000_000.0)
+        let monoClock = OSAllocatedUnfairLock<Double>(initialState: 30_000.0)
+
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(
+            ledger: ledger, slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { wallClock.withLock { $0 } },
+            uptimeProvider: { monoClock.withLock { $0 } },
+            monotonicLeaseStore: MonotonicLeaseStore()
+        )
+        let slots = try ws.initSlots(count: 2)
+        let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+
+        let t0 = wallClock.withLock { $0 }
+        let acq1 = try await ws.acquireSlot(
+            mode: "pack", runId: "job-active-slot1", runNonce: String.lowerUUID(),
+            brief: "Active <3h slot", preferredSlot: "slot-1", ttlSec: 1800, authorizedFolders: auth
+        )
+        let marker1 = URL(fileURLWithPath: acq1.slotPath).appendingPathComponent("outputs/keep.md")
+        try Data("must survive sibling acquire".utf8).write(to: marker1, options: .atomic)
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-active-slot1", conversationId: "c_act_1", mode: .task, strategy: .slotPack,
+                status: .running, slotId: "slot-1", leaseId: acq1.leaseId, folder: acq1.slotPath,
+                runNonce: acq1.runNonce, createdAt: t0, updatedAt: t0, lastProgressAt: t0
+            )
+        )
+
+        // Advance +2500s (> 1800s TTL, < 10_800s active cap): acquiring slot-2 MUST NOT sweep slot-1!
+        let t2500 = t0 + 2_500.0
+        wallClock.withLock { $0 = t2500 }
+        monoClock.withLock { $0 = 32_500.0 }
+        let slot1Snap = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(ws.isSlotClaimable(slot1Snap, at: t2500) == false)
+
+        let acq2 = try await ws.acquireSlot(
+            mode: "pack", runId: "job-slot2-long", runNonce: String.lowerUUID(),
+            brief: "Slot 2 task", ttlSec: 1800, authorizedFolders: auth
+        )
+        #expect(acq2.slotId == "slot-2")
+        let slot1AfterSibling = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(slot1AfterSibling.status == "leased" && slot1AfterSibling.leaseId == acq1.leaseId)
+        #expect(FileManager.default.fileExists(atPath: marker1.path) == true)
+        #expect(ledger.getRun("job-active-slot1")?.status == .running)
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-slot2-long", conversationId: "c_long_2", mode: .task, strategy: .slotPack,
+                status: .running, slotId: "slot-2", leaseId: acq2.leaseId, folder: acq2.slotPath,
+                runNonce: acq2.runNonce, createdAt: t2500, updatedAt: t2500, lastProgressAt: t2500
+            )
+        )
+
+        // With both slots < 10_800s and .running, a 3rd acquire throws all-slots-busy without hijacking!
+        await #expect(throws: SecurityError.self) {
+            _ = try await ws.acquireSlot(
+                mode: "pack", runId: "job-blocked-3", runNonce: String.lowerUUID(),
+                brief: "Should fail busy", ttlSec: 1800, authorizedFolders: auth
+            )
+        }
+
+        // Advance slot-1 past 10_800s active cap (keep slot-2 fresh): reclaiming slot-1 atomically cancels
+        // `job-active-slot1` inside the same SQLite transaction with "Slot lease expired and reclaimed."!
+        let t11000 = t0 + 11_000.0
+        wallClock.withLock { $0 = t11000 }
+        monoClock.withLock { $0 = 41_000.0 }
+        _ = ws.renewSlotLease(slotId: "slot-2", expectedLeaseId: acq2.leaseId, ttlSec: 1800, now: t11000)
+        // Reset slot-2 accumulatedActiveSeconds below 10_800s (`t11000 - t2500 == 8_500s < 10_800s`).
+        #expect(
+            ws.isSlotClaimable(
+                try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" }), at: t11000
+            ) == true
+        )
+        let reclaimed = try await ws.acquireSlot(
+            mode: "pack", runId: "job-reclaimer", runNonce: String.lowerUUID(),
+            brief: "Reclaim >3h expired slot-1", ttlSec: 1800, authorizedFolders: auth
+        )
+        #expect(reclaimed.slotId == "slot-1")
+        let oldCancelled = try #require(ledger.getRun("job-active-slot1"))
+        #expect(oldCancelled.status == RunStatus.cancelled)
+        #expect(oldCancelled.errorReason == "Slot lease expired and reclaimed.")
+        #expect(oldCancelled.elapsedSeconds >= 11_000.0)
+        #expect(ledger.getRun("job-slot2-long")?.status == RunStatus.running)
+    }
+
+    @Test("P0-3.4.4: inspect(scope: slots, slot_action: release) atomically cancels owner without reassigned error")
+    func p0ManualSlotReleaseAtomicallyCancelsOwnerAndAvoidsReassignedError() async throws {
+        let root = try makeTempDir("gdd-p0-manual-release")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let clock = OSAllocatedUnfairLock<Double>(initialState: 1_805_000_000.0)
+
+        let driver = SharedMockGeminiDriver(
+            conversationPrefix: "c_p0_rel", defaultTurnState: .running(elapsed: 2.0)
+        )
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(
+            ledger: ledger, slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0 } },
+            uptimeProvider: { clock.withLock { $0 } },
+            monotonicLeaseStore: MonotonicLeaseStore()
+        )
+        let slots = try ws.initSlots(count: 1)
+        await driver.setAuthorizedFolders(slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) })
+        let executor = try ToolExecutor(
+            driver: driver, ledger: ledger, workspace: ws, pollIntervalNanoseconds: 5_000_000,
+            profileStateDir: stateDir, slotsRoot: slotsRoot, nowProvider: { clock.withLock { $0 } }
+        )
+
+        let disp = await executor.execute(
+            name: "dispatch",
+            arguments: .object(["prompt": "Long slot job", "slot_mode": "pack", "detach": true])
+        )
+        let jobId = try #require(disp.payload["job_id"]?.stringValue)
+        #expect(ledger.getRun(jobId)?.status == RunStatus.running)
+
+        clock.withLock { $0 += 95.0 }
+        let relOut = await executor.execute(
+            name: "inspect",
+            arguments: .object(["scope": "slots", "slot_action": "release", "slot": "slot-1"])
+        )
+        #expect(relOut.isError == false)
+        #expect(ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.status == "idle")
+        let cancelled = try #require(ledger.getRun(jobId))
+        #expect(cancelled.status == RunStatus.cancelled)
+        #expect(cancelled.errorReason == "Cancelled by manual slot release.")
+        #expect(cancelled.slotId == nil && cancelled.leaseId == nil)
+        #expect(cancelled.elapsedSeconds >= 94.0)
+
+        clock.withLock { $0 += 10.0 }
+        let keeperRep = await executor.pipeline.tickBackgroundKeeper(now: clock.withLock { $0 })
+        #expect(keeperRep.reapedOrphanIds.isEmpty)
+        #expect(ledger.getRun(jobId)?.errorReason == "Cancelled by manual slot release.")
+    }
+
+    @Test("P0-3.4.5: harvested VerifyGate protection, 4 resubmit fences, no bare revival & post-submit quarantine")
+    func p0HarvestedVerifyProtectionFourResubmitFencesAndPostSubmitQuarantine() async throws {
+        let root = try makeTempDir("gdd-p0-fences")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let slotsRoot = root.appendingPathComponent("slots", isDirectory: true)
+        let wallClock = OSAllocatedUnfairLock<Double>(initialState: 1_810_000_000.0)
+        let monoClock = OSAllocatedUnfairLock<Double>(initialState: 50_000.0)
+
+        let driver = SharedMockGeminiDriver(
+            conversationPrefix: "c_p0_fence", defaultTurnState: .running(elapsed: 1.0)
+        )
+        let ledger = try LedgerStore.persistent(stateDir: stateDir)
+        let ws = WorkspaceEngine(
+            ledger: ledger, slotsRoot: slotsRoot,
+            runsRoot: stateDir.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { wallClock.withLock { $0 } },
+            uptimeProvider: { monoClock.withLock { $0 } },
+            monotonicLeaseStore: MonotonicLeaseStore()
+        )
+        let slots = try ws.initSlots(count: 1)
+        let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        await driver.setAuthorizedFolders(auth)
+        let pipeline = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws, pollIntervalNanoseconds: 5_000_000,
+            nowProvider: { wallClock.withLock { $0 } }, shouldAutoDrainProvider: { false }
+        )
+
+        // 1. Harvest sets status="harvested", renews lease, and keeps slot unclaimable while owner is .running!
+        let t0 = wallClock.withLock { $0 }
+        let staleNonce = String.lowerUUID()
+        let acq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-stale-owner", runNonce: staleNonce,
+            brief: "Build HTML page", preferredSlot: "slot-1", ttlSec: 600, authorizedFolders: auth
+        )
+        let staleRun = RunRecord(
+            runId: "job-stale-owner", conversationId: "c_stale_conv", mode: .task, strategy: .slotPack,
+            model: "carbon", status: .running, deliveryState: .running, maxRework: 2,
+            slotId: "slot-1", leaseId: acq.leaseId, folder: acq.slotPath, workDir: acq.workDir,
+            runNonce: staleNonce, requestedVerifyProfile: VerifyProfile.htmlCheck.rawValue,
+            createdAt: t0, updatedAt: t0, lastProgressAt: t0
+        )
+        try ledger.upsertRun(staleRun)
+        let brokenURL = URL(fileURLWithPath: acq.slotPath).appendingPathComponent("outputs/index.html")
+        try Data("<html><body>no doctype</body></html>".utf8).write(to: brokenURL, options: .atomic)
+        try writeBeaconJSON(
+            at: acq.slotPath, runNonce: staleNonce, status: "done", summary: "Draft",
+            outputs: ["outputs/index.html"]
+        )
+
+        wallClock.withLock { $0 = t0 + 500 }
+        monoClock.withLock { $0 = 50_500 }
+        _ = try await ws.harvest(
+            slotPath: acq.slotPath, slotId: "slot-1", mode: "pack", sourceRepo: nil, baseCommit: nil,
+            branch: nil, runId: staleRun.runId, expectedNonce: staleNonce, expectedLeaseId: acq.leaseId
+        )
+        let harvestedSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(harvestedSlot.status == "harvested")
+        #expect((harvestedSlot.expiresAt ?? 0) >= t0 + 500 + 1800)
+        #expect(ws.isMonotonicLeaseActive(for: harvestedSlot, at: t0 + 700) == true)
+        #expect(ws.isSlotClaimable(harvestedSlot, at: t0 + 700) == false)
+
+        // 2. Forcibly release slot-1 (atomically cancelling `job-stale-owner`) and assign slot-1 to a new owner!
+        _ = try ws.releaseSlot(
+            "slot-1", force: true, cancelOwnerReason: "Cancelled by manual slot release."
+        )
+        #expect(
+            ws.renewSlotLease(slotId: "slot-1", expectedLeaseId: acq.leaseId, now: t0 + 710) == false
+        )
+        let foreignNonce = String.lowerUUID()
+        let foreignAcq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-foreign-owner", runNonce: foreignNonce,
+            brief: "Foreign active job", preferredSlot: "slot-1", ttlSec: 1800, authorizedFolders: auth
+        )
+        try Data("<html><body>broken foreign</body></html>".utf8).write(
+            to: URL(fileURLWithPath: foreignAcq.slotPath).appendingPathComponent("outputs/index.html"),
+            options: .atomic
+        )
+        try writeBeaconJSON(
+            at: foreignAcq.slotPath, runNonce: foreignNonce, status: "done", summary: "Foreign beacon",
+            outputs: ["outputs/index.html"]
+        )
+        let briefURL = URL(fileURLWithPath: foreignAcq.slotPath).appendingPathComponent("BRIEF.md")
+        let beaconURL = URL(fileURLWithPath: foreignAcq.slotPath).appendingPathComponent("STATUS.json")
+        let foreignBriefBefore = try Data(contentsOf: briefURL)
+        let foreignBeaconBefore = try Data(contentsOf: beaconURL)
+        #expect(
+            ws.renewSlotLease(slotId: "slot-1", expectedLeaseId: acq.leaseId, now: t0 + 720) == false
+        )
+
+        // Exercise all 4 resubmit paths against the pre-cancellation `staleRun` value:
+        // (a) Same-conversation auto-resume
+        let outSame = try await pipeline.handleSlotInterruptionFailure(
+            staleRun, reason: "mid_turn_stop", forceNewConversation: false, wallElapsed: 720,
+            autoDrain: false
+        )
+        // (b) Relay new-conversation auto-resume
+        let outRelay = try await pipeline.handleSlotInterruptionFailure(
+            staleRun, reason: "mid_turn_stop", forceNewConversation: true, wallElapsed: 720,
+            autoDrain: false
+        )
+        // (c) VerifyGate rework inside `finalizeSlotRunClaimed` (also test deferred-rework entry!)
+        var deferredStale = staleRun
+        deferredStale.note = ExecutionPipeline.deferredVerifyReworkNote(for: staleNonce)
+        deferredStale.verifyJSON = VerifyOutcome(
+            profile: "html_check", passed: false, summary: "Missing doctype", issues: ["no doctype"]
+        ).toJSON().prettyPrintedJSONString()
+        let outRework = try await pipeline.finalizeSlotRunClaimed(
+            deferredStale, beaconMarkdown: nil, verifyProfile: .htmlCheck, wallElapsed: 720,
+            autoDrain: false
+        )
+        // (d) Slot followup
+        await #expect(throws: SecurityError.self) {
+            _ = try await pipeline.followup(
+                runId: staleRun.runId, conversationId: nil, prompt: "Late followup",
+                approveButton: nil, noWait: true
+            )
+        }
+
+        // Assert zero `driver.submit` calls, zero file corruption on foreign slot, and zero RunRecord revival!
+        #expect((await driver.getSubmittedRequests()).isEmpty)
+        #expect(outSame.status == RunStatus.cancelled)
+        #expect(outRelay.status == RunStatus.cancelled)
+        #expect(outRework.status == RunStatus.cancelled)
+        #expect(ledger.getRun(staleRun.runId)?.status == RunStatus.cancelled)
+        #expect(try Data(contentsOf: briefURL) == foreignBriefBefore)
+        #expect(try Data(contentsOf: beaconURL) == foreignBeaconBefore)
+        let foreignSlotAfter = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(foreignSlotAfter.status == "leased" && foreignSlotAfter.leaseId == foreignAcq.leaseId)
+
+        // 3. Post-submit `onSubmitted` failure in `submitBoundSlotRequest` quarantines slot instead of releasing!
+        struct SimulatedLedgerWriteFailure: Error {}
+        await #expect(throws: SimulatedLedgerWriteFailure.self) {
+            _ = try await pipeline.submitBoundSlotRequest(
+                SubmitRequest(prompt: "Ignite", mode: .task, model: "carbon", folder: foreignAcq.slotPath),
+                workspace: foreignAcq
+            ) { _ in
+                throw SimulatedLedgerWriteFailure()
+            }
+        }
+        let quarantinedAfterThrow = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(quarantinedAfterThrow.status == "quarantined")
+        #expect(quarantinedAfterThrow.convId == "c_p0_fence-1")
     }
 }

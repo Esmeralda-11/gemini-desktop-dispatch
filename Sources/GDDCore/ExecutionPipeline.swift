@@ -257,6 +257,20 @@ public struct ExecutionPipeline: Sendable {
         }
     }
 
+    internal func isForeignSlotOwner(for run: RunRecord) -> Bool {
+        run.slotId.flatMap { sid in ledger.loadAllSlots().first { $0.slotId == sid } }
+            .map { $0.status != "idle" && !Self.slotOwnsRun($0, run) } ?? false
+    }
+
+    internal func restoreRotatedSlotBeaconIfSafe(
+        for run: RunRecord, slotPath: String, oldNonce: String, newNonce: String,
+        backup: (url: URL, data: Data?)
+    ) {
+        guard !isForeignSlotOwner(for: run) else { return }
+        restoreRotatedSlotBeacon(
+            slotPath: slotPath, oldNonce: oldNonce, newNonce: newNonce, backup: backup)
+    }
+
     internal func tryAcquireIfIdle(
         sessionId: String?, authorizedFolders: [AuthorizedFolderEntry],
         _ acquire: (String?) async throws -> AcquiredWorkspace
@@ -374,11 +388,58 @@ public struct ExecutionPipeline: Sendable {
         case cancelledOrLeaseLost
     }
 
+    internal func ownsActiveSlotLease(
+        for run: RunRecord, allowHarvested: Bool = false
+    ) -> Bool {
+        guard let sid = run.slotId, let live = ledger.getRun(run.runId),
+            Self.isSameActiveSlotGeneration(live, as: run),
+            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            Self.slotOwnsRun(slot, live)
+        else { return false }
+        return slot.status == "leased" || (allowHarvested && slot.status == "harvested")
+    }
+
+    internal func mutateActiveSlotGeneration(
+        _ target: RunRecord, allowHarvested: Bool = false, _ body: (inout RunRecord) -> Void
+    ) throws -> (record: RunRecord, mutated: Bool) {
+        try withoutActuallyEscaping(body) { fn in
+            try ledger.withSlotAndRunTransaction { map, readRun, editRun in
+                guard let live = readRun(target.runId),
+                    Self.isSameActiveSlotGeneration(live, as: target),
+                    let sid = live.slotId, let slot = map[sid], Self.slotOwnsRun(slot, live),
+                    slot.status == "leased" || (allowHarvested && slot.status == "harvested"),
+                    let updated = try editRun(target.runId, fn)
+                else { return (readRun(target.runId) ?? target, false) }
+                return (updated, true)
+            }
+        }
+    }
+
+    internal func submitFencedSlotPrompt(
+        _ req: SubmitRequest, for run: RunRecord, allowHarvested: Bool = false
+    ) async throws -> SubmitResult {
+        guard ownsActiveSlotLease(for: run, allowHarvested: allowHarvested) else {
+            throw BoundSlotSubmitAbort.cancelledOrLeaseLost
+        }
+        let sub = try await uiActor.withSerialUI {
+            guard self.ownsActiveSlotLease(for: run, allowHarvested: allowHarvested) else {
+                throw BoundSlotSubmitAbort.cancelledOrLeaseLost
+            }
+            return try await self.driver.submit(req)
+        }
+        if let sid = run.slotId, !sub.conversation.id.isEmpty, sub.conversation.id != run.conversationId {
+            workspace.bindConversation(
+                slotId: sid, convId: sub.conversation.id, expectedLeaseId: run.leaseId)
+        }
+        return sub
+    }
+
     internal func submitBoundSlotRequest<T: Sendable>(
         _ req: SubmitRequest, workspace acq: AcquiredWorkspace,
         preSubmitCheck: (@Sendable () -> Bool)? = nil,
         onSubmitted: @Sendable (SubmitResult) async throws -> T
     ) async throws -> T {
+        let submittedConv = OSAllocatedUnfairLock<String?>(initialState: nil)
         do {
             return try await uiActor.withSerialUI {
                 let leaseValid = ledger.loadAllSlots().contains {
@@ -388,12 +449,19 @@ public struct ExecutionPipeline: Sendable {
                     throw BoundSlotSubmitAbort.cancelledOrLeaseLost
                 }
                 let sub = try await driver.submit(req)
+                submittedConv.withLock { $0 = sub.conversation.id }
                 workspace.bindConversation(
                     slotId: acq.slotId, convId: sub.conversation.id, expectedLeaseId: acq.leaseId)
                 return try await onSubmitted(sub)
             }
         } catch {
-            _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+            if let convId = submittedConv.withLock({ $0 }) {
+                _ = workspace.quarantineSlot(
+                    acq.slotId, expectedLeaseId: acq.leaseId, convId: convId, now: nowProvider(),
+                    ttlSec: WorkspaceEngine.quarantineRetrySeconds)
+            } else {
+                _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+            }
             throw error
         }
     }
