@@ -322,7 +322,7 @@ public struct ExecutionPipeline: Sendable {
         for run: RunRecord, slotPath: String, oldNonce: String, newNonce: String,
         backup: (url: URL, data: Data?)
     ) {
-        guard !isForeignSlotOwner(for: run) else { return }
+        guard ownsActiveSlotLease(for: run, allowHarvested: true) else { return }
         restoreRotatedSlotBeacon(
             slotPath: slotPath, oldNonce: oldNonce, newNonce: newNonce, backup: backup)
     }

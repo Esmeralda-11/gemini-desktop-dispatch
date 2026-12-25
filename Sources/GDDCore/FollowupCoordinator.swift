@@ -309,6 +309,10 @@ extension ExecutionPipeline {
             throw error
         }
 
+        if target.status == .running && !target.strategy.usesSlot {
+            recordAskRunMonotonicActivity(
+                runId: target.runId, wallProgressAt: target.lastProgressAt ?? nowProvider())
+        }
         await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
         if target.status.isTerminal { await autoDrainIfAllowed(true) }
         if holdsClaim, let cid = claimedRunId {

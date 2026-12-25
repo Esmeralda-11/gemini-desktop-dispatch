@@ -141,7 +141,8 @@ extension WorkspaceEngine {
             if run.status == .needsApproval { return false }
             if run.status == .running,
                 activeLeaseElapsedSeconds(
-                    for: slot, wallNow: refWall, fallbackCreatedAt: run.createdAt) < 10_800
+                    for: slot, wallNow: refWall, fallbackCreatedAt: run.createdAt,
+                    runLookup: runLookup) < 10_800
             {
                 return false
             }
@@ -151,7 +152,8 @@ extension WorkspaceEngine {
     }
 
     public func activeLeaseElapsedSeconds(
-        for slot: SlotLeaseRecord, wallNow: Double, fallbackCreatedAt: Double
+        for slot: SlotLeaseRecord, wallNow: Double, fallbackCreatedAt: Double,
+        runLookup: ((String) -> RunRecord?)? = nil
     ) -> Double {
         let persisted = slot.accumulatedActiveSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
         if let leaseId = slot.leaseId,
@@ -161,19 +163,7 @@ extension WorkspaceEngine {
             let liveTail = max(0, effectiveUptime(at: wallNow) - entry.lastSampledUptime)
             return max(persisted ?? 0, entry.accumulatedActiveSeconds + liveTail)
         }
-        if let persisted { return persisted }
-        let bounded = min(max(0, wallNow - fallbackCreatedAt), Self.defaultTTLSeconds)
-        if isActivelyOwnedSlot(slot), let leaseId = slot.leaseId {
-            let nowUptime = effectiveUptime(at: wallNow)
-            let rem = slot.expiresAt.map { $0 - wallNow } ?? 0
-            recordMonotonicLease(
-                slotId: slot.slotId, leaseId: leaseId, runId: slot.runId,
-                wallAcquiredAt: slot.acquiredAt ?? fallbackCreatedAt,
-                wallExpiresAt: slot.expiresAt ?? wallNow,
-                acquiredUptime: nowUptime - bounded, lastSampledUptime: nowUptime,
-                accumulatedActiveSeconds: bounded, expiresAtUptime: nowUptime + rem)
-        }
-        return bounded
+        return persisted ?? min(max(0, wallNow - fallbackCreatedAt), Self.defaultTTLSeconds)
     }
 
     @discardableResult

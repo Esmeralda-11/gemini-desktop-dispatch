@@ -1511,4 +1511,76 @@ struct V590BatchBCoreCapabilityTests {
         #expect(clock.withLock { $0.up } > startConvUp)
         #expect(converged.runId == convPending.runId)
     }
+
+    @Test("Blind-review P1: legacy elapsed read keeps startup seed intact & refreshGrace never loops stuck slots")
+    func blindReviewP1StartupSeedAndBoundedGraceRefresh() async throws {
+        let root = try makeTempDir("gdd-br-p1-grace")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("state", isDirectory: true))
+        let clock = OSAllocatedUnfairLock<(wall: Double, up: Double)>(
+            initialState: (wall: 9_500_000.0, up: 500.0))
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0.wall } },
+            uptimeProvider: { clock.withLock { $0.up } },
+            monotonicLeaseStore: MonotonicLeaseStore())
+        let slots = try ws.initSlots(count: 1)
+        let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        let driver = BatchBExecutableCoreDriver()
+        driver.state.withLock {
+            $0.capability = SessionExecutionCapability(interactiveState: .active)
+        }
+        let pipe = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws,
+            pollIntervalNanoseconds: 5_000_000, nowProvider: { clock.withLock { $0.wall } })
+
+        // 1. Legacy restart after long sleep: calling `activeLeaseElapsedSeconds` first MUST stay read-only
+        //    so `seedStartupLeaseProtection` still seeds the 300s window and keeps grace valid.
+        let acq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-br-seed", runNonce: "nonce-br-seed", brief: "seed",
+            preferredSlot: "slot-1", ttlSec: 1800, authorizedFolders: auth)
+        let t0 = clock.withLock { $0.wall }
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-br-seed", conversationId: "c_br_seed", mode: .task, strategy: .slotPack,
+                status: .running, deliveryState: .running, slotId: acq.slotId, leaseId: acq.leaseId,
+                folder: acq.slotPath, workDir: acq.workDir, runNonce: acq.runNonce,
+                createdAt: t0, updatedAt: t0, lastProgressAt: t0))
+        ws.clearMonotonicLease(slotId: "slot-1")
+        try ledger.withSlotTransaction { map in
+            map["slot-1"]?.accumulatedActiveSeconds = nil
+        }
+        clock.withLock {
+            $0.wall += 20_000.0
+            $0.up += 5.0
+        }
+        let preSeedSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        let elapsedBeforeSeed = ws.activeLeaseElapsedSeconds(
+            for: preSeedSlot, wallNow: clock.withLock { $0.wall }, fallbackCreatedAt: t0)
+        #expect(elapsedBeforeSeed <= WorkspaceEngine.defaultTTLSeconds)
+        let seeded = ws.seedStartupLeaseProtection(now: clock.withLock { $0.wall }, graceSeconds: 300)
+        #expect(seeded == 1)
+        let postSeedSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(ws.isWithinMonotonicPostExpiryGrace(for: postSeedSlot, at: clock.withLock { $0.wall }))
+
+        // 2. Stuck zero-progress slot across cycles: `refreshGraceProtectedLeases` MUST stop renewing
+        //    once `idleAge > defaultTTLSeconds + 600` instead of infinitely renewing every 1800s.
+        let stuckBase = clock.withLock { $0.wall }
+        try ledger.mutateRun("job-br-seed") {
+            $0.lastProgressAt = stuckBase - 3_000.0
+        }
+        _ = ws.renewSlotLease(
+            slotId: "slot-1", expectedLeaseId: acq.leaseId, ttlSec: 1800, now: stuckBase)
+        clock.withLock {
+            $0.wall += 1_900.0
+            $0.up += 1_900.0
+        }
+        let expBefore = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.expiresAt)
+        pipe.refreshGraceProtectedLeases(now: clock.withLock { $0.wall })
+        let expAfter = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.expiresAt)
+        #expect(expAfter == expBefore)
+    }
 }

@@ -279,11 +279,12 @@ extension ExecutionPipeline {
             let hasDisk = Self.hasRecentSlotDiskActivity(
                 slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now)
             let idleAge = max(0, now - (run.lastProgressAt ?? run.createdAt))
+            let withinIdleCap = idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
             let inGrace: Bool =
                 if let rem = workspace.remainingMonotonicLeaseSeconds(for: slot, at: now) {
-                    rem > -600
+                    rem > -600 && withinIdleCap
                 } else {
-                    now <= exp + 600 && idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
+                    now <= exp + 600 && withinIdleCap
                 }
             if run.status == .needsApproval || hasDisk || inGrace {
                 workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now)

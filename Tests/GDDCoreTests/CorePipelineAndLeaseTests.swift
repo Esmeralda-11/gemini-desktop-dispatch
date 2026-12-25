@@ -735,4 +735,46 @@ struct V582Batch2CoreTests {
         #expect(quarantinedAfterThrow.status == "quarantined")
         #expect(quarantinedAfterThrow.convId == "c_p0_fence-1")
     }
+
+    @Test("Blind-review P0: reserveEligibleSlot never deadlocks on harvested+running slot with empty monotonic cache")
+    func blindReviewP0HarvestedRunningSlotAcquireNoDeadlock() async throws {
+        let root = try makeTempDir("gdd-br-p0-harvest-tx")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("state", isDirectory: true))
+        let clock = OSAllocatedUnfairLock<Double>(initialState: 7_500_000.0)
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0 } },
+            uptimeProvider: { clock.withLock { $0 } },
+            monotonicLeaseStore: MonotonicLeaseStore())
+        let slots = try ws.initSlots(count: 2)
+        let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        let acq1 = try await ws.acquireSlot(
+            mode: "pack", runId: "job-harv-1", runNonce: "nonce-harv-1", brief: "verify",
+            preferredSlot: "slot-1", ttlSec: 1800, authorizedFolders: auth)
+        let t0 = clock.withLock { $0 }
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-harv-1", conversationId: "c_harv_1", mode: .task, strategy: .slotPack,
+                status: .running, deliveryState: .running, slotId: acq1.slotId, leaseId: acq1.leaseId,
+                folder: acq1.slotPath, workDir: acq1.workDir, runNonce: acq1.runNonce,
+                createdAt: t0, updatedAt: t0, lastProgressAt: t0))
+        // Simulate harvested verifying slot with expired wall TTL and empty monotonic/persisted cache:
+        ws.clearMonotonicLease(slotId: "slot-1")
+        try ledger.withSlotTransaction { map in
+            map["slot-1"]?.status = "harvested"
+            map["slot-1"]?.expiresAt = t0 - 100
+            map["slot-1"]?.accumulatedActiveSeconds = nil
+        }
+        clock.withLock { $0 += 200 }
+        let acq2 = try await ws.acquireSlot(
+            mode: "pack", runId: "job-harv-2", runNonce: "nonce-harv-2", brief: "second",
+            preferredSlot: nil, ttlSec: 1800, authorizedFolders: auth)
+        #expect(acq2.slotId == "slot-2")
+        let slot1After = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(slot1After.status == "harvested" && slot1After.runId == "job-harv-1")
+    }
 }
