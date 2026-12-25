@@ -179,8 +179,11 @@ extension ExecutionPipeline {
     ) -> [RunRecord] {
         let cutoff = now - max(1, staleAskSeconds)
         return ledger.listStaleRunningAskRuns(olderThanCutoff: cutoff, limit: 100).compactMap { c in
+            let wallProgress = max(c.updatedAt, c.lastProgressAt ?? c.createdAt)
             guard c.status == .running, !c.strategy.usesSlot, c.mode == .ask,
-                max(c.updatedAt, c.lastProgressAt ?? c.createdAt) <= cutoff,
+                wallProgress <= cutoff,
+                !isAskRunAwakeWithinStaleBudget(
+                    runId: c.runId, wallProgressAt: wallProgress, staleAskSeconds: staleAskSeconds),
                 let u = try? ledger.mutateRun(c.runId, {
                     if $0.status == .running && !$0.strategy.usesSlot {
                         $0.status = .cancelled
@@ -188,6 +191,7 @@ extension ExecutionPipeline {
                     }
                 }), u.status == .cancelled
             else { return nil }
+            clearPendingBindTracking(runId: c.runId)
             return u
         }
     }
@@ -275,7 +279,12 @@ extension ExecutionPipeline {
             let hasDisk = Self.hasRecentSlotDiskActivity(
                 slotPath: run.folder ?? slot.path, withinSeconds: 600, now: now)
             let idleAge = max(0, now - (run.lastProgressAt ?? run.createdAt))
-            let inGrace = now <= exp + 600 && idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
+            let inGrace: Bool =
+                if let rem = workspace.remainingMonotonicLeaseSeconds(for: slot, at: now) {
+                    rem > -600
+                } else {
+                    now <= exp + 600 && idleAge <= WorkspaceEngine.defaultTTLSeconds + 600
+                }
             if run.status == .needsApproval || hasDisk || inGrace {
                 workspace.renewSlotLease(slotId: slot.slotId, expectedLeaseId: slot.leaseId, now: now)
             }
@@ -474,9 +483,12 @@ extension ExecutionPipeline {
                 _ = observePendingBindElapsed(
                     runId: run.runId, createdAt: run.createdAt, now: now, isActive: false)
             }
-            if !run.strategy.usesSlot && (now - (run.lastProgressAt ?? run.updatedAt)) >= 15.0 {
-                _ = try? ledger.mutateRun(run.runId) {
-                    if $0.status == .running { $0.lastProgressAt = now }
+            if !run.strategy.usesSlot {
+                recordAskRunMonotonicActivity(runId: run.runId, wallProgressAt: now)
+                if (now - (run.lastProgressAt ?? run.updatedAt)) >= 15.0 {
+                    _ = try? ledger.mutateRun(run.runId) {
+                        if $0.status == .running { $0.lastProgressAt = now }
+                    }
                 }
             }
         }
@@ -572,6 +584,9 @@ extension ExecutionPipeline {
                     if !$0.status.isTerminal { $0.lastProgressAt = now }
                 }
             }
+            return
+        }
+        if workspace.isWithinMonotonicPostExpiryGrace(for: slot, graceSeconds: 600, at: now) {
             return
         }
         guard now > expiresAt + 600 else { return }

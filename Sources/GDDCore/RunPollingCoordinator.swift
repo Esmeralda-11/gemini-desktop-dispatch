@@ -26,12 +26,12 @@ extension ExecutionPipeline {
         verifyProfile: VerifyProfile = .none
     ) async throws -> BatchWaitResult {
         let clampedBudget = deadlineOverrideSeconds ?? TimeInterval(min(1800, max(15, waitSeconds)))
-        let waitStartedAt = Date()
-        let deadline = waitStartedAt.addingTimeInterval(clampedBudget)
+        let waitStartedUptime = loopUptimeNow
+        let deadlineUptime = waitStartedUptime + clampedBudget
         let stopOnAny = waitMode.lowercased() == "any"
-        var lastHeartbeatAt = waitStartedAt
+        var lastHeartbeatUptime = waitStartedUptime
         var states: [String: RunRecord] = [:]
-        var lastImagePollAt: [String: Date] = [:]
+        var lastImagePollUptime: [String: Double] = [:]
         var polls = 0
         for id in runIds {
             guard let rec = ledger.getRun(id) else {
@@ -74,7 +74,7 @@ extension ExecutionPipeline {
                 } else if let checkAX = nextPollAXMode(
                     for: current, idx: idx, polls: polls, multiAsk: multiAsk,
                     sidebarSnap: sidebarSnap, liveSelectedId: liveSelectedId,
-                    lastPollAt: &lastImagePollAt, waitStartedAt: waitStartedAt,
+                    lastPollUptime: &lastImagePollUptime, waitStartedUptime: waitStartedUptime,
                     fallbackInterval: fallbackInterval)
                 {
                     let updated = try await pollSingleRunOnce(
@@ -97,23 +97,26 @@ extension ExecutionPipeline {
                     didProgress = true
                 }
             }
-            if allSettled || (stopOnAny && anyTerminalOrApproval) || Date() >= deadline { break }
+            let curUptime = loopUptimeNow
+            if allSettled || (stopOnAny && anyTerminalOrApproval) || curUptime >= deadlineUptime {
+                break
+            }
             if let hbInterval = progressHeartbeatSeconds, hbInterval > 0,
-                Date().timeIntervalSince(lastHeartbeatAt) >= hbInterval
+                (curUptime - lastHeartbeatUptime) >= hbInterval
             {
-                lastHeartbeatAt = Date()
+                lastHeartbeatUptime = curUptime
                 let snapRuns = runIds.compactMap { states[$0] }
                 let activeParts = snapRuns.filter { !$0.status.isTerminal }.map {
                     "\($0.runId)(\($0.status.rawValue)\($0.slotId.map { ":\($0)" } ?? ""))"
                 }.joined(separator: ", ")
                 let termCount = snapRuns.filter(\.status.isTerminal).count
-                let elapsedSec = Int(lastHeartbeatAt.timeIntervalSince(waitStartedAt))
+                let elapsedSec = Int(max(0, lastHeartbeatUptime - waitStartedUptime))
                 StderrLog.write(
                     "[gdd wait] \(elapsedSec)s elapsed: \(termCount)/\(runIds.count) terminal; "
                         + "pending: \(activeParts)")
             }
             polls += 1
-            let remaining = max(0.01, deadline.timeIntervalSinceNow)
+            let remaining = max(0.01, deadlineUptime - loopUptimeNow)
             let toSlotTarget: (RunRecord) -> (slotPath: String, expectedNonce: String)? = { run in
                 (run.status == .running && run.strategy.usesSlot)
                     ? run.folder.map { ($0, run.runNonce) } : nil
@@ -131,14 +134,14 @@ extension ExecutionPipeline {
                     }
                 }
                 let hadTerminalBefore = hasTerminalBeacon()
-                let watchStarted = Date()
+                let watchStartedUptime = loopUptimeNow
                 await workspace.waitForAnyBeaconEvent(
                     slots: slotTargets,
                     maxWait: min(remaining, min(5.0, baseSec * Double(min(12, polls)))))
                 if !didProgress && !(!hadTerminalBefore && hasTerminalBeacon())
-                    && Date().timeIntervalSince(watchStarted) < 0.01 && !Task.isCancelled
+                    && (loopUptimeNow - watchStartedUptime) < 0.01 && !Task.isCancelled
                 {
-                    let backoff = min(max(0.0, deadline.timeIntervalSinceNow), baseSec)
+                    let backoff = min(max(0.0, deadlineUptime - loopUptimeNow), baseSec)
                     if backoff > 0 {
                         try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
                     }
@@ -181,7 +184,8 @@ extension ExecutionPipeline {
     private func nextPollAXMode(
         for current: RunRecord, idx: Int, polls: Int, multiAsk: Bool,
         sidebarSnap: SidebarReadySnapshot, liveSelectedId: String?,
-        lastPollAt: inout [String: Date], waitStartedAt: Date, fallbackInterval: TimeInterval
+        lastPollUptime: inout [String: Double], waitStartedUptime: Double,
+        fallbackInterval: TimeInterval
     ) -> Bool? {
         if current.strategy.usesSlot {
             // Slot runs check lock-free STATUS.json on every wakeup; AX fallback runs every 6th poll.
@@ -193,9 +197,10 @@ extension ExecutionPipeline {
             let isReady =
                 sidebarSnap.readyIds.contains(current.conversationId)
                 || liveSelectedId == current.conversationId
-            let sinceLast = Date().timeIntervalSince(lastPollAt[current.runId] ?? waitStartedAt)
+            let nowUp = loopUptimeNow
+            let sinceLast = nowUp - (lastPollUptime[current.runId] ?? waitStartedUptime)
             guard isReady || sinceLast >= fallbackInterval else { return nil }
-            lastPollAt[current.runId] = Date()
+            lastPollUptime[current.runId] = nowUp
         }
         return true
     }
@@ -789,6 +794,9 @@ extension ExecutionPipeline {
         }
         switch turn {
         case .running(let elapsed):
+            if !active.strategy.usesSlot {
+                recordAskRunMonotonicActivity(runId: active.runId, wallProgressAt: now)
+            }
             let renewSlot =
                 active.strategy.usesSlot && active.slotId != nil && (now - active.updatedAt) >= 60
             if renewSlot, let sid = active.slotId {

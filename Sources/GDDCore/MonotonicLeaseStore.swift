@@ -103,6 +103,16 @@ extension WorkspaceEngine {
         (remainingMonotonicLeaseSeconds(for: slot, at: wallNow, runLookup: runLookup) ?? 0) > 0
     }
 
+    public func isWithinMonotonicPostExpiryGrace(
+        for slot: SlotLeaseRecord, graceSeconds: Double = 600.0, at wallNow: Double? = nil,
+        runLookup: ((String) -> RunRecord?)? = nil
+    ) -> Bool {
+        guard let rem = remainingMonotonicLeaseSeconds(for: slot, at: wallNow, runLookup: runLookup) else {
+            return false
+        }
+        return rem > -max(0, graceSeconds)
+    }
+
     internal static func matchesPendingApprovalOwner(
         slot: SlotLeaseRecord, run: RunRecord?
     ) -> Bool {
@@ -151,7 +161,19 @@ extension WorkspaceEngine {
             let liveTail = max(0, effectiveUptime(at: wallNow) - entry.lastSampledUptime)
             return max(persisted ?? 0, entry.accumulatedActiveSeconds + liveTail)
         }
-        return persisted ?? max(0, wallNow - fallbackCreatedAt)
+        if let persisted { return persisted }
+        let bounded = min(max(0, wallNow - fallbackCreatedAt), Self.defaultTTLSeconds)
+        if isActivelyOwnedSlot(slot), let leaseId = slot.leaseId {
+            let nowUptime = effectiveUptime(at: wallNow)
+            let rem = slot.expiresAt.map { $0 - wallNow } ?? 0
+            recordMonotonicLease(
+                slotId: slot.slotId, leaseId: leaseId, runId: slot.runId,
+                wallAcquiredAt: slot.acquiredAt ?? fallbackCreatedAt,
+                wallExpiresAt: slot.expiresAt ?? wallNow,
+                acquiredUptime: nowUptime - bounded, lastSampledUptime: nowUptime,
+                accumulatedActiveSeconds: bounded, expiresAtUptime: nowUptime + rem)
+        }
+        return bounded
     }
 
     @discardableResult
