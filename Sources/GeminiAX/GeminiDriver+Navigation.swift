@@ -234,36 +234,263 @@ extension GeminiDriver {
             }
     }
 
+    internal static let composerToolbarSkipRoles: Set<String> = nonControlRoles.union(["AXRow", "AXTable"])
+    internal static let composerSearchMaxDepth = 14
+
+    private static let sendButtonNormalizedLabels: Set<String> = [
+        "send", "submit", "send message", "send prompt",
+        "提交", "发送", "发送消息",
+    ]
+
+    private static let micButtonNormalizedLabels: Set<String> = [
+        "microphone", "use microphone", "voice input", "dictate",
+        "麦克风", "使用麦克风", "语音输入",
+    ]
+
+    private static func nodeContainsObjectReplacement(_ node: AXNode) -> Bool {
+        [node.title, node.description, node.value, node.help].compactMap { $0 }
+            .contains { $0.contains("\u{FFFC}") }
+    }
+
+    private static func normalizedToolbarButtonCandidates(_ node: AXNode) -> [String] {
+        let rawCandidates = node.textCandidates + [node.help].compactMap { $0?.trimmed }.filter { !$0.isEmpty }
+        return rawCandidates.map(GeminiSelectors.normalizeControlLabel)
+    }
+
+    private static func hasDisqualifiedToolbarButtonIdentifier(
+        _ ident: String, extraDisqualifiedPrefixes: [String]
+    ) -> Bool {
+        ident.hasPrefix("sidebar.")
+            || ident.hasPrefix("copy-button")
+            || ident.hasPrefix("code-widget")
+            || ident.hasPrefix("tab_stop_model_selector")
+            || ident.hasPrefix("chat-input-mode")
+            || extraDisqualifiedPrefixes.contains(where: { ident.hasPrefix($0) })
+    }
+
+    internal static func isComposerInputCandidateNode(_ node: AXNode) -> Bool {
+        guard node.role == "AXTextArea" || node.role == "AXTextField" else { return false }
+        return !(node.identifier?.hasPrefix("code-widget") ?? false)
+    }
+
+    internal static func isPreferredComposerInputNode(_ node: AXNode) -> Bool {
+        guard isComposerInputCandidateNode(node) else { return false }
+        if GeminiSelectors.isImageGenComposerInput(node) { return true }
+        let labels = [node.description, node.title, node.help, node.value].compactMap { $0?.lowercased() }
+        return labels.contains { text in
+            GeminiSelectors.composerPreferredNames.contains { text.contains($0) }
+        }
+    }
+
+    internal static func selectPreferredComposerCandidate<Element>(
+        _ candidates: [(element: Element, node: AXNode)]
+    ) -> Element? {
+        let eligible = candidates.filter { isComposerInputCandidateNode($0.node) }
+        if let preferred = eligible.first(where: { isPreferredComposerInputNode($0.node) }) {
+            return preferred.element
+        }
+        if let lastTextArea = eligible.last(where: { $0.node.role == "AXTextArea" }) {
+            return lastTextArea.element
+        }
+        return eligible.last?.element
+    }
+
+    internal static func isSendButtonNode(_ node: AXNode) -> Bool {
+        if let ident = node.identifier {
+            if hasDisqualifiedToolbarButtonIdentifier(
+                ident, extraDisqualifiedPrefixes: ["stop_button", "mic_button"])
+            {
+                return false
+            }
+            if ident == "send_button" || ident.hasPrefix("send_button-") {
+                return true
+            }
+        }
+        guard node.role == "AXButton",
+            !nodeContainsObjectReplacement(node),
+            !GeminiSelectors.isCodeWidgetButton(node)
+        else { return false }
+        return normalizedToolbarButtonCandidates(node).contains { sendButtonNormalizedLabels.contains($0) }
+    }
+
+    internal static func isMicButtonNode(_ node: AXNode) -> Bool {
+        if let ident = node.identifier {
+            if hasDisqualifiedToolbarButtonIdentifier(
+                ident, extraDisqualifiedPrefixes: ["stop_button", "send_button"])
+            {
+                return false
+            }
+            if ident == "mic_button" || ident.hasPrefix("mic_button-") {
+                return true
+            }
+        }
+        guard node.role == "AXButton",
+            !nodeContainsObjectReplacement(node),
+            !GeminiSelectors.isCodeWidgetButton(node)
+        else { return false }
+        return normalizedToolbarButtonCandidates(node).contains { micButtonNormalizedLabels.contains($0) }
+    }
+
+    internal static func isStopButtonNode(_ node: AXNode) -> Bool {
+        if let ident = node.identifier {
+            if hasDisqualifiedToolbarButtonIdentifier(
+                ident, extraDisqualifiedPrefixes: ["send_button", "mic_button"])
+            {
+                return false
+            }
+            if ident == "stop_button" || ident.hasPrefix("stop_button-") {
+                return node.enabled != false
+            }
+        }
+        guard !nodeContainsObjectReplacement(node), !GeminiSelectors.isCodeWidgetButton(node) else {
+            return false
+        }
+        return GeminiSelectors.isStopGeneratingButton(node)
+    }
+
+    internal static func resolveComposerToolbarControl<Container, Output>(
+        in rightPane: Container,
+        maxParentHops: Int = 4,
+        containerMaxDepth: Int = 5,
+        fallbackMaxDepth: Int = 8,
+        locateComposer: (Container) -> Container?,
+        parentOf: (Container) -> Container?,
+        isSameContainer: (Container, Container) -> Bool,
+        searchInContainer: (Container, Int) -> Output?
+    ) -> Output? {
+        if let composer = locateComposer(rightPane) {
+            var current = parentOf(composer)
+            for _ in 0..<max(0, maxParentHops) {
+                guard let container = current, !isSameContainer(container, rightPane) else { break }
+                if let hit = searchInContainer(container, containerMaxDepth) {
+                    return hit
+                }
+                current = parentOf(container)
+            }
+        }
+        return searchInContainer(rightPane, fallbackMaxDepth)
+    }
+
+    private final class IndexedAXNodeBox {
+        let node: AXNode
+        weak var parent: IndexedAXNodeBox?
+        var children: [IndexedAXNodeBox] = []
+
+        init(node: AXNode, parent: IndexedAXNodeBox? = nil) {
+            self.node = node
+            self.parent = parent
+            self.children = (node.children ?? []).map { IndexedAXNodeBox(node: $0, parent: self) }
+        }
+    }
+
+    private static func findAllIndexedNodes(
+        in root: IndexedAXNodeBox,
+        maxDepth: Int,
+        skipRoles: Set<String>,
+        matching predicate: (AXNode) -> Bool
+    ) -> [IndexedAXNodeBox] {
+        var matches: [IndexedAXNodeBox] = []
+        func walk(_ box: IndexedAXNodeBox, depth: Int) {
+            guard !skipRoles.contains(box.node.role) else { return }
+            if predicate(box.node) { matches.append(box) }
+            guard depth < maxDepth else { return }
+            for child in box.children {
+                walk(child, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return matches
+    }
+
+    private static func findFirstIndexedNode(
+        in root: IndexedAXNodeBox,
+        maxDepth: Int,
+        skipRoles: Set<String>,
+        matching predicate: (AXNode) -> Bool
+    ) -> IndexedAXNodeBox? {
+        func walk(_ box: IndexedAXNodeBox, depth: Int) -> IndexedAXNodeBox? {
+            guard !skipRoles.contains(box.node.role) else { return nil }
+            if predicate(box.node) { return box }
+            guard depth < maxDepth else { return nil }
+            for child in box.children {
+                if let hit = walk(child, depth: depth + 1) { return hit }
+            }
+            return nil
+        }
+        return walk(root, depth: 0)
+    }
+
+    internal static func findComposerToolbarButtonNode(
+        in rightPane: AXNode,
+        maxParentHops: Int = 4,
+        containerMaxDepth: Int = 5,
+        fallbackMaxDepth: Int = 8,
+        matching predicate: (AXNode) -> Bool
+    ) -> AXNode? {
+        let rootBox = IndexedAXNodeBox(node: rightPane)
+        return resolveComposerToolbarControl(
+            in: rootBox,
+            maxParentHops: maxParentHops,
+            containerMaxDepth: containerMaxDepth,
+            fallbackMaxDepth: fallbackMaxDepth,
+            locateComposer: { paneBox in
+                let candidates = findAllIndexedNodes(
+                    in: paneBox, maxDepth: composerSearchMaxDepth, skipRoles: composerToolbarSkipRoles,
+                    matching: isComposerInputCandidateNode
+                ).map { (element: $0, node: $0.node) }
+                return selectPreferredComposerCandidate(candidates)
+            },
+            parentOf: { $0.parent },
+            isSameContainer: { $0 === $1 },
+            searchInContainer: { containerBox, maxDepth in
+                findFirstIndexedNode(
+                    in: containerBox, maxDepth: maxDepth, skipRoles: composerToolbarSkipRoles,
+                    matching: predicate
+                )?.node
+            }
+        )
+    }
+
+    internal static func findSendButtonNode(in rightPane: AXNode) -> AXNode? {
+        findComposerToolbarButtonNode(in: rightPane, matching: isSendButtonNode)
+    }
+
     internal func findComposerToolbarLiveButton(
         in rightPane: AXUIElement, matching predicate: (AXNode) -> Bool
     ) -> AXUIElement? {
-        if let composer = findComposerLiveElement(in: rightPane) {
-            var current: AXUIElement? = ax.parentElement(of: composer)
-            for _ in 0..<4 {
-                guard let container = current, !CFEqual(container, rightPane) else { break }
-                if let hit = findFirst(in: container, maxDepth: 5, matching: predicate)
-                { return hit }
-                current = ax.parentElement(of: container)
+        Self.resolveComposerToolbarControl(
+            in: rightPane,
+            locateComposer: { self.findComposerLiveElement(in: $0) },
+            parentOf: { self.ax.parentElement(of: $0) },
+            isSameContainer: { CFEqual($0, $1) },
+            searchInContainer: { container, maxDepth in
+                self.findFirst(
+                    in: container, maxDepth: maxDepth, skipRoles: Self.composerToolbarSkipRoles,
+                    matching: predicate)
             }
-        }
-        return findFirst(in: rightPane, maxDepth: 8, matching: predicate)
+        )
     }
 
     internal func findComposerLiveElement(in root: AXUIElement) -> AXUIElement? {
-        let candidates = findAll(in: root, maxDepth: 10) { $0.role == "AXTextArea" || $0.role == "AXTextField" }
-        return candidates.first(where: { el in
-            let n = ax.readShallowNode(el)
-            let label = (n.description ?? n.title ?? n.value ?? "").lowercased()
-            return GeminiSelectors.composerPreferredNames.contains { label.contains($0) }
-        }) ?? candidates.first
+        let elements = findAll(
+            in: root, maxDepth: Self.composerSearchMaxDepth, skipRoles: Self.composerToolbarSkipRoles,
+            matching: Self.isComposerInputCandidateNode
+        )
+        guard !elements.isEmpty else { return nil }
+        let candidates = elements.map { (element: $0, node: ax.readShallowNode($0)) }
+        return Self.selectPreferredComposerCandidate(candidates)
     }
 
     internal func findSendLiveButton(in rightPane: AXUIElement) -> AXUIElement? {
-        findFirst(in: rightPane, maxDepth: 6) {
-            $0.identifier == "send_button"
-                || ($0.role == "AXButton"
-                    && ["send", "submit", "提交", "发送"].contains(
-                        GeminiSelectors.normalizeControlLabel($0.primaryLabel ?? "")))
-        }
+        findComposerToolbarLiveButton(in: rightPane, matching: Self.isSendButtonNode)
+    }
+
+    internal func findMicLiveButton(in rightPane: AXUIElement) -> AXUIElement? {
+        findComposerToolbarLiveButton(in: rightPane, matching: Self.isMicButtonNode)
+    }
+
+    internal func findComposerStopLiveButton(in rightPane: AXUIElement) -> AXUIElement? {
+        findComposerToolbarLiveButton(in: rightPane, matching: Self.isStopButtonNode)
+            ?? findStopGeneratingButton(in: rightPane)
     }
 }
