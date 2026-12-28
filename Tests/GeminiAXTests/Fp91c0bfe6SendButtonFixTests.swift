@@ -282,7 +282,9 @@ struct Fp91c0bfe6SendButtonFixTests {
 
     // MARK: - 3. formatSendGateTimeoutMessage & awaitSendButtonReadyWithDiagnostics
 
-    @Test("formatSendGateTimeoutMessage preserves legacy format and awaitSendButtonReadyWithDiagnostics handles stop_button grace")
+    @Test(
+        "formatSendGateTimeoutMessage keeps legacy format and awaitSendButtonReady handles stop_button grace"
+    )
     func sendGateDiagnosticsAndTransientStopButtonGrace() async throws {
         // 1. Legacy format (nil optional diagnostics) stays 100% unchanged.
         let legacyMsg = GeminiDriver.formatSendGateTimeoutMessage(
