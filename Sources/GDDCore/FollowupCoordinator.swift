@@ -53,25 +53,10 @@ extension ExecutionPipeline {
                     "Job '\(ex.runId)' is currently queued waiting for a slot; "
                         + "wait for it to start or cancel it before sending a follow-up.")
             }
-            if ex.strategy.usesSlot {
-                let disowned =
-                    ex.slotId.flatMap { sid in
-                        ledger.loadAllSlots().first { $0.slotId == sid }
-                    }.map { $0.status != "leased" || !Self.slotOwnsRun($0, ex) } ?? true
-                if ex.deliveryState != .running || ex.status.isTerminal || disowned {
-                    let resumable =
-                        ex.partialSnapshotPath != nil
-                        && (ex.status == .failed || ex.status == .cancelled)
-                    let hint =
-                        resumable
-                        ? "Call continue(action: \"resume\", job_id: \"\(ex.runId)\") "
-                            + "to restore from partial snapshot, or start a new conversation."
-                        : "Start a new conversation instead of sending a task follow-up "
-                            + "to a released physical slot."
-                    throw SecurityError.invalidPath(
-                        "Slot for job '\(ex.runId)' (status=\(ex.status.rawValue)) "
-                            + "has already been released. \(hint)")
-                }
+            if ex.strategy.usesSlot,
+                ex.deliveryState != .running || ex.status.isTerminal || !ownsActiveSlotLease(for: ex)
+            {
+                throw Self.releasedSlotFollowupError(ex)
             }
         }
         let convRef: ConversationRef
@@ -135,6 +120,9 @@ extension ExecutionPipeline {
             throw blocked.error
         }
 
+        if let ex = existing, ex.strategy.usesSlot {
+            try verifyAndRenewFollowupSlotLease(for: ex)
+        }
         let rotatedNonce: String? =
             (existing?.strategy.usesSlot == true && (cleanApproveBtn == nil || isFileBusApproval))
             ? String.lowerUUID() : nil
@@ -162,20 +150,12 @@ extension ExecutionPipeline {
         }
         try Task.checkCancellation()
 
-        var backedUpBeacon: (url: URL, data: Data)?
+        var backedUpBeacon: (url: URL, data: Data?)?
         if let ex = existing, ex.strategy.usesSlot, let slotPath = ex.folder {
+            try verifyAndRenewFollowupSlotLease(for: ex)
             if let newNonce = rotatedNonce {
-                let bURL = slotPath.dirURL.appendingPathComponent("STATUS.json")
-                if !Security.isSymlink(bURL.path), let data = try? Data(contentsOf: bURL) {
-                    backedUpBeacon = (bURL, data)
-                }
-                workspace.removeStaleBeacon(slotPath: slotPath)
-                workspace.updateBriefNonce(
+                backedUpBeacon = rotateSlotBeacon(
                     slotPath: slotPath, oldNonce: ex.runNonce, newNonce: newNonce)
-            }
-            if let sid = ex.slotId {
-                workspace.renewSlotLease(
-                    slotId: sid, expectedLeaseId: ex.leaseId, now: nowProvider())
             }
         }
 
@@ -217,6 +197,9 @@ extension ExecutionPipeline {
                     if !wasCancelled, self.ledger.getRun(ex.runId)?.status == .cancelled {
                         throw CancellationError()
                     }
+                    if ex.strategy.usesSlot, !self.ownsActiveSlotLease(for: ex) {
+                        throw Self.releasedSlotFollowupError(self.ledger.getRun(ex.runId) ?? ex)
+                    }
                     if cleanApproveBtn != nil, !isFileBusApproval,
                         let latest = self.ledger.getRun(ex.runId), latest.status != .needsApproval
                     {
@@ -250,15 +233,17 @@ extension ExecutionPipeline {
                             connectedApp: validApp))
                 }
                 let resolvedConv = !sub.conversation.id.isEmpty ? sub.conversation.id : ex.conversationId
+                var slotLeaseKept = true
                 if ex.strategy.usesSlot, let sid = ex.slotId {
                     if !resolvedConv.isEmpty && resolvedConv != ex.conversationId {
                         self.workspace.bindConversation(
                             slotId: sid, convId: resolvedConv, expectedLeaseId: ex.leaseId)
                     }
-                    self.workspace.renewSlotLease(
+                    slotLeaseKept = self.workspace.renewSlotLease(
                         slotId: sid, restoreLeased: true, expectedLeaseId: ex.leaseId, now: now)
                 }
                 return try self.ledger.mutateRun(ex.runId) { rec in
+                    if ex.strategy.usesSlot && !slotLeaseKept { return }
                     // Preserve concurrent cancellation (and terminal transitions on UI approvals); for normal
                     // replies, Turn 2 has already been sent so natural Turn-1 completion must still reopen.
                     if cleanApproveBtn != nil && !isFileBusApproval {
@@ -316,15 +301,18 @@ extension ExecutionPipeline {
             if !didSubmitBox.withLock({ $0 }),
                 let newNonce = rotatedNonce, let ex = existing, let slotPath = ex.folder
             {
-                workspace.updateBriefNonce(
-                    slotPath: slotPath, oldNonce: newNonce, newNonce: ex.runNonce)
-                if let backup = backedUpBeacon, !Security.isSymlink(backup.url.path) {
-                    try? GDDPaths.atomicWritePrivate(backup.data, to: backup.url)
-                }
+                let bURL = slotPath.dirURL.appendingPathComponent("STATUS.json")
+                restoreRotatedSlotBeaconIfSafe(
+                    for: ex, slotPath: slotPath, oldNonce: ex.runNonce, newNonce: newNonce,
+                    backup: backedUpBeacon ?? (bURL, nil))
             }
             throw error
         }
 
+        if target.status == .running && !target.strategy.usesSlot {
+            recordAskRunMonotonicActivity(
+                runId: target.runId, wallProgressAt: target.lastProgressAt ?? nowProvider())
+        }
         await releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
         if target.status.isTerminal { await autoDrainIfAllowed(true) }
         if holdsClaim, let cid = claimedRunId {
@@ -332,6 +320,25 @@ extension ExecutionPipeline {
             holdsClaim = false
         }
         return try await finishOrAwait(target, noWait: noWait, waitSeconds: waitSeconds)
+    }
+
+    private static func releasedSlotFollowupError(_ ex: RunRecord) -> SecurityError {
+        let resumable = ex.partialSnapshotPath != nil && (ex.status == .failed || ex.status == .cancelled)
+        let hint =
+            resumable
+            ? "Call continue(action: \"resume\", job_id: \"\(ex.runId)\") "
+                + "to restore from partial snapshot, or start a new conversation."
+            : "Start a new conversation instead of sending a task follow-up to a released physical slot."
+        return .invalidPath(
+            "Slot for job '\(ex.runId)' (status=\(ex.status.rawValue)) has already been released. \(hint)")
+    }
+
+    private func verifyAndRenewFollowupSlotLease(for ex: RunRecord) throws {
+        guard let sid = ex.slotId, ownsActiveSlotLease(for: ex),
+            workspace.renewSlotLease(slotId: sid, expectedLeaseId: ex.leaseId, now: nowProvider())
+        else {
+            throw Self.releasedSlotFollowupError(ledger.getRun(ex.runId) ?? ex)
+        }
     }
 
     private func stageFollowupSlotFiles(

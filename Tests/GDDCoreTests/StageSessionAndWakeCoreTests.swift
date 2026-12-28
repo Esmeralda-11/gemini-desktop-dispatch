@@ -1328,6 +1328,7 @@ struct V590BatchBCoreCapabilityTests {
             $0.capability = SessionExecutionCapability(
                 interactiveState: .displayAsleepUnlocked, isStageParkedForHeadlessOrAsleepUI: true)
             $0.probeResult = .notGenerating
+            $0.readResult = .running(elapsed: 1.0)
         }
         let now = 8_000_000.0
         let pipe = ExecutionPipeline(
@@ -1360,5 +1361,226 @@ struct V590BatchBCoreCapabilityTests {
         let rep2 = await pipe.tickBackgroundKeeper(now: now)
         #expect(rep2.reapedOrphanIds.contains("job-asleep-orphan"))
         #expect(ledger.getRun("job-asleep-orphan")?.status == .cancelled)
+    }
+
+    @Test(
+        "P1-3.4.7: +7200s sleep wall jump preserves pending bind, converge/await, Ask reap & 600s grace"
+    )
+    func p1SleepWallJumpPreservesMonotonicBudgetsAndGrace() async throws {
+        let root = try makeTempDir("gdd-p1-sleep-mono")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("state", isDirectory: true))
+        let clock = OSAllocatedUnfairLock<(wall: Double, up: Double)>(
+            initialState: (wall: 9_000_000.0, up: 1_000.0))
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0.wall } },
+            uptimeProvider: { clock.withLock { $0.up } },
+            monotonicLeaseStore: MonotonicLeaseStore())
+        let slots = try ws.initSlots(count: 1)
+        let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        let driver = BatchBExecutableCoreDriver()
+        driver.state.withLock {
+            $0.capability = SessionExecutionCapability(interactiveState: .active)
+            $0.probeResult = .notGenerating
+            $0.readResult = .running(elapsed: 1.0)
+        }
+        let pipe = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws,
+            pollIntervalNanoseconds: 5_000_000, pendingConversationTimeoutSeconds: 20.0,
+            nowProvider: { clock.withLock { $0.wall } })
+
+        // 1. `observePendingBindElapsed`: +7200s sleep wall jump with +2s uptime stays well under 20s timeout,
+        //    and explicit lock-screen `isActive: false` pause still deducts cleanly.
+        let t0 = clock.withLock { $0.wall }
+        let e1 = pipe.observePendingBindElapsed(
+            runId: "job-p1-bind", createdAt: t0 - 3, now: t0, isActive: true)
+        #expect(e1 >= 2.9 && e1 <= 3.1)
+        clock.withLock {
+            $0.wall += 7_200.0
+            $0.up += 2.0
+        }
+        let e2 = pipe.observePendingBindElapsed(
+            runId: "job-p1-bind", createdAt: t0 - 3, now: clock.withLock { $0.wall }, isActive: true)
+        #expect(e2 >= 4.9 && e2 <= 5.1)
+        clock.withLock {
+            $0.wall += 60.0
+            $0.up += 60.0
+        }
+        _ = pipe.observePendingBindElapsed(
+            runId: "job-p1-bind", createdAt: t0 - 3, now: clock.withLock { $0.wall }, isActive: false)
+        clock.withLock {
+            $0.wall += 100.0
+            $0.up += 100.0
+        }
+        let e3 = pipe.observePendingBindElapsed(
+            runId: "job-p1-bind", createdAt: t0 - 3, now: clock.withLock { $0.wall }, isActive: true)
+        #expect(e3 >= 4.9 && e3 <= 5.1)
+
+        // 2. `reapStaleRuns`: live Ask run created via `upsertAndReturn` survives +7200s wall sleep (+2s awake),
+        //    and is only reaped once awake uptime actually passes `staleAskSeconds`.
+        let askStartWall = clock.withLock { $0.wall }
+        let askRun = try pipe.upsertAndReturn(
+            RunRecord(
+                runId: "job-p1-ask", conversationId: "c_p1_ask", mode: .ask, strategy: .ask,
+                status: .running, createdAt: askStartWall, updatedAt: askStartWall,
+                lastProgressAt: askStartWall))
+        clock.withLock {
+            $0.wall += 7_200.0
+            $0.up += 2.0
+        }
+        let reapedAfterSleep = pipe.reapStaleRuns(
+            staleAskSeconds: 3600, now: clock.withLock { $0.wall })
+        #expect(reapedAfterSleep.isEmpty)
+        #expect(ledger.getRun(askRun.runId)?.status == .running)
+        clock.withLock {
+            $0.wall += 3_605.0
+            $0.up += 3_605.0
+        }
+        let reapedAfterAwake = pipe.reapStaleRuns(
+            staleAskSeconds: 3600, now: clock.withLock { $0.wall })
+        #expect(reapedAfterAwake.map(\.runId) == [askRun.runId])
+
+        // 3. Monotonic 600s post-expiry grace survives lid-close sleep at expiry edge,
+        //    and missing monotonic entry after restart stays bounded to defaultTTLSeconds.
+        let acq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-p1-slot", runNonce: "nonce-p1-slot", brief: "sleep grace",
+            preferredSlot: "slot-1", ttlSec: 1800, authorizedFolders: auth)
+        let slotStartWall = clock.withLock { $0.wall }
+        let slotRun = RunRecord(
+            runId: "job-p1-slot", conversationId: "c_p1_slot", mode: .task, strategy: .slotPack,
+            status: .running, deliveryState: .running, slotId: acq.slotId, leaseId: acq.leaseId,
+            folder: acq.slotPath, workDir: acq.workDir, runNonce: acq.runNonce,
+            createdAt: slotStartWall, updatedAt: slotStartWall, lastProgressAt: slotStartWall)
+        try ledger.upsertRun(slotRun)
+        // Advance to 10s past 1800s TTL (inside 600s awake grace), then sleep +7200s wall / +2s uptime.
+        clock.withLock {
+            $0.wall += 1_810.0
+            $0.up += 1_810.0
+        }
+        clock.withLock {
+            $0.wall += 7_200.0
+            $0.up += 2.0
+        }
+        let liveSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(ws.isWithinMonotonicPostExpiryGrace(for: liveSlot, graceSeconds: 600, at: clock.withLock { $0.wall }))
+        let graceTick = await pipe.tickBackgroundKeeper(now: clock.withLock { $0.wall })
+        #expect(graceTick.reapedOrphanIds.isEmpty)
+        #expect(ledger.getRun("job-p1-slot")?.status == .running)
+
+        // Clear monotonic table & persisted accumulatedActiveSeconds to simulate legacy restart + wall jump:
+        ws.clearMonotonicLease(slotId: "slot-1")
+        try ledger.withSlotTransaction { map in
+            map["slot-1"]?.accumulatedActiveSeconds = nil
+        }
+        let unseededSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        let boundedElapsed = ws.activeLeaseElapsedSeconds(
+            for: unseededSlot, wallNow: clock.withLock { $0.wall } + 20_000.0,
+            fallbackCreatedAt: slotStartWall)
+        #expect(boundedElapsed <= WorkspaceEngine.defaultTTLSeconds)
+
+        // 4. `convergePendingConversationBeforeNextTrack` & `awaitRuns` rely on `uptimeProvider`,
+        //    so a +7200s wall-clock jump with steady uptime never prematurely exhausts their budget.
+        let convPending = RunRecord(
+            runId: "job-p1-conv", conversationId: "pending-p1", mode: .ask, strategy: .ask,
+            status: .running, createdAt: clock.withLock { $0.wall },
+            updatedAt: clock.withLock { $0.wall })
+        try ledger.upsertRun(convPending)
+        clock.withLock { $0.wall += 7_200.0 }
+        let awaitPipe = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws,
+            pollIntervalNanoseconds: 5_000_000, deadlineOverrideSeconds: 0.05,
+            pendingConversationTimeoutSeconds: 0.05,
+            nowProvider: { clock.withLock { $0.wall } },
+            loopUptimeProvider: { clock.withLock { $0.up } })
+        Task {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+            clock.withLock { $0.up += 0.1 }
+        }
+        let awaited = try await awaitPipe.awaitRuns(runIds: [convPending.runId], waitSeconds: 15)
+        #expect(awaited.runs.count == 1)
+        let startConvUp = clock.withLock { $0.up }
+        Task {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+            clock.withLock { $0.up += 0.1 }
+        }
+        let converged = await awaitPipe.convergePendingConversationBeforeNextTrack(convPending)
+        #expect(clock.withLock { $0.up } > startConvUp)
+        #expect(converged.runId == convPending.runId)
+    }
+
+    @Test("Blind-review P1: legacy elapsed read keeps startup seed intact & refreshGrace never loops stuck slots")
+    func blindReviewP1StartupSeedAndBoundedGraceRefresh() async throws {
+        let root = try makeTempDir("gdd-br-p1-grace")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try LedgerStore.persistent(
+            stateDir: root.appendingPathComponent("state", isDirectory: true))
+        let clock = OSAllocatedUnfairLock<(wall: Double, up: Double)>(
+            initialState: (wall: 9_500_000.0, up: 500.0))
+        let ws = WorkspaceEngine(
+            ledger: ledger,
+            slotsRoot: root.appendingPathComponent("slots", isDirectory: true),
+            runsRoot: root.appendingPathComponent("runs", isDirectory: true),
+            wallNowProvider: { clock.withLock { $0.wall } },
+            uptimeProvider: { clock.withLock { $0.up } },
+            monotonicLeaseStore: MonotonicLeaseStore())
+        let slots = try ws.initSlots(count: 1)
+        let auth = slots.map { AuthorizedFolderEntry(path: $0.path, name: $0.slotId) }
+        let driver = BatchBExecutableCoreDriver()
+        driver.state.withLock {
+            $0.capability = SessionExecutionCapability(interactiveState: .active)
+        }
+        let pipe = ExecutionPipeline(
+            driver: driver, ledger: ledger, workspace: ws,
+            pollIntervalNanoseconds: 5_000_000, nowProvider: { clock.withLock { $0.wall } })
+
+        // 1. Legacy restart after long sleep: calling `activeLeaseElapsedSeconds` first MUST stay read-only
+        //    so `seedStartupLeaseProtection` still seeds the 300s window and keeps grace valid.
+        let acq = try await ws.acquireSlot(
+            mode: "pack", runId: "job-br-seed", runNonce: "nonce-br-seed", brief: "seed",
+            preferredSlot: "slot-1", ttlSec: 1800, authorizedFolders: auth)
+        let t0 = clock.withLock { $0.wall }
+        try ledger.upsertRun(
+            RunRecord(
+                runId: "job-br-seed", conversationId: "c_br_seed", mode: .task, strategy: .slotPack,
+                status: .running, deliveryState: .running, slotId: acq.slotId, leaseId: acq.leaseId,
+                folder: acq.slotPath, workDir: acq.workDir, runNonce: acq.runNonce,
+                createdAt: t0, updatedAt: t0, lastProgressAt: t0))
+        ws.clearMonotonicLease(slotId: "slot-1")
+        try ledger.withSlotTransaction { map in
+            map["slot-1"]?.accumulatedActiveSeconds = nil
+        }
+        clock.withLock {
+            $0.wall += 20_000.0
+            $0.up += 5.0
+        }
+        let preSeedSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        let elapsedBeforeSeed = ws.activeLeaseElapsedSeconds(
+            for: preSeedSlot, wallNow: clock.withLock { $0.wall }, fallbackCreatedAt: t0)
+        #expect(elapsedBeforeSeed <= WorkspaceEngine.defaultTTLSeconds)
+        let seeded = ws.seedStartupLeaseProtection(now: clock.withLock { $0.wall }, graceSeconds: 300)
+        #expect(seeded == 1)
+        let postSeedSlot = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" })
+        #expect(ws.isWithinMonotonicPostExpiryGrace(for: postSeedSlot, at: clock.withLock { $0.wall }))
+
+        // 2. Stuck zero-progress slot across cycles: `refreshGraceProtectedLeases` MUST stop renewing
+        //    once `idleAge > defaultTTLSeconds + 600` instead of infinitely renewing every 1800s.
+        let stuckBase = clock.withLock { $0.wall }
+        try ledger.mutateRun("job-br-seed") {
+            $0.lastProgressAt = stuckBase - 3_000.0
+        }
+        _ = ws.renewSlotLease(
+            slotId: "slot-1", expectedLeaseId: acq.leaseId, ttlSec: 1800, now: stuckBase)
+        clock.withLock {
+            $0.wall += 1_900.0
+            $0.up += 1_900.0
+        }
+        let expBefore = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.expiresAt)
+        pipe.refreshGraceProtectedLeases(now: clock.withLock { $0.wall })
+        let expAfter = try #require(ledger.loadAllSlots().first { $0.slotId == "slot-1" }?.expiresAt)
+        #expect(expAfter == expBefore)
     }
 }

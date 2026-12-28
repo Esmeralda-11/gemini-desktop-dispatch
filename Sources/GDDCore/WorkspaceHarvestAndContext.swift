@@ -332,11 +332,18 @@ extension WorkspaceEngine {
                 }
             }
         }
+        var harvestedLeaseId: String?
         mutateSlot(slotId, expectedLeaseId: expectedLeaseId) { rec in
-            guard rec.status != "idle", rec.status != "releasing",
+            guard rec.status != "idle", rec.status != "releasing", rec.status != "quarantined",
                 rec.runId == nil || rec.runId == runId
             else { return }
             rec.status = "harvested"
+            harvestedLeaseId = rec.leaseId
+        }
+        if let harvestedLeaseId {
+            renewSlotLease(
+                slotId: slotId, expectedLeaseId: harvestedLeaseId,
+                ttlSec: max(600, Self.defaultTTLSeconds))
         }
         return HarvestReport(
             slotId: slotId, mode: mode, branch: branch, aheadCommits: aheadCommits,

@@ -251,16 +251,23 @@ struct Batch1RegressionTests {
         #expect(ledger.getRun(run4Queued.runId)?.status == .running)
         #expect(ledger.getRun(run4Queued.runId)?.slotId == run2SlotId)
 
-        // 4. Orphan reap when stopTurn fails -> transitions slot to "quarantined", and 10m (600s) hard cap releases it!
+        // 4. Orphan reap requires 2 consecutive `.notGenerating` probes, transitions unstopped slot to
+        //    "quarantined", and 10m (600s) hard cap releases it!
         let run4Live = try #require(ledger.getRun(run4Queued.runId))
         let slot1Id = try #require(run1.slotId)
         await driver.setStopTurnResult(false, for: run4Live.conversationId)
-        let orphanTickTime = t0 + 3000
-        clock.withLock { $0 = orphanTickTime }
+        let orphanTick1Time = t0 + 3000
+        clock.withLock { $0 = orphanTick1Time }
         try ledger.withSlotTransaction { map in
-            map[slot1Id]?.expiresAt = orphanTickTime + 1800
-            map[run2SlotId]?.expiresAt = orphanTickTime - 700
+            map[slot1Id]?.expiresAt = orphanTick1Time + 3600
+            map[run2SlotId]?.expiresAt = orphanTick1Time - 700
         }
+        let orphanTick1 = await pipeline.tickBackgroundKeeper(now: orphanTick1Time)
+        #expect(orphanTick1.reapedOrphanIds.isEmpty)
+        #expect(ledger.getRun(run4Live.runId)?.status == .running)
+
+        let orphanTickTime = orphanTick1Time + 905
+        clock.withLock { $0 = orphanTickTime }
         let orphanReport = await pipeline.tickBackgroundKeeper(now: orphanTickTime)
         #expect(orphanReport.reapedOrphanIds.contains(run4Live.runId))
         let orphanQSlot = try #require(ledger.loadAllSlots().first { $0.slotId == run2SlotId })

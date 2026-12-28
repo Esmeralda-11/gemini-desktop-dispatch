@@ -75,10 +75,7 @@ extension ExecutionPipeline {
     ) async throws -> RunRecord {
         if let stale = staleOrSupersededRun(for: current) { return stale }
         var snap = fallbackSnapshot ?? current.partialSnapshotPath
-        let foreignOwner =
-            current.slotId.flatMap { sid in ledger.loadAllSlots().first { $0.slotId == sid } }
-            .map { $0.status != "idle" && !Self.slotOwnsRun($0, current) } ?? false
-        if !foreignOwner, let slotPath = current.folder {
+        if !isForeignSlotOwner(for: current), let slotPath = current.folder {
             snap =
                 (try? await workspace.snapshotPartial(
                     slotPath: slotPath, runId: current.runId, tag: snapshotTag)) ?? snap
@@ -153,13 +150,18 @@ extension ExecutionPipeline {
                     current, reason: normReason, snapshotTag: "final", note: exhaustedNote,
                     wallElapsed: wallElapsed, autoDrain: autoDrain)
             }
+            func keepLease() -> Bool {
+                ownsActiveSlotLease(for: current)
+                    && workspace.renewSlotLease(
+                        slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId,
+                        now: nowProvider())
+            }
+            guard keepLease() else { return ledger.getRun(current.runId) ?? current }
             let attempt = current.autoResumeCount + 1
             let snap = try? await workspace.snapshotPartial(
                 slotPath: slotPath, runId: current.runId, tag: "attempt-\(attempt)")
             try Task.checkCancellation()
-            workspace.renewSlotLease(
-                slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId,
-                now: nowProvider())
+            guard keepLease() else { return ledger.getRun(current.runId) ?? current }
             let newNonce = String.lowerUUID()
             let cleanReason = Security.scrubSecrets(normReason)
             let backup = rotateSlotBeacon(
@@ -169,10 +171,22 @@ extension ExecutionPipeline {
             var didRetryRelay = false
             defer {
                 if !nonceSettled {
-                    restoreRotatedSlotBeacon(
-                        slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce,
-                        backup: backup)
+                    restoreRotatedSlotBeaconIfSafe(
+                        for: current, slotPath: slotPath, oldNonce: current.runNonce,
+                        newNonce: newNonce, backup: backup)
                 }
+            }
+            func failIfOwned(_ rsn: String, note: String, requiresStop: Bool = true) async throws -> RunRecord {
+                guard ownsActiveSlotLease(for: current) else {
+                    return ledger.getRun(current.runId) ?? current
+                }
+                workspace.updateBriefNonce(
+                    slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
+                nonceSettled = true
+                return try await failAndReleaseSlot(
+                    current, reason: rsn, snapshotTag: "final", fallbackSnapshot: snap,
+                    note: note, wallElapsed: wallElapsed, autoDrain: autoDrain,
+                    requiresTurnStop: requiresStop)
             }
             var oldConvMissing = false
             if !forceNewConversation && !current.conversationId.isEmpty {
@@ -183,35 +197,32 @@ extension ExecutionPipeline {
                     prompt: samePrompt, mode: .task, model: current.model, level: nil, folder: nil,
                     conversation: current.conversationRef)
                 do {
-                    resumedSub = try await uiActor.withSerialUI { try await driver.submit(sameReq) }
+                    resumedSub = try await submitFencedSlotPrompt(sameReq, for: current)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch BoundSlotSubmitAbort.cancelledOrLeaseLost {
+                    return ledger.getRun(current.runId) ?? current
                 } catch DriverError.conversationNotFound {
                     oldConvMissing = true
-                    resumedSub = nil
-                } catch {
-                    resumedSub = nil
-                }
+                } catch {}
             }
             if resumedSub == nil {
+                guard ownsActiveSlotLease(for: current) else {
+                    return ledger.getRun(current.runId) ?? current
+                }
                 if !oldConvMissing, !current.conversationId.isEmpty {
                     let prevStopped =
-                        (await driver.sessionExecutionCapability()).allowsUIAutomation
-                        ? ((try? await uiActor.withSerialUI {
+                        (await withSerialUIIfAutomationAllowed {
+                            guard self.ownsActiveSlotLease(for: current) else { return false }
                             let cid = await self.resolvePendingSlotConversationLocked(
                                 current, slotId: slotId)
                             return await self.driver.stopTurn(cid, allowUnminimize: false)
-                        }) ?? false) : false
+                        }) ?? false
                     if !prevStopped {
-                        workspace.updateBriefNonce(
-                            slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
-                        nonceSettled = true
-                        return try await failAndReleaseSlot(
-                            current,
-                            reason: "auto_resume_prev_turn_unstopped (cause: \(cleanReason))",
-                            snapshotTag: "final", fallbackSnapshot: snap,
+                        return try await failIfOwned(
+                            "auto_resume_prev_turn_unstopped (cause: \(cleanReason))",
                             note: "previous conversation could not be stopped before relay; slot quarantined.",
-                            wallElapsed: wallElapsed, autoDrain: autoDrain, requiresTurnStop: true)
+                            requiresStop: true)
                     }
                 }
                 let relayPrompt =
@@ -225,12 +236,13 @@ extension ExecutionPipeline {
                 var lastRelayErr: Error?
                 for retryIdx in 0..<2 {
                     do {
-                        resumedSub = try await submitBoundOrThrow(
-                            relayReq, slotId: slotId, expectedLeaseId: current.leaseId)
+                        resumedSub = try await submitFencedSlotPrompt(relayReq, for: current)
                         lastRelayErr = nil
                         break
                     } catch is CancellationError {
                         throw CancellationError()
+                    } catch BoundSlotSubmitAbort.cancelledOrLeaseLost {
+                        return ledger.getRun(current.runId) ?? current
                     } catch {
                         lastRelayErr = error
                         guard retryIdx == 0, Self.isRetryableRelaySubmitError(error) else { break }
@@ -240,13 +252,9 @@ extension ExecutionPipeline {
                     }
                 }
                 if resumedSub == nil, let relayErr = lastRelayErr {
-                    workspace.updateBriefNonce(
-                        slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
-                    nonceSettled = true
                     let doc = await driver.doctor(includeModels: false, includeFolders: false)
                     let docNotes =
-                        doc.notes.isEmpty
-                        ? "none" : Security.scrubSecrets(doc.notes.joined(separator: " | "))
+                        doc.notes.isEmpty ? "none" : Security.scrubSecrets(doc.notes.joined(separator: " | "))
                     let safeErr = Security.scrubSecrets(
                         FailureReasonSanitizer.sanitize(
                             relayErr.localizedDescription, stage: "auto_resume_relay_submit",
@@ -258,58 +266,38 @@ extension ExecutionPipeline {
                         + "force_new=\(forceNewConversation), retried=\(didRetryRelay), "
                         + "app_running=\(doc.appRunning), ax_trusted=\(doc.axTrusted), "
                         + "doctor_notes=\(docNotes)"
-                    return try await failAndReleaseSlot(
-                        current,
-                        reason: "auto_resume_submit_failed: \(safeErr) (cause: \(cleanReason); diag: \(diag))",
-                        snapshotTag: "final", fallbackSnapshot: snap,
+                    return try await failIfOwned(
+                        "auto_resume_submit_failed: \(safeErr) (cause: \(cleanReason); diag: \(diag))",
                         note:
                             "auto_resume_relay_failed (\(attempt)/\(maxAllowed)); "
-                            + "call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover.",
-                        wallElapsed: wallElapsed, autoDrain: autoDrain)
+                            + "call continue(action: \"resume\", job_id: \"\(current.runId)\") to recover.")
                 }
             }
             guard let sub = resumedSub else {
-                workspace.updateBriefNonce(
-                    slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
-                nonceSettled = true
-                return try await failAndReleaseSlot(
-                    current, reason: normReason, snapshotTag: "final", note: exhaustedNote,
-                    wallElapsed: wallElapsed, autoDrain: autoDrain)
+                return try await failIfOwned(normReason, note: exhaustedNote)
             }
-            let now = Date.nowUnix
-            if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
-                workspace.bindConversation(
-                    slotId: slotId, convId: sub.conversation.id, expectedLeaseId: current.leaseId)
+            let now = nowProvider()
+            _ = workspace.renewSlotLease(
+                slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId, now: now)
+            let outcome = try mutateActiveSlotGeneration(current) {
+                $0.status = .running
+                $0.deliveryState = .running
+                $0.conversationId = sub.conversation.id
+                $0.runNonce = newNonce
+                $0.autoResumeCount = attempt
+                $0.ignoredDomDoneCount = 0
+                $0.consecutiveTransientCount = 0
+                $0.lastProgressAt = now
+                $0.errorReason = nil
+                $0.elapsedSeconds = wallElapsed
+                $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
+                $0.note =
+                    "auto_resume \(attempt)/\(maxAllowed)"
+                    + (didRetryRelay ? " (relay_retried)" : "")
             }
-            let updated =
-                try ledger.mutateRun(current.runId) {
-                    $0.status = .running
-                    $0.deliveryState = .running
-                    $0.conversationId = sub.conversation.id
-                    $0.runNonce = newNonce
-                    $0.autoResumeCount = attempt
-                    $0.ignoredDomDoneCount = 0
-                    $0.consecutiveTransientCount = 0
-                    $0.lastProgressAt = now
-                    $0.errorReason = nil
-                    $0.elapsedSeconds = wallElapsed
-                    $0.partialSnapshotPath = snap ?? $0.partialSnapshotPath
-                    $0.note =
-                        "auto_resume \(attempt)/\(maxAllowed)"
-                        + (didRetryRelay ? " (relay_retried)" : "")
-                } ?? current
-            nonceSettled = true
-            return updated
+            nonceSettled = outcome.mutated
+            return outcome.record
         }
-    }
-
-    internal func submitBoundOrThrow(
-        _ req: SubmitRequest, slotId: String, expectedLeaseId: String? = nil
-    ) async throws -> SubmitResult {
-        let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
-        workspace.bindConversation(
-            slotId: slotId, convId: sub.conversation.id, expectedLeaseId: expectedLeaseId)
-        return sub
     }
 
     internal static func slotOutputsContainAnyFile(slotPath: String) -> Bool {
@@ -501,10 +489,20 @@ extension ExecutionPipeline {
                     $0.note = Self.deferredVerifyReworkNote(for: current.runNonce)
                 }
             }
+            guard ownsActiveSlotLease(for: current, allowHarvested: true),
+                workspace.renewSlotLease(
+                    slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId,
+                    now: nowProvider())
+            else { return ledger.getRun(current.runId) ?? current }
             let nextRound = current.reworkCount + 1
             let newNonce = String.lowerUUID()
             let backup = rotateSlotBeacon(
                 slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce)
+            func rollbackBeacon() {
+                restoreRotatedSlotBeaconIfSafe(
+                    for: current, slotPath: slotPath, oldNonce: current.runNonce,
+                    newNonce: newNonce, backup: backup)
+            }
             let reworkMsg =
                 "宿主机本地质检未通过（第 \(nextRound) 轮定向修复，仅修以下报错，不要扩大范围）：\n"
                 + "- 校验项：\(verifyOut.profile)\n- 摘要：\(verifyOut.summary)\n"
@@ -515,16 +513,16 @@ extension ExecutionPipeline {
                 prompt: reworkMsg, mode: .task, model: current.model, level: nil, folder: slotPath,
                 conversation: current.conversationRef)
             do {
-                let sub = try await uiActor.withSerialUI { try await driver.submit(req) }
-                if !sub.conversation.id.isEmpty && sub.conversation.id != current.conversationId {
-                    workspace.bindConversation(
-                        slotId: slotId, convId: sub.conversation.id, expectedLeaseId: current.leaseId)
-                }
+                let sub = try await submitFencedSlotPrompt(req, for: current)
                 let reworkNow = nowProvider()
-                workspace.renewSlotLease(
+                guard workspace.renewSlotLease(
                     slotId: slotId, restoreLeased: true, expectedLeaseId: current.leaseId,
                     now: reworkNow)
-                return try mutateActiveGeneration(current) {
+                else {
+                    rollbackBeacon()
+                    return ledger.getRun(current.runId) ?? current
+                }
+                let outcome = try mutateActiveSlotGeneration(current) {
                     $0.stage = previousStage
                     $0.status = .running
                     $0.deliveryState = .running
@@ -540,12 +538,19 @@ extension ExecutionPipeline {
                     $0.elapsedSeconds = wallElapsed
                     $0.lastProgressAt = reworkNow
                 }
+                if !outcome.mutated { rollbackBeacon() }
+                return outcome.record
             } catch is CancellationError {
-                restoreRotatedSlotBeacon(
-                    slotPath: slotPath, oldNonce: current.runNonce, newNonce: newNonce,
-                    backup: backup)
+                rollbackBeacon()
                 throw CancellationError()
+            } catch BoundSlotSubmitAbort.cancelledOrLeaseLost {
+                rollbackBeacon()
+                return ledger.getRun(current.runId) ?? current
             } catch {
+                guard ownsActiveSlotLease(for: current) else {
+                    rollbackBeacon()
+                    return ledger.getRun(current.runId) ?? current
+                }
                 workspace.updateBriefNonce(
                     slotPath: slotPath, oldNonce: newNonce, newNonce: current.runNonce)
                 return try await failAndReleaseSlot(

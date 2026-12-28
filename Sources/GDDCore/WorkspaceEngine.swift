@@ -202,18 +202,9 @@ public struct WorkspaceEngine: Sendable {
         let nowUptime = effectiveUptime(at: now)
         let reserveTTL = min(max(120, ttlSec), 300)
         let leaseId = "lease-\(String.lowerUUID(prefix: 10))"
-        var pendingRunsById = Dictionary(
-            uniqueKeysWithValues: ledger.listPendingApprovalRuns(limit: 256).map { ($0.runId, $0) }
-        )
-        for rid in existing.compactMap(\.runId) where pendingRunsById[rid] == nil {
-            if let run = ledger.getRun(rid), run.status == .needsApproval {
-                pendingRunsById[rid] = run
-            }
-        }
         var otherExpired: [(slotId: String, reclaimLeaseId: String, dir: URL)] = []
-        var expiredRuns: [String] = []
-        let (slotId, slotDir, branch) = try ledger.withSlotTransaction {
-            map -> (String, URL, String?) in
+        let (slotId, slotDir, branch) = try ledger.withSlotAndRunTransaction {
+            map, getRunInTx, mutateRunInTx -> (String, URL, String?) in
             let matchedAuth = authorizedFolders.flatMap { auth in
                 auth.isEmpty
                     ? nil
@@ -223,14 +214,9 @@ public struct WorkspaceEngine: Sendable {
                 if let matchedAuth, !matchedAuth.isEmpty { matchedAuth } else { Set(map.keys) }
             func isClaimableInTx(_ sid: String) -> Bool {
                 guard eligible.contains(sid), let rec = map[sid] else { return false }
-                if rec.status == "idle" { return true }
-                if let rid = rec.runId,
-                    Self.matchesPendingApprovalOwner(slot: rec, run: pendingRunsById[rid])
-                {
-                    return false
+                return withoutActuallyEscaping(getRunInTx) {
+                    isSlotClaimable(rec, at: now, runLookup: $0)
                 }
-                if isMonotonicLeaseActive(for: rec, at: now) { return false }
-                return rec.isClaimable(at: now)
             }
             guard
                 let targetId = (preferredSlot.flatMap { isClaimableInTx($0) ? $0 : nil }) ?? map.keys
@@ -241,18 +227,31 @@ public struct WorkspaceEngine: Sendable {
                 throw SecurityError.invalidPath(
                     "All \(eligible.count) slots are busy; wait for a slot or release one.")
             }
+            var expiredRuns: [(slotId: String, leaseId: String?, runId: String)] = []
             if let prev = map[targetId], prev.status != "idle", isClaimableInTx(targetId),
                 let rid = prev.runId
             {
-                expiredRuns.append(rid)
+                expiredRuns.append((targetId, prev.leaseId, rid))
             }
             for (k, rec) in map where k != targetId && rec.status != "idle" && isClaimableInTx(k) {
                 let rLease = "reclaim-\(String.lowerUUID(prefix: 8))"
                 otherExpired.append((k, rLease, rec.path.dirURL))
-                if let rid = rec.runId { expiredRuns.append(rid) }
+                if let rid = rec.runId { expiredRuns.append((k, rec.leaseId, rid)) }
                 map[k] = SlotLeaseRecord(
                     slotId: k, path: rec.path, inode: Self.inode(of: rec.path), status: "releasing",
                     leaseId: rLease, acquiredAt: now, expiresAt: now + 120)
+            }
+            for exp in expiredRuns {
+                _ = try mutateRunInTx(exp.runId) { rec in
+                    guard !rec.status.isTerminal,
+                        rec.slotId == nil || rec.slotId == exp.slotId || rec.slotId == "claiming",
+                        rec.leaseId == nil || rec.leaseId == exp.leaseId
+                    else { return }
+                    rec.status = .cancelled
+                    rec.elapsedSeconds = max(rec.elapsedSeconds, max(0, now - rec.createdAt))
+                    rec.errorReason = "Slot lease expired and reclaimed."
+                    rec.clearApproval()
+                }
             }
             let targetPath =
                 map[targetId]?.path
@@ -265,9 +264,9 @@ public struct WorkspaceEngine: Sendable {
             map[targetId] = SlotLeaseRecord(
                 slotId: targetId, path: dir.path, inode: Self.inode(of: dir.path), status: "acquiring",
                 leaseId: leaseId, mode: mode, owner: "gdd-v5", runId: runId, convId: nil,
-                sourceRepo: sourceRepo,
-                baseRef: baseRef, baseCommit: nil, branch: br, workDir: dir.path, acquiredAt: now,
-                expiresAt: now + reserveTTL)
+                sourceRepo: sourceRepo, baseRef: baseRef, baseCommit: nil, branch: br,
+                workDir: dir.path, acquiredAt: now, expiresAt: now + reserveTTL,
+                accumulatedActiveSeconds: 0)
             return (targetId, dir, br)
         }
         recordMonotonicLease(
@@ -275,28 +274,27 @@ public struct WorkspaceEngine: Sendable {
             wallAcquiredAt: now, wallExpiresAt: now + reserveTTL,
             acquiredUptime: nowUptime, expiresAtUptime: nowUptime + reserveTTL)
         for item in otherExpired {
-            clearMonotonicLease(slotId: item.slotId)
-            if (try? Self.cleanChildrenPreservingRoot(item.dir)) != nil {
-                try? ledger.withSlotTransaction { map in
-                    if map[item.slotId]?.status == "releasing"
-                        && map[item.slotId]?.leaseId == item.reclaimLeaseId
-                    {
-                        map[item.slotId] = Self.idleSlotRecord(item.slotId, dir: item.dir)
-                    }
-                }
-            }
-        }
-        for rid in expiredRuns {
-            _ = try? ledger.mutateRun(rid) {
-                if !$0.status.isTerminal {
-                    $0.status = .cancelled
-                    $0.errorReason = "Slot lease expired and reclaimed."
-                }
-            }
+            _ = try? finishReleasingSlot(
+                item.slotId, dir: item.dir, releaseLeaseId: item.reclaimLeaseId)
         }
         return ReservedSlot(
             slotId: slotId, leaseId: leaseId, slotDir: slotDir, branch: branch,
             acquiredAt: now, acquiredUptime: nowUptime)
+    }
+
+    private func finishReleasingSlot(
+        _ slotId: String, dir: URL, releaseLeaseId: String, clearLeaseId: String? = nil
+    ) throws -> SlotLeaseRecord {
+        clearMonotonicLease(slotId: slotId, expectedLeaseId: clearLeaseId)
+        _ = try Self.cleanChildrenPreservingRoot(dir)
+        return try ledger.withSlotTransaction { map in
+            let idle = Self.idleSlotRecord(slotId, dir: dir)
+            if map[slotId]?.status == "releasing" && map[slotId]?.leaseId == releaseLeaseId {
+                map[slotId] = idle
+                return idle
+            }
+            return map[slotId] ?? idle
+        }
     }
 
     private func materializeSlot(
@@ -323,9 +321,9 @@ public struct WorkspaceEngine: Sendable {
                 map[res.slotId] = SlotLeaseRecord(
                     slotId: res.slotId, path: res.slotDir.path, inode: Self.inode(of: res.slotDir.path),
                     status: "leased", leaseId: res.leaseId, mode: mode, owner: "gdd-v5", runId: runId,
-                    convId: nil,
-                    sourceRepo: mat.repo, baseRef: baseRef, baseCommit: mat.commit, branch: res.branch,
-                    workDir: mat.workDir.path, acquiredAt: res.acquiredAt, expiresAt: leasedWallExp)
+                    convId: nil, sourceRepo: mat.repo, baseRef: baseRef, baseCommit: mat.commit,
+                    branch: res.branch, workDir: mat.workDir.path, acquiredAt: res.acquiredAt,
+                    expiresAt: leasedWallExp, accumulatedActiveSeconds: 0)
             }
             recordMonotonicLease(
                 slotId: res.slotId, leaseId: res.leaseId, runId: runId,
@@ -734,11 +732,15 @@ public struct WorkspaceEngine: Sendable {
         return rs?.exitCode == 0 && cl?.exitCode == 0
     }
 
-    public func releaseSlot(_ slotOrLease: String, force: Bool = true) throws -> SlotLeaseRecord {
+    public func releaseSlot(
+        _ slotOrLease: String, force: Bool = true, cancelOwnerReason: String? = nil,
+        onOwnerCancelled: ((RunStatus) -> Void)? = nil
+    ) throws -> SlotLeaseRecord {
         let isLease = slotOrLease.hasPrefix("lease-")
         let now = wallNowProvider()
         let relLease = "release-\(String.lowerUUID(prefix: 8))"
-        let target = try ledger.withSlotTransaction { map -> (key: String, dir: URL) in
+        let target = try ledger.withSlotAndRunTransaction {
+            map, _, mutateRunInTx -> (key: String, dir: URL) in
             guard
                 let key = map.keys.first(where: {
                     isLease
@@ -750,22 +752,28 @@ public struct WorkspaceEngine: Sendable {
                 throw SecurityError.invalidPath(
                     "Slot '\(key)' has not been harvested; pass force=true or harvest first.")
             }
+            if let reason = cancelOwnerReason, let rid = rec.runId {
+                let prevRec = rec
+                _ = try mutateRunInTx(rid) { run in
+                    guard !run.status.isTerminal, ExecutionPipeline.slotOwnsRun(prevRec, run) else {
+                        return
+                    }
+                    onOwnerCancelled?(run.status)
+                    run.status = .cancelled
+                    run.elapsedSeconds = max(run.elapsedSeconds, max(0, now - run.createdAt))
+                    ExecutionPipeline.clearSlotBindingFields(&run, clearSpec: true)
+                    run.clearApproval()
+                    run.errorReason = reason
+                }
+            }
             rec.status = "releasing"
             rec.leaseId = relLease
+            rec.runId = nil
             rec.expiresAt = now + 120
             map[key] = rec
             return (key, rec.path.dirURL)
         }
-        clearMonotonicLease(slotId: target.key)
-        _ = try Self.cleanChildrenPreservingRoot(target.dir)
-        return try ledger.withSlotTransaction { map in
-            let idle = Self.idleSlotRecord(target.key, dir: target.dir)
-            if map[target.key]?.status == "releasing" && map[target.key]?.leaseId == relLease {
-                map[target.key] = idle
-                return idle
-            }
-            return map[target.key] ?? idle
-        }
+        return try finishReleasingSlot(target.key, dir: target.dir, releaseLeaseId: relLease)
     }
 
     public static func inode(of path: String) -> UInt64? {

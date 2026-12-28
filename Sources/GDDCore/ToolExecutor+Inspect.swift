@@ -198,8 +198,12 @@ extension ToolExecutor {
                             "Session namespace isolation: slot '\(m.slotId)' is leased by another client session.",
                             errorCode: GDDEngine.sessionMismatchErrorCode)
                     }
+                    var wasNeedsApproval = false
                     let released = try pipeline.workspace.releaseSlot(
-                        s, force: args["force"]?.boolValue ?? true)
+                        s, force: args["force"]?.boolValue ?? true,
+                        cancelOwnerReason: "Cancelled by manual slot release.",
+                        onOwnerCancelled: { wasNeedsApproval = ($0 == .needsApproval) })
+                    await pipeline.releaseApprovalHoldIfCleared(wasNeedsApproval: wasNeedsApproval)
                     _ = await pipeline.drainQueueIfPossible()
                     return ToolCallOutcome(
                         payload: .object([

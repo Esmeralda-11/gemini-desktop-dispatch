@@ -583,8 +583,16 @@ extension GeminiDriver {
             let hasStopBtn: () -> Bool = {
                 self.findStopGeneratingButton(in: self.rightPane(in: window)) != nil
             }
+            let trailingRows: () -> [AXNode] = {
+                let pane = self.rightPane(in: window)
+                let rows = self.ax.snapshotTrailingMessageRows(
+                    in: self.messageRootElement(in: pane), trailingCount: 8, maxDepth: 20)
+                return rows.isEmpty
+                    ? [self.ax.snapshotNodeSync(pane, maxDepth: 12, skipMessageListRows: false)] : rows
+            }
             if let early = Self.evaluatePreSelectionGenerationProbe(
-                preCtx, paneHydrated: isPaneHydrated, hasStopButton: hasStopBtn)
+                preCtx, paneHydrated: isPaneHydrated, hasStopButton: hasStopBtn,
+                trailingRows: trailingRows)
             { return early }
             switch await selectConversationForBackgroundOp(
                 cleanId, requireVisibleOutline: true, in: window, pid: pid)
@@ -595,8 +603,8 @@ extension GeminiDriver {
                 return (FocusGuard.isAppHidden(ax.runningApp()) || !hasSidebarOutline(in: window))
                     ? .indeterminate(reason: "sidebar_unavailable") : .indeterminate(reason: "selection_failed")
             }
-            if hasStopBtn() { return .generating }
-            return isPaneHydrated() ? .notGenerating : .indeterminate(reason: "pane_unhydrated")
+            return Self.classifyHydratedPaneProbe(
+                paneHydrated: isPaneHydrated, hasStopButton: hasStopBtn, trailingRows: trailingRows)
         }
     }
 

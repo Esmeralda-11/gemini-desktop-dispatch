@@ -19,13 +19,20 @@ public struct ExecutionPipeline: Sendable {
     public let pendingConversationTimeoutSeconds: TimeInterval
     public let environmentProvider: @Sendable () -> [String: String]
     public let nowProvider: @Sendable () -> Double
+    public let loopUptimeProvider: @Sendable () -> Double
     public static let maxConcurrentDesktopImageRuns = 6
     public static let maxConcurrentDesktopAskRuns = 6
 
     internal struct PendingBindPauseEntry: Sendable {
-        var lastActiveAt: Double?
-        var inactiveSince: Double?
-        var accumulatedPausedSeconds: Double = 0
+        var lastActiveUptime: Double?
+        var lastWallSeenAt: Double
+        var isPaused: Bool = false
+        var accumulatedActiveSeconds: Double = 0
+    }
+
+    internal struct AskAwakeActivityEntry: Sendable {
+        var lastActiveUptime: Double
+        var lastWallProgressAt: Double
     }
 
     internal struct AutoDrainGateState: Sendable {
@@ -33,7 +40,11 @@ public struct ExecutionPipeline: Sendable {
         var onQueueEnqueued: (@Sendable () -> Void)?
         var pendingBindPauses: [String: PendingBindPauseEntry] = [:]
         var asleepOrphanNotGeneratingCounts: [String: Int] = [:]
+        var askAwakeActivity: [String: AskAwakeActivityEntry] = [:]
     }
+
+    internal var uptimeNow: Double { workspace.uptimeProvider() }
+    internal var loopUptimeNow: Double { loopUptimeProvider() }
 
     internal let autoDrainGate: OSAllocatedUnfairLock<AutoDrainGateState>
     internal static let snapshotGCQueue = DispatchQueue(label: "com.gdd.snapshot-gc", qos: .utility)
@@ -59,25 +70,63 @@ public struct ExecutionPipeline: Sendable {
     internal func observePendingBindElapsed(
         runId: String, createdAt: Double, now: Double, isActive: Bool
     ) -> Double {
-        autoDrainGate.withLock { state in
+        let up = uptimeNow
+        return autoDrainGate.withLock { state in
             if state.pendingBindPauses.count > 256, state.pendingBindPauses[runId] == nil {
                 state.pendingBindPauses = state.pendingBindPauses.filter { _, e in
-                    (now - max(e.lastActiveAt ?? 0, e.inactiveSince ?? 0)) <= 3600.0
+                    (now - e.lastWallSeenAt) <= 3600.0
                 }
             }
-            var entry = state.pendingBindPauses[runId] ?? PendingBindPauseEntry()
-            if isActive {
-                if let since = entry.inactiveSince {
-                    entry.accumulatedPausedSeconds += max(0, now - since)
-                    entry.inactiveSince = nil
+            if var entry = state.pendingBindPauses[runId] {
+                if isActive {
+                    if !entry.isPaused, let lastUp = entry.lastActiveUptime {
+                        entry.accumulatedActiveSeconds += max(0, up - lastUp)
+                    }
+                    entry.isPaused = false
+                    entry.lastActiveUptime = up
+                } else {
+                    entry.isPaused = true
                 }
-                entry.lastActiveAt = now
-            } else if entry.inactiveSince == nil {
-                entry.inactiveSince = entry.lastActiveAt ?? min(now, createdAt)
+                entry.lastWallSeenAt = now
+                state.pendingBindPauses[runId] = entry
+                return entry.accumulatedActiveSeconds
             }
+            let initialCap = min(5.0, pendingConversationTimeoutSeconds * 0.5)
+            let seededActive = min(max(0, now - createdAt), initialCap)
+            let entry = PendingBindPauseEntry(
+                lastActiveUptime: isActive ? up : nil, lastWallSeenAt: now,
+                isPaused: !isActive, accumulatedActiveSeconds: seededActive)
             state.pendingBindPauses[runId] = entry
-            let extraPaused = entry.inactiveSince.map { max(0, now - $0) } ?? 0
-            return max(0, (now - createdAt) - entry.accumulatedPausedSeconds - extraPaused)
+            return seededActive
+        }
+    }
+
+    internal func recordAskRunMonotonicActivity(runId: String, wallProgressAt: Double) {
+        let up = uptimeNow
+        autoDrainGate.withLock { state in
+            if state.askAwakeActivity.count > 256, state.askAwakeActivity[runId] == nil {
+                state.askAwakeActivity = state.askAwakeActivity.filter { _, e in
+                    (up - e.lastActiveUptime) <= 7200.0
+                }
+            }
+            state.askAwakeActivity[runId] = AskAwakeActivityEntry(
+                lastActiveUptime: up, lastWallProgressAt: wallProgressAt)
+        }
+    }
+
+    internal func isAskRunAwakeWithinStaleBudget(
+        runId: String, wallProgressAt: Double, staleAskSeconds: TimeInterval
+    ) -> Bool {
+        let up = uptimeNow
+        return autoDrainGate.withLock { state in
+            guard var entry = state.askAwakeActivity[runId] else { return false }
+            if wallProgressAt > entry.lastWallProgressAt {
+                entry.lastActiveUptime = up
+                entry.lastWallProgressAt = wallProgressAt
+                state.askAwakeActivity[runId] = entry
+                return true
+            }
+            return (up - entry.lastActiveUptime) < max(1.0, staleAskSeconds)
         }
     }
 
@@ -85,6 +134,7 @@ public struct ExecutionPipeline: Sendable {
         autoDrainGate.withLock {
             _ = $0.pendingBindPauses.removeValue(forKey: runId)
             _ = $0.asleepOrphanNotGeneratingCounts.removeValue(forKey: runId)
+            _ = $0.askAwakeActivity.removeValue(forKey: runId)
         }
     }
 
@@ -127,6 +177,7 @@ public struct ExecutionPipeline: Sendable {
             ProcessInfo.processInfo.environment
         },
         nowProvider: @escaping @Sendable () -> Double = { Date.nowUnix },
+        loopUptimeProvider: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
         shouldAutoDrainProvider: @escaping @Sendable () -> Bool = { true }
     ) {
         self.driver = driver
@@ -140,6 +191,7 @@ public struct ExecutionPipeline: Sendable {
         self.progressHeartbeatSeconds = progressHeartbeatSeconds
         self.environmentProvider = environmentProvider
         self.nowProvider = nowProvider
+        self.loopUptimeProvider = loopUptimeProvider
         self.maxIgnoredDomDoneChecks = max(1, maxIgnoredDomDoneChecks)
         self.maxConsecutiveTransientFailures = max(1, maxConsecutiveTransientFailures)
         self.pendingConversationTimeoutSeconds = max(0.05, pendingConversationTimeoutSeconds)
@@ -176,6 +228,10 @@ public struct ExecutionPipeline: Sendable {
 
     internal func upsertAndReturn(_ rec: RunRecord) throws -> RunRecord {
         try ledger.upsertRun(rec)
+        if rec.status == .running && !rec.strategy.usesSlot {
+            recordAskRunMonotonicActivity(
+                runId: rec.runId, wallProgressAt: max(rec.updatedAt, rec.lastProgressAt ?? rec.createdAt))
+        }
         return rec
     }
 
@@ -255,6 +311,20 @@ public struct ExecutionPipeline: Sendable {
         if let data = backup.data, !Security.isSymlink(backup.url.path) {
             try? GDDPaths.atomicWritePrivate(data, to: backup.url)
         }
+    }
+
+    internal func isForeignSlotOwner(for run: RunRecord) -> Bool {
+        run.slotId.flatMap { sid in ledger.loadAllSlots().first { $0.slotId == sid } }
+            .map { $0.status != "idle" && !Self.slotOwnsRun($0, run) } ?? false
+    }
+
+    internal func restoreRotatedSlotBeaconIfSafe(
+        for run: RunRecord, slotPath: String, oldNonce: String, newNonce: String,
+        backup: (url: URL, data: Data?)
+    ) {
+        guard ownsActiveSlotLease(for: run, allowHarvested: true) else { return }
+        restoreRotatedSlotBeacon(
+            slotPath: slotPath, oldNonce: oldNonce, newNonce: newNonce, backup: backup)
     }
 
     internal func tryAcquireIfIdle(
@@ -374,11 +444,58 @@ public struct ExecutionPipeline: Sendable {
         case cancelledOrLeaseLost
     }
 
+    internal func ownsActiveSlotLease(
+        for run: RunRecord, allowHarvested: Bool = false
+    ) -> Bool {
+        guard let sid = run.slotId, let live = ledger.getRun(run.runId),
+            Self.isSameActiveSlotGeneration(live, as: run),
+            let slot = ledger.loadAllSlots().first(where: { $0.slotId == sid }),
+            Self.slotOwnsRun(slot, live)
+        else { return false }
+        return slot.status == "leased" || (allowHarvested && slot.status == "harvested")
+    }
+
+    internal func mutateActiveSlotGeneration(
+        _ target: RunRecord, allowHarvested: Bool = false, _ body: (inout RunRecord) -> Void
+    ) throws -> (record: RunRecord, mutated: Bool) {
+        try withoutActuallyEscaping(body) { fn in
+            try ledger.withSlotAndRunTransaction { map, readRun, editRun in
+                guard let live = readRun(target.runId),
+                    Self.isSameActiveSlotGeneration(live, as: target),
+                    let sid = live.slotId, let slot = map[sid], Self.slotOwnsRun(slot, live),
+                    slot.status == "leased" || (allowHarvested && slot.status == "harvested"),
+                    let updated = try editRun(target.runId, fn)
+                else { return (readRun(target.runId) ?? target, false) }
+                return (updated, true)
+            }
+        }
+    }
+
+    internal func submitFencedSlotPrompt(
+        _ req: SubmitRequest, for run: RunRecord, allowHarvested: Bool = false
+    ) async throws -> SubmitResult {
+        guard ownsActiveSlotLease(for: run, allowHarvested: allowHarvested) else {
+            throw BoundSlotSubmitAbort.cancelledOrLeaseLost
+        }
+        let sub = try await uiActor.withSerialUI {
+            guard self.ownsActiveSlotLease(for: run, allowHarvested: allowHarvested) else {
+                throw BoundSlotSubmitAbort.cancelledOrLeaseLost
+            }
+            return try await self.driver.submit(req)
+        }
+        if let sid = run.slotId, !sub.conversation.id.isEmpty, sub.conversation.id != run.conversationId {
+            workspace.bindConversation(
+                slotId: sid, convId: sub.conversation.id, expectedLeaseId: run.leaseId)
+        }
+        return sub
+    }
+
     internal func submitBoundSlotRequest<T: Sendable>(
         _ req: SubmitRequest, workspace acq: AcquiredWorkspace,
         preSubmitCheck: (@Sendable () -> Bool)? = nil,
         onSubmitted: @Sendable (SubmitResult) async throws -> T
     ) async throws -> T {
+        let submittedConv = OSAllocatedUnfairLock<String?>(initialState: nil)
         do {
             return try await uiActor.withSerialUI {
                 let leaseValid = ledger.loadAllSlots().contains {
@@ -388,12 +505,19 @@ public struct ExecutionPipeline: Sendable {
                     throw BoundSlotSubmitAbort.cancelledOrLeaseLost
                 }
                 let sub = try await driver.submit(req)
+                submittedConv.withLock { $0 = sub.conversation.id }
                 workspace.bindConversation(
                     slotId: acq.slotId, convId: sub.conversation.id, expectedLeaseId: acq.leaseId)
                 return try await onSubmitted(sub)
             }
         } catch {
-            _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+            if let convId = submittedConv.withLock({ $0 }) {
+                _ = workspace.quarantineSlot(
+                    acq.slotId, expectedLeaseId: acq.leaseId, convId: convId, now: nowProvider(),
+                    ttlSec: WorkspaceEngine.quarantineRetrySeconds)
+            } else {
+                _ = try? workspace.releaseSlot(acq.leaseId, force: true)
+            }
             throw error
         }
     }
@@ -576,9 +700,9 @@ public struct ExecutionPipeline: Sendable {
     internal func convergePendingConversationBeforeNextTrack(_ initial: RunRecord) async -> RunRecord {
         var rec = initial
         guard rec.conversationId.hasPrefix("pending-") else { return rec }
-        let deadline = Date().addingTimeInterval(min(4.0, pendingConversationTimeoutSeconds))
+        let deadlineUptime = loopUptimeNow + min(4.0, pendingConversationTimeoutSeconds)
         let tickNs = max(10_000_000, min(250_000_000, pollIntervalNanoseconds))
-        while rec.conversationId.hasPrefix("pending-"), Date() < deadline, !Task.isCancelled {
+        while rec.conversationId.hasPrefix("pending-"), loopUptimeNow < deadlineUptime, !Task.isCancelled {
             let knownIds = knownConversationIds(excludingRunId: rec.runId)
             let pendingRef = rec.conversationRef
             let resolved = try? await uiActor.withSerialUI {

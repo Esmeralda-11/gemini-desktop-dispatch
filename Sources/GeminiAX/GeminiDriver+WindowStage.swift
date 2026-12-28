@@ -279,8 +279,33 @@ extension GeminiDriver {
         var deferredForegroundOrDraft: Bool
     }
 
+    internal static func hasInlineApprovalPending(in trailingNodes: [AXNode]) -> Bool {
+        guard !trailingNodes.isEmpty else { return false }
+        let wrapped = AXNode(role: "AXGroup", children: trailingNodes)
+        let rows = GeminiSelectors.collectMessageRows(from: wrapped)
+        let target =
+            rows.isEmpty
+            ? trailingNodes
+            : GeminiSelectors.sliceTrailingAssistantRows(from: rows).filter {
+                !GeminiSelectors.isDisclaimerOrEmptyRow($0)
+            }
+        guard !target.isEmpty else { return false }
+        let hasCopy = !rows.isEmpty && GeminiSelectors.hasResponseCopyButton(in: target)
+        return GeminiSelectors.findApprovalInfo(in: target, requireCompactConsentContext: hasCopy) != nil
+    }
+
+    internal static func classifyHydratedPaneProbe(
+        paneHydrated: () -> Bool, hasStopButton: () -> Bool, trailingRows: () -> [AXNode] = { [] }
+    ) -> ConversationGenerationProbe {
+        if hasStopButton() { return .generating }
+        guard paneHydrated() else { return .indeterminate(reason: "pane_unhydrated") }
+        return hasInlineApprovalPending(in: trailingRows())
+            ? .indeterminate(reason: "inline_approval_pending") : .notGenerating
+    }
+
     internal static func evaluatePreSelectionGenerationProbe(
-        _ ctx: GenerationProbeContext, paneHydrated: () -> Bool, hasStopButton: () -> Bool
+        _ ctx: GenerationProbeContext, paneHydrated: () -> Bool, hasStopButton: () -> Bool,
+        trailingRows: () -> [AXNode] = { [] }
     ) -> ConversationGenerationProbe? {
         let cleanId = ctx.conversationId.trimmed
         if cleanId.isEmpty { return .indeterminate(reason: "empty_conversation_id") }
@@ -291,8 +316,8 @@ extension GeminiDriver {
         if ctx.hasBlockingModal { return .indeterminate(reason: "modal_blocking_window") }
         guard ctx.windowHydrated else { return .indeterminate(reason: "window_unhydrated") }
         if ctx.alreadySelectedInMainPane {
-            if hasStopButton() { return .generating }
-            return paneHydrated() ? .notGenerating : .indeterminate(reason: "pane_unhydrated")
+            return classifyHydratedPaneProbe(
+                paneHydrated: paneHydrated, hasStopButton: hasStopButton, trailingRows: trailingRows)
         }
         if ctx.deferredForegroundOrDraft { return .deferredForeground }
         return nil

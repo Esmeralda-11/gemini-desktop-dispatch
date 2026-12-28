@@ -381,20 +381,24 @@ public final class LedgerStore: @unchecked Sendable {
         }
     }
 
+    private func mutateRunUnlocked(
+        _ handle: OpaquePointer, _ runId: String, _ transform: (inout RunRecord) -> Void
+    ) throws -> RunRecord? {
+        guard
+            var rec: RunRecord = queryJSONUnlocked(
+                handle, "SELECT payload_json FROM runs WHERE run_id = ?", [runId]
+            ).first
+        else { return nil }
+        transform(&rec)
+        rec.updatedAt = Date.nowUnix
+        rec = Self.sanitizedForPersistence(rec)
+        try writeRunUnlocked(handle, rec)
+        return rec
+    }
+
     @discardableResult
     public func mutateRun(_ runId: String, _ transform: (inout RunRecord) -> Void) throws -> RunRecord? {
-        try withTransaction { handle in
-            guard
-                var rec: RunRecord = queryJSONUnlocked(
-                    handle, "SELECT payload_json FROM runs WHERE run_id = ?", [runId]
-                ).first
-            else { return nil }
-            transform(&rec)
-            rec.updatedAt = Date.nowUnix
-            rec = Self.sanitizedForPersistence(rec)
-            try writeRunUnlocked(handle, rec)
-            return rec
-        }
+        try withTransaction { try mutateRunUnlocked($0, runId, transform) }
     }
 
     public func getRun(_ runId: String) -> RunRecord? {
@@ -705,11 +709,27 @@ public final class LedgerStore: @unchecked Sendable {
         + "payload_json=excluded.payload_json"
 
     public func withSlotTransaction<T>(_ body: (inout [String: SlotLeaseRecord]) throws -> T) throws -> T {
+        try withSlotAndRunTransaction { map, _, _ in try body(&map) }
+    }
+
+    public func withSlotAndRunTransaction<T>(
+        _ body: (
+            inout [String: SlotLeaseRecord],
+            (String) -> RunRecord?,
+            (String, (inout RunRecord) -> Void) throws -> RunRecord?
+        ) throws -> T
+    ) throws -> T {
         try withTransaction { handle in
             let rows: [SlotLeaseRecord] = queryJSONUnlocked(handle, "SELECT payload_json FROM slot_leases")
             var map = Dictionary(uniqueKeysWithValues: rows.map { ($0.slotId, $0) })
             let initialKeys = Set(map.keys)
-            let result = try body(&map)
+            let readRun: (String) -> RunRecord? = {
+                self.queryJSONUnlocked(handle, "SELECT payload_json FROM runs WHERE run_id = ?", [$0]).first
+            }
+            let editRun: (String, (inout RunRecord) -> Void) throws -> RunRecord? = {
+                try self.mutateRunUnlocked(handle, $0, $1)
+            }
+            let result = try body(&map, readRun, editRun)
             let now = Date.nowUnix
             for removed in initialKeys.subtracting(map.keys) {
                 try stepDoneUnlocked(handle, "DELETE FROM slot_leases WHERE slot_id = ?", [removed])
