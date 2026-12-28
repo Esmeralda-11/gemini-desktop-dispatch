@@ -11,11 +11,41 @@ extension GeminiDriver {
     internal static let defaultAttachmentSendTimeoutSeconds: TimeInterval = 28.0
     internal static let maxUploadingGraceExtensionSeconds: TimeInterval = 12.0
     internal static let postUploadSettleSeconds: TimeInterval = 4.0
+    internal static let maxTransientStopGraceExtensionSeconds: TimeInterval = 12.0
+    internal static let postStopSettleSeconds: TimeInterval = 2.0
     internal static let textOnlySendButtonActivationNudgeDelaySeconds: TimeInterval = 0.5
     internal static let sendButtonActivationNudgeDelaySeconds: TimeInterval = 1.5
 
     internal enum SendButtonProbeState: String, Sendable, Equatable {
         case found, disabled, missing
+    }
+
+    internal struct SendGateProbeObservation: Sendable, Equatable {
+        var attachmentCount: Int
+        var uploading: Bool
+        var snapshotFailed: Bool
+        var sendButtonState: SendButtonProbeState
+        var composerHasDraft: Bool? = nil
+        var micButtonVisible: Bool? = nil
+        var stopButtonVisible: Bool? = nil
+
+        init(
+            attachmentCount: Int,
+            uploading: Bool,
+            snapshotFailed: Bool,
+            sendButtonState: SendButtonProbeState,
+            composerHasDraft: Bool? = nil,
+            micButtonVisible: Bool? = nil,
+            stopButtonVisible: Bool? = nil
+        ) {
+            self.attachmentCount = attachmentCount
+            self.uploading = uploading
+            self.snapshotFailed = snapshotFailed
+            self.sendButtonState = sendButtonState
+            self.composerHasDraft = composerHasDraft
+            self.micButtonVisible = micButtonVisible
+            self.stopButtonVisible = stopButtonVisible
+        }
     }
 
     internal static func formatSendGateTimeoutMessage(
@@ -24,7 +54,10 @@ extension GeminiDriver {
         uploading: Bool,
         sendButtonState: SendButtonProbeState,
         snapshotFailed: Bool = false,
-        activationRetried: Bool = false
+        activationRetried: Bool = false,
+        composerHasDraft: Bool? = nil,
+        micButtonVisible: Bool? = nil,
+        stopButtonVisible: Bool? = nil
     ) -> String {
         var parts = [
             "attachments=\(attachmentCount)/\(expectedAttachmentCount)",
@@ -33,6 +66,9 @@ extension GeminiDriver {
         ]
         if snapshotFailed { parts.append("snapshot_failed=true") }
         if activationRetried { parts.append("activation_retried=true") }
+        if let composerHasDraft { parts.append("composer_draft=\(composerHasDraft)") }
+        if let micButtonVisible { parts.append("mic_btn=\(micButtonVisible)") }
+        if let stopButtonVisible { parts.append("stop_btn=\(stopButtonVisible)") }
         let diag = parts.joined(separator: ", ")
         guard expectedAttachmentCount > 0 else {
             return "Gemini send button ('send_button') not found or disabled (\(diag))."
@@ -64,6 +100,43 @@ extension GeminiDriver {
         ),
         nudgeComposer: () async -> Void = {}
     ) async throws -> Bool {
+        try await awaitSendButtonReadyWithDiagnostics(
+            expectedAttachmentCount: expectedAttachmentCount,
+            timeout: timeout,
+            maxUploadingExtension: maxUploadingExtension,
+            postUploadSettle: postUploadSettle,
+            activationNudgeDelay: activationNudgeDelay,
+            pollNanoseconds: pollNanoseconds,
+            now: now,
+            sleep: sleep,
+            probe: {
+                let obs = await probe()
+                return SendGateProbeObservation(
+                    attachmentCount: obs.attachmentCount,
+                    uploading: obs.uploading,
+                    snapshotFailed: obs.snapshotFailed,
+                    sendButtonState: obs.sendButtonState
+                )
+            },
+            nudgeComposer: nudgeComposer
+        )
+    }
+
+    @discardableResult
+    internal static func awaitSendButtonReadyWithDiagnostics(
+        expectedAttachmentCount: Int,
+        timeout: TimeInterval? = nil,
+        maxUploadingExtension: TimeInterval = maxUploadingGraceExtensionSeconds,
+        postUploadSettle: TimeInterval = postUploadSettleSeconds,
+        maxTransientStopExtension: TimeInterval = maxTransientStopGraceExtensionSeconds,
+        postStopSettle: TimeInterval = postStopSettleSeconds,
+        activationNudgeDelay: TimeInterval? = nil,
+        pollNanoseconds: UInt64 = 80_000_000,
+        now: () -> TimeInterval = { DispatchTime.nowSeconds },
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        probe: () async -> SendGateProbeObservation,
+        nudgeComposer: () async -> Void = {}
+    ) async throws -> Bool {
         let baseTimeout =
             timeout
             ?? (expectedAttachmentCount > 0 ? defaultAttachmentSendTimeoutSeconds : defaultTextOnlySendTimeoutSeconds)
@@ -73,22 +146,29 @@ extension GeminiDriver {
                 ? sendButtonActivationNudgeDelaySeconds
                 : textOnlySendButtonActivationNudgeDelaySeconds)
         let baseDeadline = now() + max(0, baseTimeout)
-        let hardDeadline = baseDeadline + (expectedAttachmentCount > 0 ? max(0, maxUploadingExtension) : 0)
+        let uploadHardDeadline = baseDeadline + (expectedAttachmentCount > 0 ? max(0, maxUploadingExtension) : 0)
+        let stopHardDeadline = baseDeadline + max(0, maxTransientStopExtension)
         var didNudge = false
         var stuckDisabledSince: TimeInterval?
         var lastUploadingAt: TimeInterval?
+        var lastTransientStopAt: TimeInterval?
         while true {
             try Task.checkCancellation()
             let obs = await probe()
             let currentTime = now()
             if expectedAttachmentCount > 0 && obs.uploading { lastUploadingAt = currentTime }
+            let waitingOnTransientStop = (obs.stopButtonVisible == true && obs.sendButtonState == .missing)
+            if waitingOnTransientStop {
+                lastTransientStopAt = currentTime
+            }
             let attachmentsReady =
                 expectedAttachmentCount == 0
                 || (!obs.snapshotFailed && obs.attachmentCount >= expectedAttachmentCount && !obs.uploading)
             if attachmentsReady && obs.sendButtonState == .found { return didNudge }
             let needsNudgeState =
-                obs.sendButtonState == .disabled
-                || (expectedAttachmentCount == 0 && obs.sendButtonState == .missing)
+                !waitingOnTransientStop
+                && (obs.sendButtonState == .disabled
+                    || (expectedAttachmentCount == 0 && obs.sendButtonState == .missing))
             if !didNudge && attachmentsReady && needsNudgeState {
                 if let since = stuckDisabledSince {
                     if currentTime - since >= max(0, effectiveNudgeDelay) {
@@ -103,18 +183,33 @@ extension GeminiDriver {
             } else {
                 stuckDisabledSince = nil
             }
-            let effectiveDeadline: TimeInterval =
+            let uploadDeadline: TimeInterval =
                 if expectedAttachmentCount > 0, let upAt = lastUploadingAt {
-                    min(hardDeadline, max(baseDeadline, upAt + max(postUploadSettle, effectiveNudgeDelay + 1.0)))
+                    min(uploadHardDeadline, max(baseDeadline, upAt + max(postUploadSettle, effectiveNudgeDelay + 1.0)))
                 } else {
                     baseDeadline
                 }
+            let stopDeadline: TimeInterval =
+                if let stopAt = lastTransientStopAt {
+                    min(stopHardDeadline, max(baseDeadline, stopAt + max(postStopSettle, effectiveNudgeDelay + 0.5)))
+                } else {
+                    baseDeadline
+                }
+            let effectiveDeadline = max(uploadDeadline, stopDeadline)
             if currentTime >= effectiveDeadline {
                 throw DriverError.submissionFailed(
                     formatSendGateTimeoutMessage(
-                        attachmentCount: obs.attachmentCount, expectedAttachmentCount: expectedAttachmentCount,
-                        uploading: obs.uploading, sendButtonState: obs.sendButtonState,
-                        snapshotFailed: obs.snapshotFailed, activationRetried: didNudge))
+                        attachmentCount: obs.attachmentCount,
+                        expectedAttachmentCount: expectedAttachmentCount,
+                        uploading: obs.uploading,
+                        sendButtonState: obs.sendButtonState,
+                        snapshotFailed: obs.snapshotFailed,
+                        activationRetried: didNudge,
+                        composerHasDraft: obs.composerHasDraft,
+                        micButtonVisible: obs.micButtonVisible,
+                        stopButtonVisible: obs.stopButtonVisible
+                    )
+                )
             }
             if pollNanoseconds > 0 { try await sleep(pollNanoseconds) }
         }
@@ -124,6 +219,7 @@ extension GeminiDriver {
         prompt: String,
         connectedApp: String?,
         hasUnsentDraft: Bool,
+        readHasUnsentDraft: (() -> Bool)? = nil,
         focusComposer: () -> Void,
         overwriteValue: (String) -> Void,
         insertAtCaret: (String) -> Void,
@@ -138,12 +234,25 @@ extension GeminiDriver {
         if !hasUnsentDraft {
             overwriteValue(prompt)
             await sleepNanoseconds(40_000_000)
+            if readHasUnsentDraft?() == false {
+                focusComposer()
+                insertAtCaret(prompt)
+                await sleepNanoseconds(40_000_000)
+                return
+            }
         } else {
             overwriteValue(prompt + " ")
         }
         insertAtCaret(" ")
         await sleepNanoseconds(40_000_000)
         overwriteValue(prompt)
+        if readHasUnsentDraft?() == false {
+            await sleepNanoseconds(40_000_000)
+            if readHasUnsentDraft?() == false {
+                focusComposer()
+                insertAtCaret(prompt)
+            }
+        }
     }
 
     // MARK: - Connected Apps `@` Mention Popover Driver
@@ -444,6 +553,134 @@ extension GeminiDriver {
 
     // MARK: - Composer Prompt Entry & Submission
 
+    internal static func normalizedComposerText(_ node: AXNode) -> String {
+        GeminiSelectors.cleanObjectText(node.value ?? "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmed
+    }
+
+    internal static func composerMatchesExpectedPrompt(_ node: AXNode, prompt: String) -> Bool {
+        normalizedComposerText(node) == prompt.replacingOccurrences(of: "\r\n", with: "\n").trimmed
+    }
+
+    internal static func writeTextOnlyPromptToComposer(
+        prompt: String,
+        initialSettleNanoseconds: UInt64 = 100_000_000,
+        retrySettleNanoseconds: UInt64 = 80_000_000,
+        focusComposer: () -> Void,
+        setValue: (String) throws -> AXWriteDisposition,
+        insertAtCaret: (String) throws -> AXWriteDisposition,
+        readComposerNode: () -> AXNode,
+        sleepNanoseconds: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) async throws {
+        if prompt.trimmed.isEmpty {
+            focusComposer()
+            _ = try setValue(prompt)
+            return
+        }
+
+        let preWriteNode = readComposerNode()
+        let preWriteText = normalizedComposerText(preWriteNode)
+        let hadPreExistingStaleDraft =
+            GeminiSelectors.hasUnsentComposerDraft(preWriteNode)
+            && !composerMatchesExpectedPrompt(preWriteNode, prompt: prompt)
+        var rejectedStaleTexts: Set<String> = hadPreExistingStaleDraft ? [preWriteText] : []
+
+        func isVerifiedLanded(_ node: AXNode, hadWriteError: Bool) -> Bool {
+            if composerMatchesExpectedPrompt(node, prompt: prompt) { return true }
+            if hadWriteError { return false }
+            guard GeminiSelectors.hasUnsentComposerDraft(node) else { return false }
+            if rejectedStaleTexts.contains(normalizedComposerText(node)) {
+                return false
+            }
+            return true
+        }
+
+        var initialDisp: AXWriteDisposition?
+        var initialErr: Error?
+        focusComposer()
+        do {
+            initialDisp = try setValue(prompt)
+        } catch {
+            initialErr = error
+        }
+        if initialErr == nil, let disp = initialDisp {
+            switch disp {
+            case .ok:
+                if isVerifiedLanded(readComposerNode(), hadWriteError: false) { return }
+                if initialSettleNanoseconds > 0 { try await sleepNanoseconds(initialSettleNanoseconds) }
+                if isVerifiedLanded(readComposerNode(), hadWriteError: false) { return }
+            case .deliveredUnverified:
+                if initialSettleNanoseconds > 0 { try await sleepNanoseconds(initialSettleNanoseconds) }
+                if isVerifiedLanded(readComposerNode(), hadWriteError: false) { return }
+            }
+        } else {
+            if initialSettleNanoseconds > 0 {
+                try await sleepNanoseconds(initialSettleNanoseconds)
+            }
+            let afterInitialErrNode = readComposerNode()
+            if GeminiSelectors.hasUnsentComposerDraft(afterInitialErrNode)
+                && !composerMatchesExpectedPrompt(afterInitialErrNode, prompt: prompt)
+            {
+                rejectedStaleTexts.insert(normalizedComposerText(afterInitialErrNode))
+            }
+        }
+
+        var retryDisp: AXWriteDisposition?
+        var retryErr: Error?
+        focusComposer()
+        do {
+            retryDisp = try setValue(prompt)
+        } catch {
+            retryErr = error
+        }
+        if retryErr == nil, let disp = retryDisp {
+            switch disp {
+            case .ok:
+                let immediateNode = readComposerNode()
+                if isVerifiedLanded(immediateNode, hadWriteError: false) { return }
+                if !GeminiSelectors.hasUnsentComposerDraft(immediateNode)
+                    || rejectedStaleTexts.contains(normalizedComposerText(immediateNode))
+                {
+                    if retrySettleNanoseconds > 0 { try await sleepNanoseconds(retrySettleNanoseconds) }
+                    if isVerifiedLanded(readComposerNode(), hadWriteError: false) { return }
+                }
+            case .deliveredUnverified:
+                if retrySettleNanoseconds > 0 { try await sleepNanoseconds(retrySettleNanoseconds) }
+                if isVerifiedLanded(readComposerNode(), hadWriteError: false) { return }
+            }
+        } else if retrySettleNanoseconds > 0 {
+            try await sleepNanoseconds(retrySettleNanoseconds)
+        }
+
+        let postRetryNode = readComposerNode()
+        if isVerifiedLanded(postRetryNode, hadWriteError: retryErr != nil) {
+            return
+        }
+        if !GeminiSelectors.hasUnsentComposerDraft(postRetryNode) {
+            focusComposer()
+            let insertDisp = try insertAtCaret(prompt)
+            if case .deliveredUnverified = insertDisp {
+                if retrySettleNanoseconds > 0 { try await sleepNanoseconds(retrySettleNanoseconds) }
+            } else if !GeminiSelectors.hasUnsentComposerDraft(readComposerNode()) {
+                if retrySettleNanoseconds > 0 { try await sleepNanoseconds(retrySettleNanoseconds) }
+            }
+            let afterInsertNode = readComposerNode()
+            if isVerifiedLanded(afterInsertNode, hadWriteError: false) {
+                return
+            }
+            throw retryErr
+                ?? initialErr
+                ?? DriverError.submissionFailed(
+                    "Gemini composer remained empty after AXValue and AXSelectedText prompt entry.")
+        } else {
+            throw retryErr
+                ?? initialErr
+                ?? DriverError.submissionFailed(
+                    "Gemini composer retained stale draft after AXValue overwrite failed to update prompt.")
+        }
+    }
+
     @discardableResult
     internal func enterPromptAndSend(
         _ prompt: String, in window: AXUIElement, pid: pid_t,
@@ -451,6 +688,7 @@ extension GeminiDriver {
         preselectedMentionOutcome: ConnectedAppMentionSelectionOutcome? = nil
     ) async throws -> ConnectedAppMentionSelectionOutcome? {
         let composer = try await awaitComposerElement(in: window)
+        let resolveLiveComposer = { self.liveComposerElement(in: window) ?? composer }
         var mentionOutcome = preselectedMentionOutcome
         if let rawConnectedApp = connectedApp {
             if mentionOutcome == nil {
@@ -458,26 +696,27 @@ extension GeminiDriver {
                     rawConnectedApp: rawConnectedApp, prompt: prompt, in: window, pid: pid)
             }
         } else {
-            _ = ax.setFocused(composer)
-            if case .deliveredUnverified = try ax.setValue(prompt, on: composer),
-                !prompt.trimmed.isEmpty
-            {
-                try await sleepMsThrowing(120)
-                let live = liveComposerElement(in: window) ?? composer
-                if !GeminiSelectors.hasUnsentComposerDraft(ax.readShallowNode(live)) {
-                    _ = ax.setFocused(live)
-                    _ = try? ax.setValue(prompt, on: live)
-                }
-            }
+            try await Self.writeTextOnlyPromptToComposer(
+                prompt: prompt,
+                focusComposer: { _ = self.ax.setFocused(resolveLiveComposer()) },
+                setValue: { try self.ax.setValue($0, on: resolveLiveComposer()) },
+                insertAtCaret: { text in
+                    let live = resolveLiveComposer()
+                    _ = self.ax.setFocused(live)
+                    _ = self.ax.collapseSelectionToEnd(on: live)
+                    return try self.ax.insertSelectedText(text, on: live)
+                },
+                readComposerNode: { self.ax.readShallowNode(resolveLiveComposer()) }
+            )
         }
         let clearAutomatedDraftIfNeeded = {
             guard connectedApp == nil else { return }
-            let live = self.liveComposerElement(in: window) ?? composer
+            let live = resolveLiveComposer()
             _ = try? self.ax.setValue("", on: live)
         }
         var readySendBtn: AXUIElement?
         do {
-            try await Self.awaitSendButtonReady(
+            try await Self.awaitSendButtonReadyWithDiagnostics(
                 expectedAttachmentCount: expectedAttachmentCount,
                 probe: {
                     let pane = rightPane(in: window)
@@ -493,25 +732,62 @@ extension GeminiDriver {
                             snapshotFailed = true
                         }
                     }
+                    let attachmentsReady =
+                        expectedAttachmentCount == 0
+                        || (!snapshotFailed && count >= expectedAttachmentCount && !uploading)
                     guard let candidate = findSendLiveButton(in: pane) else {
                         readySendBtn = nil
-                        return (count, uploading, snapshotFailed, .missing)
+                        let hasDraft = GeminiSelectors.hasUnsentComposerDraft(
+                            ax.readShallowNode(resolveLiveComposer()))
+                        return SendGateProbeObservation(
+                            attachmentCount: count,
+                            uploading: uploading,
+                            snapshotFailed: snapshotFailed,
+                            sendButtonState: .missing,
+                            composerHasDraft: hasDraft,
+                            micButtonVisible: findMicLiveButton(in: pane) != nil,
+                            stopButtonVisible: findComposerStopLiveButton(in: pane) != nil
+                        )
                     }
                     let isEnabled = ax.readShallowNode(candidate).enabled != false
                     readySendBtn = isEnabled ? candidate : nil
-                    return (count, uploading, snapshotFailed, isEnabled ? .found : .disabled)
+                    if isEnabled && attachmentsReady {
+                        return SendGateProbeObservation(
+                            attachmentCount: count,
+                            uploading: uploading,
+                            snapshotFailed: snapshotFailed,
+                            sendButtonState: .found
+                        )
+                    }
+                    let hasDraft = GeminiSelectors.hasUnsentComposerDraft(
+                        ax.readShallowNode(resolveLiveComposer()))
+                    return SendGateProbeObservation(
+                        attachmentCount: count,
+                        uploading: uploading,
+                        snapshotFailed: snapshotFailed,
+                        sendButtonState: isEnabled ? .found : .disabled,
+                        composerHasDraft: hasDraft,
+                        micButtonVisible: findMicLiveButton(in: pane) != nil,
+                        stopButtonVisible: findComposerStopLiveButton(in: pane) != nil
+                    )
                 },
                 nudgeComposer: {
-                    let liveComposer = self.liveComposerElement(in: window) ?? composer
                     await Self.performSendGateComposerNudge(
-                        prompt: prompt, connectedApp: connectedApp,
-                        hasUnsentDraft: GeminiSelectors.hasUnsentComposerDraft(self.ax.readShallowNode(liveComposer)),
-                        focusComposer: { _ = self.ax.setFocused(liveComposer) },
-                        overwriteValue: { _ = try? self.ax.setValue($0, on: liveComposer) },
+                        prompt: prompt,
+                        connectedApp: connectedApp,
+                        hasUnsentDraft: GeminiSelectors.hasUnsentComposerDraft(
+                            self.ax.readShallowNode(resolveLiveComposer())),
+                        readHasUnsentDraft: {
+                            GeminiSelectors.hasUnsentComposerDraft(
+                                self.ax.readShallowNode(resolveLiveComposer()))
+                        },
+                        focusComposer: { _ = self.ax.setFocused(resolveLiveComposer()) },
+                        overwriteValue: { _ = try? self.ax.setValue($0, on: resolveLiveComposer()) },
                         insertAtCaret: {
-                            _ = self.ax.setFocused(liveComposer)
-                            _ = self.ax.collapseSelectionToEnd(on: liveComposer)
-                            _ = try? self.ax.insertSelectedText($0, on: liveComposer)
+                            let live = resolveLiveComposer()
+                            _ = self.ax.setFocused(live)
+                            _ = self.ax.collapseSelectionToEnd(on: live)
+                            _ = try? self.ax.insertSelectedText($0, on: live)
                         }
                     )
                 }
@@ -526,7 +802,7 @@ extension GeminiDriver {
                     timeout: 1.6, pollNanoseconds: 200_000_000, evaluateFirst: false
                 ) { () -> Bool? in
                     let pane = rightPane(in: window)
-                    return (findStopGeneratingButton(in: pane) != nil || findSendLiveButton(in: pane) == nil)
+                    return (findComposerStopLiveButton(in: pane) != nil || findSendLiveButton(in: pane) == nil)
                         ? true : nil
                 }
                 if confirmed != true {
