@@ -438,4 +438,152 @@ struct AuditAXBugFixesTests {
         }
         await #expect(throws: CancellationError.self) { _ = try await cancelledResolve.value }
     }
+
+    @Test("Gemini.app 1.159+ combined code-widget AXButton & toolbar buttons extract complete Markdown without leaks")
+    func gemini1159CombinedCodeWidgetButtonExtraction() {
+        let combinedID =
+            "code-widget-download-button-code-widget-download-button-"
+            + "code-widget-copy-button-code-widget-copy-button"
+        let fullMarkdown = """
+            ```text
+            建议按需充值，也支持用车结束后按实际订单金额后付费。
+            ```
+            **去生硬调整说明**
+            * 去掉后台术语并保留全部口径。
+            """
+        let actionBar = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXButton", identifier: "thumb-up-unselected", description: "答得好", enabled: true),
+                AXNode(role: "AXButton", identifier: "thumb-down-unselected", description: "答得不好", enabled: true),
+                AXNode(role: "AXButton", description: "重新生成", enabled: true),
+                AXNode(role: "AXButton", identifier: "copy-button", description: "复制回答", enabled: true),
+                AXNode(role: "AXButton", description: "更多操作", enabled: true),
+            ])
+
+        // 1. Code-block-first reply collapsed by SwiftUI into a leaf AXButton with full Markdown in description
+        //    and \u{FFFC}-bearing prose in value.
+        let combinedBtn = AXNode(
+            role: "AXButton",
+            identifier: combinedID,
+            description: fullMarkdown,
+            value: "\u{FFFC}\n去生硬调整说明\n\u{FFFC}去掉后台术语并保留全部口径。",
+            enabled: true,
+            help: "下载代码、下载代码、复制、复制")
+        let combinedTurn = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXHeading",
+                            identifier: "userMessage.expandButton-userMessage.expandButton",
+                            description: "请重新打磨一版更自然的充值说明文案")
+                    ]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXGroup", subrole: "AXHostingView", children: [combinedBtn, actionBar])
+                    ]),
+            ])
+        let combinedState = GeminiSelectors.extractTurnState(
+            from: combinedTurn, expectedPromptPrefix: "请重新打磨一版更自然的充值说明文案", elapsed: 12.0)
+        if case .done(let md, let steps, let imgCount) = combinedState {
+            #expect(md == fullMarkdown)
+            #expect(steps.isEmpty)
+            #expect(imgCount == 0)
+        } else {
+            Issue.record("Expected .done for combined code-widget AXButton, got \(combinedState)")
+        }
+        #expect(GeminiSelectors.isModeButton(combinedBtn, mode: .ask) == false)
+        #expect(GeminiSelectors.isModeButton(combinedBtn, mode: .task) == false)
+
+        // 2. Expanded AXGroup with code-widget-download-button ("下载代码") & code-widget-copy-button ("复制")
+        //    must not leak toolbar labels into Markdown or trigger false approval cards.
+        let expandedTurn = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "给我一段确认文案")]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(
+                            role: "AXGroup", subrole: "AXHostingView",
+                            children: [
+                                AXNode(
+                                    role: "AXGroup",
+                                    children: [
+                                        AXNode(role: "AXTextArea", value: "请确认以下内容：\n\u{FFFC}"),
+                                        AXNode(role: "AXStaticText", value: "Plaintext"),
+                                        AXNode(
+                                            role: "AXButton", identifier: "code-widget-download-button",
+                                            description: "下载代码", enabled: true),
+                                        AXNode(
+                                            role: "AXButton", identifier: "code-widget-copy-button",
+                                            description: "复制", enabled: true),
+                                        AXNode(
+                                            role: "AXScrollArea",
+                                            children: [AXNode(role: "AXStaticText", value: "确认后的最终文本")]),
+                                    ]),
+                                actionBar,
+                            ])
+                    ]),
+            ])
+        let expandedState = GeminiSelectors.extractTurnState(
+            from: expandedTurn, expectedPromptPrefix: "给我一段确认文案", elapsed: 8.0)
+        if case .done(let md, _, _) = expandedState {
+            #expect(md.contains("请确认以下内容"))
+            #expect(md.contains("确认后的最终文本"))
+            #expect(!md.contains("下载代码"))
+            #expect(!md.split(separator: "\n").contains("复制"))
+        } else {
+            Issue.record("Expected .done without toolbar leak or false approval, got \(expandedState)")
+        }
+
+        // 3. Combined table-first leaf AXButton inheriting id="copy-button" + \u{FFFC} in value must NOT be
+        //    treated as a response copy-button (stays .running without action bar; extracts Markdown with it).
+        let tableMarkdown = "| 维度 | 说明 |\n|---|---|\n| 费用 | 单独支付 |"
+        let tableCombinedBtn = AXNode(
+            role: "AXButton", identifier: "copy-button", description: tableMarkdown,
+            value: "\u{FFFC}\n说明", enabled: true)
+        #expect(GeminiSelectors.isResponseCopyButton(tableCombinedBtn) == false)
+        let tableRunning = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "输出对比表")]),
+                AXNode(role: "AXRow", children: [tableCombinedBtn]),
+            ])
+        #expect(GeminiSelectors.extractTurnState(from: tableRunning, elapsed: 2.0) == .running(elapsed: 2.0))
+        let tableDone = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "输出对比表")]),
+                AXNode(
+                    role: "AXRow",
+                    children: [
+                        AXNode(role: "AXGroup", subrole: "AXHostingView", children: [tableCombinedBtn, actionBar])
+                    ]),
+            ])
+        if case .done(let md, _, _) = GeminiSelectors.extractTurnState(from: tableDone, elapsed: 5.0) {
+            #expect(md == tableMarkdown)
+        } else {
+            Issue.record("Expected .done with full table Markdown")
+        }
+
+        // 4. Code-block-only combined button (value == nil) still extracts fenced code block cleanly.
+        let codeOnlyBtn = AXNode(
+            role: "AXButton", identifier: combinedID, description: "```text\n纯正文\n```", enabled: true)
+        let codeOnlyTurn = AXNode(
+            role: "AXGroup",
+            children: [
+                AXNode(role: "AXRow", children: [AXNode(role: "AXHeading", description: "只给代码块")]),
+                AXNode(role: "AXRow", children: [codeOnlyBtn, actionBar]),
+            ])
+        if case .done(let md, _, _) = GeminiSelectors.extractTurnState(from: codeOnlyTurn, elapsed: 3.0) {
+            #expect(md == "```text\n纯正文\n```")
+        } else {
+            Issue.record("Expected .done for code-block-only combined AXButton")
+        }
+    }
 }

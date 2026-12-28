@@ -51,8 +51,9 @@ public enum GeminiSelectors {
     ]
     internal static let pureUIButtonLabels: Set<String> = [
         "good response", "bad response", "regenerate", "copy response", "more actions", "copy code", "copy table",
-        "share & export", "more", "redo",
-        "好", "不好", "重做", "重新生成", "复制回答", "复制代码", "复制表格", "更多", "显示更多选项", "分享和导出",
+        "share & export", "more", "redo", "copy", "download code",
+        "好", "不好", "答得好", "答得不好", "重做", "重新生成", "复制回答", "复制代码", "复制表格",
+        "复制", "下载代码", "更多", "更多操作", "显示更多选项", "分享和导出",
     ]
     private static let thinkingLevelButtonLabels: Set<String> = ["thinking level", "思考等级"]
     private static let taskModeButtonLabels: Set<String> = [
@@ -120,9 +121,18 @@ public enum GeminiSelectors {
         disclaimerSubstrings.contains { lower.contains($0) }
     }
 
+    /// Matches legacy code-widget buttons (`code-widget`, `copy-button-*`), `Gemini.app` 1.159+
+    /// code-block buttons (`code-widget-*`), and SwiftUI-combined leaf message buttons whose
+    /// `AXValue` carries an inline `\u{FFFC}` attachment placeholder.
     internal static func isCodeWidgetButton(_ node: AXNode) -> Bool {
-        node.role == "AXButton"
-            && (node.identifier == "code-widget" || (node.identifier?.hasPrefix("copy-button-") ?? false))
+        guard node.role == "AXButton" else { return false }
+        if let ident = node.identifier,
+            ident == "code-widget" || ident.hasPrefix("code-widget-") || ident.hasPrefix("copy-button-")
+        {
+            return true
+        }
+        return (node.children ?? []).isEmpty && (node.value ?? "").contains("\u{FFFC}")
+            && !isThinkingOrTaskStepNode(node) && !isRichImageCard(node)
     }
 
     internal static func isThinkingOrTaskStepNode(_ node: AXNode) -> Bool {
@@ -163,7 +173,7 @@ public enum GeminiSelectors {
         if let ident = node.identifier {
             let isDisqualified =
                 ident == otherID || ident.hasPrefix("sidebar.") || ident.hasPrefix("copy-button-")
-                || nonModeButtonIDs.contains(ident)
+                || ident.hasPrefix("code-widget") || nonModeButtonIDs.contains(ident)
             if isDisqualified { return false }
             if ident == targetID && modeControlRoles.contains(node.role) { return true }
         }
@@ -630,6 +640,17 @@ public enum GeminiSelectors {
             ? row.firstDescendant { $0.role == "AXButton" } == nil : texts.allSatisfy { hasDisclaimer($0.lowercased()) }
     }
 
+    /// Extracts clean Markdown from a code-widget or SwiftUI-combined message button.
+    /// In `Gemini.app` 1.159+, a combined leaf `AXButton` carries complete Markdown in `description`
+    /// while `value` holds only surrounding prose with `\u{FFFC}` placeholders.
+    private static func extractCodeWidgetText(from node: AXNode) -> String {
+        let nonPlaceholder = node.textCandidates
+            .filter { !$0.contains("\u{FFFC}") && !pureUIButtonLabels.contains($0.lowercased()) }
+            .max { $0.count < $1.count }
+        if let nonPlaceholder { return nonPlaceholder }
+        return cleanObjectText(node.longestText ?? "")
+    }
+
     private static func extractMarkdownAndSteps(from rows: [AXNode]) -> (markdown: String, steps: [String]) {
         var parts: [String] = []
         var steps: [String] = []
@@ -658,7 +679,7 @@ public enum GeminiSelectors {
             if let children = node.children, !children.isEmpty {
                 let widgets = children.compactMap { child -> String? in
                     guard isCodeWidgetButton(child) else { return nil }
-                    let best = cleanObjectText(child.longestText ?? "")
+                    let best = extractCodeWidgetText(from: child)
                     return (!best.isEmpty && !pureUIButtonLabels.contains(best.lowercased())) ? best : nil
                 }
                 let placeholders = children.reduce(0) { acc, child in
@@ -687,7 +708,7 @@ public enum GeminiSelectors {
                 }
             }
             if node.role == "AXButton" {
-                if isCodeWidgetButton(node) { appendPart(node.longestText ?? "") }
+                if isCodeWidgetButton(node) { appendPart(extractCodeWidgetText(from: node)) }
                 return
             }
             if textContentRoles.contains(node.role) {

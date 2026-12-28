@@ -112,6 +112,7 @@ extension GeminiSelectors {
 
     internal static func isResponseCopyButton(_ node: AXNode) -> Bool {
         guard node.role == "AXButton" else { return false }
+        if (node.value ?? "").contains("\u{FFFC}") { return false }
         let titleLow = (node.title ?? "").lowerTrimmed
         let descLow = (node.description ?? "").lowerTrimmed
         if tableCopyLabels.contains(titleLow) || tableCopyLabels.contains(descLow) { return false }
