@@ -22,11 +22,13 @@ extension GeminiDriver {
         let hasVerticalScrollBar: Bool
         let usedNativeVisibleRows: Bool
         let draftDisposition: SidebarDraftDisposition
+        let outlineFound: Bool
 
         init(
             visibleIds: [String], totalRowCount: Int, scrollValue: Double?,
             hasVerticalScrollBar: Bool, draftDisposition: SidebarDraftDisposition,
-            usedNativeVisibleRows: Bool = true, visibleRowCount: Int? = nil
+            usedNativeVisibleRows: Bool = true, visibleRowCount: Int? = nil,
+            outlineFound: Bool = true
         ) {
             self.visibleIds = visibleIds
             self.totalRowCount = totalRowCount
@@ -35,6 +37,7 @@ extension GeminiDriver {
             self.draftDisposition = draftDisposition
             self.usedNativeVisibleRows = usedNativeVisibleRows
             self.visibleRowCount = max(visibleIds.count, visibleRowCount ?? visibleIds.count)
+            self.outlineFound = outlineFound
         }
     }
 
@@ -320,26 +323,33 @@ extension GeminiDriver {
     }
 
     internal func isLiveSidebarDeleteModal(_ modal: AXUIElement) async -> Bool {
-        if let snap = try? await snap(modal, maxDepth: 8) {
-            return GeminiSelectors.isSidebarDeleteConfirmationModal(snap)
+        if let snap = try? await snap(modal, maxDepth: 8),
+            GeminiSelectors.isSidebarDeleteConfirmationModal(snap)
+        {
+            return true
         }
         return findModalButton(Self.deleteConfirmButtonLabels, in: modal) != nil
             && findModalButton(Self.deleteCancelButtonLabels, in: modal) != nil
     }
 
     /// Testable delete-modal cancel helper: when `cancelButton` returns non-`.success` potentially
-    /// delivered (`-25200` etc.), polls up to `150ms` to confirm modal disappearance before falling
-    /// back to `ax.cancel(modal)`.
+    /// delivered (`-25200` etc.), polls up to `150ms` using non-cancellable micro-sleeps so parent
+    /// `Task.cancel()` never short-circuits modal verification into `ax.cancel(modal)`.
     internal static func dismissSingleDeleteModalWithFallback(
         confirmTimeoutSeconds: TimeInterval = 0.15, pollNanoseconds: UInt64 = 35_000_000,
         pressCancelButton: () -> AXError?, isModalGone: () -> Bool, fallbackCancelModal: () -> AXError
     ) async -> Bool {
         if let err = pressCancelButton(), AXClient.isActionPotentiallyDelivered(err) {
-            if err == .success { return true }
-            let vanished = (try? await awaitCondition(
-                timeout: confirmTimeoutSeconds, pollNanoseconds: pollNanoseconds, evaluateFirst: true
-            ) { isModalGone() ? true : nil }) == true
-            if vanished { return true }
+            if err == .success || isModalGone() { return true }
+            let deadlineNs = UInt64(max(0, confirmTimeoutSeconds) * 1_000_000_000)
+            let stepNs = max(1, pollNanoseconds)
+            var elapsed: UInt64 = 0
+            while elapsed < deadlineNs {
+                let waitNs = min(stepNs, deadlineNs - elapsed)
+                await nonCancellableSleep(nanoseconds: waitNs)
+                elapsed += waitNs
+                if isModalGone() { return true }
+            }
         }
         return AXClient.isActionPotentiallyDelivered(fallbackCancelModal())
     }
@@ -396,25 +406,68 @@ extension GeminiDriver {
         }
     }
 
+    internal struct SidebarDeleteProbe: Sendable, Equatable {
+        let outlineFound: Bool
+        let hasOpenModals: Bool
+        let rowVisible: Bool
+        let visibleRowCount: Int
+        let totalRowCount: Int
+
+        /// Row only appears absent when the outline is readable, no modal is open, the row is not
+        /// visible, and at least one hydrated visible row exists (or the outline truly has 0 rows).
+        /// Using hydrated visible row count allows deleting the last chat while headers remain.
+        var appearsGone: Bool {
+            outlineFound && !hasOpenModals && !rowVisible && (visibleRowCount > 0 || totalRowCount == 0)
+        }
+    }
+
+    internal static func confirmSidebarRowDeletionSettled(
+        afterConfirmPress: Bool,
+        beforeTotalRowCount: Int = 0,
+        settleNanoseconds: UInt64 = 160_000_000,
+        preConfirmSettleNanoseconds: UInt64 = 220_000_000,
+        sleepFn: @Sendable (UInt64) async -> Void = { await GeminiDriver.nonCancellableSleep(nanoseconds: $0) },
+        isAborted: () -> Bool = { false },
+        inspectProbe: () -> SidebarDeleteProbe,
+        existsAnywhereInOutline: () -> Bool
+    ) async -> Bool {
+        let initial = inspectProbe()
+        guard initial.appearsGone else { return false }
+        if !afterConfirmPress && beforeTotalRowCount > 0 && initial.totalRowCount >= beforeTotalRowCount {
+            return false
+        }
+        guard !existsAnywhereInOutline() else { return false }
+        let waitNs = afterConfirmPress ? settleNanoseconds : preConfirmSettleNanoseconds
+        if waitNs > 0 { await sleepFn(waitNs) }
+        guard !isAborted() else { return false }
+        let post = inspectProbe()
+        guard post.appearsGone else { return false }
+        if !afterConfirmPress && beforeTotalRowCount > 0 && post.totalRowCount >= beforeTotalRowCount {
+            return false
+        }
+        return !existsAnywhereInOutline()
+    }
+
     private func deleteVisibleSidebarConversationRow(
         _ convId: String, forbidEscape: Bool, in window: AXUIElement, appEl: AXUIElement, pid: pid_t,
         shouldAbort: (@Sendable () async -> Bool)?
     ) async -> Bool {
         sidebarDeleteTracker.begin()
         defer { sidebarDeleteTracker.end() }
-        guard let outline = findSidebarOutlineElement(in: window),
-            let btn = visibleSidebarConversationButtons(in: outline).first(where: { $0.id == convId })?.button,
-            await pressSidebarContextMenuItem(
-                on: btn, menuTitles: Self.deleteConversationMenuTitles, forbidEscape: forbidEscape,
-                appEl: appEl, window: window, pid: pid, shouldAbort: shouldAbort)
+        guard let initialOutline = findSidebarOutlineElement(in: window),
+            let btn = visibleSidebarConversationButtons(in: initialOutline).first(where: { $0.id == convId })?.button
+        else { return false }
+        let beforeTotalRows = ax.totalOutlineRowCount(of: initialOutline)
+        guard await pressSidebarContextMenuItem(
+            on: btn, menuTitles: Self.deleteConversationMenuTitles, forbidEscape: forbidEscape,
+            appEl: appEl, window: window, pid: pid, shouldAbort: shouldAbort)
         else { return false }
 
         struct ModalRowSnapshot {
-            let outlineFound: Bool
+            let probe: SidebarDeleteProbe
             let modals: [AXUIElement]
             let confirmBtn: AXUIElement?
-            let rowVisible: Bool
-            var isGone: Bool { outlineFound && modals.isEmpty && !rowVisible }
+            let outline: AXUIElement?
         }
         func inspectModalAndRow() -> ModalRowSnapshot {
             let modals = ax.findOpenModalContainers(appEl: appEl, window: window)
@@ -422,20 +475,65 @@ extension GeminiDriver {
                 findModalButton(Self.deleteConfirmButtonLabels, in: modal)
             }
             guard let outline = findSidebarOutlineElement(in: window) else {
-                return ModalRowSnapshot(outlineFound: false, modals: modals, confirmBtn: confirm, rowVisible: true)
+                let p = SidebarDeleteProbe(
+                    outlineFound: false, hasOpenModals: !modals.isEmpty,
+                    rowVisible: true, visibleRowCount: 0, totalRowCount: 0)
+                return ModalRowSnapshot(probe: p, modals: modals, confirmBtn: confirm, outline: nil)
             }
-            let rowVis = visibleSidebarConversationButtons(in: outline).contains { $0.id == convId }
-            return ModalRowSnapshot(outlineFound: true, modals: modals, confirmBtn: confirm, rowVisible: rowVis)
+            let vis = visibleSidebarConversationButtonsWithMode(in: outline)
+            let total = ax.totalOutlineRowCount(of: outline)
+            let p = SidebarDeleteProbe(
+                outlineFound: true, hasOpenModals: !modals.isEmpty,
+                rowVisible: vis.buttons.contains { $0.id == convId },
+                visibleRowCount: vis.visibleRowCount, totalRowCount: total)
+            return ModalRowSnapshot(probe: p, modals: modals, confirmBtn: confirm, outline: outline)
+        }
+        func rowExistsInOutline(from snap: ModalRowSnapshot) -> Bool {
+            guard let outline = snap.outline, !snap.probe.rowVisible else { return true }
+            if snap.probe.visibleRowCount == 0 && snap.probe.totalRowCount > 0 { return true }
+            // Fail closed above 600 rows so deep sidebars retry instead of falsely marking deleted.
+            if snap.probe.totalRowCount > 600 { return true }
+            let scanLimit = max(Self.sidebarOutlineRowLimit, snap.probe.totalRowCount)
+            let ident = "sidebar.conversation.\(convId)"
+            return findFirst(in: outline, maxDepth: 5, rows: scanLimit) {
+                $0.role == "AXButton" && $0.identifier == ident
+            } != nil
         }
 
-        func settleConfirmedDelete() async -> Bool {
-            await sleepMs(120)
-            return true
+        func settleConfirmedDelete(afterConfirmPress: Bool) async -> Bool {
+            var lastSnap: ModalRowSnapshot?
+            return await Self.confirmSidebarRowDeletionSettled(
+                afterConfirmPress: afterConfirmPress,
+                beforeTotalRowCount: beforeTotalRows,
+                sleepFn: { ns in
+                    if afterConfirmPress {
+                        await Self.nonCancellableSleep(nanoseconds: ns)
+                    } else {
+                        try? await Task.sleep(nanoseconds: ns)
+                    }
+                },
+                isAborted: {
+                    if self.isSessionHardFrozen { return true }
+                    if !afterConfirmPress {
+                        return Task.isCancelled || self.windowPositioner.isGeminiFrontmost()
+                    }
+                    return false
+                },
+                inspectProbe: {
+                    let s = inspectModalAndRow()
+                    lastSnap = s
+                    return s.probe
+                },
+                existsAnywhereInOutline: {
+                    let s = lastSnap ?? inspectModalAndRow()
+                    return rowExistsInOutline(from: s)
+                })
         }
         func isHardAbort() -> Bool {
             Task.isCancelled || windowPositioner.isGeminiFrontmost() || isSessionHardFrozen
         }
         await sleepMs(100)
+        var didPressConfirm = false
         for attempt in 0..<2 {
             if isHardAbort() { break }
             let ready = try? await Self.awaitCondition(
@@ -444,24 +542,33 @@ extension GeminiDriver {
                 if isHardAbort() { throw CancellationError() }
                 let st = inspectModalAndRow()
                 if st.confirmBtn != nil { return true }
-                return st.isGone ? false : nil
+                // Lightweight check only inside 60ms poll (no 600-row full-outline scan storm).
+                let rowCountDropped = beforeTotalRows == 0 || st.probe.totalRowCount < beforeTotalRows
+                return (st.probe.appearsGone && rowCountDropped) ? false : nil
             }
-            if ready == false { return await settleConfirmedDelete() }
+            if ready == false {
+                if await settleConfirmedDelete(afterConfirmPress: false) { return true }
+                continue
+            }
             guard ready == true, !isHardAbort(), let confirmBtn = inspectModalAndRow().confirmBtn else { break }
             ax.setMessagingTimeout(confirmBtn, seconds: 1.0)
             let pressErr = ax.press(confirmBtn)
             guard AXClient.isActionPotentiallyDelivered(pressErr) else { break }
+            didPressConfirm = true
             let waitTimeout: TimeInterval = (attempt == 0 && pressErr != .success) ? 0.45 : 1.4
             let gone = try? await Self.awaitCondition(
                 timeout: waitTimeout, pollNanoseconds: 60_000_000, evaluateFirst: false
             ) { () -> Bool? in
-                if Task.isCancelled { throw CancellationError() }
-                return inspectModalAndRow().isGone ? true : nil
+                if Task.isCancelled || self.isSessionHardFrozen { throw CancellationError() }
+                let st = inspectModalAndRow()
+                if st.probe.appearsGone { return true }
+                if self.windowPositioner.isGeminiFrontmost() { throw CancellationError() }
+                return nil
             }
-            if gone == true { return await settleConfirmedDelete() }
+            if gone == true, await settleConfirmedDelete(afterConfirmPress: true) { return true }
             if inspectModalAndRow().modals.isEmpty { break }
         }
-        if inspectModalAndRow().isGone { return await settleConfirmedDelete() }
+        if didPressConfirm, await settleConfirmedDelete(afterConfirmPress: true) { return true }
         // Catch both already-mounted AND late-sliding (`80-250ms` AXSheet animation) delete confirmation
         // modals on abort/timeout/foreground switch and click "取消 / Cancel" cleanly.
         _ = await Self.sweepLateOrphanDeleteConfirmationModals(
@@ -530,8 +637,12 @@ extension GeminiDriver {
             yielded.append(cid)
         }
         func isAtBottomOrSingleScreen(_ snap: SidebarPageSnapshot) -> Bool {
-            if !snap.hasVerticalScrollBar || (snap.scrollValue ?? 0) >= 0.99 { return true }
+            guard snap.outlineFound else { return false }
             let visRows = max(snap.visibleIds.count, snap.visibleRowCount)
+            if !snap.hasVerticalScrollBar {
+                return snap.totalRowCount == 0 || visRows >= snap.totalRowCount
+            }
+            if (snap.scrollValue ?? 0) >= 0.99 { return true }
             return snap.totalRowCount > 0 && visRows >= snap.totalRowCount && (snap.scrollValue ?? 0) <= 0.01
         }
         func hitLimit() -> Bool {
@@ -565,16 +676,27 @@ extension GeminiDriver {
             }
         }
 
+        var postDeleteSurvivingRef: Set<String>?
         sweepLoop: while hasUnsettled() {
             if await abortIfNeeded() { break }
             let page = await nextPage()
+            if let prevSurviving = postDeleteSurvivingRef {
+                if page.visibleIds.isEmpty && page.totalRowCount > 0 {
+                    sawPageJumpGap = true
+                } else if !prevSurviving.isEmpty && !page.visibleIds.isEmpty
+                    && prevSurviving.isDisjoint(with: Set(page.visibleIds))
+                {
+                    sawPageJumpGap = true
+                }
+                postDeleteSurvivingRef = nil
+            }
             if page.draftDisposition == .yieldAllWithoutEscape {
                 aborted = true
                 break
             }
             let visibleHits = page.visibleIds.filter(isUnresolved)
             if !visibleHits.isEmpty {
-                var deletedAny = false
+                var deletedThisPage: Set<String> = []
                 for cid in visibleHits {
                     if hitLimit() { break sweepLoop }
                     if await abortIfNeeded() { break sweepLoop }
@@ -594,14 +716,24 @@ extension GeminiDriver {
                     if await deleteVisibleRow(cid, liveDraft != .clear) {
                         settled.insert(cid)
                         deleted.append(cid)
-                        deletedAny = true
+                        deletedThisPage.insert(cid)
                         if hitLimit() { break sweepLoop }
                     } else {
                         yield(cid)
                         if await abortIfNeeded() { break sweepLoop }
                     }
                 }
-                if deletedAny { continue sweepLoop }
+                if !deletedThisPage.isEmpty {
+                    let surviving = Set(page.visibleIds).subtracting(deletedThisPage)
+                    if !surviving.isEmpty {
+                        postDeleteSurvivingRef = surviving
+                    } else if didScroll || (page.scrollValue ?? 0) > 0.02
+                        || page.totalRowCount > deletedThisPage.count
+                    {
+                        sawPageJumpGap = true
+                    }
+                    continue sweepLoop
+                }
             }
             if !hasUnsettled() || !allowScroll { break }
             if isAtBottomOrSingleScreen(page) {
@@ -615,7 +747,9 @@ extension GeminiDriver {
                     continue sweepLoop
                 }
                 let nativeOrSingleScreen = confirm.usedNativeVisibleRows || !didScroll
-                confirmedBottom = startedAtTop && nativeOrSingleScreen && !sawPageJumpGap
+                let nonBlankConfirm = confirm.totalRowCount == 0 || !confirm.visibleIds.isEmpty
+                confirmedBottom = startedAtTop && confirm.outlineFound && nonBlankConfirm
+                    && nativeOrSingleScreen && !sawPageJumpGap
                     && isAtBottomOrSingleScreen(confirm) && confirm.totalRowCount == page.totalRowCount
                     && confirm.visibleIds.last == page.visibleIds.last
                 break
@@ -667,7 +801,8 @@ extension GeminiDriver {
         guard let resolvedOutline = outline ?? findSidebarOutlineElement(in: window) else {
             return SidebarPageSnapshot(
                 visibleIds: [], totalRowCount: 0, scrollValue: nil, hasVerticalScrollBar: false,
-                draftDisposition: draft, usedNativeVisibleRows: false, visibleRowCount: 0)
+                draftDisposition: draft, usedNativeVisibleRows: false, visibleRowCount: 0,
+                outlineFound: false)
         }
         let bar = scrollBar ?? ax.findVerticalScrollBar(for: resolvedOutline)
         let visible = visibleSidebarConversationButtonsWithMode(in: resolvedOutline)

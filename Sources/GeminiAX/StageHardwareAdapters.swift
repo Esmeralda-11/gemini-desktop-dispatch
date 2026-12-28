@@ -683,16 +683,85 @@ public struct LiveGeminiWindowPositioner: GeminiWindowPositioning, Sendable {
         return cached ?? fallbackVisibleMainFrame(bounds)
     }
 
+    internal struct FocusedAppSnapshot: Sendable, Equatable {
+        let pid: pid_t
+        let bundleIdentifier: String?
+        let isRegularApp: Bool
+        let fromSystemFocusedAX: Bool
+        let axFrontmost: Bool?
+    }
+
+    internal static func resolveGeminiFrontmost(
+        geminiPID: pid_t,
+        geminiBundleIdentifier: String = AXClient.geminiBundleIdentifier,
+        geminiIsActive: Bool,
+        geminiAXFrontmost: Bool?,
+        focusedApp: FocusedAppSnapshot?
+    ) -> Bool {
+        if let geminiAXFrontmost {
+            guard geminiAXFrontmost else { return false }
+            // Contradiction: Gemini's per-app AXFrontmost can stick at true after long uptime
+            // or stage moves while another regular app holds live WindowServer focus. Only
+            // override when live AX confirms the other regular app is frontmost (or unreadable
+            // while Gemini is inactive); never let stale isActive override explicit false.
+            if let focusedApp,
+                focusedApp.fromSystemFocusedAX,
+                focusedApp.isRegularApp,
+                focusedApp.pid != geminiPID,
+                focusedApp.bundleIdentifier != geminiBundleIdentifier,
+                (focusedApp.axFrontmost == true || (focusedApp.axFrontmost == nil && !geminiIsActive))
+            {
+                return false
+            }
+            return true
+        }
+        if let focusedApp {
+            let focusedIsGemini =
+                focusedApp.pid == geminiPID
+                || focusedApp.bundleIdentifier == geminiBundleIdentifier
+            if focusedIsGemini { return true }
+            if focusedApp.isRegularApp { return false }
+        }
+        return geminiIsActive
+    }
+
     public func isGeminiFrontmost() -> Bool {
         guard let r = ax.runningApp() else { return false }
-        if ax.isAXTrusted(), let axFront = copyAXBool(ax.appElement(for: r.processIdentifier), kAXFrontmostAttribute) {
-            return axFront
+        let trusted = ax.isAXTrusted()
+        let geminiAXFront: Bool?
+        if trusted {
+            let gemEl = ax.appElement(for: r.processIdentifier)
+            ax.setMessagingTimeout(gemEl, seconds: 0.25)
+            geminiAXFront = copyAXBool(gemEl, kAXFrontmostAttribute)
+        } else {
+            geminiAXFront = nil
         }
-        if let liveFront = FocusGuard.liveFrontmostApp() {
-            return liveFront.processIdentifier == r.processIdentifier
-                || liveFront.bundleIdentifier == AXClient.geminiBundleIdentifier
+        if geminiAXFront == false { return false }
+        let focused: FocusedAppSnapshot? = FocusGuard.liveFocusedAppWithSource().map { live in
+            let isRegular = live.app.activationPolicy == .regular
+            let otherIsGemini =
+                live.app.processIdentifier == r.processIdentifier
+                || live.app.bundleIdentifier == AXClient.geminiBundleIdentifier
+            let otherAXFront: Bool?
+            if trusted && isRegular && !otherIsGemini && live.fromSystemFocusedAX && geminiAXFront == true {
+                let otherEl = ax.appElement(for: live.app.processIdentifier)
+                ax.setMessagingTimeout(otherEl, seconds: 0.25)
+                otherAXFront = copyAXBool(otherEl, kAXFrontmostAttribute)
+            } else {
+                otherAXFront = nil
+            }
+            return FocusedAppSnapshot(
+                pid: live.app.processIdentifier,
+                bundleIdentifier: live.app.bundleIdentifier,
+                isRegularApp: isRegular,
+                fromSystemFocusedAX: live.fromSystemFocusedAX,
+                axFrontmost: otherAXFront)
         }
-        return r.isActive
+        return Self.resolveGeminiFrontmost(
+            geminiPID: r.processIdentifier,
+            geminiIsActive: r.isActive,
+            geminiAXFrontmost: geminiAXFront,
+            focusedApp: focused)
     }
 
     @discardableResult

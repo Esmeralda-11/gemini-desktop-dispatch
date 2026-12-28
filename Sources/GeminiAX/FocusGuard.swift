@@ -94,7 +94,7 @@ public enum FocusGuard {
         return app.isHidden
     }
 
-    public static func liveFrontmostApp() -> NSRunningApplication? {
+    internal static func liveFocusedAppWithSource() -> (app: NSRunningApplication, fromSystemFocusedAX: Bool)? {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.4)
         var focusedRef: CFTypeRef?
@@ -105,10 +105,14 @@ public enum FocusGuard {
             if AXUIElementGetPid(focusedEl, &axPID) == .success, axPID > 0,
                 let app = NSRunningApplication(processIdentifier: axPID), !app.isTerminated
             {
-                return app
+                return (app, true)
             }
         }
-        return NSWorkspace.shared.frontmostApplication
+        return NSWorkspace.shared.frontmostApplication.map { ($0, false) }
+    }
+
+    public static func liveFrontmostApp() -> NSRunningApplication? {
+        liveFocusedAppWithSource()?.app
     }
 
     private static func currentFrontmostIdentity() -> AppIdentity? {
